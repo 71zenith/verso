@@ -233,7 +233,7 @@
         (put ui/sidebar-state fid true)
         (ui/set-sidebar fid :toc toc (if chap (chap :idx) -1))))))
 
-(defcmd ui/toggle-zen "Toggle distraction-free Zen mode (hides/restores chrome & fullscreen)" [&opt frame-id]
+(defcmd ui/toggle-zen "Toggle Zen mode (hide or restore the bars and fullscreen)" [&opt frame-id]
   (when-let [fid (or frame-id (frame/current))]
     (if-let [saved (get ui/zen-state fid)]
       (do
@@ -241,7 +241,6 @@
         (ui/toggle-topbar fid (true? (get saved :topbar true)))
         (ui/toggle-modeline fid (true? (get saved :modeline true)))
         (ui/toggle-repl fid (true? (get saved :repl false)))
-        (ui/set-scrollbars (true? (get saved :scrollbars false)))
         (if (true? (get saved :sidebar false))
           (let [pid (frame/active-pane fid)
                 bid (when pid (pane/get-buf pid))]
@@ -262,13 +261,12 @@
         (ui/refresh-chrome fid)
         (ui/notify :info "Zen mode OFF" {:timeout-ms 1000}))
       (let [cs (frame/chrome-state fid)]
-        (put ui/zen-state fid (or cs @{:topbar true :modeline true :sidebar false :repl false :scrollbars false :fullscreen false}))
+        (put ui/zen-state fid (or cs @{:topbar true :modeline true :sidebar false :repl false :fullscreen false}))
         (ui/toggle-topbar fid false)
         (ui/toggle-modeline fid false)
         (put ui/sidebar-state fid false)
         (ui/set-sidebar fid :none nil)
         (ui/toggle-repl fid false)
-        (ui/set-scrollbars false)
         (when (true? (get-opt :zen-fullscreen true))
           (frame/set-fullscreen fid true))
         (hook/run :on-zen-toggle fid true)

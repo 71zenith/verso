@@ -177,7 +177,7 @@ extern "C" Janet cfun_http_request(int32_t argc, Janet *argv) {
             } else if (err_msg.empty()) {
                 CurlWriteCtx wctx{curl, spec.output_path.empty() ? &resp_body : nullptr, spec.output_path.empty() ? nullptr : &out_stream, 0, false, spec.on_chunk_id};
                 curl_easy_setopt(curl, CURLOPT_URL, spec.url.c_str());
-                curl_easy_setopt(curl, CURLOPT_USERAGENT, "verso/2.2");
+                curl_easy_setopt(curl, CURLOPT_USERAGENT, "verso/2.5");
                 curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
                 curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, spec.timeout_ms);
                 curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);

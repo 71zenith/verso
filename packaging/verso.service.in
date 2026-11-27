@@ -1,5 +1,5 @@
 [Unit]
-Description=verso Wayland PDF/EPUB/CBZ Reader Daemon
+Description=verso background document reader
 After=graphical-session.target
 PartOf=graphical-session.target
 

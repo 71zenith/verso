@@ -198,7 +198,6 @@
     "discord/toggle" "discord"
     "ui/toggle-zen" "zen"
     "ui/toggle-repl-cmd" "repl"
-    "ui/toggle-scrollbars" "scrollbars"
     "completion/open-bookmarks" "bookmarks"
     "bookmark/add-prompt" "add mark"
     "completion/open-yanks" "yanks"
@@ -227,7 +226,16 @@
     "tts/skip-forward" "+10s"
     "tts/speed-up" "faster"
     "tts/speed-down" "slower"
-    "tts/toggle-bar" "toggle bar"})
+    "tts/toggle-bar" "toggle bar"
+    "tts/rebake" "rebake"
+    "tts/recast" "recast"
+    "tts/inspect" "inspect"
+    "tts/export" "export"
+    "tts/voices" "voices"
+    "tts/status" "status"
+    "tts/library" "library"
+    "tts/doctor" "doctor"
+    "tts/clear" "clear"})
 
 (defn modes/short-label [val]
   (cond

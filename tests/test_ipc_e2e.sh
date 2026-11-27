@@ -70,7 +70,7 @@ wait_daemon_ready
 RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(+ 40 2)")
 test "$RES" = "42"
 test -f "$XDG_CONFIG_HOME/verso/init.janet"
-for opt_key in ":base00" ":ui-font-sans" ":ui-font-mono" ":log-font-size" ":dashboard-username" ":scroll-step" ":epub-font-path" ":comic-disable-recolor" ":search-wrap" ":session-auto-restore" ":yomitan-dict-dir" ":discord-rpc-enabled" ":discord-client-id"; do
+for opt_key in ":base00" ":ui-font-sans" ":ui-font-mono" ":ui-log-font-size" ":dashboard-username" ":scroll-step" ":epub-font-path" ":comic-disable-recolor" ":search-wrap" ":session-auto-restore" ":yomitan-dict-dir" ":discord-rpc-enabled" ":discord-client-id"; do
     grep -q "$opt_key" "$XDG_CONFIG_HOME/verso/init.janet"
 done
 echo "[PASS] Stale socket recovery, IPC eval, and exhaustive init.janet export"
@@ -101,7 +101,7 @@ test "$WELCOME_CHECKS" = "true"
 echo "[PASS] *Welcome* dashboard hidden chrome & Base16 Sans+Mono sharp UI CSS"
 
 # 3. Verify opening PDF via thin client & document deduplication & REPL drawer 0px toggle
-XDG_ACTIVATION_TOKEN="verso-wayland-tok-1" "$BIN" --no-spawn --socket "$SOCK" "$FIXTURES/sample.pdf" >/dev/null
+XDG_ACTIVATION_TOKEN="verso-activation-tok-1" "$BIN" --no-spawn --socket "$SOCK" "$FIXTURES/sample.pdf" >/dev/null
 INFO=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (def bid1 (pane/get-buf (pane/current)))
   (def bid2 (doc/open \"$FIXTURES/sample.pdf\"))
@@ -392,7 +392,7 @@ AUDIT_RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
 echo "Audit result: $AUDIT_RES"
 echo "[PASS] Exhaustive SPC keymap & per-command audit passed ($AUDIT_RES)"
 
-# 10B. Verify v0.2 behavioral contracts: J/K nav, quiet search + ESC clear, single-ESC REPL+Corfu hover,
+# 10B. Verify v0.3 behavioral contracts: J/K nav, quiet search + ESC clear, single-ESC REPL+Corfu hover,
 #      colorized *Log* font zoom, viewport-anchored Caret, minimal prompts, magnifier, Calibre & Discord RPC toggle
 V22_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (def fid (frame/current))
@@ -441,9 +441,9 @@ V22_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (def log-bid (pane/get-buf (pane/current)))
   (assert (mode/active? log-bid :log-mode))
   (assert (nil? (get (get-in modes/registry [:log-mode :keymap]) \"+\")))
-  (set-opt :log-font-size 18)
-  (assert (= (get-opt :log-font-size) 18))
-  (set-opt :log-font-size 16)
+  (set-opt :ui-log-font-size 18)
+  (assert (= (get-opt :ui-log-font-size) 18))
+  (set-opt :ui-log-font-size 16)
   (pane/set-buf pid bid)
 
   # Viewport-anchored Caret/Visual via doc/caret-anchor
@@ -505,7 +505,7 @@ V22_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (set-opt :discord-rpc-enabled false)
   true)")
 test "$V22_CHECKS" = "true"
-echo "[PASS] v0.2 UX checks: J/K paging, quiet search/ESC, REPL+Corfu, Log zoom, caret, minimal prompts, magnifier, Calibre & Discord"
+echo "[PASS] v0.3 UX checks: J/K paging, quiet search/ESC, REPL+Corfu, Log zoom, caret, minimal prompts, magnifier, Calibre & Discord"
 
 # 10b. Verify smooth scrolling convergence, direction-reversal backlog cancellation, mid-page fit & TOC scroll focus
 SCROLL_START=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
@@ -769,4 +769,4 @@ wait "$DAEMON_PID"
 DAEMON_PID=""
 test ! -e "$SOCK"
 echo "[PASS] buf/destroy fallback, error resilience & clean daemon shutdown"
-echo "ALL VERSO v0.2 E2E IPC + UI TESTS PASSED"
+echo "ALL VERSO v0.3 E2E IPC + UI TESTS PASSED"

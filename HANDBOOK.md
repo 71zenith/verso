@@ -4,7 +4,7 @@
 > engine code. This handbook documents the language idioms, runtime modules, native subsystems,
 > configuration surfaces, and test suites that make up the application.
 >
-> **Scope:** verso 0.2 (`CMakeLists.txt`).
+> **Scope:** verso 0.3 (`CMakeLists.txt`).
 >
 > **Maintenance rule:** This document is the canonical technical reference for verso. Whenever
 > commands, options, APIs, or architecture change, update the matching section here directly.
@@ -35,17 +35,15 @@
 
 ## 1. What verso is
 
-verso is a **daemonized, Wayland-native document reader** for PDF, EPUB, and CBZ archives. Two
-architectural decisions shape the entire codebase:
+verso is a document reader for PDF, EPUB and CBZ files. Two design choices shape the codebase:
 
 1. **Application behavior lives in Janet, not C++.** Under `runtime/`, ~4,500 lines of Janet own
    command dispatch, keymaps, hooks, modes, completion, chrome layout, persistence policies, and
    integrations. The native engine under `src/` owns rendering, windowing, hardware-accelerated
    viewport compositing, background worker pools, IPC, desktop portals, and SQLite drivers.
 2. **One long-lived daemon owns the workspace.** Short-lived CLI processes communicate with it
-   over a Unix domain socket. `verso --daemon` starts the resident compositor daemon; every other
-   `verso ...` invocation acts as a lightweight IPC client that opens files or evaluates Janet
-   expressions inside the running session.
+   over a Unix domain socket. `verso --daemon` starts the background process; other `verso ...`
+   calls open files or evaluate Janet in that session.
 
 ```
  ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -92,7 +90,7 @@ architectural decisions shape the entire codebase:
 
 `runtime/init.janet` imports every module in dependency order, initializes SQLite schemas, binds
 the completion environment, evaluates the user's `~/.config/verso/init.janet`, configures view
-options, theme, and scrollbars, and schedules startup hooks (session auto-restore, Yomitan
+options and theme, and schedules startup hooks (session auto-restore, Yomitan
 dictionary sync, and Discord Rich Presence when enabled).
 
 ---
@@ -190,7 +188,7 @@ saving changes triggers `config/reload` automatically.
 | `analytics.janet` | Page dwell tracking, reading ETA estimation, canvas statistics dashboard |
 | `dialogue.janet` | Dialogue quote-span detection and highlighting mode |
 | `repl.janet` | Symbol completion & documentation extraction for the live REPL |
-| `log.janet` | Unified colorized `*Log*` buffer (`:log-mode`); font size from `:log-font-size` |
+| `log.janet` | Unified colorized `*Log*` buffer (`:log-mode`); font size from `:ui-log-font-size` |
 | `welcome.janet` | Minimal centered `*Welcome*` canvas dashboard with env username and rotating Base16 accents |
 | `library.janet` | `*Library*` grid/list catalog browser, thumbnail cache, Calibre import merge |
 | `plugins/footnote.janet` | Link click/double-click handling, cursor tracking, theme-aware peek popovers |
@@ -667,7 +665,7 @@ there is nothing to link or import. Names are `<prefix>/<name>` because `binding
 | `(frame/list)` | array of `FrameId` | |
 | `(frame/set-fullscreen frame-id &opt bool)` | bool | **No arg = toggle**; explicit arg sets state. |
 | `(frame/is-fullscreen frame-id)` | bool | |
-| `(frame/chrome-state frame-id)` | table or nil | `:topbar :modeline :sidebar :repl :scrollbars :fullscreen :audio-bar` (bool) and `:audio-bar-height` (`int`). |
+| `(frame/chrome-state frame-id)` | table or nil | `:topbar :modeline :sidebar :repl :fullscreen :audio-bar` (bool) and `:audio-bar-height` (`int`). |
 | `(frame/serialize frame-id)` | table or nil | `:frame-id :width :height :focused-pane :tree` — see [§8](#8-data-shapes-cheat-sheet). |
 | `(frame/screenshot frame-id path)` / `(frame/screenshot path)` | bool | Saves a PNG of the frame; used by tests/simulations. |
 
@@ -850,7 +848,6 @@ Real example (`vim.janet`, hint labels):
 | `(ui/repl-print frame-id str)` | nil |
 | `(ui/notify :info|:warn|:error msg &opt {:timeout-ms 3000})` | toast |
 | `(ui/load-css css-string)` | global application stylesheet provider |
-| `(ui/set-scrollbars bool)` | global |
 | `(ui/popover-show buf-id [x0 y0 x1 y1] {:page :text :tex-id :max-w :markup})` | anchor bbox is **document-space** |
 | `(ui/popover-hide)` | nil |
 | `(ui/set-audio-bar frame-id opts)` | show/hide & update docked mini player bar (`:visible :playing :pos-ms :duration-ms :speed :speaker :speaker-color :title`) |
@@ -1118,7 +1115,7 @@ Runs external CLI processes on `WorkerPool` (`src/ext/proc_ext.cpp`) so `sys/job
 | `sys/job-list` row | `{:id :name :progress :status [:error]}` |
 | `sys/db-query` row | keyword column names; nil/number/string/buffer values |
 | Picker item | `{:id :title :sub :hint :marginalia :group-header ...}` plus any custom keys you want back in `:on-select` |
-| `frame/chrome-state` | `{:topbar :modeline :sidebar :repl :scrollbars :fullscreen}` |
+| `frame/chrome-state` | `{:topbar :modeline :sidebar :repl :fullscreen}` |
 
 **Idiom:** keep custom data on picker items (`:path`, `:page`, `:hit`, `:dir?`) and read it back in
 `:on-select` — the raw item object is passed through unchanged.
@@ -1258,11 +1255,11 @@ Defined as `doom-leader-map` in `vim.janet` and installed with
 | `SPC f` | `f` portal open, `o` in-app browser, `l` library, `c` Calibre series grid, `r` recents, `R` reload config, `e` reload doc |
 | `SPC b` | `b` buffers, `a` all buffers, `k` kill, `n`/`p` next/prev, `w` welcome |
 | `SPC w` | `h/j/k/l` focus, `H/J/K/L` swap, `v/s` split, `c/q` close, `o` only, `=/-/u/U` balance/undo/redo, `n` new frame |
-| `SPC t` | `t` TOC, `j` TOC jump, `d` dark, `s` sepia, `T` theme toggle, `c` theme select, `m` magnifier, `P` progress, `q` dialogue, `D` Discord RPC, `z` zen, `r` REPL, `b` scrollbars |
+| `SPC t` | `t` TOC, `j` TOC jump, `d` dark, `s` sepia, `T` theme toggle, `c` theme select, `m` magnifier, `P` progress, `q` dialogue, `D` Discord RPC, `z` zen, `r` REPL |
 | `SPC s` | `s` search, `b` bookmarks, `m` add mark, `y` yanks, `p` footnote/link peek at point, `c` clear search |
 | `SPC d` | `d` Yomitan lookup, `i` import, `D` download URL, `u` download EN+JP defaults, `o`/`O` OCR page/document |
 | `SPC h` | `l` log (`+`/`=`/`-`/`_`/`0`/`c` in `:log-mode`), `a` analytics, `k` describe-key, `b` bindings |
-| `SPC a` | `p` play/pause, `s` stop, `b` bake chap, `B` bake book, `c` cast, `j` chapters, `h`/`l` `-10s`/`+10s`, `+`/`-` faster/slower, `v` toggle bar |
+| `SPC a` | `p` play/pause, `s` stop, `b` bake chap, `B` bake book, `r` rebake, `R` recast, `i` inspect, `e` export, `c` cast, `V` voices, `j` chapters, `S` status, `L` library, `d` doctor, `x` clear, `h`/`l` `-10s`/`+10s`, `+`/`-` faster/slower, `v` toggle bar |
 | `SPC q` | `q` quit, `s` save session, `r` restore session |
 
 `C-w` is a parallel window-prefix map. `C-c` yanks, `F11` toggles zen, `C-h/j/k/l` focus panes.
@@ -1333,8 +1330,8 @@ commented copy of every option and reloaded on save via `fs/watch`.
 Groups:
 
 1. **Theme/colors**: `:theme`, `:toggle-themes`, `:dark-mode-contrast`, `:base00`…`:base0F`
-2. **Typography/spacing**: `:ui-font-sans`, `:ui-font-mono`, `:ui-font-size-*`, `:log-font-size` (`16`), `:ui-padding-scale`, `:ui-bar-height`, `:sidebar-width`, `:overlay-width`
-3. **Chrome/Dashboard**: `:show-headerline`, `:show-modeline`, `:show-scrollbars`, `:header-progress-mode`, `:header-progress-ticks`, `:headerline-format`, `:modeline-format`, `:startup-view`, `:dashboard-username` (`""` auto-resolves `$USER`/`$LOGNAME`/`$USERNAME`), `:dashboard-accent-color` (`""` rotates Base16 palette accents per visit)
+2. **Typography/spacing**: `:ui-font-sans`, `:ui-font-mono`, `:ui-font-size-*`, `:ui-log-font-size` (`16`), `:ui-padding-scale`, `:ui-bar-height`, `:sidebar-width`, `:overlay-width`
+3. **Chrome/Dashboard**: `:show-headerline`, `:show-modeline`, `:header-progress-mode`, `:header-progress-ticks`, `:headerline-format`, `:modeline-format`, `:startup-view`, `:dashboard-username` (`""` auto-resolves `$USER`/`$LOGNAME`/`$USERNAME`), `:dashboard-accent-color` (`""` rotates Base16 palette accents per visit)
 4. **Scroll/zoom/layout**: `:smooth-scroll`, `:scroll-step`, `:move-screen-ratio`, `:default-fit-mode`, `:zoom-step`, `:zoom-min`, `:zoom-max`, `:wheel-zoom-on-cursor`
 5. **EPUB**: `:epub-page-width/height`, `:epub-font-size/family/path`, `:epub-line-height`, `:epub-margin-x/y`, `:epub-text-align`, `:epub-ignore-publisher-css`, `:epub-custom-css`
 6. **CBZ**: `:comic-disable-recolor`, `:comic-default-fit-mode`
@@ -1532,7 +1529,7 @@ clean `M-x` overlay, circular magnifier lens, and series-grouped Calibre grid) f
 
 ## 15. Architecture and runtime conventions
 
-Key invariants maintained across the v0.2 codebase:
+Key invariants maintained across the v0.3 codebase:
 
 - **Chrome minimalism & dashboard hiding:** `*Welcome*` hides headerline and modeline automatically
   unless Zen mode is active. Mode badges (`NORMAL`, `CARET`, `VISUAL`, `HINT`) render as colored bold
@@ -1559,7 +1556,7 @@ Key invariants maintained across the v0.2 codebase:
   revealing full documentation in a side hover popup (`.lr-corfu-doc-popup`). A single `ESC`/`C-g`
   closes both popups and drawer and restores focus to the active pane.
 - **Colorized `*Log*`:** `log.janet` emits Pango-marked timestamped lines via
-  `text/append-markup`; font size comes from `:log-font-size` (default `16`) in config, and `:log-mode`
+  `text/append-markup`; font size comes from `:ui-log-font-size` (default `16`) in config, and `:log-mode`
   only binds `c` (clear).
 - **3-tier file picker:** `portal/open-file` tries `org.freedesktop.portal.Desktop`, then discovered
   `org.freedesktop.impl.portal.desktop.*` backends (3 s timeout), then invokes `:fallback` so

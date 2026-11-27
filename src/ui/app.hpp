@@ -46,8 +46,6 @@ public:
     bool is_capture_mode() const { return capture_mode_; }
     void set_capture_mode(bool capture);
     void load_css(const std::string &css);
-    bool scrollbars_visible() const { return scrollbars_visible_; }
-    void set_scrollbars_visible(bool visible);
     void set_view_opts(double zoom_min, double zoom_max, bool wheel_zoom_on_cursor, bool smooth_scroll = true) {
         zoom_min_ = std::clamp(zoom_min, 0.05, 1.0);
         zoom_max_ = std::clamp(zoom_max, 1.0, 16.0);
@@ -143,7 +141,6 @@ private:
     bool daemon_running_ = false;
     bool held_ = false;
     bool capture_mode_ = true;
-    bool scrollbars_visible_ = false;
     double zoom_min_ = 0.25;
     double zoom_max_ = 5.0;
     bool wheel_zoom_on_cursor_ = true;

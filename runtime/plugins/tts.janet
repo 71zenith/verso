@@ -715,14 +715,15 @@
   (set-tts-speed (- (or (tts/state :speed) (get-opt :tts-default-speed) 1.0) 0.25)))
 
 (defn tts/cycle-speed []
-  (def cur (or (tts/state :speed) 1.0))
-  (var idx nil)
-  (for i 0 (length tts/speed-cycle)
-    (when (< (math/abs (- (tts/speed-cycle i) cur)) 0.03)
-      (set idx i)
-      (break)))
-  (def nxt (if idx (tts/speed-cycle (mod (+ idx 1) (length tts/speed-cycle))) (tts/speed-cycle 0)))
-  (set-tts-speed nxt))
+  (def cycle (or (get-opt :tts-speed-cycle) tts/speed-cycle))
+  (when (> (length cycle) 0)
+    (def cur (or (tts/state :speed) 1.0))
+    (var idx nil)
+    (for i 0 (length cycle)
+      (when (< (math/abs (- (cycle i) cur)) 0.03)
+        (set idx i)
+        (break)))
+    (set-tts-speed (if idx (cycle (mod (+ idx 1) (length cycle))) (cycle 0)))))
 
 (defcmd tts/prev-chapter "Jump to previous baked chapter and play" []
   (when-let [dh (tts/state :doc-hash)]
@@ -786,7 +787,11 @@
                     :narrator_voice (or (get-opt :tts-narrator-voice) "alba")
                     :pause_dialogue_ms (math/round (or (get-opt :tts-pause-dialogue-ms) 180))
                     :pause_paragraph_ms (math/round (or (get-opt :tts-pause-paragraph-ms) 350))
-                    :quote_pairs tts/default-quote-pairs}})
+                    :quote_pairs (or (get-opt :dialogue-quote-pairs) tts/default-quote-pairs)
+                    :strict_llm (true? (get-opt :tts-strict-llm false))
+                    :reuse_spans (true? (get-opt :tts-reuse-spans false))
+                    :use_span_cache (true? (get-opt :tts-span-cache true))
+                    :dry_run (true? (get-opt :tts-dry-run false))}})
       (spit manifest-path (json/encode manifest))
       (def cmd-argv (tts/parse-cmd (or (get-opt :tts-baker-cmd)
                                        "uv run --project tools/verso_tts_baker verso-bake")))
@@ -868,7 +873,9 @@
               baked-set @{}]
           (each r baked-rows
             (put baked-set (math/round (r :chapter_idx)) true))
-          (def pending (filter |(nil? (get baked-set ($ :idx))) (tts/chapter-ranges bid)))
+          (def pending (if (true? (get-opt :tts-force false))
+                         (tts/chapter-ranges bid)
+                         (filter |(nil? (get baked-set ($ :idx))) (tts/chapter-ranges bid))))
           (if (empty? pending)
             (ui/notify :info "All chapters are already baked" {:timeout-ms 1800})
             (do
@@ -891,7 +898,8 @@
 
 (defn- open-voice-assign-overlay [dh speaker cur-voice]
   (def eng (keyword (or (get-opt :tts-engine) :pocket)))
-  (def pool (or (get tts/voice-pools eng) (get tts/voice-pools :pocket)))
+  (def pools (or (get-opt :tts-voice-pools) tts/voice-pools))
+  (def pool (or (get pools eng) (get pools :pocket) @[]))
   (def items
     (map (fn [v]
            @{:id v
@@ -920,7 +928,67 @@
                       @[dh speaker chosen ((theme/palette :verso-dark) :base0B)])
                     (ui/notify :info (string "Locked " speaker " -> " chosen) {:timeout-ms 1800})))}))
 
-(defcmd tts/cast-editor "Inspect and lock character voice assignments (SPC a c)" []
+(defn- tts/cast-prompt [prompt-text apply-fn]
+  (overlay/open
+    {:mode :picker
+     :preset :compact
+     :placeholder prompt-text
+     :items @[]
+     :on-select (fn [q]
+                  (def v (string/trim (if (string? q) q "")))
+                  (when (not (empty? v)) (apply-fn v)))}))
+
+(defn- tts/cast-actions [dh c]
+  (def speaker (c :speaker))
+  (def actions
+    @[@{:id "voice" :title "Set voice" :sub (c :voice_id)}
+      @{:id "speed" :title "Set speed" :sub (string (c :speed) "x")}
+      @{:id "color" :title "Set highlight color" :sub (c :color_hex)}
+      @{:id "rename" :title "Rename / merge speaker"}
+      @{:id "unlock" :title "Unlock voice" :sub (if (c :locked) "locked" "unlocked")}])
+  (overlay/open
+    {:mode :picker
+     :preset :default
+     :placeholder (string "Edit " speaker)
+     :items actions
+     :on-select (fn [sel]
+                  (def act (if (string? sel) sel (get sel :id)))
+                  (cond
+                    (= act "voice")
+                    (sys/timer 10 (fn [] (open-voice-assign-overlay dh speaker (c :voice_id))))
+
+                    (= act "speed")
+                    (tts/cast-prompt (string "Speed for " speaker) (fn [v]
+                      (try
+                        (when-let [n (scan-number v)]
+                          (do
+                            (def s (max 0.5 (min 3.0 n)))
+                            (sys/db-exec "UPDATE tts_cast SET speed = ?, locked = 1 WHERE doc_hash = ? AND speaker = ?" @[s dh speaker])
+                            (ui/notify :info (string speaker " speed: " s "x") {:timeout-ms 1600})))
+                        ([_ _] (ui/notify :warn "Invalid speed" {:timeout-ms 1200})))))
+
+                    (= act "color")
+                    (tts/cast-prompt (string "Hex color for " speaker) (fn [v]
+                      (if-let [col (valid-hex6 v nil)]
+                        (do
+                          (sys/db-exec "UPDATE tts_cast SET color_hex = ?, locked = 1 WHERE doc_hash = ? AND speaker = ?" @[col dh speaker])
+                          (ui/notify :info (string speaker " color: " col) {:timeout-ms 1600}))
+                        (ui/notify :warn "Expected #RRGGBB" {:timeout-ms 1200}))))
+
+                    (= act "rename")
+                    (tts/cast-prompt (string "Rename " speaker " to") (fn [v]
+                      (try
+                        (do
+                          (sys/db-exec "UPDATE tts_cast SET speaker = ? WHERE doc_hash = ? AND speaker = ?" @[v dh speaker])
+                          (ui/notify :info (string speaker " -> " v) {:timeout-ms 1600}))
+                        ([_ _] (ui/notify :warn "Rename failed (name already exists?)" {:timeout-ms 1500}))))))
+
+                    (= act "unlock")
+                    (do
+                      (sys/db-exec "UPDATE tts_cast SET locked = 0 WHERE doc_hash = ? AND speaker = ?" @[dh speaker])
+                      (ui/notify :info (string speaker " unlocked") {:timeout-ms 1400})))}))
+
+(defcmd tts/cast-editor "Inspect and edit character voice assignments (SPC a c)" []
   (when-let [bid (cur-buf)]
     (if (not= (buf/type bid) :document)
       (ui/notify :info "Open a document first" {:timeout-ms 1400})
@@ -931,9 +999,8 @@
           (let [items (map (fn [c]
                              @{:id (c :speaker)
                                :title (c :speaker)
-                               :sub (string (c :voice_id) (if (c :locked) " [locked]" ""))
-                               :speaker (c :speaker)
-                               :voice_id (c :voice_id)})
+                               :sub (string (c :voice_id) " · " (c :speed) "x" (if (c :locked) " [locked]" ""))
+                               :cast c})
                            cast)]
             (overlay/open
               {:mode :picker
@@ -943,12 +1010,9 @@
                             (def r (completion/rank-items "tts-cast" q items))
                             (overlay/set-items r (string (length r) " / " (length items))))
                :on-select (fn [sel]
-                            (when (table? sel)
-                              (completion/record-usage "tts-cast" (sel :speaker))
-                              (sys/timer 10
-                                (fn []
-                                  (open-voice-assign-overlay
-                                    dh (sel :speaker) (sel :voice_id))))))})))))))
+                            (when-let [c (get sel :cast)]
+                              (completion/record-usage "tts-cast" (c :speaker))
+                              (sys/timer 10 (fn [] (tts/cast-actions dh c)))))})))))))
 
 (defcmd tts/chapter-picker "Jump to and play a baked chapter (SPC a j)" []
   (when-let [bid (cur-buf)]
@@ -982,6 +1046,147 @@
                               (when (number? (ch-row :start_page))
                                 (doc/goto bid (math/round (ch-row :start_page)) 0.0))
                               (tts/start-chapter-fn bid dh ch-row 0 true)))})))))))
+
+# ---------- Baker Subcommand Runners ----------
+
+(defn- tts/doc-file-path []
+  (when-let [bid (cur-buf)]
+    (get (or (doc/info bid) @{}) :path)))
+
+(defn- tts/baker-base-argv []
+  (tts/parse-cmd (or (get-opt :tts-baker-cmd) "uv run --project tools/verso_tts_baker verso-bake")))
+
+(defn- tts/baker-db-flags []
+  (def db (string/trim (or (get-opt :tts-db-path) "")))
+  (if (empty? db) @[] @["--db" db]))
+
+(defn- tts/baker-bake-flags []
+  (def argv
+    @["--engine" (string (or (get-opt :tts-engine) :pocket))
+      "--model" (or (get-opt :tts-model) "")
+      "--voice" (or (get-opt :tts-narrator-voice) "alba")
+      "--attr" (string (or (get-opt :tts-attribution-mode) :llm))
+      "--flm-url" (or (get-opt :tts-llm-endpoint) "http://127.0.0.1:52625/v1")
+      "--flm-model" (or (get-opt :tts-llm-model) "")])
+  (when (true? (get-opt :tts-strict-llm false)) (array/push argv "--strict-llm"))
+  (array/concat argv (tts/baker-db-flags))
+  argv)
+
+(defn- tts/current-chapter-idx []
+  (when-let [bid (cur-buf)]
+    (def page (or (get (or (doc/info bid) @{}) :page) 1))
+    (def chap (tts/find-chapter-for-page (tts/chapter-ranges bid) page))
+    (if chap (math/round (chap :idx)) 0)))
+
+(defn- tts/run-baker-sub [status-label args &opt on-done]
+  (if (tts/state :bake-proc-id)
+    (ui/notify :warn "A TTS baker job is already running" {:timeout-ms 1800})
+    (do
+      (ui/notify :info status-label {:timeout-ms 1600})
+      (def argv (array/concat (tts/baker-base-argv) args))
+      (def pid
+        (proc/spawn-lines argv
+          {:on-line (fn [line]
+                      (def trimmed (string/trim line))
+                      (unless (empty? trimmed)
+                        (log/append :info (string "[TTS] " trimmed))))
+           :on-done (fn [exit-code stderr-str]
+                      (put tts/state :bake-proc-id nil)
+                      (ui/refresh-chrome)
+                      (when (not= exit-code 0)
+                        (def tail (string/trim (or stderr-str "")))
+                        (log/append :error (string "[TTS] Baker exited " exit-code ": " tail))
+                        (ui/notify :error (string "TTS baker failed (exit " exit-code ")") {:timeout-ms 3500}))
+                      (when on-done (on-done exit-code)))}))
+      (put tts/state :bake-proc-id pid)
+      pid)))
+
+(defcmd tts/rebake "Force rebake the current chapter with the baker CLI" []
+  (when-let [path (tts/doc-file-path)]
+    (def argv @["rebake" path "--chapters" (string (or (tts/current-chapter-idx) 0))])
+    (array/concat argv (tts/baker-bake-flags))
+    (when (true? (get-opt :tts-keep-attribution false)) (array/push argv "--keep-attribution"))
+    (when (true? (get-opt :tts-fresh-audio false)) (array/push argv "--fresh-audio"))
+    (tts/run-baker-sub "Rebaking chapter..." argv)))
+
+(defcmd tts/recast "Fast voice swap for baked chapters" []
+  (when-let [path (tts/doc-file-path)]
+    (def argv
+      @["recast" path "--chapters" (string (or (tts/current-chapter-idx) 0))
+        "--engine" (string (or (get-opt :tts-engine) :pocket))
+        "--model" (or (get-opt :tts-model) "")
+        "--voice" (or (get-opt :tts-narrator-voice) "alba")])
+    (array/concat argv (tts/baker-db-flags))
+    (tts/run-baker-sub "Recasting voices..." argv)))
+
+(defcmd tts/inspect "Show attributed spans for the current chapter in *Log*" []
+  (when-let [path (tts/doc-file-path)]
+    (tts/run-baker-sub "Inspecting spans..."
+      @["inspect" path "--chapter" (string (or (tts/current-chapter-idx) 0)) "--limit" "40"])))
+
+(defcmd tts/export "Export baked audio for the current chapter" []
+  (when-let [path (tts/doc-file-path)]
+    (overlay/open
+      {:mode :picker
+       :preset :compact
+       :placeholder "Export directory"
+       :items @[]
+       :on-select (fn [q]
+                    (def dest (expand-home (string/trim (if (string? q) q ""))))
+                    (unless (empty? dest)
+                      (def argv @["export" path dest "--chapters" (string (or (tts/current-chapter-idx) 0))])
+                      (array/concat argv (tts/baker-db-flags))
+                      (tts/run-baker-sub "Exporting chapter..." argv)))})))
+
+(defcmd tts/voices "Preview a TTS voice" []
+  (def pools (or (get-opt :tts-voice-pools) tts/voice-pools))
+  (def pool (or (get pools (keyword (or (get-opt :tts-engine) :pocket))) (get pools :pocket) @[]))
+  (def items (map |@{:id $ :title $} pool))
+  (overlay/open
+    {:mode :picker
+     :preset :default
+     :placeholder "Voice to preview"
+     :items (completion/rank-items "tts-voice" "" items)
+     :on-select (fn [sel]
+                  (def vid (string/trim (if (string? sel) sel (or (get sel :id) ""))))
+                  (when (not (empty? vid))
+                    (def argv
+                      @["voices" "--engine" (string (or (get-opt :tts-engine) :pocket))
+                        "--preview" vid "--model" (or (get-opt :tts-model) "")])
+                    (tts/run-baker-sub (string "Previewing voice " vid "...") argv)))}))
+
+(defcmd tts/status "Show baked chapter status in *Log*" []
+  (when-let [path (tts/doc-file-path)]
+    (def argv @["status" path])
+    (array/concat argv (tts/baker-db-flags))
+    (tts/run-baker-sub "Reading TTS status..." argv)))
+
+(defcmd tts/library "List all baked books in *Log*" []
+  (def argv @["library"])
+  (array/concat argv (tts/baker-db-flags))
+  (tts/run-baker-sub "Listing TTS library..." argv))
+
+(defcmd tts/doctor "Check FastFlowLM and baker configuration" []
+  (def argv
+    @["doctor"
+      "--flm-url" (or (get-opt :tts-llm-endpoint) "http://127.0.0.1:52625/v1")
+      "--flm-model" (or (get-opt :tts-llm-model) "")])
+  (array/concat argv (tts/baker-db-flags))
+  (tts/run-baker-sub "Running TTS doctor..." argv))
+
+(defcmd tts/clear "Delete baked audio for the current book" []
+  (when-let [path (tts/doc-file-path)]
+    (overlay/open
+      {:mode :picker
+       :preset :compact
+       :placeholder "Delete baked audio for this book? (yes / no)"
+       :items @[@{:id "yes" :title "Yes, delete baked audio"}
+                @{:id "no" :title "Cancel"}]
+       :on-select (fn [sel]
+                    (when (= "yes" (if (string? sel) sel (get sel :id)))
+                      (def argv @["clear" path "--chapters" (string (or (tts/current-chapter-idx) 0))])
+                      (array/concat argv (tts/baker-db-flags))
+                      (tts/run-baker-sub "Clearing baked audio..." argv)))})))
 
 # ---------- Frame Bar Actions, Modeline & Lifecycle Hooks ----------
 

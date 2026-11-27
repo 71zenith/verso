@@ -84,11 +84,18 @@
             (apply-frame-chrome-opts fid)
             (ui/refresh-chrome fid)
             fid)
-          (let [wb (welcome/ensure-buffer)]
-            (def fid (frame/new {:title "verso" :buf wb}))
-            (apply-frame-chrome-opts fid)
-            (ui/refresh-chrome fid)
-            fid))))))
+          (if (= sview :calibre)
+            (let [cb-bid (calibre/ensure-buffer)]
+              (calibre/refresh)
+              (def fid (frame/new {:title "verso" :buf cb-bid}))
+              (apply-frame-chrome-opts fid)
+              (ui/refresh-chrome fid)
+              fid)
+            (let [wb (welcome/ensure-buffer)]
+              (def fid (frame/new {:title "verso" :buf wb}))
+              (apply-frame-chrome-opts fid)
+              (ui/refresh-chrome fid)
+              fid)))))))
 
 (hook/add :on-daemon-start :session-auto-restore
   (fn []
@@ -130,7 +137,6 @@
                   (set user-init-reload-timer nil)
                   (config/reload)))))))
       ([_err _f] nil)))
-  (ui/set-scrollbars (true? (get-opt :show-scrollbars false)))
   (doc/set-view-opts {:zoom-min (get-opt :zoom-min 0.25)
                       :zoom-max (get-opt :zoom-max 5.0)
                       :wheel-zoom-on-cursor (true? (get-opt :wheel-zoom-on-cursor true))

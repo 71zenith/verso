@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate v0.2 test fixtures for verso in build/test_fixtures."""
+"""Generate v0.3 test fixtures for verso in build/test_fixtures."""
 
 import json
 import shutil
@@ -359,7 +359,7 @@ def main() -> None:
     make_ocr_fixtures(OUT_DIR / "ocr_sample.png", OUT_DIR / "ocr_sample.pdf")
     make_yomitan_zip(OUT_DIR / "yomitan_sample.zip")
     make_calibre_mock(OUT_DIR / "calibre_mock", sample_pdf)
-    print(f"Generated v0.2 fixtures in {OUT_DIR}")
+    print(f"Generated v0.3 fixtures in {OUT_DIR}")
 
 
 if __name__ == "__main__":

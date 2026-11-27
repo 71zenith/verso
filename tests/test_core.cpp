@@ -630,7 +630,7 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (= cmd-hits 12)) "
         "  # Check excluded features stay absent\n"
         "  (assert (nil? (get modes/global-map \"C-.\"))) "
-        "  # 9. Verify v0.2 defaults (monochrome base, compact spacing, no lambda)\n"
+        "  # 9. Verify v0.3 defaults (monochrome base, compact spacing, no lambda)\n"
         "  (assert (= (get-opt :marginalia-style) :compact)) "
         "  (assert (= (get-opt :overlay-width) 620)) "
         "  (assert (nil? (string/find \"lr-topbar-lambda\" css))) "
@@ -652,7 +652,7 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "        (assert (nil? (string/find \" — \" lbl)) (string \"Verbose desc in label: \" lbl)) "
         "        (when (or (table? v) (struct? v)) (check-wk v))))) "
         "  (check-wk doom-leader-map) "
-        "  # 12. Verify v0.2 fixes: unquoted fonts, colorized zoomable *Log*, env/rotating Welcome, K/J/g-k/Discord bindings, quiet search\n"
+        "  # 12. Verify v0.3 fixes: unquoted fonts, colorized zoomable *Log*, env/rotating Welcome, K/J/g-k/Discord bindings, quiet search\n"
         "  (set-opt :ui-font-sans \"Helix Mono\") "
         "  (set-opt :ui-font-mono \"Helix Mono\") "
         "  (def fcss (config/build-theme-css)) "
@@ -660,7 +660,7 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (not (nil? (string/find \"\\\"Helix Mono\\\", monospace\" fcss)))) "
         "  (assert (not (nil? (string/find \".lr-corfu-doc-popup\" fcss)))) "
         "  (assert (not (nil? (string/find \".lr-text-scroll\" fcss)))) "
-        "  (assert (= (get-opt :log-font-size) 16)) "
+        "  (assert (= (get-opt :ui-log-font-size) 16)) "
         "  (log/clear) "
         "  (log/append :ok \"colorized ok line\") "
         "  (log/append :error \"colorized error line\") "
@@ -671,8 +671,8 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (mode/active? lbid :log-mode)) "
         "  (assert (nil? (get (curenv) 'log/zoom-in))) "
         "  (assert (nil? (get (get-in modes/registry [:log-mode :keymap]) \"+\"))) "
-        "  (set-opt :log-font-size 18) (assert (= (get-opt :log-font-size) 18)) "
-        "  (set-opt :log-font-size 16) "
+        "  (set-opt :ui-log-font-size 18) (assert (= (get-opt :ui-log-font-size) 18)) "
+        "  (set-opt :ui-log-font-size 16) "
         "  (set-opt :dashboard-username \"\") "
         "  (set-opt :dashboard-accent-color \"\") "
         "  (os/setenv \"USER\" \"env_reader_42\") "
@@ -739,7 +739,7 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
     CHECK(parsed_ops[0].text == "ab");
     CHECK(parsed_ops[0].has_bg == true);
 
-    std::cout << "[PASS] verso v0.2 Janet runtime (frecency, short which-key, monochrome CSS, label ops, EN+JP Yomitan, analytics, modes)\n";
+    std::cout << "[PASS] verso v0.3 Janet runtime (frecency, short which-key, monochrome CSS, label ops, EN+JP Yomitan, analytics, modes)\n";
 }
 
 void test_streaming_http_and_yomitan_auto_download(const std::filesystem::path &tmp_dir) {

@@ -207,7 +207,6 @@ extern "C" Janet cfun_frame_chrome_state(int32_t argc, Janet *argv) {
         janet_table_put(t, janet_ckeywordv("modeline"), janet_wrap_boolean(f->is_modeline_visible() ? 1 : 0));
         janet_table_put(t, janet_ckeywordv("sidebar"), janet_wrap_boolean(f->is_sidebar_open() ? 1 : 0));
         janet_table_put(t, janet_ckeywordv("repl"), janet_wrap_boolean(f->is_repl_open() ? 1 : 0));
-        janet_table_put(t, janet_ckeywordv("scrollbars"), janet_wrap_boolean(App::instance().scrollbars_visible() ? 1 : 0));
         janet_table_put(t, janet_ckeywordv("fullscreen"), janet_wrap_boolean(f->is_fullscreen() ? 1 : 0));
         janet_table_put(t, janet_ckeywordv("audio-bar"), janet_wrap_boolean(f->is_audio_bar_visible() ? 1 : 0));
         janet_table_put(t, janet_ckeywordv("audio-bar-height"), janet_wrap_number(f->audio_bar_height()));
@@ -1797,15 +1796,6 @@ extern "C" Janet cfun_ui_load_css(int32_t argc, Janet *argv) {
     });
 }
 
-extern "C" Janet cfun_ui_set_scrollbars(int32_t argc, Janet *argv) {
-    janet_fixarity(argc, 1);
-    bool visible = janet_truthy(argv[0]) != 0;
-    return jhelp::safe_cfun([&]() -> Janet {
-        App::instance().set_scrollbars_visible(visible);
-        return janet_wrap_boolean(visible ? 1 : 0);
-    });
-}
-
 extern "C" Janet cfun_ui_popover_show(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 3);
     BufId bid = janet_getuinteger64(argv, 0);
@@ -2467,7 +2457,6 @@ const JanetReg ui_cfuns[] = {
     {"repl-print", cfun_ui_repl_print, "(ui/repl-print frame-id str)"},
     {"notify", cfun_ui_notify, "(ui/notify :info|:warn|:error msg &opt {:timeout-ms 3000})"},
     {"load-css", cfun_ui_load_css, "(ui/load-css css-string)"},
-    {"set-scrollbars", cfun_ui_set_scrollbars, "(ui/set-scrollbars visible-bool)"},
     {"popover-show", cfun_ui_popover_show, "(ui/popover-show buf-id anchor-bbox opts)"},
     {"popover-hide", cfun_ui_popover_hide, "(ui/popover-hide)"},
     {"set-audio-bar", cfun_ui_set_audio_bar, "(ui/set-audio-bar frame-id opts)"},

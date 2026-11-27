@@ -168,9 +168,7 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     gtk_window_set_default_size(GTK_WINDOW(window_), width > 0 ? width : 1360, height > 0 ? height : 860);
     gtk_window_set_decorated(GTK_WINDOW(window_), TRUE);
     gtk_widget_add_css_class(window_, "lr-window");
-    if (!App::instance().scrollbars_visible()) {
-        gtk_widget_add_css_class(window_, "vr-hide-scrollbars");
-    }
+    gtk_widget_add_css_class(window_, "vr-hide-scrollbars");
 
     root_overlay_ = gtk_overlay_new();
     g_signal_connect(root_overlay_, "get-child-position", G_CALLBACK(get_overlay_child_position), this);
@@ -248,10 +246,11 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     panes_.init_root(workspace_box_, id_, initial_pane, initial_buf);
     panes_.update_focus_styles(focused_pane_);
 
-    // Collapsible mini audio player bar (docked directly above modeline; 0px when hidden)
-    audio_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    // Compact float audio player, centered above the bottom chrome
+    audio_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_add_css_class(audio_bar_, "lr-audio-bar");
-    gtk_widget_set_vexpand(audio_bar_, FALSE);
+    gtk_widget_set_halign(audio_bar_, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(audio_bar_, GTK_ALIGN_END);
     gtk_widget_set_visible(audio_bar_, FALSE);
 
     GtkWidget *audio_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
@@ -268,6 +267,7 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     make_audio_btn("|◀", "prev-chapter", "Previous chapter");
     make_audio_btn("«", "skip-back", "Skip back 10s");
     audio_play_btn_ = make_audio_btn("▶", "play-pause", "Play / Pause");
+    gtk_widget_add_css_class(audio_play_btn_, "lr-audio-play");
     make_audio_btn("»", "skip-fwd", "Skip forward 10s");
     make_audio_btn("■", "stop", "Stop");
     gtk_box_append(GTK_BOX(audio_bar_), audio_btns);
@@ -275,7 +275,7 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     audio_seek_area_ = gtk_drawing_area_new();
     gtk_widget_set_hexpand(audio_seek_area_, TRUE);
     gtk_widget_set_valign(audio_seek_area_, GTK_ALIGN_CENTER);
-    gtk_widget_set_size_request(audio_seek_area_, 80, 22);
+    gtk_widget_set_size_request(audio_seek_area_, 180, 26);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(audio_seek_area_), draw_audio_seekbar, this, nullptr);
 
     GtkGesture *seek_click = gtk_gesture_click_new();
@@ -309,7 +309,7 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     g_signal_connect(audio_speed_btn_, "clicked", G_CALLBACK(on_audio_btn_clicked), this);
     gtk_box_append(GTK_BOX(audio_right), audio_speed_btn_);
     gtk_box_append(GTK_BOX(audio_bar_), audio_right);
-    gtk_box_append(GTK_BOX(main_vbox_), audio_bar_);
+    gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), audio_bar_);
 
     // Bottom Modeline
     modeline_box_ = gtk_center_box_new();
@@ -538,6 +538,24 @@ gboolean Frame::get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widge
         alloc->y = dy;
         alloc->width = dw;
         alloc->height = dh;
+        return TRUE;
+    }
+    if (widget == self->audio_bar_ && self->audio_bar_visible_) {
+        int ow = gtk_widget_get_width(GTK_WIDGET(overlay));
+        int oh = gtk_widget_get_height(GTK_WIDGET(overlay));
+        GtkRequisition min_req{}, req{};
+        gtk_widget_get_preferred_size(self->audio_bar_, &min_req, &req);
+        int max_w = std::max(420, std::min(720, ow - 24));
+        int w = std::clamp(req.width > 0 ? req.width : 620, std::min(420, max_w), max_w);
+        int h = std::clamp(req.height > 0 ? req.height : 52, 40, 72);
+        int bottom = self->repl_height();
+        if (self->modeline_box_ && gtk_widget_get_visible(self->modeline_box_)) {
+            bottom += gtk_widget_get_height(self->modeline_box_);
+        }
+        alloc->x = std::max(12, (ow - w) / 2);
+        alloc->y = std::max(12, oh - h - bottom - 30);
+        alloc->width = w;
+        alloc->height = h;
         return TRUE;
     }
     return FALSE;
@@ -955,15 +973,6 @@ void Frame::append_repl_line(const std::string &line) {
     std::string text = line + "\n";
     gtk_text_buffer_insert(repl_history_buf_, &end, text.c_str(), static_cast<gint>(text.size()));
     if (stick_to_bottom) scroll_repl_to_bottom();
-}
-
-void Frame::set_scrollbars_visible(bool visible) {
-    if (!window_) return;
-    if (visible) {
-        gtk_widget_remove_css_class(window_, "vr-hide-scrollbars");
-    } else {
-        gtk_widget_add_css_class(window_, "vr-hide-scrollbars");
-    }
 }
 
 void Frame::set_fullscreen(bool fs) {

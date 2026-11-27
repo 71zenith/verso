@@ -85,7 +85,6 @@ public:
     bool is_repl_open() const { return repl_open_; }
     int repl_height() const;
     void append_repl_line(const std::string &line);
-    void set_scrollbars_visible(bool visible);
     void set_fullscreen(bool fs);
     bool is_fullscreen() const { return fullscreen_; }
 

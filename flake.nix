@@ -1,5 +1,5 @@
 {
-  description = "verso: fast, scriptable Wayland document reader";
+  description = "verso: document reader for PDF, EPUB and CBZ";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -31,9 +31,28 @@
         libarchive
         libpulseaudio # miniaudio dlopens libpulse; PipeWire serves the PulseAudio socket
       ];
+      pythonDeps = with pkgs.python312.pkgs; [
+        click
+        httpx
+        numpy
+        pymupdf
+        soundfile
+        xxhash
+      ];
+      ttsBaker = pkgs.python312.pkgs.buildPythonApplication {
+        pname = "verso-tts-baker";
+        version = "0.1.0";
+        src = ./tools/verso_tts_baker;
+        format = "pyproject";
+        nativeBuildInputs = [ pkgs.python312.pkgs.hatchling ];
+        propagatedBuildInputs = pythonDeps;
+        doCheck = false;
+        # TTS engines are imported lazily and are optional at install time.
+        dontCheckRuntimeDeps = true;
+      };
       versoPkg = pkgs.stdenv.mkDerivation {
         pname = "verso";
-        version = "0.2.0";
+        version = "0.3.0";
         src = self;
 
         nativeBuildInputs = nativeDeps;
@@ -44,6 +63,8 @@
         ];
 
         postFixup = ''
+          install -Dm644 ${./icon.png} $out/share/icons/hicolor/500x500/apps/verso.png
+          install -Dm755 ${ttsBaker}/bin/verso-bake $out/bin/verso-bake
           wrapProgram $out/bin/verso \
             --set-default TESSDATA_PREFIX "${pkgs.tesseract}/share/tessdata" \
             --set-default VERSO_RUNTIME_DIR "$out/share/verso/runtime" \
@@ -51,7 +72,7 @@
         '';
 
         meta = with pkgs.lib; {
-          description = "Daemonized Wayland document reader for PDF, EPUB, and CBZ";
+          description = "Document reader for PDF, EPUB and CBZ";
           platforms = platforms.linux;
           mainProgram = "verso";
         };
@@ -60,11 +81,18 @@
       packages.${system} = {
         default = versoPkg;
         verso = versoPkg;
+        verso-tts-baker = ttsBaker;
       };
 
-      apps.${system}.default = {
-        type = "app";
-        program = "${versoPkg}/bin/verso";
+      apps.${system} = {
+        default = {
+          type = "app";
+          program = "${versoPkg}/bin/verso";
+        };
+        verso-bake = {
+          type = "app";
+          program = "${ttsBaker}/bin/verso-bake";
+        };
       };
 
       devShells.${system}.default = pkgs.mkShell {

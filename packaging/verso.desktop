@@ -1,7 +1,8 @@
 [Desktop Entry]
 Name=verso
 GenericName=Document Reader
-Comment=Fast, scriptable Wayland document reader
+Comment=Read PDF, EPUB and CBZ documents
+Icon=verso
 Exec=verso %U
 Terminal=false
 Type=Application

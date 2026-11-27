@@ -397,11 +397,6 @@
   (ui/refresh-chrome)
   (ui/notify :info (string "Progress bar: " (string nxt)) {:timeout-ms 1200}))
 
-(defcmd ui/toggle-scrollbars "Toggle GTK scrollbars visibility" []
-  (def nxt (not (true? (get-opt :show-scrollbars false))))
-  (set-opt :show-scrollbars nxt)
-  (ui/notify :info (if nxt "Scrollbars ON" "Scrollbars OFF") {:timeout-ms 1200}))
-
 (defcmd bookmark/add-prompt "Add bookmark at current page" []
   (when-let [bid (cur-buf)
              _is-doc (= (buf/type bid) :document)
@@ -1008,7 +1003,6 @@
           "D" "discord/toggle"
           "z" "ui/toggle-zen"
           "r" "ui/toggle-repl-cmd"
-          "b" "ui/toggle-scrollbars"
           :_label "+toggle"}
     "s" @{"s" "completion/open-search"
           "b" "completion/open-bookmarks"
@@ -1040,6 +1034,15 @@
           "+" "tts/speed-up"
           "-" "tts/speed-down"
           "v" "tts/toggle-bar"
+          "r" "tts/rebake"
+          "R" "tts/recast"
+          "i" "tts/inspect"
+          "e" "tts/export"
+          "V" "tts/voices"
+          "S" "tts/status"
+          "L" "tts/library"
+          "d" "tts/doctor"
+          "x" "tts/clear"
           :_label "+audio"}
     "q" @{"q" "app/quit"
           "s" "session/save"
@@ -1102,6 +1105,15 @@
 (commands/set-key-hint "tts/speed-up" "SPC a +")
 (commands/set-key-hint "tts/speed-down" "SPC a -")
 (commands/set-key-hint "tts/toggle-bar" "SPC a v")
+(commands/set-key-hint "tts/rebake" "SPC a r")
+(commands/set-key-hint "tts/recast" "SPC a R")
+(commands/set-key-hint "tts/inspect" "SPC a i")
+(commands/set-key-hint "tts/export" "SPC a e")
+(commands/set-key-hint "tts/voices" "SPC a V")
+(commands/set-key-hint "tts/status" "SPC a S")
+(commands/set-key-hint "tts/library" "SPC a L")
+(commands/set-key-hint "tts/doctor" "SPC a d")
+(commands/set-key-hint "tts/clear" "SPC a x")
 (commands/set-key-hint "session/save" "SPC q s")
 (commands/set-key-hint "session/restore" "SPC q r")
 (commands/set-key-hint "app/quit" "SPC q q")

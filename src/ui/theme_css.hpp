@@ -417,6 +417,10 @@ window.lr-window {
   padding: 12px 16px;
 }
 
+.lr-sectioned-grid {
+  padding-top: 28px;
+}
+
 .lr-series-header {
   border-bottom: 1px solid #2c2c2c;
   padding-bottom: 6px;
@@ -478,26 +482,29 @@ window.lr-window {
   font-size: 11.5px;
 }
 
-/* Collapsible mini audio player bar (always dark monochrome) */
+/* Floating audio player */
 .lr-audio-bar {
-  background-color: #262626;
-  border-top: 1px solid #3a3a3a;
+  background-color: #1c1c1c;
+  border: 1px solid #444444;
+  border-radius: 12px;
+  box-shadow: 0 10px 28px rgba(0,0,0,0.6);
   color: #e6e6e6;
-  min-height: 34px;
-  padding: 4px 14px;
+  min-height: 48px;
+  padding: 6px 14px;
 }
 
 .lr-audio-btn {
   background-color: transparent;
   background-image: none;
   border: none;
+  border-radius: 6px;
   box-shadow: none;
   color: #e6e6e6;
   font-family: "Helix Mono", "IBM Plex Mono", monospace;
-  font-size: 12.5px;
-  min-width: 26px;
-  min-height: 24px;
-  padding: 2px 6px;
+  font-size: 18px;
+  min-width: 36px;
+  min-height: 34px;
+  padding: 3px 9px;
 }
 
 .lr-audio-btn:hover {
@@ -505,32 +512,40 @@ window.lr-window {
   color: #ffffff;
 }
 
+.lr-audio-btn.lr-audio-play {
+  color: #5fafff;
+  font-weight: 700;
+  min-width: 42px;
+}
+
 .lr-audio-time {
-  color: #9a9a9a;
+  color: #b0b0b0;
   font-family: "Helix Mono", "IBM Plex Mono", monospace;
-  font-size: 11.5px;
+  font-size: 13px;
 }
 
 .lr-audio-speaker {
   background-color: #1c1c1c;
-  border: 1px solid #3a3a3a;
+  border: 1px solid #444444;
+  border-radius: 5px;
   color: #5fafff;
   font-family: "Google Sans", "IBM Plex Sans", sans-serif;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 600;
-  padding: 1px 6px;
+  padding: 2px 7px;
 }
 
 .lr-audio-speed {
   background-color: #1c1c1c;
   background-image: none;
-  border: 1px solid #3a3a3a;
+  border: 1px solid #444444;
+  border-radius: 5px;
   box-shadow: none;
   color: #e6e6e6;
   font-family: "Helix Mono", "IBM Plex Mono", monospace;
-  font-size: 11.5px;
-  min-height: 22px;
-  padding: 1px 8px;
+  font-size: 13px;
+  min-height: 26px;
+  padding: 2px 9px;
 }
 
 .lr-audio-speed:hover {

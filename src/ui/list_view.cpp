@@ -418,7 +418,7 @@ void build_sectioned_view(ListViewImpl *impl, const BufferModel *buf, bool is_gr
     impl->section_cards.clear();
     impl->selected_flat_idx = 0;
 
-    impl->grid_cols = is_grid ? std::clamp(buf->grid_cols, 2, 12) : 1;
+    impl->grid_cols = is_grid ? 5 : 1; // Calibre series grid is always five cards per line
     int thumb_h = std::max(80, buf->thumb_h);
     impl->active_kind = is_grid ? BufType::Grid : BufType::List;
     impl->active_sectioned = true;
@@ -470,7 +470,7 @@ void build_sectioned_view(ListViewImpl *impl, const BufferModel *buf, bool is_gr
         GtkWidget *flow = gtk_flow_box_new();
         gtk_widget_add_css_class(flow, "lr-series-flow");
         gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(flow), TRUE);
-        gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(flow), is_grid ? 2 : 1);
+        gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(flow), static_cast<guint>(impl->grid_cols));
         gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(flow), static_cast<guint>(impl->grid_cols));
         gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(flow), 12);
         gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(flow), 12);

@@ -40,13 +40,6 @@ void App::load_css(const std::string &css) {
     }
 }
 
-void App::set_scrollbars_visible(bool visible) {
-    scrollbars_visible_ = visible;
-    for (auto &[_, f] : frames_) {
-        f->set_scrollbars_visible(visible);
-    }
-}
-
 void App::call_hook_safe(const char *hook_name, const std::vector<Janet> &args) {
     auto &vm = JanetVm::instance();
     if (!vm.env()) return;

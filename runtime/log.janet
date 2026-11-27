@@ -1,4 +1,4 @@
-# runtime/log.janet — Unified Colorized *Log* Buffer (font size from :log-font-size)
+# runtime/log.janet — Unified Colorized *Log* Buffer (font size from :ui-log-font-size)
 
 (import hooks :prefix "")
 (import commands :prefix "")
