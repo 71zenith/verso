@@ -22,6 +22,7 @@ pkg_check_modules(GRAPHENE REQUIRED IMPORTED_TARGET graphene-gobject-1.0)
 pkg_check_modules(OPENSSL REQUIRED IMPORTED_TARGET openssl)
 pkg_check_modules(TESSERACT REQUIRED IMPORTED_TARGET tesseract)
 pkg_check_modules(LEPTONICA REQUIRED IMPORTED_TARGET lept)
+pkg_check_modules(PULSEAUDIO REQUIRED IMPORTED_TARGET libpulse)
 
 add_library(janet STATIC
   third_party/janet/janet.c
@@ -107,6 +108,7 @@ target_link_libraries(verso_core PUBLIC
   PkgConfig::OPENSSL
   PkgConfig::TESSERACT
   PkgConfig::LEPTONICA
+  PkgConfig::PULSEAUDIO
 )
 
 add_executable(verso
