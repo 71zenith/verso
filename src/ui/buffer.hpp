@@ -21,11 +21,6 @@ enum class BufType {
     Text,
 };
 
-enum class DocScrollMode {
-    Continuous,
-    Paged,
-};
-
 enum class DocRecolorMode {
     None,
     Dark,
@@ -39,6 +34,9 @@ struct PageLayerOp {
     float x = 0, y = 0, w = 0, h = 0;
     float line_width = 1.0f;
     RgbaColor color{};
+    RgbaColor bg_color{0.094f, 0.094f, 0.094f, 0.96f};
+    RgbaColor border_color{0.3725f, 0.6863f, 1.0f, 1.0f};
+    bool has_bg = true;
     std::string text;
     float font_size = 11.0f;
 };
@@ -70,7 +68,6 @@ struct BufferModel {
 
     // :document state
     std::shared_ptr<IDocBackend> doc;
-    DocScrollMode doc_scroll_mode = DocScrollMode::Continuous;
     DocRecolorMode doc_recolor = DocRecolorMode::None;
     RgbaColor recolor_bg{0.0706f, 0.0706f, 0.0706f, 1.0f};
     RgbaColor recolor_fg{0.9333f, 0.9333f, 0.9333f, 1.0f};
@@ -88,6 +85,7 @@ struct BufferModel {
 
     // :list / :grid state
     GListStore *list_store = nullptr;
+    bool list_sectioned = false;
     int grid_cols = 4;
     int thumb_h = 200;
     JanetRoot list_on_activate;

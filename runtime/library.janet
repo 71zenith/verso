@@ -6,6 +6,7 @@
 (import config :prefix "")
 (import storage :prefix "")
 (import analytics :prefix "")
+(import completion :prefix "")
 
 (var library/buf-id nil)
 (var library/layout :grid)
@@ -140,7 +141,7 @@
 (defcmd library/toggle-view "Toggle *Library* between :grid and :list layout" []
   (set library/layout (if (= library/layout :grid) :list :grid))
   (when library/buf-id
-    (list/set-layout library/buf-id library/layout {:cols 4 :thumb-h 220})
+    (list/set-layout library/buf-id library/layout {:cols 4 :thumb-h 190})
     (ui/notify :info (string "Library layout: " (string library/layout)) {:timeout-ms 1200})))
 
 (defcmd library/filter "Filter *Library* catalog using Orderless" []
@@ -150,14 +151,12 @@
   (overlay/open
     {:mode :picker
      :preset :wide
-     :prompt "Library"
      :items (fn [q]
-              (if (empty? q)
-                library/items
-                (map |($ :item) (orderless/filter q library/items {:key :title :limit 150}))))
+              (completion/rank-items "library" q library/items 150))
      :on-select (fn [item]
                   (when (and (or (table? item) (struct? item)) (item :path))
-                    (let [open-fn (or (dyn :verso/open-path) doc/open)]
+                    (completion/record-usage "library" (item :path))
+                    (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/open)]
                       (open-fn (item :path) pid))))}))
 
 (defmode :library-mode
@@ -165,6 +164,10 @@
              "l" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 1 0)))
              "j" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 0 1)))
              "k" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 0 -1)))
+             "LEFT" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id -1 0)))
+             "RIGHT" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 1 0)))
+             "DOWN" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 0 1)))
+             "UP" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 0 -1)))
              "RET" (fn [_cnt _] (when library/buf-id (list/activate-selected library/buf-id)))
              "v" "library/toggle-view"
              "/" "library/filter"
@@ -176,11 +179,12 @@
   (def alive? (and library/buf-id (find |(= $ library/buf-id) (buf/list))))
   (unless alive?
     (set library/buf-id (buf/create :grid {:title "*Library*" :internal true}))
-    (list/set-layout library/buf-id library/layout {:cols 4 :thumb-h 220})
+    (list/set-layout library/buf-id library/layout {:cols 4 :thumb-h 190})
     (list/on-activate library/buf-id
       (fn [item]
         (when (and (or (table? item) (struct? item)) (item :path))
-          (let [open-fn (or (dyn :verso/open-path) doc/open)
+          (completion/record-usage "library" (item :path))
+          (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/open)
                 fid (frame/current)
                 pid (when fid (frame/active-pane fid))]
             (open-fn (item :path) pid)))))

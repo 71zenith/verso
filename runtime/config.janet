@@ -59,21 +59,21 @@
 
 (def config/default-base16
   {:base00 "#121212"
-   :base01 "#262626"
-   :base02 "#3a3a3a"
-   :base03 "#4e4e4e"
-   :base04 "#e4e4e4"
-   :base05 "#eeeeee"
+   :base01 "#1c1c1c"
+   :base02 "#2a2a2a"
+   :base03 "#3e3e3e"
+   :base04 "#9a9a9a"
+   :base05 "#e6e6e6"
    :base06 "#ffffff"
    :base07 "#00afaf"
    :base08 "#5fd7d7"
    :base09 "#ffaf00"
    :base0A "#ff5f87"
    :base0B "#5fafff"
-   :base0C "#ff87af"
+   :base0C "#cfcfcf"
    :base0D "#5faf5f"
    :base0E "#af87ff"
-   :base0F "#87d7ff"})
+   :base0F "#b8b8b8"})
 
 (defn theme/register [name spec]
   (def k (keyword name))
@@ -102,6 +102,14 @@
 
 (defn- px [val] (string (math/round val) "px"))
 
+(defn- css-font-stack [val default-stack generic]
+  (def raw (string/trim (string (or val ""))))
+  (cond
+    (empty? raw) default-stack
+    (or (string/find "," raw) (string/find "\"" raw) (string/find "'" raw)) raw
+    (or (= raw "monospace") (= raw "sans-serif") (= raw "serif")) raw
+    true (string "\"" raw "\", " generic)))
+
 (var config/last-css "")
 
 (defn config/build-theme-css [&opt theme-kw]
@@ -111,77 +119,93 @@
   (def b8 (p :base08)) (def b9 (p :base09)) (def bA (p :base0A)) (def bB (p :base0B))
   (def bC (p :base0C)) (def bD (p :base0D)) (def bE (p :base0E)) (def bF (p :base0F))
 
-  (def sans (or (get-opt :ui-font-sans) "\"Google Sans\", \"IBM Plex Sans\", sans-serif"))
-  (def mono (or (get-opt :ui-font-mono) "\"Helix Mono\", \"IBM Plex Mono\", monospace"))
+  (def sans (css-font-stack (get-opt :ui-font-sans) "\"Google Sans\", \"IBM Plex Sans\", sans-serif" "sans-serif"))
+  (def mono (css-font-stack (get-opt :ui-font-mono) "\"Helix Mono\", \"IBM Plex Mono\", monospace" "monospace"))
   (def sc (max 0.7 (min 1.8 (or (get-opt :ui-padding-scale) 1.0))))
-  (def sz-title (or (get-opt :ui-font-size-title) 16))
-  (def sz-body (or (get-opt :ui-font-size-body) 14))
-  (def sz-meta (or (get-opt :ui-font-size-meta) 12.5))
-  (def sz-mono (or (get-opt :ui-font-size-mono) 13.5))
-  (def bar-h (max 28 (or (get-opt :ui-bar-height) 38)))
-  (def sw (max 200 (or (get-opt :sidebar-width) 300)))
+  (def sz-title (or (get-opt :ui-font-size-title) 14.5))
+  (def sz-body (or (get-opt :ui-font-size-body) 13.5))
+  (def sz-meta (or (get-opt :ui-font-size-meta) 12))
+  (def sz-mono (or (get-opt :ui-font-size-mono) 12.5))
+  (def sz-log (max 10 (min 36 (or (get-opt :log-font-size) 16))))
+  (def bar-h (max 24 (or (get-opt :ui-bar-height) 28)))
+  (def sw (max 180 (or (get-opt :sidebar-width) 260)))
 
   (string
     "* { border-radius: 0px; }\n"
     "window.lr-window { background-color: " b0 "; color: " b5 "; font-family: " sans "; font-size: " sz-body "px; }\n"
     ".lr-header-wrap { background-color: " b1 "; border-bottom: 1px solid " b2 "; }\n"
-    ".lr-topbar { background-color: " b1 "; padding: " (px (* 8 sc)) " " (px (* 16 sc)) "; min-height: " bar-h "px; }\n"
-    ".lr-topbar-lambda { font-family: " mono "; font-size: " sz-title "px; font-weight: 700; color: " b7 "; margin-right: 12px; }\n"
-    ".lr-topbar-title { font-family: " sans "; font-size: " sz-title "px; font-weight: 500; color: " b6 "; }\n"
-    ".lr-topbar-chapter { font-family: " sans "; font-size: 13px; color: " b8 "; margin-left: 12px; }\n"
-    ".lr-sidebar { background-color: " b1 "; border-right: 1px solid " b2 "; min-width: " sw "px; padding: " (px (* 14 sc)) "; }\n"
-    ".lr-section-label { font-family: " mono "; font-size: " sz-meta "px; font-weight: 600; letter-spacing: 0.08em; color: " b7 "; padding: 4px 10px 10px 10px; margin-bottom: 6px; border-bottom: 1px solid " b2 "; }\n"
-    ".lr-sidebar-list { background-color: transparent; color: " b5 "; }\n"
-    ".lr-sidebar-list row { font-family: " sans "; padding: " (px (* 7 sc)) " " (px (* 10 sc)) "; color: " b4 "; font-size: " sz-body "px; margin-bottom: 2px; }\n"
-    ".lr-sidebar-list row:hover { background-color: " b2 "; }\n"
-    ".lr-sidebar-list row:selected { background-color: " b2 "; border-left: 3px solid " b7 "; color: " b6 "; font-weight: 500; }\n"
-    ".lr-sidebar-meta { font-family: " mono "; font-size: 12px; color: " bF "; margin-left: 12px; }\n"
+    ".lr-topbar { background-color: " b1 "; padding: " (px (* 4 sc)) " " (px (* 12 sc)) "; min-height: " bar-h "px; }\n"
+    ".lr-topbar-title { font-family: " sans "; font-size: " sz-title "px; font-weight: 600; color: " b6 "; }\n"
+    ".lr-topbar-chapter { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; margin-left: 10px; }\n"
+    ".lr-sidebar { background-color: " b1 "; border-right: 1px solid " b2 "; min-width: " sw "px; padding: " (px (* 8 sc)) "; }\n"
+    ".lr-sidebar scrolledwindow, .lr-sidebar viewport { background-color: " b1 "; }\n"
+    ".lr-section-label { font-family: " sans "; font-size: 11px; font-weight: 600; letter-spacing: 0.08em; color: " b4 "; padding: 2px 4px 6px 4px; margin-bottom: 4px; border-bottom: 1px solid " b2 "; }\n"
+    ".lr-sidebar-list { background-color: " b1 "; color: " b5 "; }\n"
+    ".lr-sidebar-list row { background-color: " b1 "; font-family: " sans "; padding: " (px (* 4 sc)) " " (px (* 8 sc)) "; color: " b4 "; font-size: 13px; margin-bottom: 1px; border-left: 2px solid transparent; }\n"
+    ".lr-sidebar-list row:hover { background-color: " b2 "; color: " b6 "; }\n"
+    ".lr-sidebar-list row:selected { background-color: " b2 "; border-left: 2px solid " b7 "; color: " b6 "; font-weight: 500; }\n"
+    ".lr-sidebar-meta { font-family: " mono "; font-size: 11.5px; color: " b4 "; margin-left: 8px; }\n"
     ".lr-pane-focused { border: 1px solid " b3 "; }\n"
     ".lr-pane-unfocused { border: 1px solid " b1 "; }\n"
     "paned > separator { background-color: " b2 "; min-width: 1px; min-height: 1px; }\n"
-    ".lr-modeline { background-color: " b1 "; border-top: 1px solid " b2 "; padding: " (px (* 8 sc)) " " (px (* 16 sc)) "; min-height: " (max 28 (- bar-h 2)) "px; }\n"
-    ".lr-modeline-label { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-modeline-right { font-family: " mono "; font-size: " sz-meta "px; color: " b5 "; }\n"
-    ".lr-repl-drawer { background-color: " b1 "; border-top: 1px solid " b2 "; padding: 4px 0px; }\n"
-    ".lr-repl-history { background-color: " b0 "; color: " b5 "; font-family: " mono "; font-size: " sz-mono "px; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
+    ".lr-modeline { background-color: " b1 "; border-top: 1px solid " b2 "; padding: " (px (* 4 sc)) " " (px (* 12 sc)) "; min-height: " (max 24 (- bar-h 2)) "px; }\n"
+    ".lr-modeline-label { font-family: " mono "; font-size: " sz-meta "px; color: " b5 "; }\n"
+    ".lr-modeline-right { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n"
+    ".lr-repl-drawer { background-color: " b1 "; border-top: 1px solid " b2 "; padding: " (px (* 6 sc)) " " (px (* 10 sc)) "; }\n"
+    ".lr-repl-history { background-color: " b0 "; color: " b5 "; border: 1px solid " b2 "; font-family: " mono "; font-size: " sz-mono "px; padding: " (px (* 6 sc)) " " (px (* 10 sc)) "; }\n"
     ".lr-repl-history text { background-color: " b0 "; color: " b5 "; }\n"
-    ".lr-repl-prompt-bar { background-color: " b1 "; border-top: 1px solid " b2 "; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
-    ".lr-repl-prompt-label { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " bE "; margin-right: 10px; }\n"
-    ".lr-repl-entry { background-color: " b0 "; color: " b5 "; border: 1px solid " b3 "; box-shadow: none; font-family: " mono "; font-size: " sz-mono "px; padding: 8px 12px; }\n"
-    ".lr-corfu-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 10px 28px rgba(0,0,0,0.72); padding: 10px 12px; }\n"
-    ".lr-corfu-list row { padding: 7px 12px; margin-bottom: 2px; }\n"
-    ".lr-corfu-list row:selected { background-color: " b2 "; }\n"
-    ".lr-corfu-sym { font-family: " mono "; font-size: " sz-mono "px; font-weight: 600; color: " bE "; }\n"
+    ".lr-repl-prompt-bar { background-color: " b1 "; border: 1px solid " b2 "; padding: " (px (* 4 sc)) " " (px (* 10 sc)) "; }\n"
+    ".lr-repl-prompt-label { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b4 "; margin-right: 6px; }\n"
+    ".lr-repl-entry { background-color: transparent; color: " b6 "; border: none; box-shadow: none; font-family: " mono "; font-size: " sz-mono "px; min-height: 24px; }\n"
+    ".lr-corfu-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 20px rgba(0,0,0,0.72); padding: 4px; }\n"
+    ".lr-corfu-popup scrolledwindow, .lr-corfu-popup viewport, .lr-corfu-list { background-color: " b1 "; color: " b5 "; }\n"
+    ".lr-corfu-list row { background-color: " b1 "; color: " b6 "; padding: 5px 10px; margin-bottom: 1px; }\n"
+    ".lr-corfu-list row:hover, .lr-corfu-list row:selected { background-color: " b2 "; color: " b6 "; }\n"
+    ".lr-corfu-sym { font-family: " mono "; font-size: " sz-mono "px; font-weight: 500; color: " b6 "; }\n"
     ".lr-corfu-meta { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-overlay-panel { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 14px 36px rgba(0,0,0,0.78); padding: " (px (* 16 sc)) " " (px (* 20 sc)) "; min-width: 680px; }\n"
-    ".lr-overlay-header { border-bottom: 1px solid " b2 "; padding-bottom: 12px; margin-bottom: 10px; }\n"
-    ".lr-overlay-prompt { font-family: " mono "; font-size: " sz-title "px; font-weight: 700; color: " b7 "; margin-right: 12px; }\n"
-    ".lr-overlay-entry { background-color: " b0 "; color: " b6 "; border: 1px solid " b3 "; padding: " (px (* 10 sc)) " " (px (* 14 sc)) "; font-family: " sans "; font-size: " sz-body "px; }\n"
-    ".lr-overlay-counter { font-family: " mono "; font-size: " sz-meta "px; color: " bF "; margin-left: 12px; }\n"
-    ".lr-overlay-list row { padding: " (px (* 8 sc)) " " (px (* 14 sc)) "; margin-bottom: 2px; }\n"
-    ".lr-overlay-list row:selected, .lr-overlay-row-active { background-color: " b2 "; }\n"
-    ".lr-overlay-group { font-family: " mono "; font-size: 12px; font-weight: 700; color: " b8 "; letter-spacing: 0.06em; border-bottom: 1px solid " b2 "; padding-top: 8px; padding-bottom: 4px; margin-top: 4px; }\n"
-    ".lr-overlay-item-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 500; color: " b5 "; }\n"
+    ".lr-corfu-doc-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 20px rgba(0,0,0,0.72); padding: 10px 14px; }\n"
+    ".lr-corfu-doc-title { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b6 "; }\n"
+    ".lr-corfu-doc-kind { font-family: " sans "; font-size: 11px; font-weight: 600; color: " b7 "; margin-left: 8px; }\n"
+    ".lr-corfu-doc-body { font-family: " sans "; font-size: " sz-meta "px; color: " b5 "; }\n"
+    ".lr-overlay-panel { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 12px 32px rgba(0,0,0,0.78); padding: " (px (* 10 sc)) " " (px (* 12 sc)) "; min-width: 560px; }\n"
+    ".lr-overlay-panel scrolledwindow, .lr-overlay-panel viewport, .lr-overlay-list { background-color: " b1 "; color: " b5 "; }\n"
+    ".lr-overlay-header { border-bottom: 1px solid " b2 "; padding-bottom: 6px; margin-bottom: 6px; }\n"
+    ".lr-overlay-header-compact { border-bottom: none; padding-bottom: 0px; margin-bottom: 0px; }\n"
+    ".lr-overlay-prompt { font-family: " sans "; font-size: " sz-title "px; font-weight: 600; color: " b6 "; margin-right: 8px; }\n"
+    ".lr-overlay-entry { background-color: " b0 "; color: " b6 "; border: 1px solid " b2 "; padding: " (px (* 6 sc)) " " (px (* 68 sc)) " " (px (* 6 sc)) " " (px (* 10 sc)) "; font-family: " mono "; font-size: 13px; }\n"
+    ".lr-overlay-entry-no-counter { padding-right: " (px (* 10 sc)) "; }\n"
+    ".lr-overlay-entry placeholder { color: " b4 "; opacity: 0.78; }\n"
+    ".lr-overlay-counter { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; margin-left: 8px; }\n"
+    ".lr-overlay-list row { background-color: " b1 "; padding: " (px (* 5 sc)) " " (px (* 10 sc)) "; margin-bottom: 1px; border-left: 2px solid transparent; }\n"
+    ".lr-overlay-list row:hover, .lr-overlay-list row:selected, .lr-overlay-row-active { background-color: " b2 "; border-left: 2px solid " b6 "; }\n"
+    ".lr-overlay-group { font-family: " sans "; font-size: 11px; font-weight: 600; color: " b4 "; letter-spacing: 0.08em; border-bottom: 1px solid " b2 "; padding: 6px 10px 2px 10px; margin-top: 2px; }\n"
+    ".lr-overlay-item-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 500; color: " b6 "; }\n"
     ".lr-overlay-item-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-overlay-item-hint { font-family: " mono "; font-size: 12px; color: " bE "; margin-left: 16px; }\n"
-    ".lr-wk-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " bE "; }\n"
-    ".lr-wk-prefix-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " bA "; }\n"
-    ".lr-wk-group { font-family: " sans "; font-size: " sz-mono "px; font-weight: 500; color: " b8 "; }\n"
+    ".lr-overlay-item-hint { font-family: " mono "; font-size: 11.5px; color: " b4 "; margin-left: 12px; }\n"
+    ".lr-wk-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b6 "; }\n"
+    ".lr-wk-prefix-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b7 "; }\n"
+    ".lr-wk-group { font-family: " sans "; font-size: " sz-mono "px; font-weight: 600; color: " bB "; }\n"
     ".lr-wk-desc { font-family: " sans "; font-size: " sz-mono "px; color: " b5 "; }\n"
-    ".lr-popover-card { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 12px 32px rgba(0,0,0,0.76); padding: " (px (* 14 sc)) " " (px (* 18 sc)) "; }\n"
-    ".lr-popover-text { font-family: " sans "; font-size: " sz-body "px; line-height: 1.45; color: " b5 "; }\n"
-    ".lr-toast { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 22px rgba(0,0,0,0.68); padding: 10px 16px; color: " b5 "; font-family: " sans "; font-size: 13px; }\n"
-    ".lr-toast-info { border-left: 3px solid " bD "; }\n"
+    ".lr-popover-card { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 10px 26px rgba(0,0,0,0.78); padding: " (px (* 10 sc)) " " (px (* 12 sc)) "; }\n"
+    ".lr-popover-text { font-family: " sans "; font-size: 13px; line-height: 1.4; color: " b5 "; }\n"
+    ".lr-toast { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 6px 18px rgba(0,0,0,0.65); padding: 7px 12px; color: " b5 "; font-family: " sans "; font-size: 12.5px; }\n"
+    ".lr-toast-info { border-left: 3px solid " b7 "; }\n"
     ".lr-toast-warn { border-left: 3px solid " b9 "; }\n"
     ".lr-toast-error { border-left: 3px solid " bA "; }\n"
-    ".lr-text-view { background-color: " b0 "; color: " b5 "; font-family: " mono "; font-size: " sz-mono "px; padding: " (px (* 20 sc)) "; }\n"
+    ".lr-text-scroll, .lr-text-scroll viewport { background-color: " b0 "; color: " b5 "; }\n"
+    ".lr-text-view { background-color: " b0 "; color: " b5 "; font-family: " mono "; font-size: " sz-log "px; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
     ".lr-text-view text { background-color: " b0 "; color: " b5 "; }\n"
-    ".lr-list-view, .lr-grid-view { background-color: " b0 "; color: " b5 "; padding: " (px (* 24 sc)) "; }\n"
-    ".lr-list-card { background-color: " b1 "; border: 1px solid " b2 "; padding: " (px (* 12 sc)) "; margin: " (px (* 9 sc)) "; }\n"
-    ".lr-list-view row:selected .lr-list-card, .lr-grid-view child:selected .lr-list-card { background-color: " b2 "; border-color: " b7 "; }\n"
-    ".lr-list-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 500; color: " b6 "; }\n"
+    ".lr-list-view, .lr-grid-view, .lr-sectioned-grid { background-color: " b0 "; color: " b5 "; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
+    ".lr-series-header { border-bottom: 1px solid " b2 "; padding-bottom: " (px (* 6 sc)) "; margin-top: " (px (* 6 sc)) "; }\n"
+    ".lr-series-title { font-family: " sans "; font-size: " (+ sz-title 1.5) "px; font-weight: 700; color: " b6 "; }\n"
+    ".lr-series-count { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n"
+    ".lr-series-flow { background-color: " b0 "; }\n"
+    ".lr-series-flow flowboxchild { padding: 0px; background-color: transparent; }\n"
+    ".lr-list-card { background-color: " b1 "; border: 1px solid " b2 "; padding: " (px (* 8 sc)) " " (px (* 10 sc)) "; margin: " (px (* 4 sc)) "; }\n"
+    ".lr-list-view row:selected .lr-list-card, .lr-grid-view child:selected .lr-list-card, .lr-series-flow flowboxchild:selected .lr-list-card { background-color: " b2 "; border-color: " bB "; }\n"
+    ".lr-list-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 600; color: " b6 "; }\n"
     ".lr-list-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-list-meta { font-family: " mono "; font-size: 12px; color: " bF "; }\n"
+    ".lr-list-meta { font-family: " mono "; font-size: 11.5px; color: " b4 "; }\n"
     ".vr-hide-scrollbars scrollbar { min-width: 0px; min-height: 0px; opacity: 0; margin: 0px; padding: 0px; }\n"
     ".vr-hide-scrollbars scrollbar slider { min-width: 0px; min-height: 0px; }\n"))
 
@@ -216,9 +240,9 @@
       (def pal (theme/palette k))
       (each fid (frame/list)
         (ui/set-progress-colors fid (pal :base02) (pal :base0B) (pal :base07))
-        (ui/set-sidebar-width fid (max 200 (or (get-opt :sidebar-width) 300))))
-      (overlay/set-width (max 520 (or (get-opt :overlay-width) 720)))
-      (overlay/set-marginalia-style (keyword (or (get-opt :marginalia-style) :full)))
+        (ui/set-sidebar-width fid (max 180 (or (get-opt :sidebar-width) 260))))
+      (overlay/set-width (max 480 (or (get-opt :overlay-width) 620)))
+      (overlay/set-marginalia-style (keyword (or (get-opt :marginalia-style) :compact)))
       (each bid (buf/list)
         (theme/apply-to-buffer bid k))
       (hook/run :on-theme-change k)
@@ -356,7 +380,8 @@
 (defn- sync-view-opts [_]
   (doc/set-view-opts {:zoom-min (get-opt :zoom-min 0.25)
                       :zoom-max (get-opt :zoom-max 5.0)
-                      :wheel-zoom-on-cursor (true? (get-opt :wheel-zoom-on-cursor true))}))
+                      :wheel-zoom-on-cursor (true? (get-opt :wheel-zoom-on-cursor true))
+                      :smooth-scroll (true? (get-opt :smooth-scroll true))}))
 (defn- refresh-epub [_] (config/apply-epub-layout))
 
 # 1. Theme & Base16 Colors
@@ -369,32 +394,32 @@
 # 2. Typography & Spacing
 (defopt :ui-font-sans "\"Google Sans\", \"IBM Plex Sans\", sans-serif" {:doc "Sans-serif font stack for UI content" :on-change refresh-theme-soon})
 (defopt :ui-font-mono "\"Helix Mono\", \"IBM Plex Mono\", monospace" {:doc "Monospace font stack for technical chrome" :on-change refresh-theme-soon})
-(defopt :ui-font-size-title 16 {:doc "Header & section title font size (px)" :on-change refresh-theme-soon})
-(defopt :ui-font-size-body 14 {:doc "Primary UI item & popover font size (px)" :on-change refresh-theme-soon})
-(defopt :ui-font-size-meta 12.5 {:doc "Metadata, modeline & secondary text size (px)" :on-change refresh-theme-soon})
-(defopt :ui-font-size-mono 13.5 {:doc "REPL & which-key monospace size (px)" :on-change refresh-theme-soon})
+(defopt :ui-font-size-title 14.5 {:doc "Header & section title font size (px)" :on-change refresh-theme-soon})
+(defopt :ui-font-size-body 13.5 {:doc "Primary UI item & popover font size (px)" :on-change refresh-theme-soon})
+(defopt :ui-font-size-meta 12 {:doc "Metadata, modeline & secondary text size (px)" :on-change refresh-theme-soon})
+(defopt :ui-font-size-mono 12.5 {:doc "REPL & which-key monospace size (px)" :on-change refresh-theme-soon})
+(defopt :log-font-size 16 {:doc "Font size in pixels for *Log* and text buffers" :on-change refresh-theme-soon})
 (defopt :ui-padding-scale 1.0 {:doc "Global multiplier for UI padding and spacing" :on-change refresh-theme-soon})
-(defopt :ui-bar-height 38 {:doc "Top headerline & bottom modeline min height (px)" :on-change refresh-theme-soon})
-(defopt :sidebar-width 300 {:doc "TOC sidebar width in pixels" :on-change refresh-theme-soon})
-(defopt :overlay-width 720 {:doc "Default overlay picker width in pixels" :on-change (fn [v] (overlay/set-width (max 520 v)))})
+(defopt :ui-bar-height 28 {:doc "Top headerline & bottom modeline min height (px)" :on-change refresh-theme-soon})
+(defopt :sidebar-width 260 {:doc "TOC sidebar width in pixels" :on-change refresh-theme-soon})
+(defopt :overlay-width 620 {:doc "Default overlay picker width in pixels" :on-change (fn [v] (overlay/set-width (max 480 v)))})
 
 # 3. Chrome & Dashboard
 (defopt :show-headerline true {:doc "Show top headerline bar by default" :on-change (fn [_] (hook/run :on-header-refresh))})
 (defopt :show-modeline true {:doc "Show bottom modeline bar by default" :on-change (fn [_] (hook/run :on-header-refresh))})
-(defopt :show-scrollbars false {:doc "Display GTK scrollbars in viewports" :on-change (fn [v] (ui/set-scrollbars (true? v)))})
+(defopt :show-scrollbars false {:doc "Display viewport scrollbars" :on-change (fn [v] (ui/set-scrollbars (true? v)))})
 (defopt :header-progress-mode :book {:doc "Header progress bar mode (:book or :chapter)" :on-change (fn [_] (hook/run :on-header-refresh))})
 (defopt :header-progress-ticks true {:doc "Show chapter boundary tick marks on progress bar" :on-change (fn [_] (hook/run :on-header-refresh))})
 (defopt :headerline-format :default {:doc "Headerline layout preset (:default or custom fn)"})
 (defopt :modeline-format :default {:doc "Modeline layout preset (:default or custom fn)"})
 (defopt :startup-view :welcome {:doc "Initial buffer on bare startup (:welcome, :library, or :session)"})
-(defopt :dashboard-username (or (os/getenv "USER") "reader") {:doc "Username displayed in *Welcome* dashboard greeting"})
-(defopt :dashboard-accent-color "#5fafff" {:doc "Accent hex color for username in *Welcome* dashboard"})
+(defopt :dashboard-username "" {:doc "Override username in *Welcome* dashboard (empty reads $USER)"})
+(defopt :dashboard-accent-color "" {:doc "Optional fixed hex accent color for dashboard username (empty rotates Base16 accents)"})
 
 # 4. Scrolling, Zoom & Page Layout
-(defopt :smooth-scroll true {:doc "Enable smooth animated keyboard scrolling"})
+(defopt :smooth-scroll true {:doc "Enable smooth animated scrolling" :on-change sync-view-opts})
 (defopt :scroll-step 96 {:doc "Pixels scrolled per j/k/arrow keypress"})
 (defopt :move-screen-ratio 0.5 {:doc "Fraction of viewport scrolled by C-d/C-u"})
-(defopt :default-page-mode :continuous {:doc "Default layout for PDF/EPUB (:continuous or :paged)"})
 (defopt :default-fit-mode :best-fit {:doc "Initial zoom/fit mode (:best-fit, :fit-width, :fit-height, :fit-content, :original)"})
 (defopt :zoom-step 1.15 {:doc "Multiplicative factor per zoom-in step"})
 (defopt :zoom-min 0.25 {:doc "Minimum zoom scale factor" :on-change sync-view-opts})
@@ -416,7 +441,6 @@
 
 # 6. Comics (CBZ)
 (defopt :comic-disable-recolor true {:doc "Skip dark/sepia GPU recolor for CBZ comic pages"})
-(defopt :comic-default-page-mode :paged {:doc "Default scroll mode for CBZ comics (:paged or :continuous)"})
 (defopt :comic-default-fit-mode :best-fit {:doc "Default fit mode for CBZ comics"})
 
 # 7. Search & Completion
@@ -425,7 +449,7 @@
 (defopt :search-wrap true {:doc "Wrap next/prev search navigation around document ends"})
 (defopt :search-debounce-ms 200 {:doc "Debounced live search delay (ms)"})
 (defopt :search-highlight-all true {:doc "Render all search matches on page"})
-(defopt :marginalia-style :full {:doc "Initial Marginalia density (:full, :compact, :hidden)" :on-change (fn [v] (overlay/set-marginalia-style (keyword v)))})
+(defopt :marginalia-style :compact {:doc "Initial Marginalia density (:full, :compact, :hidden)" :on-change (fn [v] (overlay/set-marginalia-style (keyword v)))})
 (defopt :which-key-delay-ms 280 {:doc "Delay before which-key popup appears (ms)" :on-change (fn [v] (set modes/which-key-delay-ms (or v 280)))})
 
 # 8. Session, Reload & Zen
@@ -436,10 +460,21 @@
 (defopt :zen-fullscreen true {:doc "Toggle OS window fullscreen when entering zen-mode"})
 
 # 9. Plugins & Paths (Yomitan-only)
-(defopt :calibre-library-path "" {:doc "Directory containing Calibre metadata.db"})
+(defopt :calibre-library-path "~/docs/books/kindle" {:doc "Directory containing Calibre metadata.db"})
 (defopt :yomitan-dict-dir
   (string (or (os/getenv "XDG_DATA_HOME") (string (or (os/getenv "HOME") "") "/.local/share")) "/verso/yomitan")
   {:doc "Directory for downloaded/imported Yomitan zip dictionaries"})
+(defopt :yomitan-auto-download true {:doc "Auto-download default EN + JP Yomitan dictionaries on startup"})
+(defopt :yomitan-default-dicts
+  @[{:id "jmdict-en"
+     :name "JMdict (JA-EN)"
+     :filename "JMdict_english_legacy.zip"
+     :url "https://github.com/yomidevs/jmdict-yomitan/releases/latest/download/JMdict_english_legacy.zip"}
+    {:id "kty-en-en"
+     :name "Kaikki (EN-EN)"
+     :filename "kty-en-en.zip"
+     :url "https://pub-c3d38cca4dc2403b88934c56748f5144.r2.dev/releases/latest/kty-en-en.zip"}]
+  {:doc "Default Yomitan dictionaries for automatic startup download"})
 (defopt :yomitan-auto-script-route true {:doc "Route Latin vs CJK lookups automatically in Yomitan"})
 (defopt :yomitan-max-results 8 {:doc "Maximum dictionary results displayed in popover"})
 (defopt :ocr-language "eng" {:doc "Tesseract OCR language code"})
@@ -448,8 +483,20 @@
 (defopt :analytics-min-dwell-sec 5 {:doc "Minimum page dwell time (sec) counted by analytics"})
 (defopt :analytics-max-dwell-sec 120 {:doc "Maximum capped page dwell time (sec) in analytics"})
 (defopt :default-pages-per-min 1.0 {:doc "Default reading pace before analytics history builds"})
+(defopt :magnifier-radius 120 {:doc "Circular magnifier lens radius (px)"})
+(defopt :magnifier-zoom 2.5 {:doc "Circular magnifier magnification multiplier"})
+(defopt :magnifier-border-width 2.0 {:doc "Circular magnifier outline border width (px)"})
+(defopt :magnifier-border-color nil {:doc "Optional fixed hex outline color for circular magnifier (nil uses theme accent)"})
 
-# ---------- Comprehensive Exhaustive ~/.config/verso/init.janet Template ----------
+# 10. Discord Rich Presence
+(defopt :discord-rpc-enabled false {:doc "Enable Discord Rich Presence IPC client" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-rpc-enabled v))})
+(defopt :discord-client-id "" {:doc "Discord Application Client ID for Rich Presence" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-client-id v))})
+(defopt :discord-show-title true {:doc "Include document title in Discord Rich Presence" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-show-title v))})
+(defopt :discord-show-chapter true {:doc "Include active chapter title in Discord Rich Presence" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-show-chapter v))})
+(defopt :discord-show-page true {:doc "Include current page / total in Discord Rich Presence" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-show-page v))})
+(defopt :discord-idle-text "On the dashboard" {:doc "Activity status text when no document is open" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-idle-text v))})
+
+# ---------- Exhaustive ~/.config/verso/init.janet Template ----------
 
 (defn config/user-init-path []
   (def cfg-home (or (os/getenv "XDG_CONFIG_HOME")
@@ -457,41 +504,42 @@
   (string cfg-home "/verso/init.janet"))
 
 (def config/default-init-template
-  ```# ~/.config/verso/init.janet — verso v0.1 complete configuration (hot-reloaded on save)
-# Any call to `(set-opt :key value)` takes effect on launch and when saving.
+  ```# ~/.config/verso/init.janet — verso v0.2 configuration (reloaded via config/reload)
+# Call `(set-opt :key value)` to customize defaults cleanly.
 
 # ── 1. Theme & Base16 Colors ──────────────────────────────────────────────────
 # (set-opt :theme :verso-dark)                     # :verso-dark | :mono-light | :sepia
 # (set-opt :toggle-themes [:verso-dark :mono-light])
 # (set-opt :dark-mode-contrast 1.0)                 # 0.5 .. 1.5
 # (set-opt :base00 "#121212")                       # Viewport background
-# (set-opt :base01 "#262626")                       # Bars, sidebar, cards, overlays
-# (set-opt :base02 "#3a3a3a")                       # Active rows, progress track, dividers
-# (set-opt :base03 "#4e4e4e")                       # Borders, muted icons, subtle rules
-# (set-opt :base04 "#e4e4e4")                       # Secondary readable text
-# (set-opt :base05 "#eeeeee")                       # Primary foreground text
+# (set-opt :base01 "#1c1c1c")                       # Bars, sidebar, cards, overlays
+# (set-opt :base02 "#2a2a2a")                       # Active rows, progress track, dividers
+# (set-opt :base03 "#3e3e3e")                       # Borders, muted icons, subtle rules
+# (set-opt :base04 "#9a9a9a")                       # Muted / secondary readable text
+# (set-opt :base05 "#e6e6e6")                       # Primary foreground text
 # (set-opt :base06 "#ffffff")                       # Bright emphasis / active titles
-# (set-opt :base07 "#00afaf")                       # Teal: lambda emblem, active chapter
-# (set-opt :base08 "#5fd7d7")                       # Cyan: CARET badge, links, chapters
-# (set-opt :base09 "#ffaf00")                       # Amber: VISUAL badge, warnings
-# (set-opt :base0A "#ff5f87")                       # Pink/Red: errors, which-key prefix keys
-# (set-opt :base0B "#5fafff")                       # Blue: NORMAL badge, username, progress bar
-# (set-opt :base0C "#ff87af")                       # Light pink: minor badges, Yomitan readings
-# (set-opt :base0D "#5faf5f")                       # Green: major mode badges, info toasts
-# (set-opt :base0E "#af87ff")                       # Purple: REPL prompt, Marginalia hints
-# (set-opt :base0F "#87d7ff")                       # Sky blue: counters, timestamps, % progress
+# (set-opt :base07 "#00afaf")                       # Teal accent: active TOC, prefix key, toast
+# (set-opt :base08 "#5fd7d7")                       # Cyan accent: CARET, search count
+# (set-opt :base09 "#ffaf00")                       # Amber accent: VISUAL, warnings
+# (set-opt :base0A "#ff5f87")                       # Red accent: error toasts
+# (set-opt :base0B "#5fafff")                       # Blue accent: progress bar, accents
+# (set-opt :base0C "#cfcfcf")                       # Soft light grey: minor chrome details
+# (set-opt :base0D "#5faf5f")                       # Green accent: subtle positive cues
+# (set-opt :base0E "#af87ff")                       # Purple accent: HINT
+# (set-opt :base0F "#b8b8b8")                       # Warm grey: secondary counters
 
 # ── 2. Typography & Spacing ───────────────────────────────────────────────────
-# (set-opt :ui-font-sans "\"Google Sans\", \"IBM Plex Sans\", sans-serif")
-# (set-opt :ui-font-mono "\"Helix Mono\", \"IBM Plex Mono\", monospace")
-# (set-opt :ui-font-size-title 16)
-# (set-opt :ui-font-size-body 14)
-# (set-opt :ui-font-size-meta 12.5)
-# (set-opt :ui-font-size-mono 13.5)
+# (set-opt :ui-font-sans "Google Sans")
+# (set-opt :ui-font-mono "Helix Mono")
+# (set-opt :ui-font-size-title 14.5)
+# (set-opt :ui-font-size-body 13.5)
+# (set-opt :ui-font-size-meta 12)
+# (set-opt :ui-font-size-mono 12.5)
+# (set-opt :log-font-size 16)
 # (set-opt :ui-padding-scale 1.0)
-# (set-opt :ui-bar-height 38)
-# (set-opt :sidebar-width 300)
-# (set-opt :overlay-width 720)
+# (set-opt :ui-bar-height 28)
+# (set-opt :sidebar-width 260)
+# (set-opt :overlay-width 620)
 
 # ── 3. Chrome & Dashboard ─────────────────────────────────────────────────────
 # (set-opt :show-headerline true)
@@ -502,14 +550,13 @@
 # (set-opt :headerline-format :default)
 # (set-opt :modeline-format :default)
 # (set-opt :startup-view :welcome)                  # :welcome | :library | :session
-# (set-opt :dashboard-username "zen")
-# (set-opt :dashboard-accent-color "#5fafff")
+# (set-opt :dashboard-username "")                  # Empty reads $USER from environment
+# (set-opt :dashboard-accent-color "")              # Empty rotates Base16 palette colors
 
 # ── 4. Scrolling, Zoom & Page Layout ──────────────────────────────────────────
 # (set-opt :smooth-scroll true)
 # (set-opt :scroll-step 96)
 # (set-opt :move-screen-ratio 0.5)
-# (set-opt :default-page-mode :continuous)          # :continuous | :paged
 # (set-opt :default-fit-mode :best-fit)             # :best-fit | :fit-width | :fit-height | :fit-content | :original
 # (set-opt :zoom-step 1.15)
 # (set-opt :zoom-min 0.25)
@@ -531,7 +578,6 @@
 
 # ── 6. Comics (CBZ) ───────────────────────────────────────────────────────────
 # (set-opt :comic-disable-recolor true)
-# (set-opt :comic-default-page-mode :paged)
 # (set-opt :comic-default-fit-mode :best-fit)
 
 # ── 7. Search & Completion ────────────────────────────────────────────────────
@@ -540,7 +586,7 @@
 # (set-opt :search-wrap true)
 # (set-opt :search-debounce-ms 200)
 # (set-opt :search-highlight-all true)
-# (set-opt :marginalia-style :full)                 # :full | :compact | :hidden
+# (set-opt :marginalia-style :compact)              # :full | :compact | :hidden
 # (set-opt :which-key-delay-ms 280)
 
 # ── 8. Workspace Sessions, Auto-Reload & Zen ──────────────────────────────────
@@ -551,8 +597,9 @@
 # (set-opt :zen-fullscreen true)
 
 # ── 9. Plugins, Yomitan, OCR & Analytics ──────────────────────────────────────
-# (set-opt :calibre-library-path "")                # Directory containing metadata.db
+# (set-opt :calibre-library-path "~/docs/books/kindle")   # Directory containing metadata.db
 # (set-opt :yomitan-dict-dir "~/.local/share/verso/yomitan")
+# (set-opt :yomitan-auto-download true)
 # (set-opt :yomitan-auto-script-route true)
 # (set-opt :yomitan-max-results 8)
 # (set-opt :ocr-language "eng")
@@ -561,6 +608,18 @@
 # (set-opt :analytics-min-dwell-sec 5)
 # (set-opt :analytics-max-dwell-sec 120)
 # (set-opt :default-pages-per-min 1.0)
+# (set-opt :magnifier-radius 120)                   # Circular lens radius (px)
+# (set-opt :magnifier-zoom 2.5)                     # Circular lens zoom multiplier
+# (set-opt :magnifier-border-width 2.0)             # Circular lens ring width (px)
+# (set-opt :magnifier-border-color nil)             # Hex color or nil for theme accent
+
+# ── 10. Discord Rich Presence ─────────────────────────────────────────────────
+# (set-opt :discord-rpc-enabled false)
+# (set-opt :discord-client-id "")                  # Discord Application Client ID
+# (set-opt :discord-show-title true)
+# (set-opt :discord-show-chapter true)
+# (set-opt :discord-show-page true)
+# (set-opt :discord-idle-text "On the dashboard")
 ```)
 
 (defn- mkdir-p [dir]

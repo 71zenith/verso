@@ -47,14 +47,26 @@ public:
     void load_css(const std::string &css);
     bool scrollbars_visible() const { return scrollbars_visible_; }
     void set_scrollbars_visible(bool visible);
-    void set_view_opts(double zoom_min, double zoom_max, bool wheel_zoom_on_cursor) {
+    void set_view_opts(double zoom_min, double zoom_max, bool wheel_zoom_on_cursor, bool smooth_scroll = true) {
         zoom_min_ = std::clamp(zoom_min, 0.05, 1.0);
         zoom_max_ = std::clamp(zoom_max, 1.0, 16.0);
         wheel_zoom_on_cursor_ = wheel_zoom_on_cursor;
+        smooth_scroll_ = smooth_scroll;
     }
     double zoom_min() const { return zoom_min_; }
     double zoom_max() const { return zoom_max_; }
     bool wheel_zoom_on_cursor() const { return wheel_zoom_on_cursor_; }
+    bool smooth_scroll() const { return smooth_scroll_; }
+    void set_magnifier_opts(double radius, double zoom, const RgbaColor *border_color, float border_width) {
+        mag_radius_ = std::clamp(radius, 48.0, 320.0);
+        mag_zoom_ = std::clamp(zoom, 1.25, 6.0);
+        if (border_color) mag_border_color_ = *border_color;
+        mag_border_width_ = std::clamp(border_width, 1.0f, 6.0f);
+    }
+    double mag_radius() const { return mag_radius_; }
+    double mag_zoom() const { return mag_zoom_; }
+    RgbaColor mag_border_color() const { return mag_border_color_; }
+    float mag_border_width() const { return mag_border_width_; }
     void set_activation_token(const std::string &tok) { activation_token_ = tok; }
     const std::string &activation_token() const { return activation_token_; }
 
@@ -134,6 +146,11 @@ private:
     double zoom_min_ = 0.25;
     double zoom_max_ = 5.0;
     bool wheel_zoom_on_cursor_ = true;
+    bool smooth_scroll_ = true;
+    double mag_radius_ = 120.0;
+    double mag_zoom_ = 2.5;
+    RgbaColor mag_border_color_{0.3725f, 0.6863f, 1.0f, 0.95f};
+    float mag_border_width_ = 2.0f;
     bool notifying_ = false;
     std::string activation_token_;
 

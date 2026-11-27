@@ -47,31 +47,44 @@ public:
     void open(FrameId owner_frame, Janet opts);
     void close(bool invoke_callback = true);
     void set_items(Janet items_val, const std::string &counter_override = {});
+    void set_query(const std::string &query);
     void move_selection(int delta);
     void activate_selected();
     void cycle_marginalia();
     void set_marginalia_mode(MarginaliaMode mode);
     void set_default_width(int px);
+    bool handle_key(guint keyval, GdkModifierType state);
     std::string current_query() const;
+    const std::string &placeholder() const { return placeholder_; }
+    bool prompt_visible() const;
+    bool counter_visible() const;
+    int selected_index() const { return selected_idx_; }
+    std::string selected_title() const;
+    int item_count() const { return static_cast<int>(items_.size()); }
 
 private:
     void rebuild_rows();
     void refresh_from_source(const std::string &query);
     void update_counter();
     void fire_highlight();
+    void ensure_selected_visible();
     int first_selectable_idx() const;
+    int last_selectable_idx() const;
 
     static void on_entry_changed(GtkEditable *editable, gpointer user_data);
     static void on_entry_activate(GtkEntry *entry, gpointer user_data);
     static gboolean on_entry_key(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer user_data);
+    static void on_row_selected(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
     static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
 
     FrameId owner_frame_ = 0;
     OverlayMode mode_ = OverlayMode::None;
-    MarginaliaMode marginalia_ = MarginaliaMode::Full;
-    int default_width_ = 720;
+    MarginaliaMode marginalia_ = MarginaliaMode::Compact;
+    int default_width_ = 640;
     bool prev_capture_mode_ = true;
     bool updating_text_ = false;
+    bool is_text_prompt_ = false;
+    std::string placeholder_;
 
     GtkWidget *root_ = nullptr;
     GtkWidget *header_box_ = nullptr;

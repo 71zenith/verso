@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=verso
 GenericName=Document Reader
-Comment=Daemonized Wayland GTK 4 + MuPDF + Janet Lisp Reader
+Comment=Fast, scriptable Wayland document reader
 Exec=verso %U
 Terminal=false
 Type=Application

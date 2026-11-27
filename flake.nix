@@ -1,5 +1,5 @@
 {
-  description = "verso: daemonized Wayland-native GTK 4 + MuPDF + Janet Lisp reader";
+  description = "verso: fast, scriptable Wayland document reader";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -32,7 +32,7 @@
       ];
       versoPkg = pkgs.stdenv.mkDerivation {
         pname = "verso";
-        version = "0.1.0";
+        version = "0.2.0";
         src = self;
 
         nativeBuildInputs = nativeDeps;
@@ -49,7 +49,7 @@
         '';
 
         meta = with pkgs.lib; {
-          description = "Daemonized Wayland GTK 4 + MuPDF + Janet Lisp document reader";
+          description = "Daemonized Wayland document reader for PDF, EPUB, and CBZ";
           platforms = platforms.linux;
           mainProgram = "verso";
         };
@@ -66,7 +66,7 @@
       };
 
       devShells.${system}.default = pkgs.mkShell {
-        nativeBuildInputs = nativeDeps ++ [ pkgs.python3 ];
+        nativeBuildInputs = nativeDeps ++ [ pkgs.python3 pkgs.dbus ];
         buildInputs = libDeps;
         shellHook = ''
           export TESSDATA_PREFIX="${pkgs.tesseract}/share/tessdata"

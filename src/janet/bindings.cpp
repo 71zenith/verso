@@ -11,6 +11,7 @@
 #include "ui/list_view.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -242,8 +243,6 @@ Janet serialize_pane_node(const PaneNode *n) {
                 janet_table_put(t, janet_ckeywordv("page"), janet_wrap_number(cur_page));
                 janet_table_put(t, janet_ckeywordv("zoom"), janet_wrap_number(cur_zoom));
                 janet_table_put(t, janet_ckeywordv("y-offset"), janet_wrap_number(cur_y));
-                janet_table_put(t, janet_ckeywordv("scroll-mode"),
-                                jhelp::make_str(buf->doc_scroll_mode == DocScrollMode::Paged ? "paged" : "continuous"));
                 const char *rc = "none";
                 if (buf->doc_recolor == DocRecolorMode::Dark) rc = "dark";
                 else if (buf->doc_recolor == DocRecolorMode::Sepia) rc = "sepia";
@@ -538,6 +537,31 @@ extern "C" Janet cfun_text_append(int32_t argc, Janet *argv) {
     });
 }
 
+extern "C" Janet cfun_text_append_markup(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    BufId bid = janet_getuinteger64(argv, 0);
+    JanetByteView bv = janet_getbytes(argv, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto buf = App::instance().get_buffer(bid);
+        if (!buf || !buf->text_buffer) return janet_wrap_false();
+        std::string markup(reinterpret_cast<const char *>(bv.bytes), static_cast<size_t>(bv.len));
+        GtkTextIter end;
+        gtk_text_buffer_get_end_iter(buf->text_buffer, &end);
+        gtk_text_buffer_insert_markup(buf->text_buffer, &end, markup.c_str(), static_cast<gint>(markup.size()));
+        for (PaneId pid : buf->attached_panes) {
+            if (PaneNode *pn = App::instance().find_pane(pid);
+                pn && pn->view_widget && GTK_IS_SCROLLED_WINDOW(pn->view_widget)) {
+                if (GtkWidget *child = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(pn->view_widget));
+                    child && GTK_IS_TEXT_VIEW(child)) {
+                    gtk_text_buffer_get_end_iter(buf->text_buffer, &end);
+                    gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(child), &end, 0.0, FALSE, 0.0, 1.0);
+                }
+            }
+        }
+        return janet_wrap_true();
+    });
+}
+
 extern "C" Janet cfun_text_get_content(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
     BufId bid = janet_getuinteger64(argv, 0);
@@ -616,10 +640,9 @@ extern "C" Janet cfun_doc_info(int32_t argc, Janet *argv) {
         if (buf->doc->kind() == DocKind::Epub) kind_kw = "epub";
         else if (buf->doc->kind() == DocKind::Comic) kind_kw = "comic";
 
-        const char *scroll_kw = (buf->doc_scroll_mode == DocScrollMode::Paged) ? "paged" : "continuous";
         std::string plabel = buf->doc->page_label(cur_page);
 
-        JanetTable *t = janet_table(14);
+        JanetTable *t = janet_table(13);
         janet_table_put(t, janet_ckeywordv("kind"), janet_ckeywordv(kind_kw));
         janet_table_put(t, janet_ckeywordv("needs-password"), janet_wrap_boolean(buf->doc->needs_password() ? 1 : 0));
         janet_table_put(t, janet_ckeywordv("pages"), janet_wrap_number(buf->doc->page_count()));
@@ -632,7 +655,6 @@ extern "C" Janet cfun_doc_info(int32_t argc, Janet *argv) {
         janet_table_put(t, janet_ckeywordv("title"), jhelp::make_str(buf->doc->title()));
         janet_table_put(t, janet_ckeywordv("path"), jhelp::make_str(buf->doc->path()));
         janet_table_put(t, janet_ckeywordv("reflowable"), janet_wrap_boolean(buf->doc->is_reflowable() ? 1 : 0));
-        janet_table_put(t, janet_ckeywordv("scroll-mode"), janet_ckeywordv(scroll_kw));
         janet_table_put(t, janet_ckeywordv("recolor"), janet_ckeywordv(recolor_kw));
         return janet_wrap_table(t);
     });
@@ -682,7 +704,7 @@ extern "C" Janet cfun_doc_scroll(int32_t argc, Janet *argv) {
     double dy = janet_getnumber(argv, 2);
     Janet opts = argc >= 4 ? argv[3] : janet_wrap_nil();
     return jhelp::safe_cfun([&]() -> Janet {
-        bool smooth = jhelp::opt_bool_field(opts, "smooth").value_or(true);
+        bool smooth = jhelp::opt_bool_field(opts, "smooth").value_or(App::instance().smooth_scroll());
         if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
             lr_doc_view_scroll(LR_DOC_VIEW(pn->view_widget), dx, dy, smooth);
         }
@@ -724,20 +746,6 @@ extern "C" Janet cfun_doc_fit(int32_t argc, Janet *argv) {
     });
 }
 
-extern "C" Janet cfun_doc_set_mode(int32_t argc, Janet *argv) {
-    janet_fixarity(argc, 2);
-    BufId bid = janet_getuinteger64(argv, 0);
-    const char *mode_kw = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
-    return jhelp::safe_cfun([&]() -> Janet {
-        auto buf = App::instance().get_buffer(bid);
-        if (!buf) return janet_wrap_nil();
-        std::string m = mode_kw ? mode_kw : "";
-        buf->doc_scroll_mode = (m == "paged") ? DocScrollMode::Paged : DocScrollMode::Continuous;
-        App::instance().redraw_buffer_panes(bid);
-        return janet_wrap_nil();
-    });
-}
-
 extern "C" Janet cfun_doc_set_recolor(int32_t argc, Janet *argv) {
     janet_arity(argc, 2, 3);
     BufId bid = janet_getuinteger64(argv, 0);
@@ -773,7 +781,8 @@ extern "C" Janet cfun_doc_set_view_opts(int32_t argc, Janet *argv) {
         double zmin = jhelp::opt_number_field(opts, "zoom-min").value_or(App::instance().zoom_min());
         double zmax = jhelp::opt_number_field(opts, "zoom-max").value_or(App::instance().zoom_max());
         bool wzc = jhelp::opt_bool_field(opts, "wheel-zoom-on-cursor").value_or(App::instance().wheel_zoom_on_cursor());
-        App::instance().set_view_opts(zmin, zmax, wzc);
+        bool smooth = jhelp::opt_bool_field(opts, "smooth-scroll").value_or(App::instance().smooth_scroll());
+        App::instance().set_view_opts(zmin, zmax, wzc, smooth);
         return janet_wrap_true();
     });
 }
@@ -872,10 +881,15 @@ extern "C" Janet cfun_doc_render_region(int32_t argc, Janet *argv) {
             static_cast<float>(janet_unwrap_number(coords[2])),
             static_cast<float>(janet_unwrap_number(coords[3])),
         };
+        DocRecolorMode rec_mode = buf->doc_recolor;
+        RgbaColor rec_bg = buf->recolor_bg;
+        RgbaColor rec_fg = buf->recolor_fg;
+        float rec_contrast = buf->recolor_contrast;
+
         uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
         buf->doc->render_region_async(
             page, bbox, static_cast<float>(scale), App::instance().worker_pool(),
-            [cb_id](GBytes *bytes, int w, int h, std::string err) {
+            [cb_id, rec_mode, rec_bg, rec_fg, rec_contrast](GBytes *bytes, int w, int h, std::string err) {
                 JanetRoot cb = MainCallbackStore::instance().take(cb_id);
                 if (!bytes) {
                     if (JanetFunction *f = cb.as_function()) {
@@ -884,9 +898,37 @@ extern "C" Janet cfun_doc_render_region(int32_t argc, Janet *argv) {
                     }
                     return;
                 }
-                GdkTexture *tex = gdk_memory_texture_new(
-                    w, h, GDK_MEMORY_R8G8B8A8, bytes, static_cast<gsize>(w) * 4);
-                g_bytes_unref(bytes);
+                GdkTexture *tex = nullptr;
+                if (rec_mode != DocRecolorMode::None) {
+                    gsize nbytes = 0;
+                    const uint8_t *src = static_cast<const uint8_t *>(g_bytes_get_data(bytes, &nbytes));
+                    std::vector<uint8_t> recolored(nbytes);
+                    std::memcpy(recolored.data(), src, nbytes);
+                    float c = std::clamp(rec_contrast, 0.5f, 1.5f);
+                    float eff_fg_r = std::clamp(rec_bg.r - (rec_bg.r - rec_fg.r) * c, 0.0f, 1.0f);
+                    float eff_fg_g = std::clamp(rec_bg.g - (rec_bg.g - rec_fg.g) * c, 0.0f, 1.0f);
+                    float eff_fg_b = std::clamp(rec_bg.b - (rec_bg.b - rec_fg.b) * c, 0.0f, 1.0f);
+                    float dr = rec_bg.r - eff_fg_r;
+                    float dg = rec_bg.g - eff_fg_g;
+                    float db = rec_bg.b - eff_fg_b;
+                    for (gsize i = 0; i + 3 < nbytes; i += 4) {
+                        float r = static_cast<float>(recolored[i + 0]) / 255.0f;
+                        float g = static_cast<float>(recolored[i + 1]) / 255.0f;
+                        float b = static_cast<float>(recolored[i + 2]) / 255.0f;
+                        recolored[i + 0] = static_cast<uint8_t>(std::clamp(eff_fg_r + dr * r, 0.0f, 1.0f) * 255.0f);
+                        recolored[i + 1] = static_cast<uint8_t>(std::clamp(eff_fg_g + dg * g, 0.0f, 1.0f) * 255.0f);
+                        recolored[i + 2] = static_cast<uint8_t>(std::clamp(eff_fg_b + db * b, 0.0f, 1.0f) * 255.0f);
+                    }
+                    g_bytes_unref(bytes);
+                    GBytes *rec_bytes = g_bytes_new(recolored.data(), recolored.size());
+                    tex = gdk_memory_texture_new(
+                        w, h, GDK_MEMORY_R8G8B8A8, rec_bytes, static_cast<gsize>(w) * 4);
+                    g_bytes_unref(rec_bytes);
+                } else {
+                    tex = gdk_memory_texture_new(
+                        w, h, GDK_MEMORY_R8G8B8A8, bytes, static_cast<gsize>(w) * 4);
+                    g_bytes_unref(bytes);
+                }
                 TexId tid = App::instance().register_texture(tex);
                 JanetTable *meta = janet_table(2);
                 janet_table_put(meta, janet_ckeywordv("w"), janet_wrap_number(w));
@@ -1120,6 +1162,57 @@ extern "C" Janet cfun_doc_reload(int32_t argc, Janet *argv) {
     });
 }
 
+extern "C" Janet cfun_doc_set_magnifier(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    BufId bid = janet_getuinteger64(argv, 0);
+    bool active = janet_truthy(argv[1]);
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto buf = App::instance().get_buffer(bid);
+        if (!buf) return janet_wrap_false();
+        for (PaneId pid : buf->attached_panes) {
+            if (PaneNode *pn = App::instance().find_pane(pid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
+                lr_doc_view_set_magnifier(LR_DOC_VIEW(pn->view_widget), active);
+            }
+        }
+        App::instance().redraw_buffer_panes(bid);
+        return janet_wrap_boolean(active ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_doc_magnifier_active(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    BufId bid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
+            return janet_wrap_boolean(lr_doc_view_magnifier_active(LR_DOC_VIEW(pn->view_widget)) ? 1 : 0);
+        }
+        return janet_wrap_false();
+    });
+}
+
+extern "C" Janet cfun_doc_set_magnifier_opts(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    Janet opts = argv[0];
+    return jhelp::safe_cfun([&]() -> Janet {
+        double radius = jhelp::opt_number_field(opts, "radius").value_or(App::instance().mag_radius());
+        double zoom = jhelp::opt_number_field(opts, "zoom").value_or(App::instance().mag_zoom());
+        RgbaColor col = App::instance().mag_border_color();
+        RgbaColor *col_ptr = nullptr;
+        if (auto cstr = jhelp::opt_string_field(opts, "border-color")) {
+            if (parse_hex_color(*cstr, col)) col_ptr = &col;
+        }
+        float bw = static_cast<float>(
+            jhelp::opt_number_field(opts, "border-width").value_or(static_cast<double>(App::instance().mag_border_width())));
+        App::instance().set_magnifier_opts(radius, zoom, col_ptr, bw);
+        for (BufId bid : App::instance().list_buffers()) {
+            if (auto b = App::instance().get_buffer(bid); b && b->type == BufType::Document) {
+                App::instance().redraw_buffer_panes(bid);
+            }
+        }
+        return janet_wrap_true();
+    });
+}
+
 // ---------- canvas/* ----------
 
 extern "C" Janet cfun_canvas_draw(int32_t argc, Janet *argv) {
@@ -1191,11 +1284,12 @@ extern "C" Janet cfun_list_set_items(int32_t argc, Janet *argv) {
         gitems.reserve(static_cast<size_t>(len));
         for (int32_t i = 0; i < len; ++i) {
             Janet v = items[i];
-            std::string id, title, sub, meta, thumb;
+            std::string id, section, title, sub, meta, thumb;
             double progress = 0.0;
             if (janet_checktype(v, JANET_TABLE) || janet_checktype(v, JANET_STRUCT)) {
                 if (auto s = jhelp::opt_string_field(v, "id")) id = *s;
                 else if (auto n = jhelp::opt_number_field(v, "id")) id = std::to_string(static_cast<int64_t>(*n));
+                if (auto s = jhelp::opt_string_field(v, "section")) section = *s;
                 if (auto s = jhelp::opt_string_field(v, "title")) title = *s;
                 if (auto s = jhelp::opt_string_field(v, "sub")) sub = *s;
                 else if (auto a = jhelp::opt_string_field(v, "author")) sub = *a;
@@ -1205,12 +1299,15 @@ extern "C" Janet cfun_list_set_items(int32_t argc, Janet *argv) {
             } else {
                 title = jhelp::to_std_string(v);
             }
-            gitems.push_back(lr_list_item_new(id, title, sub, meta, thumb, progress, v));
+            gitems.push_back(lr_list_item_new(id, title, sub, meta, thumb, progress, v, section));
         }
 
         guint old_n = g_list_model_get_n_items(G_LIST_MODEL(buf->list_store));
         g_list_store_splice(buf->list_store, 0, old_n, gitems.data(), static_cast<guint>(gitems.size()));
         for (gpointer p : gitems) g_object_unref(p);
+        if (buf->list_sectioned) {
+            App::instance().redraw_buffer_panes(bid);
+        }
         return janet_wrap_nil();
     });
 }
@@ -1224,7 +1321,16 @@ extern "C" Janet cfun_list_set_layout(int32_t argc, Janet *argv) {
         auto buf = App::instance().get_buffer(bid);
         if (!buf) return janet_wrap_nil();
         std::string k = kind ? kind : "";
-        buf->type = (k == "grid") ? BufType::Grid : BufType::List;
+        if (k == "sectioned-grid") {
+            buf->type = BufType::Grid;
+            buf->list_sectioned = true;
+        } else if (k == "grid") {
+            buf->type = BufType::Grid;
+            buf->list_sectioned = false;
+        } else {
+            buf->type = BufType::List;
+            buf->list_sectioned = false;
+        }
         if (auto c = jhelp::opt_number_field(opts, "cols")) buf->grid_cols = std::max(1, static_cast<int>(*c));
         if (auto th = jhelp::opt_number_field(opts, "thumb-h")) buf->thumb_h = std::max(32, static_cast<int>(*th));
         App::instance().redraw_buffer_panes(bid);
@@ -1814,6 +1920,300 @@ extern "C" Janet cfun_daemon_set_activation_token(int32_t argc, Janet *argv) {
     });
 }
 
+// ---------- test / simulation / visual audit helpers ----------
+
+extern "C" Janet cfun_frame_screenshot(int32_t argc, Janet *argv) {
+    janet_arity(argc, 1, 2);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = nullptr;
+        const char *path_c = nullptr;
+        if (argc == 1) {
+            f = App::instance().current_frame();
+            path_c = janet_getcstring(argv, 0);
+        } else {
+            FrameId fid = janet_getuinteger64(argv, 0);
+            f = App::instance().get_frame(fid);
+            path_c = janet_getcstring(argv, 1);
+        }
+        if (!f || !path_c) return janet_wrap_false();
+        return janet_wrap_boolean(f->save_screenshot(path_c) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_doc_screen_point(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 3);
+    BufId bid = janet_getuinteger64(argv, 0);
+    int page = janet_getinteger(argv, 1);
+    Janet bbox_val = argv[2];
+    return jhelp::safe_cfun([&]() -> Janet {
+        PaneNode *pn = active_pane_for_buffer(bid);
+        if (!pn || !pn->view_widget || !LR_IS_DOC_VIEW(pn->view_widget)) {
+            return janet_wrap_nil();
+        }
+        RectF box{};
+        const Janet *coords = nullptr;
+        int32_t clen = 0;
+        if (janet_indexed_view(bbox_val, &coords, &clen) && clen >= 4) {
+            box.x0 = static_cast<float>(janet_unwrap_number(coords[0]));
+            box.y0 = static_cast<float>(janet_unwrap_number(coords[1]));
+            box.x1 = static_cast<float>(janet_unwrap_number(coords[2]));
+            box.y1 = static_cast<float>(janet_unwrap_number(coords[3]));
+        } else if (janet_checktype(bbox_val, JANET_TABLE) || janet_checktype(bbox_val, JANET_STRUCT)) {
+            box.x0 = static_cast<float>(jhelp::opt_number_field(bbox_val, "x0").value_or(0.0));
+            box.y0 = static_cast<float>(jhelp::opt_number_field(bbox_val, "y0").value_or(0.0));
+            box.x1 = static_cast<float>(jhelp::opt_number_field(bbox_val, "x1").value_or(0.0));
+            box.y1 = static_cast<float>(jhelp::opt_number_field(bbox_val, "y1").value_or(0.0));
+        } else {
+            return janet_wrap_nil();
+        }
+        graphene_rect_t out{};
+        if (!lr_doc_view_page_rect_to_widget(LR_DOC_VIEW(pn->view_widget), page, box, &out)) {
+            return janet_wrap_nil();
+        }
+        JanetTable *t = janet_table(4);
+        janet_table_put(t, janet_ckeywordv("x"), janet_wrap_number(static_cast<double>(out.origin.x)));
+        janet_table_put(t, janet_ckeywordv("y"), janet_wrap_number(static_cast<double>(out.origin.y)));
+        janet_table_put(t, janet_ckeywordv("w"), janet_wrap_number(static_cast<double>(out.size.width)));
+        janet_table_put(t, janet_ckeywordv("h"), janet_wrap_number(static_cast<double>(out.size.height)));
+        return janet_wrap_table(t);
+    });
+}
+
+extern "C" Janet cfun_doc_visible_pages(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    BufId bid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        PaneNode *pn = active_pane_for_buffer(bid);
+        if (!pn || !pn->view_widget || !LR_IS_DOC_VIEW(pn->view_widget)) {
+            return janet_wrap_array(janet_array(0));
+        }
+        auto pages = lr_doc_view_visible_pages(LR_DOC_VIEW(pn->view_widget));
+        JanetArray *arr = janet_array(static_cast<int32_t>(pages.size()));
+        for (int p : pages) {
+            janet_array_push(arr, janet_wrap_number(static_cast<double>(p)));
+        }
+        return janet_wrap_array(arr);
+    });
+}
+
+extern "C" Janet cfun_doc_caret_anchor(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    BufId bid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        PaneNode *pn = active_pane_for_buffer(bid);
+        if (!pn || !pn->view_widget || !LR_IS_DOC_VIEW(pn->view_widget)) {
+            return janet_wrap_nil();
+        }
+        int page = 1;
+        int char_idx = 0;
+        if (!lr_doc_view_caret_anchor(LR_DOC_VIEW(pn->view_widget), &page, &char_idx)) {
+            return janet_wrap_nil();
+        }
+        JanetTable *t = janet_table(2);
+        janet_table_put(t, janet_ckeywordv("page"), janet_wrap_number(static_cast<double>(page)));
+        janet_table_put(t, janet_ckeywordv("char-idx"), janet_wrap_number(static_cast<double>(char_idx)));
+        return janet_wrap_table(t);
+    });
+}
+
+Janet make_overlay_state_table(const OverlayPanel &ov) {
+    const char *mode_kw = "none";
+    switch (ov.mode()) {
+    case OverlayMode::Picker: mode_kw = "picker"; break;
+    case OverlayMode::Search: mode_kw = "search"; break;
+    case OverlayMode::WhichKey: mode_kw = "which-key"; break;
+    case OverlayMode::Password: mode_kw = "password"; break;
+    case OverlayMode::None: default: mode_kw = "none"; break;
+    }
+    JanetTable *t = janet_table(9);
+    janet_table_put(t, janet_ckeywordv("open"), janet_wrap_boolean(ov.is_open() ? 1 : 0));
+    janet_table_put(t, janet_ckeywordv("mode"), janet_ckeywordv(mode_kw));
+    janet_table_put(t, janet_ckeywordv("query"), jhelp::make_str(ov.current_query()));
+    janet_table_put(t, janet_ckeywordv("placeholder"), jhelp::make_str(ov.placeholder()));
+    janet_table_put(t, janet_ckeywordv("prompt-visible"), janet_wrap_boolean(ov.prompt_visible() ? 1 : 0));
+    janet_table_put(t, janet_ckeywordv("counter-visible"), janet_wrap_boolean(ov.counter_visible() ? 1 : 0));
+    janet_table_put(t, janet_ckeywordv("selected-idx"), janet_wrap_number(static_cast<double>(ov.selected_index())));
+    janet_table_put(t, janet_ckeywordv("selected-title"), jhelp::make_str(ov.selected_title()));
+    janet_table_put(t, janet_ckeywordv("count"), janet_wrap_number(static_cast<double>(ov.item_count())));
+    return janet_wrap_table(t);
+}
+
+extern "C" Janet cfun_overlay_state(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) {
+            JanetTable *t = janet_table(2);
+            janet_table_put(t, janet_ckeywordv("open"), janet_wrap_false());
+            janet_table_put(t, janet_ckeywordv("mode"), janet_ckeywordv("none"));
+            return janet_wrap_table(t);
+        }
+        return make_overlay_state_table(f->overlay());
+    });
+}
+
+extern "C" Janet cfun_overlay_set_query(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    const char *q = janet_getcstring(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) return janet_wrap_false();
+        f->overlay().set_query(q ? q : "");
+        return make_overlay_state_table(f->overlay());
+    });
+}
+
+extern "C" Janet cfun_overlay_move(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    int delta = janet_getinteger(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) return janet_wrap_false();
+        f->overlay().move_selection(delta);
+        return make_overlay_state_table(f->overlay());
+    });
+}
+
+extern "C" Janet cfun_overlay_activate(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f || !f->overlay().is_open()) return janet_wrap_false();
+        f->overlay().activate_selected();
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_sim_key(int32_t argc, Janet *argv) {
+    janet_arity(argc, 1, 2);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = nullptr;
+        const char *k = nullptr;
+        if (argc == 1) {
+            f = App::instance().current_frame();
+            k = janet_getcstring(argv, 0);
+        } else {
+            FrameId fid = janet_getuinteger64(argv, 0);
+            f = App::instance().get_frame(fid);
+            k = janet_getcstring(argv, 1);
+        }
+        if (!f || !k) return janet_wrap_false();
+        return janet_wrap_boolean(f->simulate_key_str(k) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_sim_click(int32_t argc, Janet *argv) {
+    janet_arity(argc, 3, 5);
+    BufId bid = janet_getuinteger64(argv, 0);
+    double x = janet_getnumber(argv, 1);
+    double y = janet_getnumber(argv, 2);
+    int button = (argc >= 4 && !janet_checktype(argv[3], JANET_NIL)) ? janet_getinteger(argv, 3) : 1;
+    int n_press = (argc >= 5 && !janet_checktype(argv[4], JANET_NIL)) ? janet_getinteger(argv, 4) : 1;
+    return jhelp::safe_cfun([&]() -> Janet {
+        PaneNode *pn = active_pane_for_buffer(bid);
+        if (!pn || !pn->view_widget) return janet_wrap_false();
+        if (button == 3) {
+            if (Frame *f = App::instance().current_frame(); f && f->handle_cancel_action()) {
+                return janet_wrap_true();
+            }
+        }
+        if (LR_IS_DOC_VIEW(pn->view_widget)) {
+            lr_doc_view_simulate_click(LR_DOC_VIEW(pn->view_widget), x, y, button, n_press);
+            return janet_wrap_true();
+        }
+        return janet_wrap_false();
+    });
+}
+
+extern "C" Janet cfun_sim_zoom_at(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 4);
+    BufId bid = janet_getuinteger64(argv, 0);
+    double zoom = janet_getnumber(argv, 1);
+    double ax = janet_getnumber(argv, 2);
+    double ay = janet_getnumber(argv, 3);
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto buf = App::instance().get_buffer(bid);
+        PaneNode *pn = active_pane_for_buffer(bid);
+        if (!buf || !pn || !pn->view_widget || !LR_IS_DOC_VIEW(pn->view_widget)) return janet_wrap_false();
+        double zmin = std::max(0.1, App::instance().zoom_min());
+        double zmax = std::max(1.0, App::instance().zoom_max());
+        buf->default_zoom = std::clamp(zoom, zmin, zmax);
+        lr_doc_view_set_zoom_anchored(LR_DOC_VIEW(pn->view_widget), buf->default_zoom, ax, ay);
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_sim_repl_text(int32_t argc, Janet *argv) {
+    janet_arity(argc, 1, 2);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = nullptr;
+        const char *txt = nullptr;
+        if (argc == 1) {
+            f = App::instance().current_frame();
+            txt = janet_getcstring(argv, 0);
+        } else {
+            FrameId fid = janet_getuinteger64(argv, 0);
+            f = App::instance().get_frame(fid);
+            txt = janet_getcstring(argv, 1);
+        }
+        if (!f || !txt) return janet_wrap_false();
+        return janet_wrap_boolean(f->simulate_repl_text(txt) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_sim_corfu_hover(int32_t argc, Janet *argv) {
+    janet_arity(argc, 1, 2);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = nullptr;
+        int idx = -1;
+        if (argc == 1) {
+            f = App::instance().current_frame();
+            idx = janet_getinteger(argv, 0);
+        } else {
+            FrameId fid = janet_getuinteger64(argv, 0);
+            f = App::instance().get_frame(fid);
+            idx = janet_getinteger(argv, 1);
+        }
+        if (!f) return janet_wrap_false();
+        return janet_wrap_boolean(f->simulate_corfu_hover(idx) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_sim_corfu_state(int32_t argc, Janet *argv) {
+    janet_arity(argc, 0, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
+            ? App::instance().get_frame(janet_getuinteger64(argv, 0))
+            : App::instance().current_frame();
+        if (!f) return janet_wrap_nil();
+        JanetTable *tbl = janet_table(4);
+        janet_table_put(tbl, janet_ckeywordv("visible"), janet_wrap_boolean(f->is_corfu_visible() ? 1 : 0));
+        janet_table_put(tbl, janet_ckeywordv("doc-visible"), janet_wrap_boolean(f->is_corfu_doc_visible() ? 1 : 0));
+        janet_table_put(tbl, janet_ckeywordv("count"), janet_wrap_integer(f->corfu_count()));
+        janet_table_put(tbl, janet_ckeywordv("repl-open"), janet_wrap_boolean(f->is_repl_open() ? 1 : 0));
+        return janet_wrap_table(tbl);
+    });
+}
+
+extern "C" Janet cfun_sim_pointer(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 3);
+    BufId bid = janet_getuinteger64(argv, 0);
+    double x = janet_getnumber(argv, 1);
+    double y = janet_getnumber(argv, 2);
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto buf = App::instance().get_buffer(bid);
+        if (!buf) return janet_wrap_false();
+        bool hit = false;
+        for (PaneId pid : buf->attached_panes) {
+            if (PaneNode *pn = App::instance().find_pane(pid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
+                lr_doc_view_set_pointer(LR_DOC_VIEW(pn->view_widget), x, y);
+                hit = true;
+            }
+        }
+        return janet_wrap_boolean(hit ? 1 : 0);
+    });
+}
+
 const JanetReg frame_cfuns[] = {
     {"new", cfun_frame_new, "(frame/new &opt {:title str :width int :height int :buf buf-id})"},
     {"close", cfun_frame_close, "(frame/close frame-id)"},
@@ -1828,6 +2228,7 @@ const JanetReg frame_cfuns[] = {
     {"is-fullscreen", cfun_frame_is_fullscreen, "(frame/is-fullscreen frame-id)"},
     {"chrome-state", cfun_frame_chrome_state, "(frame/chrome-state frame-id)"},
     {"serialize", cfun_frame_serialize, "(frame/serialize frame-id)"},
+    {"screenshot", cfun_frame_screenshot, "(frame/screenshot frame-id path) or (frame/screenshot path)"},
     {nullptr, nullptr, nullptr},
 };
 
@@ -1862,6 +2263,7 @@ const JanetReg buf_cfuns[] = {
 const JanetReg text_cfuns[] = {
     {"set-content", cfun_text_set_content, "(text/set-content buf-id str)"},
     {"append", cfun_text_append, "(text/append buf-id str)"},
+    {"append-markup", cfun_text_append_markup, "(text/append-markup buf-id pango-markup)"},
     {"get-content", cfun_text_get_content, "(text/get-content buf-id)"},
     {nullptr, nullptr, nullptr},
 };
@@ -1876,7 +2278,6 @@ const JanetReg doc_cfuns[] = {
     {"set-zoom", cfun_doc_set_zoom, "(doc/set-zoom buf-id factor)"},
     {"set-view-opts", cfun_doc_set_view_opts, "(doc/set-view-opts {:zoom-min :zoom-max :wheel-zoom-on-cursor})"},
     {"fit", cfun_doc_fit, "(doc/fit buf-id :fit-width|:best-fit|:fit-height|:fit-content|:original)"},
-    {"set-mode", cfun_doc_set_mode, "(doc/set-mode buf-id :continuous|:paged)"},
     {"set-recolor", cfun_doc_set_recolor, "(doc/set-recolor buf-id :none|:dark|:sepia &opt {:bg hex :fg hex :contrast f})"},
     {"set-epub-css", cfun_doc_set_epub_css, "(doc/set-epub-css buf-id css-string &opt opts callback)"},
     {"set-epub-layout", cfun_doc_set_epub_layout, "(doc/set-epub-layout buf-id opts &opt callback)"},
@@ -1888,6 +2289,12 @@ const JanetReg doc_cfuns[] = {
     {"stext-hit", cfun_doc_stext_hit, "(doc/stext-hit buf-id page x y)"},
     {"stext-char", cfun_doc_stext_char, "(doc/stext-char buf-id page char-idx)"},
     {"links", cfun_doc_links, "(doc/links buf-id page)"},
+    {"screen-point", cfun_doc_screen_point, "(doc/screen-point buf-id page bbox)"},
+    {"visible-pages", cfun_doc_visible_pages, "(doc/visible-pages buf-id)"},
+    {"caret-anchor", cfun_doc_caret_anchor, "(doc/caret-anchor buf-id)"},
+    {"set-magnifier", cfun_doc_set_magnifier, "(doc/set-magnifier buf-id active-bool)"},
+    {"magnifier-active?", cfun_doc_magnifier_active, "(doc/magnifier-active? buf-id)"},
+    {"set-magnifier-opts", cfun_doc_set_magnifier_opts, "(doc/set-magnifier-opts {:radius N :zoom N :border-color hex :border-width N})"},
     {"reload", cfun_doc_reload, "(doc/reload buf-id &opt callback)"},
     {nullptr, nullptr, nullptr},
 };
@@ -1902,7 +2309,7 @@ const JanetReg canvas_cfuns[] = {
 
 const JanetReg list_cfuns[] = {
     {"set-items", cfun_list_set_items, "(list/set-items buf-id items-array)"},
-    {"set-layout", cfun_list_set_layout, "(list/set-layout buf-id :list|:grid &opt {:cols 4 :thumb-h 200})"},
+    {"set-layout", cfun_list_set_layout, "(list/set-layout buf-id :list|:grid|:sectioned-grid &opt {:cols 4 :thumb-h 200})"},
     {"on-activate", cfun_list_on_activate, "(list/on-activate buf-id callback)"},
     {"on-select", cfun_list_on_select, "(list/on-select buf-id callback)"},
     {"move-selection", cfun_list_move_selection, "(list/move-selection buf-id delta)"},
@@ -1920,6 +2327,10 @@ const JanetReg overlay_cfuns[] = {
     {"set-marginalia-style", cfun_overlay_set_marginalia_style, "(overlay/set-marginalia-style :full|:compact|:hidden)"},
     {"set-width", cfun_overlay_set_width, "(overlay/set-width px)"},
     {"draw-page-layer", cfun_overlay_draw_page_layer, "(overlay/draw-page-layer buf-id layer draw-ops)"},
+    {"state", cfun_overlay_state, "(overlay/state)"},
+    {"set-query", cfun_overlay_set_query, "(overlay/set-query query)"},
+    {"move", cfun_overlay_move, "(overlay/move delta)"},
+    {"activate", cfun_overlay_activate, "(overlay/activate)"},
     {nullptr, nullptr, nullptr},
 };
 
@@ -1968,6 +2379,17 @@ const JanetReg daemon_cfuns[] = {
     {nullptr, nullptr, nullptr},
 };
 
+const JanetReg sim_cfuns[] = {
+    {"key", cfun_sim_key, "(sim/key frame-id key-str) or (sim/key key-str)"},
+    {"click", cfun_sim_click, "(sim/click buf-id x y &opt button n-press)"},
+    {"zoom-at", cfun_sim_zoom_at, "(sim/zoom-at buf-id zoom anchor-x anchor-y)"},
+    {"repl-text", cfun_sim_repl_text, "(sim/repl-text frame-id text) or (sim/repl-text text)"},
+    {"pointer", cfun_sim_pointer, "(sim/pointer buf-id x y)"},
+    {"corfu-hover", cfun_sim_corfu_hover, "(sim/corfu-hover frame-id idx) or (sim/corfu-hover idx)"},
+    {"corfu-state", cfun_sim_corfu_state, "(sim/corfu-state &opt frame-id)"},
+    {nullptr, nullptr, nullptr},
+};
+
 } // namespace
 
 void register_janet_bindings(JanetTable *env) {
@@ -1983,6 +2405,7 @@ void register_janet_bindings(JanetTable *env) {
     janet_cfuns_prefix(env, "input", input_cfuns);
     janet_cfuns_prefix(env, "sys", sys_cfuns);
     janet_cfuns_prefix(env, "daemon", daemon_cfuns);
+    janet_cfuns_prefix(env, "sim", sim_cfuns);
 
     register_http_ext(env);
     register_json_ext(env);
@@ -1994,6 +2417,7 @@ void register_janet_bindings(JanetTable *env) {
     register_portal_ext(env);
     register_ocr_ext(env);
     register_calibre_ext(env);
+    register_discord_ext(env);
 }
 
 } // namespace lr

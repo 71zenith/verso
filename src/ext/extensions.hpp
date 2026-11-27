@@ -60,5 +60,6 @@ void register_crypto_ext(JanetTable *env);
 void register_portal_ext(JanetTable *env);
 void register_ocr_ext(JanetTable *env);
 void register_calibre_ext(JanetTable *env);
+void register_discord_ext(JanetTable *env);
 
 } // namespace lr

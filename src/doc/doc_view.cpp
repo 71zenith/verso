@@ -6,7 +6,6 @@
 #include "ui/buffer.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <vector>
 
@@ -24,12 +23,15 @@ struct DocViewImpl {
     double scroll_y = 0.0;
     double target_x = 0.0;
     double target_y = 0.0;
+    double vel_x = 0.0;
+    double vel_y = 0.0;
     bool animating = false;
+    bool coasting = false;
     guint tick_id = 0;
+    gint64 last_frame_time = 0;
 
     uint64_t cached_layout_gen = 0;
     double cached_zoom = -1.0;
-    DocScrollMode cached_mode = DocScrollMode::Continuous;
     std::vector<double> page_y_offsets;
     double total_height = 0.0;
     double max_page_width = 0.0;
@@ -48,14 +50,15 @@ struct DocViewImpl {
     // Pinch zoom
     double pinch_start_zoom = 1.0;
 
-    // Wheel page-flip debounce in :paged mode
-    std::chrono::steady_clock::time_point last_paged_flip{};
-
-    // Hover state
+    // Hover & circular magnifier state
     double hover_x = 0.0;
     double hover_y = 0.0;
     guint hover_timer_id = 0;
     std::string last_hover_word;
+    bool magnifier_active = false;
+    bool has_pointer = false;
+    double pointer_x = 0.0;
+    double pointer_y = 0.0;
 };
 
 } // namespace lr
@@ -73,6 +76,17 @@ namespace {
 
 constexpr double kPageGap = 14.0;
 constexpr double kPadY = 18.0;
+
+void call_janet_cmd(const char *cmd_name) {
+    auto &vm = JanetVm::instance();
+    if (!vm.env()) return;
+    Janet binding = janet_wrap_nil();
+    if (janet_resolve(vm.env(), janet_csymbol("commands/run"), &binding) != JANET_BINDING_NONE &&
+        janet_checktype(binding, JANET_FUNCTION)) {
+        Janet arg = jhelp::make_str(cmd_name);
+        vm.pcall(janet_unwrap_function(binding), 1, &arg);
+    }
+}
 
 std::shared_ptr<BufferModel> get_buf(DocViewImpl *impl) {
     return impl ? App::instance().get_buffer(impl->buf_id) : nullptr;
@@ -97,14 +111,12 @@ void rebuild_layout_if_needed(DocViewImpl *impl, const BufferModel *buf) {
     if (!buf || !buf->doc) return;
     uint64_t gen = buf->doc->layout_gen();
     if (impl->cached_layout_gen == gen &&
-        std::abs(impl->cached_zoom - impl->zoom) < 1e-6 &&
-        impl->cached_mode == buf->doc_scroll_mode) {
+        std::abs(impl->cached_zoom - impl->zoom) < 1e-6) {
         return;
     }
 
     impl->cached_layout_gen = gen;
     impl->cached_zoom = impl->zoom;
-    impl->cached_mode = buf->doc_scroll_mode;
     impl->page_y_offsets.clear();
     impl->max_page_width = 0.0;
 
@@ -122,20 +134,9 @@ void rebuild_layout_if_needed(DocViewImpl *impl, const BufferModel *buf) {
         double ph = std::max(1.0, static_cast<double>(r.y1 - r.y0) * impl->zoom);
         impl->max_page_width = std::max(impl->max_page_width, pw);
         impl->page_y_offsets.push_back(y);
-        if (buf->doc_scroll_mode == DocScrollMode::Continuous) {
-            y += ph + kPageGap;
-        }
+        y += ph + kPageGap;
     }
-
-    if (buf->doc_scroll_mode == DocScrollMode::Continuous) {
-        impl->total_height = y - kPageGap + kPadY;
-    } else {
-        RectF r = buf->doc->page_rect(impl->current_page);
-        double pw = std::max(1.0, static_cast<double>(r.x1 - r.x0) * impl->zoom);
-        double ph = std::max(1.0, static_cast<double>(r.y1 - r.y0) * impl->zoom);
-        impl->max_page_width = pw;
-        impl->total_height = ph + 2.0 * kPadY;
-    }
+    impl->total_height = y - kPageGap + kPadY;
 }
 
 void clamp_scroll(DocViewImpl *impl, const BufferModel *buf) {
@@ -143,16 +144,8 @@ void clamp_scroll(DocViewImpl *impl, const BufferModel *buf) {
     int vw = gtk_widget_get_width(GTK_WIDGET(impl->widget));
     int vh = gtk_widget_get_height(GTK_WIDGET(impl->widget));
 
-    double page_w = impl->max_page_width;
-    double total_h = impl->total_height;
-    if (buf->doc_scroll_mode == DocScrollMode::Paged) {
-        RectF r = buf->doc->page_rect(impl->current_page);
-        page_w = std::max(1.0, static_cast<double>(r.x1 - r.x0) * impl->zoom);
-        total_h = std::max(1.0, static_cast<double>(r.y1 - r.y0) * impl->zoom) + 2.0 * kPadY;
-    }
-
-    double max_y = std::max(0.0, total_h - static_cast<double>(vh));
-    double max_x = std::max(0.0, page_w + 32.0 - static_cast<double>(vw));
+    double max_y = std::max(0.0, impl->total_height - static_cast<double>(vh));
+    double max_x = std::max(0.0, impl->max_page_width + 32.0 - static_cast<double>(vw));
 
     impl->scroll_y = std::clamp(impl->scroll_y, 0.0, max_y);
     impl->target_y = std::clamp(impl->target_y, 0.0, max_y);
@@ -165,7 +158,7 @@ void update_current_page_from_scroll(DocViewImpl *impl, const BufferModel *buf) 
     int n = buf->doc->page_count();
     if (n <= 0) return;
 
-    if (buf->doc_scroll_mode == DocScrollMode::Continuous && !impl->page_y_offsets.empty()) {
+    if (!impl->page_y_offsets.empty()) {
         int vh = gtk_widget_get_height(GTK_WIDGET(impl->widget));
         double mid_y = impl->scroll_y + static_cast<double>(vh) * 0.35;
         auto it = std::upper_bound(impl->page_y_offsets.begin(), impl->page_y_offsets.end(), mid_y);
@@ -199,10 +192,8 @@ void update_current_page_from_scroll(DocViewImpl *impl, const BufferModel *buf) 
 
 void page_screen_origin(DocViewImpl *impl, const BufferModel *buf, int page_1b, double &out_x, double &out_y) {
     int vw = gtk_widget_get_width(GTK_WIDGET(impl->widget));
-    int vh = gtk_widget_get_height(GTK_WIDGET(impl->widget));
     RectF r = buf->doc->page_rect(page_1b);
     double pw = std::max(1.0, static_cast<double>(r.x1 - r.x0) * impl->zoom);
-    double ph = std::max(1.0, static_cast<double>(r.y1 - r.y0) * impl->zoom);
 
     if (pw + 32.0 <= vw) {
         out_x = (vw - pw) * 0.5;
@@ -210,19 +201,13 @@ void page_screen_origin(DocViewImpl *impl, const BufferModel *buf, int page_1b, 
         out_x = 16.0 - impl->scroll_x;
     }
 
-    if (buf->doc_scroll_mode == DocScrollMode::Continuous) {
-        double py = impl->page_y_offsets[static_cast<size_t>(page_1b - 1)];
-        out_y = py - impl->scroll_y;
-    } else {
-        if (ph + 2.0 * kPadY <= vh) {
-            out_y = (vh - ph) * 0.5;
-        } else {
-            out_y = kPadY - impl->scroll_y;
-        }
+    double py = impl->page_y_offsets[static_cast<size_t>(page_1b - 1)];
+    out_y = py - impl->scroll_y;
+    if (!impl->animating && !impl->coasting) {
+        double sc = surface_scale(GTK_WIDGET(impl->widget));
+        out_x = snap_phys(out_x, sc);
+        out_y = snap_phys(out_y, sc);
     }
-    double sc = surface_scale(GTK_WIDGET(impl->widget));
-    out_x = snap_phys(out_x, sc);
-    out_y = snap_phys(out_y, sc);
 }
 
 bool widget_to_doc_point(DocViewImpl *impl, const BufferModel *buf, double wx, double wy, int &out_page, float &out_px, float &out_py) {
@@ -231,13 +216,7 @@ bool widget_to_doc_point(DocViewImpl *impl, const BufferModel *buf, double wx, d
     if (n <= 0) return false;
     rebuild_layout_if_needed(impl, buf);
 
-    int start_p = 1;
-    int end_p = n;
-    if (buf->doc_scroll_mode == DocScrollMode::Paged) {
-        start_p = end_p = std::clamp(impl->current_page, 1, n);
-    }
-
-    for (int p = start_p; p <= end_p; ++p) {
+    for (int p = 1; p <= n; ++p) {
         double ox = 0, oy = 0;
         page_screen_origin(impl, buf, p, ox, oy);
         RectF r = buf->doc->page_rect(p);
@@ -294,48 +273,130 @@ void apply_selection_range(DocViewImpl *impl, BufferModel *buf, int page, int s,
     }
 }
 
-gboolean smooth_tick_cb(GtkWidget *widget, GdkFrameClock * /*clock*/, gpointer user_data) {
+double default_frame_dt(GdkFrameClock *clock) {
+    if (clock) {
+        gint64 refresh = 0;
+        gdk_frame_clock_get_refresh_info(clock, gdk_frame_clock_get_frame_time(clock), &refresh, nullptr);
+        if (refresh >= 2000 && refresh <= 50000) {
+            return static_cast<double>(refresh) / 1000000.0;
+        }
+    }
+    return 1.0 / 60.0;
+}
+
+void stop_scroll_motion(DocViewImpl *impl) {
+    if (!impl) return;
+    impl->animating = false;
+    impl->coasting = false;
+    impl->vel_x = 0.0;
+    impl->vel_y = 0.0;
+    impl->last_frame_time = 0;
+    impl->target_x = impl->scroll_x;
+    impl->target_y = impl->scroll_y;
+    if (impl->tick_id != 0 && impl->widget && GTK_IS_WIDGET(impl->widget)) {
+        gtk_widget_remove_tick_callback(GTK_WIDGET(impl->widget), impl->tick_id);
+        impl->tick_id = 0;
+    }
+}
+
+gboolean scroll_tick_cb(GtkWidget *widget, GdkFrameClock *clock, gpointer user_data) {
     auto *impl = static_cast<DocViewImpl *>(user_data);
-    if (!impl || !impl->animating) {
-        if (impl) impl->tick_id = 0;
+    if (!impl || (!impl->animating && !impl->coasting)) {
+        if (impl) {
+            impl->animating = false;
+            impl->coasting = false;
+            impl->vel_x = 0.0;
+            impl->vel_y = 0.0;
+            impl->tick_id = 0;
+            impl->last_frame_time = 0;
+        }
         return G_SOURCE_REMOVE;
     }
     auto buf = get_buf(impl);
     if (!buf || !buf->doc) {
         impl->animating = false;
+        impl->coasting = false;
+        impl->vel_x = 0.0;
+        impl->vel_y = 0.0;
         impl->tick_id = 0;
+        impl->last_frame_time = 0;
         return G_SOURCE_REMOVE;
     }
 
-    double dx = impl->target_x - impl->scroll_x;
-    double dy = impl->target_y - impl->scroll_y;
-    if (std::abs(dx) < 0.5 && std::abs(dy) < 0.5) {
-        impl->scroll_x = impl->target_x;
-        impl->scroll_y = impl->target_y;
-        impl->animating = false;
-        impl->tick_id = 0;
-        update_current_page_from_scroll(impl, buf.get());
-        gtk_widget_queue_draw(widget);
-        return G_SOURCE_REMOVE;
+    rebuild_layout_if_needed(impl, buf.get());
+
+    gint64 now = clock ? gdk_frame_clock_get_frame_time(clock) : 0;
+    double dt = default_frame_dt(clock);
+    if (impl->last_frame_time > 0 && now > impl->last_frame_time &&
+        (now - impl->last_frame_time) <= 45000) {
+        dt = static_cast<double>(now - impl->last_frame_time) / 1000000.0;
     }
-    impl->scroll_x += dx * 0.30;
-    impl->scroll_y += dy * 0.30;
+    dt = std::clamp(dt, 0.001, 0.033);
+    impl->last_frame_time = now;
+
+    if (impl->animating) {
+        double dx = impl->target_x - impl->scroll_x;
+        double dy = impl->target_y - impl->scroll_y;
+        double ease = 1.0 - std::exp(-dt / 0.045);
+        impl->scroll_x += dx * ease;
+        impl->scroll_y += dy * ease;
+
+        double rx = impl->target_x - impl->scroll_x;
+        double ry = impl->target_y - impl->scroll_y;
+        if (std::abs(rx) < 0.5 && std::abs(ry) < 0.5) {
+            impl->scroll_x = impl->target_x;
+            impl->scroll_y = impl->target_y;
+            impl->animating = false;
+        }
+    } else if (impl->coasting) {
+        constexpr double kCoastTau = 0.24;
+        double decay = std::exp(-dt / kCoastTau);
+        double disp = kCoastTau * (1.0 - decay);
+        double prev_x = impl->scroll_x;
+        double prev_y = impl->scroll_y;
+
+        impl->scroll_x += impl->vel_x * disp;
+        impl->scroll_y += impl->vel_y * disp;
+        impl->vel_x *= decay;
+        impl->vel_y *= decay;
+        impl->target_x = impl->scroll_x;
+        impl->target_y = impl->scroll_y;
+
+        clamp_scroll(impl, buf.get());
+        if (std::abs(impl->scroll_x - prev_x) < 1e-4) impl->vel_x = 0.0;
+        if (std::abs(impl->scroll_y - prev_y) < 1e-4) impl->vel_y = 0.0;
+        if (std::hypot(impl->vel_x, impl->vel_y) < 12.0) {
+            impl->vel_x = 0.0;
+            impl->vel_y = 0.0;
+            impl->coasting = false;
+        }
+    }
+
+    clamp_scroll(impl, buf.get());
     update_current_page_from_scroll(impl, buf.get());
     gtk_widget_queue_draw(widget);
+
+    if (!impl->animating && !impl->coasting) {
+        impl->tick_id = 0;
+        impl->last_frame_time = 0;
+        return G_SOURCE_REMOVE;
+    }
     return G_SOURCE_CONTINUE;
 }
 
-void start_smooth_animation(DocViewImpl *impl) {
-    if (!impl->animating) {
-        impl->animating = true;
-        if (impl->tick_id == 0) {
-            impl->tick_id = gtk_widget_add_tick_callback(GTK_WIDGET(impl->widget), smooth_tick_cb, impl, nullptr);
-        }
+void ensure_scroll_tick(DocViewImpl *impl) {
+    if (!impl || !impl->widget || !GTK_IS_WIDGET(impl->widget)) return;
+    if (impl->tick_id == 0) {
+        GdkFrameClock *clock = gtk_widget_get_frame_clock(GTK_WIDGET(impl->widget));
+        impl->last_frame_time = clock ? gdk_frame_clock_get_frame_time(clock) : 0;
+        impl->tick_id = gtk_widget_add_tick_callback(GTK_WIDGET(impl->widget), scroll_tick_cb, impl, nullptr);
     }
 }
 
 void draw_page_layers(DocViewImpl *impl, const BufferModel *buf, GtkSnapshot *snapshot, int page_1b, double ox, double oy) {
     RectF pr = buf->doc->page_rect(page_1b);
+    float pw = static_cast<float>((pr.x1 - pr.x0) * impl->zoom);
+    float ph = static_cast<float>((pr.y1 - pr.y0) * impl->zoom);
     for (const auto &[layer_name, ops] : buf->page_layers) {
         (void)layer_name;
         for (const auto &op : ops) {
@@ -359,7 +420,7 @@ void draw_page_layers(DocViewImpl *impl, const BufferModel *buf, GtkSnapshot *sn
             } else if (op.kind == PageLayerOp::Kind::Text) {
                 PangoLayout *layout = gtk_widget_create_pango_layout(GTK_WIDGET(impl->widget), op.text.c_str());
                 PangoFontDescription *fd = pango_font_description_new();
-                pango_font_description_set_family(fd, "Helix Mono, monospace");
+                pango_font_description_set_family(fd, "Helix Mono, IBM Plex Mono, monospace");
                 pango_font_description_set_absolute_size(fd, op.font_size * PANGO_SCALE);
                 pango_font_description_set_weight(fd, PANGO_WEIGHT_BOLD);
                 pango_layout_set_font_description(layout, fd);
@@ -367,18 +428,27 @@ void draw_page_layers(DocViewImpl *impl, const BufferModel *buf, GtkSnapshot *sn
 
                 int lw = 0, lh = 0;
                 pango_layout_get_pixel_size(layout, &lw, &lh);
-                graphene_rect_t bg_rect = GRAPHENE_RECT_INIT(sx - 3.0f, sy - 2.0f, static_cast<float>(lw + 6), static_cast<float>(lh + 4));
-                GdkRGBA bg{0.117f, 0.117f, 0.117f, 0.96f};
-                gtk_snapshot_append_color(snapshot, &bg, &bg_rect);
-                GskRoundedRect rr;
-                gsk_rounded_rect_init_from_rect(&rr, &bg_rect, 0.0f);
-                float widths[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                GdkRGBA bcol{0.55f, 0.55f, 0.55f, 1.0f};
-                GdkRGBA bcols[4] = {bcol, bcol, bcol, bcol};
-                gtk_snapshot_append_border(snapshot, &rr, widths, bcols);
+                float box_w = static_cast<float>(lw + 8);
+                float box_h = static_cast<float>(lh + 4);
+                float bx = sx - 4.0f;
+                float by = sy - 2.0f;
+                if (pw > box_w) bx = std::clamp(bx, static_cast<float>(ox), static_cast<float>(ox) + pw - box_w);
+                if (ph > box_h) by = std::clamp(by, static_cast<float>(oy), static_cast<float>(oy) + ph - box_h);
+
+                if (op.has_bg) {
+                    graphene_rect_t bg_rect = GRAPHENE_RECT_INIT(bx, by, box_w, box_h);
+                    GdkRGBA bg{op.bg_color.r, op.bg_color.g, op.bg_color.b, op.bg_color.a};
+                    gtk_snapshot_append_color(snapshot, &bg, &bg_rect);
+                    GskRoundedRect rr;
+                    gsk_rounded_rect_init_from_rect(&rr, &bg_rect, 0.0f);
+                    float widths[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                    GdkRGBA bcol{op.border_color.r, op.border_color.g, op.border_color.b, op.border_color.a};
+                    GdkRGBA bcols[4] = {bcol, bcol, bcol, bcol};
+                    gtk_snapshot_append_border(snapshot, &rr, widths, bcols);
+                }
 
                 gtk_snapshot_save(snapshot);
-                graphene_point_t pt = GRAPHENE_POINT_INIT(sx, sy);
+                graphene_point_t pt = GRAPHENE_POINT_INIT(bx + 4.0f, by + 2.0f);
                 gtk_snapshot_translate(snapshot, &pt);
                 gtk_snapshot_append_layout(snapshot, layout, &rgba);
                 gtk_snapshot_restore(snapshot);
@@ -386,6 +456,29 @@ void draw_page_layers(DocViewImpl *impl, const BufferModel *buf, GtkSnapshot *sn
             }
         }
     }
+}
+
+bool push_doc_recolor(GtkSnapshot *snapshot, const BufferModel *buf) {
+    if (!buf || buf->doc_recolor == DocRecolorMode::None) return false;
+    float c = std::clamp(buf->recolor_contrast, 0.5f, 1.5f);
+    float eff_fg_r = std::clamp(buf->recolor_bg.r - (buf->recolor_bg.r - buf->recolor_fg.r) * c, 0.0f, 1.0f);
+    float eff_fg_g = std::clamp(buf->recolor_bg.g - (buf->recolor_bg.g - buf->recolor_fg.g) * c, 0.0f, 1.0f);
+    float eff_fg_b = std::clamp(buf->recolor_bg.b - (buf->recolor_bg.b - buf->recolor_fg.b) * c, 0.0f, 1.0f);
+    float dr = buf->recolor_bg.r - eff_fg_r;
+    float dg = buf->recolor_bg.g - eff_fg_g;
+    float db = buf->recolor_bg.b - eff_fg_b;
+    float m_floats[16] = {
+        dr, 0.0f, 0.0f, 0.0f,
+        0.0f, dg, 0.0f, 0.0f,
+        0.0f, 0.0f, db, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    graphene_matrix_t matrix;
+    graphene_matrix_init_from_float(&matrix, m_floats);
+    graphene_vec4_t offset;
+    graphene_vec4_init(&offset, eff_fg_r, eff_fg_g, eff_fg_b, 0.0f);
+    gtk_snapshot_push_color_matrix(snapshot, &matrix, &offset);
+    return true;
 }
 
 void draw_single_page(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot, int page_1b, double ox, double oy) {
@@ -410,27 +503,7 @@ void draw_single_page(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot
     }
     gtk_snapshot_append_color(snapshot, &page_bg, &page_bounds);
 
-    bool use_recolor = (buf->doc_recolor != DocRecolorMode::None);
-    if (use_recolor) {
-        float c = std::clamp(buf->recolor_contrast, 0.5f, 1.5f);
-        float eff_fg_r = std::clamp(buf->recolor_bg.r - (buf->recolor_bg.r - buf->recolor_fg.r) * c, 0.0f, 1.0f);
-        float eff_fg_g = std::clamp(buf->recolor_bg.g - (buf->recolor_bg.g - buf->recolor_fg.g) * c, 0.0f, 1.0f);
-        float eff_fg_b = std::clamp(buf->recolor_bg.b - (buf->recolor_bg.b - buf->recolor_fg.b) * c, 0.0f, 1.0f);
-        float dr = buf->recolor_bg.r - eff_fg_r;
-        float dg = buf->recolor_bg.g - eff_fg_g;
-        float db = buf->recolor_bg.b - eff_fg_b;
-        float m_floats[16] = {
-            dr, 0.0f, 0.0f, 0.0f,
-            0.0f, dg, 0.0f, 0.0f,
-            0.0f, 0.0f, db, 0.0f,
-            0.0f, 0.0f, 0.0f, 1.0f,
-        };
-        graphene_matrix_t matrix;
-        graphene_matrix_init_from_float(&matrix, m_floats);
-        graphene_vec4_t offset;
-        graphene_vec4_init(&offset, eff_fg_r, eff_fg_g, eff_fg_b, 0.0f);
-        gtk_snapshot_push_color_matrix(snapshot, &matrix, &offset);
-    }
+    bool use_recolor = push_doc_recolor(snapshot, buf);
 
     int vw = gtk_widget_get_width(GTK_WIDGET(impl->widget));
     int vh = gtk_widget_get_height(GTK_WIDGET(impl->widget));
@@ -449,8 +522,8 @@ void draw_single_page(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot
             int px1 = std::min(full_phys_w, px0 + IDocBackend::kTileSize);
             int py1 = std::min(full_phys_h, py0 + IDocBackend::kTileSize);
 
-            double sx0 = snap_phys(ox + static_cast<double>(px0) / s_scale, s_scale);
-            double sy0 = snap_phys(oy + static_cast<double>(py0) / s_scale, s_scale);
+            double sx0 = ox + static_cast<double>(px0) / s_scale;
+            double sy0 = oy + static_cast<double>(py0) / s_scale;
             double sw = static_cast<double>(px1 - px0) / s_scale;
             double sh = static_cast<double>(py1 - py0) / s_scale;
 
@@ -483,6 +556,172 @@ void draw_single_page(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot
     draw_page_layers(impl, buf, snapshot, page_1b, ox, oy);
 }
 
+void draw_magnified_tiles_pass(BufferModel *buf,
+                               GtkSnapshot *snapshot,
+                               int page_1b,
+                               int scale_bucket,
+                               int full_w,
+                               int full_h,
+                               double mag_ox,
+                               double mag_oy,
+                               double mag_disp_w,
+                               double mag_disp_h,
+                               double clip_x0,
+                               double clip_y0,
+                               double clip_x1,
+                               double clip_y1,
+                               const std::function<void()> &redraw_cb) {
+    int tiles_x = (full_w + IDocBackend::kTileSize - 1) / IDocBackend::kTileSize;
+    int tiles_y = (full_h + IDocBackend::kTileSize - 1) / IDocBackend::kTileSize;
+    for (int ty = 0; ty < tiles_y; ++ty) {
+        for (int tx = 0; tx < tiles_x; ++tx) {
+            int px0 = tx * IDocBackend::kTileSize;
+            int py0 = ty * IDocBackend::kTileSize;
+            int px1 = std::min(full_w, px0 + IDocBackend::kTileSize);
+            int py1 = std::min(full_h, py0 + IDocBackend::kTileSize);
+
+            double mx0 = mag_ox + (static_cast<double>(px0) / full_w) * mag_disp_w;
+            double my0 = mag_oy + (static_cast<double>(py0) / full_h) * mag_disp_h;
+            double mw = (static_cast<double>(px1 - px0) / full_w) * mag_disp_w;
+            double mh = (static_cast<double>(py1 - py0) / full_h) * mag_disp_h;
+
+            if (mx0 + mw < clip_x0 || mx0 > clip_x1 || my0 + mh < clip_y0 || my0 > clip_y1) {
+                continue;
+            }
+            GdkTexture *tex = buf->doc->get_or_request_tile(
+                page_1b, scale_bucket, tx, ty, App::instance().worker_pool(), redraw_cb);
+            if (tex) {
+                graphene_rect_t trect = GRAPHENE_RECT_INIT(
+                    static_cast<float>(mx0), static_cast<float>(my0),
+                    static_cast<float>(mw), static_cast<float>(mh));
+                gtk_snapshot_append_texture(snapshot, tex, &trect);
+            }
+        }
+    }
+}
+
+void draw_magnifier(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot, int vw, int vh) {
+    if (!impl || !buf || !buf->doc) return;
+    double cx = impl->has_pointer ? impl->pointer_x : (static_cast<double>(vw) * 0.5);
+    double cy = impl->has_pointer ? impl->pointer_y : (static_cast<double>(vh) * 0.5);
+    cx = std::clamp(cx, 0.0, static_cast<double>(std::max(1, vw)));
+    cy = std::clamp(cy, 0.0, static_cast<double>(std::max(1, vh)));
+
+    float R = static_cast<float>(App::instance().mag_radius());
+    double M = App::instance().mag_zoom();
+
+    graphene_rect_t lens_bounds = GRAPHENE_RECT_INIT(
+        static_cast<float>(cx) - R,
+        static_cast<float>(cy) - R,
+        2.0f * R,
+        2.0f * R);
+    GskRoundedRect lens_rr;
+    gsk_rounded_rect_init_from_rect(&lens_rr, &lens_bounds, R);
+
+    GdkRGBA shadow_col{0.0f, 0.0f, 0.0f, 0.55f};
+    gtk_snapshot_append_outset_shadow(snapshot, &lens_rr, &shadow_col, 0.0f, 4.0f, 1.0f, 14.0f);
+
+    gtk_snapshot_push_rounded_clip(snapshot, &lens_rr);
+
+    GdkRGBA lens_bg{0.0706f, 0.0706f, 0.0706f, 1.0f};
+    gtk_snapshot_append_color(snapshot, &lens_bg, &lens_bounds);
+
+    double s_scale = surface_scale(GTK_WIDGET(impl->widget));
+    int base_bucket = std::clamp(static_cast<int>(std::round(impl->zoom * s_scale * 100.0)), 10, 1600);
+    float base_zoom_f = static_cast<float>(base_bucket) / 100.0f;
+
+    int mag_bucket = std::clamp(static_cast<int>(std::round(impl->zoom * M * s_scale * 100.0)), 10, 1600);
+    float mag_zoom_f = static_cast<float>(mag_bucket) / 100.0f;
+
+    double clip_x0 = cx - R - 2.0;
+    double clip_y0 = cy - R - 2.0;
+    double clip_x1 = cx + R + 2.0;
+    double clip_y1 = cy + R + 2.0;
+
+    auto redraw_cb = [bid = impl->buf_id]() {
+        App::instance().redraw_buffer_panes(bid);
+    };
+
+    int n = buf->doc->page_count();
+    for (int p = 1; p <= n; ++p) {
+        double ox = 0.0, oy = 0.0;
+        page_screen_origin(impl, buf, p, ox, oy);
+        RectF r = buf->doc->page_rect(p);
+
+        int base_phys_w = std::max(1, static_cast<int>(std::ceil((r.x1 - r.x0) * base_zoom_f)));
+        int base_phys_h = std::max(1, static_cast<int>(std::ceil((r.y1 - r.y0) * base_zoom_f)));
+        double disp_w = snap_phys(static_cast<double>(base_phys_w) / s_scale, s_scale);
+        double disp_h = snap_phys(static_cast<double>(base_phys_h) / s_scale, s_scale);
+
+        double mag_ox = cx + (ox - cx) * M;
+        double mag_oy = cy + (oy - cy) * M;
+        double mag_disp_w = disp_w * M;
+        double mag_disp_h = disp_h * M;
+
+        if (mag_ox + mag_disp_w < clip_x0 || mag_ox > clip_x1 ||
+            mag_oy + mag_disp_h < clip_y0 || mag_oy > clip_y1) {
+            continue;
+        }
+
+        graphene_rect_t page_bounds = GRAPHENE_RECT_INIT(
+            static_cast<float>(mag_ox), static_cast<float>(mag_oy),
+            static_cast<float>(mag_disp_w), static_cast<float>(mag_disp_h));
+        GdkRGBA page_bg{0.95f, 0.95f, 0.95f, 1.0f};
+        if (buf->doc_recolor != DocRecolorMode::None) {
+            page_bg = {buf->recolor_bg.r, buf->recolor_bg.g, buf->recolor_bg.b, 1.0f};
+        }
+        gtk_snapshot_append_color(snapshot, &page_bg, &page_bounds);
+
+        bool use_recolor = push_doc_recolor(snapshot, buf);
+
+        // Pass 1: instant base-resolution tiles scaled into the lens while high-DPI tiles render
+        draw_magnified_tiles_pass(
+            buf, snapshot, p, base_bucket, base_phys_w, base_phys_h,
+            mag_ox, mag_oy, mag_disp_w, mag_disp_h,
+            clip_x0, clip_y0, clip_x1, clip_y1, redraw_cb);
+
+        // Pass 2: crisp high-DPI magnified tiles
+        if (mag_bucket != base_bucket) {
+            int mag_phys_w = std::max(1, static_cast<int>(std::ceil((r.x1 - r.x0) * mag_zoom_f)));
+            int mag_phys_h = std::max(1, static_cast<int>(std::ceil((r.y1 - r.y0) * mag_zoom_f)));
+            draw_magnified_tiles_pass(
+                buf, snapshot, p, mag_bucket, mag_phys_w, mag_phys_h,
+                mag_ox, mag_oy, mag_disp_w, mag_disp_h,
+                clip_x0, clip_y0, clip_x1, clip_y1, redraw_cb);
+        }
+
+        if (use_recolor) {
+            gtk_snapshot_pop(snapshot);
+        }
+
+        // Magnified page outline and annotation/highlight layers
+        GskRoundedRect border_rr;
+        gsk_rounded_rect_init_from_rect(&border_rr, &page_bounds, 0.0f);
+        float pbwidths[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        GdkRGBA pbcol{0.165f, 0.165f, 0.165f, 1.0f};
+        GdkRGBA pbcols[4] = {pbcol, pbcol, pbcol, pbcol};
+        gtk_snapshot_append_border(snapshot, &border_rr, pbwidths, pbcols);
+
+        gtk_snapshot_save(snapshot);
+        graphene_point_t pivot = GRAPHENE_POINT_INIT(static_cast<float>(cx), static_cast<float>(cy));
+        graphene_point_t inv_pivot = GRAPHENE_POINT_INIT(static_cast<float>(-cx), static_cast<float>(-cy));
+        gtk_snapshot_translate(snapshot, &pivot);
+        gtk_snapshot_scale(snapshot, static_cast<float>(M), static_cast<float>(M));
+        gtk_snapshot_translate(snapshot, &inv_pivot);
+        draw_page_layers(impl, buf, snapshot, p, ox, oy);
+        gtk_snapshot_restore(snapshot);
+    }
+
+    gtk_snapshot_pop(snapshot);
+
+    RgbaColor bc = App::instance().mag_border_color();
+    float bw = App::instance().mag_border_width();
+    float bwidths[4] = {bw, bw, bw, bw};
+    GdkRGBA ring_col{bc.r, bc.g, bc.b, bc.a};
+    GdkRGBA ring_cols[4] = {ring_col, ring_col, ring_col, ring_col};
+    gtk_snapshot_append_border(snapshot, &lens_rr, bwidths, ring_cols);
+}
+
 void clear_selection_layer(BufferModel *buf) {
     if (!buf) return;
     if (buf->page_layers.erase("selection") > 0) {
@@ -497,18 +736,96 @@ void clear_selection_layer(BufferModel *buf) {
     }
 }
 
-void on_click_pressed(GtkGestureClick * /*gesture*/, int n_press, double x, double y, gpointer user_data) {
-    auto *impl = static_cast<DocViewImpl *>(user_data);
+bool find_link_at_doc_pt(const BufferModel *buf, int page, float px, float py, DocLink &out_link) {
+    if (!buf || !buf->doc) return false;
+    auto links = buf->doc->links(page);
+    for (const auto &l : links) {
+        if (px >= l.x0 - 2.0f && px <= l.x1 + 2.0f && py >= l.y0 - 2.0f && py <= l.y1 + 2.0f) {
+            out_link = l;
+            return true;
+        }
+    }
+    return false;
+}
+
+Janet make_link_table(const DocLink &l, int page) {
+    JanetTable *tbl = janet_table(6);
+    janet_table_put(tbl, janet_ckeywordv("uri"), jhelp::make_str(l.uri));
+    janet_table_put(tbl, janet_ckeywordv("external"), janet_wrap_boolean(l.external ? 1 : 0));
+    if (l.dest_page > 0) {
+        janet_table_put(tbl, janet_ckeywordv("page"), janet_wrap_number(static_cast<double>(l.dest_page)));
+        janet_table_put(tbl, janet_ckeywordv("dest-x"), janet_wrap_number(l.dest_x));
+        janet_table_put(tbl, janet_ckeywordv("dest-y"), janet_wrap_number(l.dest_y));
+    }
+    Janet src_bbox[4] = {
+        janet_wrap_number(l.x0),
+        janet_wrap_number(l.y0),
+        janet_wrap_number(l.x1),
+        janet_wrap_number(l.y1),
+    };
+    janet_table_put(tbl, janet_ckeywordv("src-page"), janet_wrap_number(page));
+    janet_table_put(tbl, janet_ckeywordv("bbox"), janet_wrap_tuple(janet_tuple_n(src_bbox, 4)));
+    return janet_wrap_table(tbl);
+}
+
+void fire_link_hook(const char *hook_name, BufId bid, const DocLink &l, int src_page) {
+    Janet binding = janet_wrap_nil();
+    auto &vm = JanetVm::instance();
+    if (vm.env() && janet_resolve(vm.env(), janet_csymbol("hook/run"), &binding) != JANET_BINDING_NONE &&
+        janet_checktype(binding, JANET_FUNCTION)) {
+        Janet argv[3] = {
+            janet_ckeywordv(hook_name),
+            jhelp::make_id(bid),
+            make_link_table(l, src_page),
+        };
+        vm.pcall(janet_unwrap_function(binding), 3, argv);
+    }
+}
+
+void handle_click_internal(DocViewImpl *impl, int button, int n_press, double x, double y) {
+    if (!impl) return;
+    if (impl->coasting) stop_scroll_motion(impl);
     App::instance().focus_pane_by_id(impl->pane_id);
     gtk_widget_grab_focus(GTK_WIDGET(impl->widget));
 
+    Frame *owner_frame = nullptr;
+    App::instance().find_pane(impl->pane_id, &owner_frame);
     auto buf = get_buf(impl);
-    if (!buf || !buf->doc) return;
+
+    if (button == 3) {
+        impl->dragging = false;
+        if (owner_frame) {
+            owner_frame->handle_cancel_action();
+        } else {
+            if (buf) clear_selection_layer(buf.get());
+            call_janet_cmd("vim/exit-modes");
+        }
+        return;
+    }
+    if (button == 8) {
+        call_janet_cmd("jump/back");
+        return;
+    }
+    if (button == 9) {
+        call_janet_cmd("jump/forward");
+        return;
+    }
+    if (button != 1 || !buf || !buf->doc) return;
 
     int page = 1;
     float px = 0, py = 0;
     if (!widget_to_doc_point(impl, buf.get(), x, y, page, px, py)) {
-        if (n_press == 1) clear_selection_layer(buf.get());
+        if (n_press == 1) {
+            if (owner_frame) owner_frame->popover().hide();
+            clear_selection_layer(buf.get());
+        }
+        return;
+    }
+
+    DocLink hit_link;
+    if (find_link_at_doc_pt(buf.get(), page, px, py, hit_link)) {
+        impl->dragging = false;
+        fire_link_hook(n_press >= 2 ? "on-link-activate" : "on-link-click", impl->buf_id, hit_link, page);
         return;
     }
 
@@ -529,46 +846,19 @@ void on_click_pressed(GtkGestureClick * /*gesture*/, int n_press, double x, doub
         return;
     }
 
-    auto links = buf->doc->links(page);
-    for (const auto &l : links) {
-        if (px >= l.x0 && px <= l.x1 && py >= l.y0 && py <= l.y1) {
-            JanetTable *tbl = janet_table(6);
-            janet_table_put(tbl, janet_ckeywordv("uri"), jhelp::make_str(l.uri));
-            janet_table_put(tbl, janet_ckeywordv("external"), janet_wrap_boolean(l.external ? 1 : 0));
-            if (l.dest_page > 0) {
-                janet_table_put(tbl, janet_ckeywordv("page"), janet_wrap_number(static_cast<double>(l.dest_page)));
-                janet_table_put(tbl, janet_ckeywordv("dest-x"), janet_wrap_number(l.dest_x));
-                janet_table_put(tbl, janet_ckeywordv("dest-y"), janet_wrap_number(l.dest_y));
-            }
-            Janet src_bbox[4] = {
-                janet_wrap_number(l.x0),
-                janet_wrap_number(l.y0),
-                janet_wrap_number(l.x1),
-                janet_wrap_number(l.y1),
-            };
-            janet_table_put(tbl, janet_ckeywordv("src-page"), janet_wrap_number(page));
-            janet_table_put(tbl, janet_ckeywordv("bbox"), janet_wrap_tuple(janet_tuple_n(src_bbox, 4)));
-
-            Janet binding = janet_wrap_nil();
-            auto &vm = JanetVm::instance();
-            if (vm.env() && janet_resolve(vm.env(), janet_csymbol("hook/run"), &binding) != JANET_BINDING_NONE &&
-                janet_checktype(binding, JANET_FUNCTION)) {
-                Janet argv[3] = {
-                    janet_ckeywordv("on-link-click"),
-                    jhelp::make_id(impl->buf_id),
-                    janet_wrap_table(tbl),
-                };
-                vm.pcall(janet_unwrap_function(binding), 3, argv);
-            }
-            return;
-        }
-    }
-
+    if (owner_frame) owner_frame->popover().hide();
     clear_selection_layer(buf.get());
+}
+
+void on_click_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data) {
+    auto *impl = static_cast<DocViewImpl *>(user_data);
+    int button = static_cast<int>(gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture)));
+    handle_click_internal(impl, button, n_press, x, y);
 }
 
 void on_drag_begin(GtkGestureDrag * /*gesture*/, double start_x, double start_y, gpointer user_data) {
     auto *impl = static_cast<DocViewImpl *>(user_data);
+    stop_scroll_motion(impl);
     auto buf = get_buf(impl);
     if (!buf || !buf->doc) return;
 
@@ -631,7 +921,7 @@ void on_drag_end(GtkGestureDrag * /*gesture*/, double /*offset_x*/, double /*off
 void on_pan_begin(GtkGestureDrag * /*gesture*/, double /*start_x*/, double /*start_y*/, gpointer user_data) {
     auto *impl = static_cast<DocViewImpl *>(user_data);
     impl->panning = true;
-    impl->animating = false;
+    stop_scroll_motion(impl);
     impl->pan_start_sx = impl->scroll_x;
     impl->pan_start_sy = impl->scroll_y;
 }
@@ -657,6 +947,7 @@ void on_pan_end(GtkGestureDrag * /*gesture*/, double /*offset_x*/, double /*offs
 
 void on_pinch_begin(GtkGesture * /*gesture*/, GdkEventSequence * /*seq*/, gpointer user_data) {
     auto *impl = static_cast<DocViewImpl *>(user_data);
+    stop_scroll_motion(impl);
     impl->pinch_start_zoom = impl->zoom;
 }
 
@@ -668,28 +959,70 @@ void on_pinch_scale(GtkGestureZoom *gesture, double scale, gpointer user_data) {
     lr_doc_view_set_zoom_anchored(impl->widget, impl->pinch_start_zoom * scale, cx, cy);
 }
 
+void on_scroll_begin(GtkEventControllerScroll * /*ctrl*/, gpointer user_data) {
+    auto *impl = static_cast<DocViewImpl *>(user_data);
+    stop_scroll_motion(impl);
+}
+
 gboolean on_scroll_event(GtkEventControllerScroll *ctrl, double dx, double dy, gpointer user_data) {
     auto *impl = static_cast<DocViewImpl *>(user_data);
     GdkEvent *ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(ctrl));
     GdkModifierType mods = ev ? gdk_event_get_modifier_state(ev) : static_cast<GdkModifierType>(0);
+    GdkScrollUnit unit = gtk_event_controller_scroll_get_unit(ctrl);
+    bool is_surface = (unit == GDK_SCROLL_UNIT_SURFACE);
 
     if (mods & GDK_CONTROL_MASK) {
-        double factor = dy < 0 ? 1.1 : (1.0 / 1.1);
-        double ax = gtk_widget_get_width(GTK_WIDGET(impl->widget)) * 0.5;
-        double ay = gtk_widget_get_height(GTK_WIDGET(impl->widget)) * 0.5;
-        if (App::instance().wheel_zoom_on_cursor()) {
-            if (impl->hover_x > 0) ax = impl->hover_x;
-            if (impl->hover_y > 0) ay = impl->hover_y;
+        if (std::abs(dy) < 1e-6) return TRUE;
+        double zoom_units = std::clamp(is_surface ? (dy / 120.0) : dy, -2.5, 2.5);
+        double factor = std::pow(1.12, -zoom_units);
+        double vw = static_cast<double>(gtk_widget_get_width(GTK_WIDGET(impl->widget)));
+        double vh = static_cast<double>(gtk_widget_get_height(GTK_WIDGET(impl->widget)));
+        double ax = vw * 0.5;
+        double ay = vh * 0.5;
+        if (App::instance().wheel_zoom_on_cursor() && impl->has_pointer) {
+            ax = impl->pointer_x;
+            ay = impl->pointer_y;
         }
         lr_doc_view_set_zoom_anchored(impl->widget, impl->zoom * factor, ax, ay);
         return TRUE;
     }
-    if (mods & GDK_SHIFT_MASK) {
-        lr_doc_view_scroll(impl->widget, dy * 56.0, 0.0, false);
+
+    double step_x = is_surface ? dx : (dx * 64.0);
+    double step_y = is_surface ? dy : (dy * 110.0);
+    bool use_smooth = !is_surface && App::instance().smooth_scroll();
+
+    if ((mods & GDK_SHIFT_MASK) && std::abs(step_y) > 1e-6 && std::abs(step_x) < 1e-6) {
+        lr_doc_view_scroll(impl->widget, step_y, 0.0, use_smooth);
         return TRUE;
     }
-    lr_doc_view_scroll(impl->widget, dx * 48.0, dy * 56.0, false);
+    lr_doc_view_scroll(impl->widget, step_x, step_y, use_smooth);
     return TRUE;
+}
+
+void on_scroll_decelerate(GtkEventControllerScroll *ctrl, double vel_x, double vel_y, gpointer user_data) {
+    auto *impl = static_cast<DocViewImpl *>(user_data);
+    if (!impl || !App::instance().smooth_scroll()) return;
+
+    GdkEvent *ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(ctrl));
+    GdkModifierType mods = ev ? gdk_event_get_modifier_state(ev) : static_cast<GdkModifierType>(0);
+    if (mods & GDK_CONTROL_MASK) return;
+
+    if ((mods & GDK_SHIFT_MASK) && std::abs(vel_y) > 1e-6 && std::abs(vel_x) < 1e-6) {
+        vel_x = vel_y;
+        vel_y = 0.0;
+    }
+
+    vel_x = std::clamp(vel_x, -6000.0, 6000.0);
+    vel_y = std::clamp(vel_y, -6000.0, 6000.0);
+    if (std::hypot(vel_x, vel_y) < 15.0) return;
+
+    impl->animating = false;
+    impl->coasting = true;
+    impl->vel_x = vel_x;
+    impl->vel_y = vel_y;
+    impl->target_x = impl->scroll_x;
+    impl->target_y = impl->scroll_y;
+    ensure_scroll_tick(impl);
 }
 
 gboolean hover_timeout_cb(gpointer user_data) {
@@ -732,6 +1065,12 @@ void on_motion_event(GtkEventControllerMotion * /*ctrl*/, double x, double y, gp
     auto *impl = static_cast<DocViewImpl *>(user_data);
     impl->hover_x = x;
     impl->hover_y = y;
+    impl->has_pointer = true;
+    impl->pointer_x = x;
+    impl->pointer_y = y;
+    if (impl->magnifier_active && impl->widget) {
+        gtk_widget_queue_draw(GTK_WIDGET(impl->widget));
+    }
     if (impl->hover_timer_id != 0) {
         g_source_remove(impl->hover_timer_id);
         impl->hover_timer_id = 0;
@@ -769,20 +1108,17 @@ static void lr_doc_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
     lr::clamp_scroll(impl, buf.get());
 
     int n = buf->doc->page_count();
-    if (buf->doc_scroll_mode == lr::DocScrollMode::Paged) {
-        int p = std::clamp(impl->current_page, 1, n);
+    for (int p = 1; p <= n; ++p) {
         double ox = 0, oy = 0;
         lr::page_screen_origin(impl, buf.get(), p, ox, oy);
+        lr::RectF r = buf->doc->page_rect(p);
+        double ph = (r.y1 - r.y0) * impl->zoom;
+        if (oy + ph < -260.0 || oy > vh + 260.0) continue;
         lr::draw_single_page(impl, buf.get(), snapshot, p, ox, oy);
-    } else {
-        for (int p = 1; p <= n; ++p) {
-            double ox = 0, oy = 0;
-            lr::page_screen_origin(impl, buf.get(), p, ox, oy);
-            lr::RectF r = buf->doc->page_rect(p);
-            double ph = (r.y1 - r.y0) * impl->zoom;
-            if (oy + ph < -100.0 || oy > vh + 100.0) continue;
-            lr::draw_single_page(impl, buf.get(), snapshot, p, ox, oy);
-        }
+    }
+
+    if (impl->magnifier_active) {
+        lr::draw_magnifier(impl, buf.get(), snapshot, vw, vh);
     }
 }
 
@@ -830,6 +1166,7 @@ static void lr_doc_view_init(LispReadDocView *self) {
     gtk_widget_set_overflow(w, GTK_OVERFLOW_HIDDEN);
 
     GtkGesture *click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 0);
     g_signal_connect(click, "pressed", G_CALLBACK(lr::on_click_pressed), self->impl);
     gtk_widget_add_controller(w, GTK_EVENT_CONTROLLER(click));
 
@@ -852,8 +1189,11 @@ static void lr_doc_view_init(LispReadDocView *self) {
     g_signal_connect(zoom, "scale-changed", G_CALLBACK(lr::on_pinch_scale), self->impl);
     gtk_widget_add_controller(w, GTK_EVENT_CONTROLLER(zoom));
 
-    GtkEventController *scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+    GtkEventController *scroll = gtk_event_controller_scroll_new(static_cast<GtkEventControllerScrollFlags>(
+        GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES | GTK_EVENT_CONTROLLER_SCROLL_KINETIC));
+    g_signal_connect(scroll, "scroll-begin", G_CALLBACK(lr::on_scroll_begin), self->impl);
     g_signal_connect(scroll, "scroll", G_CALLBACK(lr::on_scroll_event), self->impl);
+    g_signal_connect(scroll, "decelerate", G_CALLBACK(lr::on_scroll_decelerate), self->impl);
     gtk_widget_add_controller(w, scroll);
 
     GtkEventController *motion = gtk_event_controller_motion_new();
@@ -872,8 +1212,7 @@ GtkWidget *lr_doc_view_new(BufId buf_id, PaneId pane_id) {
         view->impl->current_page = std::max(1, buf->default_page);
         view->impl->zoom = std::clamp(buf->default_zoom, 0.25, 5.0);
         rebuild_layout_if_needed(view->impl, buf.get());
-        if (buf->doc && buf->doc_scroll_mode == DocScrollMode::Continuous &&
-            !view->impl->page_y_offsets.empty()) {
+        if (buf->doc && !view->impl->page_y_offsets.empty()) {
             int idx = std::clamp(view->impl->current_page - 1, 0,
                                  static_cast<int>(view->impl->page_y_offsets.size()) - 1);
             view->impl->scroll_y = view->impl->target_y = view->impl->page_y_offsets[static_cast<size_t>(idx)];
@@ -898,19 +1237,14 @@ void lr_doc_view_goto(LispReadDocView *view, int page_1b, double y_offset_ratio)
     int p = std::clamp(page_1b, 1, n);
     impl->current_page = p;
     buf->default_page = p;
-
+    stop_scroll_motion(impl);
     rebuild_layout_if_needed(impl, buf.get());
-    impl->animating = false;
 
-    if (buf->doc_scroll_mode == DocScrollMode::Continuous && !impl->page_y_offsets.empty()) {
+    if (!impl->page_y_offsets.empty()) {
         RectF r = buf->doc->page_rect(p);
         double ph = (r.y1 - r.y0) * impl->zoom;
         double py = impl->page_y_offsets[static_cast<size_t>(p - 1)] + std::clamp(y_offset_ratio, 0.0, 1.0) * ph;
         impl->scroll_y = impl->target_y = py;
-    } else {
-        RectF r = buf->doc->page_rect(p);
-        double ph = (r.y1 - r.y0) * impl->zoom;
-        impl->scroll_y = impl->target_y = std::clamp(y_offset_ratio, 0.0, 1.0) * ph;
     }
 
     clamp_scroll(impl, buf.get());
@@ -920,41 +1254,48 @@ void lr_doc_view_goto(LispReadDocView *view, int page_1b, double y_offset_ratio)
 
 void lr_doc_view_scroll(LispReadDocView *view, double dx, double dy, bool smooth) {
     if (!view || !view->impl) return;
+    if (std::abs(dx) < 1e-6 && std::abs(dy) < 1e-6) return;
     auto *impl = view->impl;
     auto buf = get_buf(impl);
     if (!buf || !buf->doc) return;
 
     rebuild_layout_if_needed(impl, buf.get());
 
-    if (buf->doc_scroll_mode == DocScrollMode::Paged && std::abs(dy) > std::abs(dx) && std::abs(dy) > 1.0) {
-        int vh = gtk_widget_get_height(GTK_WIDGET(view));
-        RectF r = buf->doc->page_rect(impl->current_page);
-        double ph = (r.y1 - r.y0) * impl->zoom + 2.0 * kPadY;
-        double max_y = std::max(0.0, ph - static_cast<double>(vh));
-        bool at_bottom = (impl->scroll_y >= max_y - 1.5);
-        bool at_top = (impl->scroll_y <= 1.5);
-        int n = buf->doc->page_count();
-
-        if ((dy > 0 && at_bottom) || (dy < 0 && at_top)) {
-            auto now = std::chrono::steady_clock::now();
-            if (smooth || std::chrono::duration_cast<std::chrono::milliseconds>(now - impl->last_paged_flip).count() >= 120) {
-                impl->last_paged_flip = now;
-                int next_p = std::clamp(impl->current_page + (dy > 0 ? 1 : -1), 1, n);
-                if (next_p != impl->current_page) {
-                    lr_doc_view_goto(view, next_p, 0.0);
-                }
-            }
-            return;
-        }
-    }
-
     if (smooth) {
-        impl->target_x += dx;
-        impl->target_y += dy;
+        impl->coasting = false;
+        impl->vel_x = 0.0;
+        impl->vel_y = 0.0;
+        if (!impl->animating) {
+            impl->target_x = impl->scroll_x + dx;
+            impl->target_y = impl->scroll_y + dy;
+        } else {
+            double rem_x = impl->target_x - impl->scroll_x;
+            double rem_y = impl->target_y - impl->scroll_y;
+            if ((dx > 0.0 && rem_x < 0.0) || (dx < 0.0 && rem_x > 0.0)) {
+                impl->target_x = impl->scroll_x + dx;
+            } else {
+                impl->target_x += dx;
+            }
+            if ((dy > 0.0 && rem_y < 0.0) || (dy < 0.0 && rem_y > 0.0)) {
+                impl->target_y = impl->scroll_y + dy;
+            } else {
+                impl->target_y += dy;
+            }
+        }
         clamp_scroll(impl, buf.get());
-        start_smooth_animation(impl);
+        if (std::abs(impl->target_x - impl->scroll_x) < 0.5 &&
+            std::abs(impl->target_y - impl->scroll_y) < 0.5) {
+            impl->scroll_x = impl->target_x;
+            impl->scroll_y = impl->target_y;
+            stop_scroll_motion(impl);
+            update_current_page_from_scroll(impl, buf.get());
+            gtk_widget_queue_draw(GTK_WIDGET(view));
+        } else {
+            impl->animating = true;
+            ensure_scroll_tick(impl);
+        }
     } else {
-        impl->animating = false;
+        stop_scroll_motion(impl);
         impl->scroll_x += dx;
         impl->scroll_y += dy;
         impl->target_x = impl->scroll_x;
@@ -976,25 +1317,50 @@ void lr_doc_view_set_zoom_anchored(LispReadDocView *view, double zoom, double an
     if (!view || !view->impl) return;
     auto *impl = view->impl;
     auto buf = get_buf(impl);
-    if (!buf || !buf->doc) return;
+    if (!buf || !buf->doc || buf->doc->page_count() <= 0) return;
 
     double new_zoom = std::clamp(zoom, App::instance().zoom_min(), App::instance().zoom_max());
     double old_zoom = impl->zoom;
     if (std::abs(new_zoom - old_zoom) < 1e-4) return;
 
-    double ratio = new_zoom / old_zoom;
-    double doc_px = impl->scroll_x + anchor_x;
-    double doc_py = impl->scroll_y + anchor_y;
+    rebuild_layout_if_needed(impl, buf.get());
+
+    int anchor_page = impl->current_page;
+    double pt_x = 0.0;
+    double pt_y = 0.0;
+    float fpx = 0.0f, fpy = 0.0f;
+    if (widget_to_doc_point(impl, buf.get(), anchor_x, anchor_y, anchor_page, fpx, fpy)) {
+        RectF r = buf->doc->page_rect(anchor_page);
+        pt_x = static_cast<double>(fpx) - r.x0;
+        pt_y = static_cast<double>(fpy) - r.y0;
+    } else {
+        double ox = 0.0, oy = 0.0;
+        page_screen_origin(impl, buf.get(), anchor_page, ox, oy);
+        pt_x = (anchor_x - ox) / old_zoom;
+        pt_y = (anchor_y - oy) / old_zoom;
+    }
 
     impl->zoom = new_zoom;
     buf->default_zoom = new_zoom;
-    impl->scroll_x = doc_px * ratio - anchor_x;
-    impl->scroll_y = doc_py * ratio - anchor_y;
+    stop_scroll_motion(impl);
+    rebuild_layout_if_needed(impl, buf.get());
+
+    int vw = gtk_widget_get_width(GTK_WIDGET(view));
+    RectF nr = buf->doc->page_rect(anchor_page);
+    double new_pw = std::max(1.0, static_cast<double>(nr.x1 - nr.x0) * new_zoom);
+
+    if (new_pw + 32.0 > vw) {
+        impl->scroll_x = 16.0 + pt_x * new_zoom - anchor_x;
+    } else {
+        impl->scroll_x = 0.0;
+    }
+
+    if (!impl->page_y_offsets.empty()) {
+        impl->scroll_y = impl->page_y_offsets[static_cast<size_t>(anchor_page - 1)] + pt_y * new_zoom - anchor_y;
+    }
     impl->target_x = impl->scroll_x;
     impl->target_y = impl->scroll_y;
-    impl->animating = false;
 
-    rebuild_layout_if_needed(impl, buf.get());
     clamp_scroll(impl, buf.get());
     update_current_page_from_scroll(impl, buf.get());
     gtk_widget_queue_draw(GTK_WIDGET(view));
@@ -1006,11 +1372,33 @@ void lr_doc_view_fit(LispReadDocView *view, FitMode mode) {
     auto buf = get_buf(impl);
     if (!buf || !buf->doc || buf->doc->page_count() <= 0) return;
 
-    int vw = std::max(200, gtk_widget_get_width(GTK_WIDGET(view)));
-    int vh = std::max(200, gtk_widget_get_height(GTK_WIDGET(view)));
+    int raw_vw = gtk_widget_get_width(GTK_WIDGET(view));
+    int raw_vh = gtk_widget_get_height(GTK_WIDGET(view));
+    if (raw_vw < 32 || raw_vh < 32) {
+        if (GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(view))) {
+            int rw = gtk_widget_get_width(GTK_WIDGET(root));
+            int rh = gtk_widget_get_height(GTK_WIDGET(root));
+            if (raw_vw < 32 && rw >= 32) raw_vw = rw;
+            if (raw_vh < 32 && rh >= 32) raw_vh = std::max(200, rh - 72);
+        }
+    }
+    int vw = raw_vw >= 32 ? raw_vw : 1280;
+    int vh = raw_vh >= 32 ? raw_vh : 760;
+
+    rebuild_layout_if_needed(impl, buf.get());
     RectF pr = buf->doc->page_rect(impl->current_page);
     double pw = std::max(1.0, static_cast<double>(pr.x1 - pr.x0));
     double ph = std::max(1.0, static_cast<double>(pr.y1 - pr.y0));
+    double page_frac = 0.0;
+    if (!impl->page_y_offsets.empty()) {
+        int cur_idx = std::clamp(impl->current_page - 1, 0, static_cast<int>(impl->page_y_offsets.size()) - 1);
+        double old_page_top = impl->page_y_offsets[static_cast<size_t>(cur_idx)];
+        double old_page_h = std::max(1.0, ph * impl->zoom);
+        page_frac = std::clamp((impl->scroll_y - old_page_top) / old_page_h, 0.0, 0.99);
+    }
+
+    double zmin = App::instance().zoom_min();
+    double zmax = App::instance().zoom_max();
 
     double target_zoom = 1.0;
     double target_scroll_x = 0.0;
@@ -1019,47 +1407,38 @@ void lr_doc_view_fit(LispReadDocView *view, FitMode mode) {
         target_zoom = 1.0;
         break;
     case FitMode::FitWidth:
-        target_zoom = std::max(0.25, (vw - 36.0) / pw);
+        target_zoom = std::clamp((vw - 24.0) / pw, zmin, zmax);
         break;
     case FitMode::FitHeight:
-        target_zoom = std::max(0.25, (vh - 36.0) / ph);
+        target_zoom = std::clamp((vh - 24.0) / ph, zmin, zmax);
         break;
     case FitMode::BestFit:
-        target_zoom = std::max(0.25, std::min((vw - 36.0) / pw, (vh - 36.0) / ph));
+        target_zoom = std::clamp(std::min((vw - 24.0) / pw, (vh - 24.0) / ph), zmin, zmax);
         break;
     case FitMode::FitContent: {
         RectF cb = buf->doc->page_content_bbox(impl->current_page);
         double cw = std::max(20.0, static_cast<double>(cb.x1 - cb.x0));
-        target_zoom = std::clamp((vw - 36.0) / cw, 0.25, 5.0);
+        target_zoom = std::clamp((vw - 24.0) / cw, zmin, zmax);
         double left_pad = std::max(0.0, static_cast<double>(cb.x0 - pr.x0) * target_zoom);
-        target_scroll_x = std::max(0.0, left_pad + 16.0 - 18.0);
+        target_scroll_x = std::max(0.0, left_pad + 16.0 - 12.0);
         break;
     }
     }
 
-    impl->zoom = std::clamp(target_zoom, 0.25, 5.0);
+    impl->zoom = std::clamp(target_zoom, zmin, zmax);
     buf->default_zoom = impl->zoom;
-    impl->animating = false;
+    stop_scroll_motion(impl);
     rebuild_layout_if_needed(impl, buf.get());
-    if (buf->doc_scroll_mode == DocScrollMode::Continuous && !impl->page_y_offsets.empty()) {
+    if (!impl->page_y_offsets.empty()) {
         int idx = std::clamp(impl->current_page - 1, 0, static_cast<int>(impl->page_y_offsets.size()) - 1);
-        impl->scroll_y = impl->target_y = impl->page_y_offsets[static_cast<size_t>(idx)];
+        double new_page_h = std::max(1.0, ph * impl->zoom);
+        impl->scroll_y = impl->target_y = impl->page_y_offsets[static_cast<size_t>(idx)] + page_frac * new_page_h;
     } else {
         impl->scroll_y = impl->target_y = 0.0;
     }
     impl->scroll_x = impl->target_x = target_scroll_x;
     clamp_scroll(impl, buf.get());
     update_current_page_from_scroll(impl, buf.get());
-    gtk_widget_queue_draw(GTK_WIDGET(view));
-}
-
-void lr_doc_view_sync_mode(LispReadDocView *view) {
-    if (!view || !view->impl) return;
-    auto *impl = view->impl;
-    auto buf = get_buf(impl);
-    if (!buf || !buf->doc) return;
-    rebuild_layout_if_needed(impl, buf.get());
-    clamp_scroll(impl, buf.get());
     gtk_widget_queue_draw(GTK_WIDGET(view));
 }
 
@@ -1072,6 +1451,7 @@ void lr_doc_view_on_reloaded(LispReadDocView *view) {
     int prev_page = std::clamp(impl->current_page, 1, buf->doc->page_count());
     double prev_y = impl->scroll_y;
     double prev_x = impl->scroll_x;
+    stop_scroll_motion(impl);
     impl->cached_layout_gen = 0; // force offset recomputation
     rebuild_layout_if_needed(impl, buf.get());
     impl->current_page = prev_page;
@@ -1115,6 +1495,138 @@ bool lr_doc_view_page_rect_to_widget(LispReadDocView *view, int page_1b, const R
     float sh = static_cast<float>(std::max(1.0f, doc_bbox.y1 - doc_bbox.y0) * view->impl->zoom);
     *out_rect = GRAPHENE_RECT_INIT(sx, sy, sw, sh);
     return true;
+}
+
+void lr_doc_view_simulate_click(LispReadDocView *view, double x, double y, int button, int n_press) {
+    if (!view || !view->impl) return;
+    handle_click_internal(view->impl, button, n_press, x, y);
+}
+
+std::vector<int> lr_doc_view_visible_pages(LispReadDocView *view) {
+    std::vector<int> out;
+    if (!view || !view->impl) return out;
+    auto *impl = view->impl;
+    auto buf = get_buf(impl);
+    if (!buf || !buf->doc || buf->doc->page_count() <= 0) return out;
+    rebuild_layout_if_needed(impl, buf.get());
+    int n = buf->doc->page_count();
+    int vh = std::max(200, gtk_widget_get_height(GTK_WIDGET(view)));
+    for (int p = 1; p <= n; ++p) {
+        double ox = 0.0, oy = 0.0;
+        page_screen_origin(impl, buf.get(), p, ox, oy);
+        RectF r = buf->doc->page_rect(p);
+        double ph = (r.y1 - r.y0) * impl->zoom;
+        if (oy + ph >= 0.0 && oy <= vh) {
+            out.push_back(p);
+        }
+    }
+    if (out.empty()) out.push_back(std::clamp(impl->current_page, 1, n));
+    return out;
+}
+
+bool lr_doc_view_caret_anchor(LispReadDocView *view, int *out_page, int *out_char_idx) {
+    if (!view || !view->impl) return false;
+    auto *impl = view->impl;
+    auto buf = get_buf(impl);
+    if (!buf || !buf->doc || buf->doc->page_count() <= 0) return false;
+
+    rebuild_layout_if_needed(impl, buf.get());
+    int raw_vw = gtk_widget_get_width(GTK_WIDGET(view));
+    int raw_vh = gtk_widget_get_height(GTK_WIDGET(view));
+    if (raw_vw < 32 || raw_vh < 32) {
+        if (GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(view))) {
+            int rw = gtk_widget_get_width(GTK_WIDGET(root));
+            int rh = gtk_widget_get_height(GTK_WIDGET(root));
+            if (raw_vw < 32 && rw >= 32) raw_vw = rw;
+            if (raw_vh < 32 && rh >= 32) raw_vh = std::max(200, rh - 72);
+        }
+    }
+    int vw = raw_vw >= 32 ? raw_vw : 1280;
+    int vh = raw_vh >= 32 ? raw_vh : 760;
+
+    int target_page = impl->current_page;
+    float fpx = 0.0f, fpy = 0.0f;
+    if (!widget_to_doc_point(impl, buf.get(), vw * 0.5, vh * 0.25, target_page, fpx, fpy)) {
+        widget_to_doc_point(impl, buf.get(), vw * 0.5, vh * 0.5, target_page, fpx, fpy);
+    }
+    target_page = std::clamp(target_page, 1, buf->doc->page_count());
+
+    double ox = 0.0, oy = 0.0;
+    page_screen_origin(impl, buf.get(), target_page, ox, oy);
+    RectF pr = buf->doc->page_rect(target_page);
+    float vis_y0 = pr.y0 + static_cast<float>(std::max(0.0, (12.0 - oy) / impl->zoom));
+    float vis_y1 = pr.y0 + static_cast<float>(std::max(0.0, (static_cast<double>(vh) - 12.0 - oy) / impl->zoom));
+    if (vis_y1 < vis_y0) std::swap(vis_y0, vis_y1);
+
+    auto head = buf->doc->stext_range(target_page, 0, 1);
+    int total = head.total_chars;
+    if (total <= 0) return false;
+
+    int step = std::max(1, total / 256);
+    int best = -1;
+    for (int idx = 0; idx < total; idx += step) {
+        auto ch = buf->doc->stext_char_info(target_page, idx);
+        if (!ch.valid) continue;
+        if (ch.char_bbox.y1 >= vis_y0 && ch.char_bbox.y0 <= vis_y1) {
+            int refine_start = std::max(0, idx - step);
+            best = idx;
+            for (int k = refine_start; k <= idx; ++k) {
+                auto rch = buf->doc->stext_char_info(target_page, k);
+                if (rch.valid && rch.char_bbox.y1 >= vis_y0) {
+                    best = k;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+
+    if (best < 0) {
+        const double probe_xs[4] = {vw * 0.25, vw * 0.50, vw * 0.35, vw * 0.65};
+        const double probe_ys[3] = {vh * 0.25, vh * 0.42, vh * 0.60};
+        for (double py_w : probe_ys) {
+            for (double px_w : probe_xs) {
+                int pg = target_page;
+                float dx = 0.0f, dy = 0.0f;
+                if (widget_to_doc_point(impl, buf.get(), px_w, py_w, pg, dx, dy) && pg == target_page) {
+                    auto hit = buf->doc->stext_hit_test(pg, dx, dy);
+                    if (hit.valid && hit.char_idx >= 0) {
+                        best = hit.char_idx;
+                        break;
+                    }
+                }
+            }
+            if (best >= 0) break;
+        }
+    }
+
+    if (out_page) *out_page = target_page;
+    if (out_char_idx) *out_char_idx = std::max(0, best);
+    return true;
+}
+
+void lr_doc_view_set_magnifier(LispReadDocView *view, bool active) {
+    if (!view || !view->impl) return;
+    if (view->impl->magnifier_active != active) {
+        view->impl->magnifier_active = active;
+        gtk_widget_queue_draw(GTK_WIDGET(view));
+    }
+}
+
+bool lr_doc_view_magnifier_active(LispReadDocView *view) {
+    return view && view->impl && view->impl->magnifier_active;
+}
+
+void lr_doc_view_set_pointer(LispReadDocView *view, double x, double y) {
+    if (!view || !view->impl) return;
+    view->impl->has_pointer = true;
+    view->impl->pointer_x = x;
+    view->impl->pointer_y = y;
+    view->impl->hover_x = x;
+    view->impl->hover_y = y;
+    if (view->impl->magnifier_active) {
+        gtk_widget_queue_draw(GTK_WIDGET(view));
+    }
 }
 
 } // namespace lr

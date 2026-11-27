@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate v2.0 test fixtures for verso in build/test_fixtures."""
+"""Generate v0.2 test fixtures for verso in build/test_fixtures."""
 
 import json
 import shutil

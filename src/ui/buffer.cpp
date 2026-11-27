@@ -167,14 +167,19 @@ std::vector<PageLayerOp> parse_page_layer_ops(Janet arr_or_tuple) {
             op.line_width = num_at(op_items, op_len, 6, 1.5f);
             op.color = op_len >= 8 ? parse_color_or(op_items[7], {0.92f, 0.92f, 0.92f, 0.85f})
                                    : RgbaColor{0.92f, 0.92f, 0.92f, 0.85f};
-        } else if (kind == "text") {
+        } else if (kind == "text" || kind == "label") {
             op.kind = PageLayerOp::Kind::Text;
             op.x = num_at(op_items, op_len, 2);
             op.y = num_at(op_items, op_len, 3);
             op.text = op_len >= 5 ? jhelp::to_std_string(op_items[4]) : "";
-            op.color = op_len >= 6 ? parse_color_or(op_items[5], {0.92f, 0.92f, 0.92f, 1.0f})
-                                   : RgbaColor{0.92f, 0.92f, 0.92f, 1.0f};
+            op.color = op_len >= 6 ? parse_color_or(op_items[5], {1.0f, 1.0f, 1.0f, 1.0f})
+                                   : RgbaColor{1.0f, 1.0f, 1.0f, 1.0f};
             op.font_size = num_at(op_items, op_len, 6, 11.0f);
+            op.bg_color = op_len >= 8 ? parse_color_or(op_items[7], {0.094f, 0.094f, 0.094f, 0.96f})
+                                      : RgbaColor{0.094f, 0.094f, 0.094f, 0.96f};
+            op.border_color = op_len >= 9 ? parse_color_or(op_items[8], {0.3725f, 0.6863f, 1.0f, 1.0f})
+                                          : RgbaColor{0.3725f, 0.6863f, 1.0f, 1.0f};
+            op.has_bg = true;
         } else {
             continue;
         }

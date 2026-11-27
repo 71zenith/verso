@@ -529,7 +529,7 @@ void App::redraw_buffer_panes(BufId bid) {
     for (PaneId pid : buf->attached_panes) {
         if (PaneNode *pn = find_pane(pid); pn && pn->view_widget) {
             if (LR_IS_DOC_VIEW(pn->view_widget)) {
-                lr_doc_view_sync_mode(LR_DOC_VIEW(pn->view_widget));
+                lr_doc_view_invalidate(LR_DOC_VIEW(pn->view_widget));
             } else if (LR_IS_CANVAS_VIEW(pn->view_widget)) {
                 lr_canvas_view_invalidate(LR_CANVAS_VIEW(pn->view_widget));
             } else if (LR_IS_LIST_VIEW(pn->view_widget)) {

@@ -9,11 +9,13 @@
 #include "janet/helpers.hpp"
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
+#include "ui/buffer.hpp"
 
 #include <arpa/inet.h>
 #include <glib.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <cassert>
@@ -385,8 +387,8 @@ void test_ocr_calibre_and_portal_spec() {
         "<ocr-verify>", &out, &err));
     CHECK(janet_truthy(out));
 
-    // 3. Calibre metadata.db ingestion
-    std::string cal_dir = std::string(VERSO_FIXTURES_DIR) + "/calibre_mock";
+    // 3. Calibre metadata.db ingestion + case-insensitive directory lookup + series_index
+    std::string cal_dir = std::string(VERSO_FIXTURES_DIR) + "/Calibre_Mock";
     CHECK(vm.eval_string(
         "(var cal-res nil) "
         "(calibre/load-library \"" + cal_dir + "\" (fn [books err] (set cal-res [books err]))) "
@@ -405,6 +407,9 @@ void test_ocr_calibre_and_portal_spec() {
         "  (def b (books 0)) "
         "  (assert (= (b :title) \"Mock Calibre SICP\")) "
         "  (assert (= (b :author) \"Gerald Abelson\")) "
+        "  (assert (= (b :series) \"MIT Classics\")) "
+        "  (assert (= (b :series-index) 1)) "
+        "  (assert (= (b :format) \"pdf\")) "
         "  (assert (not (empty? (b :thumb-path)))) "
         "  true)",
         "<cal-verify>", &out, &err));
@@ -605,6 +610,95 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (= cmd-hits 12)) "
         "  # Check excluded features stay absent\n"
         "  (assert (nil? (get modes/global-map \"C-.\"))) "
+        "  # 9. Verify v0.2 defaults (monochrome base, compact spacing, no lambda)\n"
+        "  (assert (= (get-opt :marginalia-style) :compact)) "
+        "  (assert (= (get-opt :overlay-width) 620)) "
+        "  (assert (nil? (string/find \"lr-topbar-lambda\" css))) "
+        "  # 10. Verify completion frecency ranking boosts frequently used items\n"
+        "  (completion/init-schema) "
+        "  (def fitems @[{:id \"alpha\" :title \"item alpha\"} {:id \"beta\" :title \"item beta\"} {:id \"gamma\" :title \"item gamma\"}]) "
+        "  (completion/record-usage \"unit-test\" \"gamma\") "
+        "  (completion/record-usage \"unit-test\" \"gamma\") "
+        "  (def ranked-empty (completion/rank-items \"unit-test\" \"\" fitems 10)) "
+        "  (assert (= ((ranked-empty 0) :id) \"gamma\")) "
+        "  (def ranked-q (completion/rank-items \"unit-test\" \"item\" fitems 10)) "
+        "  (assert (= ((ranked-q 0) :id) \"gamma\")) "
+        "  # 11. Verify which-key labels stay minimal (<= 18 chars, no verbose descriptions)\n"
+        "  (defn check-wk [tbl] "
+        "    (eachp [k v] tbl "
+        "      (when (string? k) "
+        "        (def lbl (modes/short-label v)) "
+        "        (assert (<= (length lbl) 18) (string \"Label too long: \" lbl)) "
+        "        (assert (nil? (string/find \" — \" lbl)) (string \"Verbose desc in label: \" lbl)) "
+        "        (when (or (table? v) (struct? v)) (check-wk v))))) "
+        "  (check-wk doom-leader-map) "
+        "  # 12. Verify v0.2 fixes: unquoted fonts, colorized zoomable *Log*, env/rotating Welcome, K/J/g-k/Discord bindings, quiet search\n"
+        "  (set-opt :ui-font-sans \"Helix Mono\") "
+        "  (set-opt :ui-font-mono \"Helix Mono\") "
+        "  (def fcss (config/build-theme-css)) "
+        "  (assert (not (nil? (string/find \"\\\"Helix Mono\\\", sans-serif\" fcss)))) "
+        "  (assert (not (nil? (string/find \"\\\"Helix Mono\\\", monospace\" fcss)))) "
+        "  (assert (not (nil? (string/find \".lr-corfu-doc-popup\" fcss)))) "
+        "  (assert (not (nil? (string/find \".lr-text-scroll\" fcss)))) "
+        "  (assert (= (get-opt :log-font-size) 16)) "
+        "  (log/clear) "
+        "  (log/append :ok \"colorized ok line\") "
+        "  (log/append :error \"colorized error line\") "
+        "  (def ltxt (log/get-text)) "
+        "  (assert (not (nil? (string/find \"[OK]\" ltxt)))) "
+        "  (assert (not (nil? (string/find \"colorized error line\" ltxt)))) "
+        "  (def lbid (log/buffer-id)) "
+        "  (assert (mode/active? lbid :log-mode)) "
+        "  (log/zoom-in) (assert (= (get-opt :log-font-size) 18)) "
+        "  (log/zoom-out) (assert (= (get-opt :log-font-size) 16)) "
+        "  (log/zoom-reset) (assert (= (get-opt :log-font-size) 16)) "
+        "  (set-opt :dashboard-username \"\") "
+        "  (set-opt :dashboard-accent-color \"\") "
+        "  (os/setenv \"USER\" \"env_reader_42\") "
+        "  (assert (= (welcome/resolve-username) \"env_reader_42\")) "
+        "  (var prev-slot nil) "
+        "  (for _ 0 8 "
+        "    (welcome/pick-next-accent) "
+        "    (when prev-slot (assert (not= welcome/last-accent-slot prev-slot))) "
+        "    (set prev-slot welcome/last-accent-slot)) "
+        "  (assert (= (get-in modes/registry [:pdf-mode :keymap \"K\"]) \"doc/prev-page\")) "
+        "  (assert (= (get-in modes/registry [:pdf-mode :keymap \"J\"]) \"doc/next-page\")) "
+        "  (assert (= (get-in modes/registry [:pdf-mode :keymap \"g\" \"k\"]) \"smart/peek-or-lookup\")) "
+        "  (assert (= (get-in doom-leader-map [\"t\" \"D\"]) \"discord/toggle\")) "
+        "  (assert (= (get-in doom-leader-map [\"s\" \"p\"]) \"footnote/peek-at-point\")) "
+        "  (assert (function? commands/open-path)) "
+        "  (assert (function? commands/file-browser)) "
+        "  (def sdoc (doc/open \"" + std::string(VERSO_FIXTURES_DIR) + "/sample.pdf\")) "
+        "  (log/clear) "
+        "  (put completion/search-state sdoc @{:query \"Sample\" :hits @[@{:page 1 :bbox [10 10 80 24] :snippet \"Sample\"} @{:page 2 :bbox [10 10 80 24] :snippet \"Sample\"}] :idx 0}) "
+        "  (assert (= ((completion/search-status-for-buf sdoc) :current) 1)) "
+        "  (assert (= ((completion/search-status-for-buf sdoc) :total) 2)) "
+        "  (completion/jump-to-search-hit sdoc 1) "
+        "  (assert (= ((completion/search-status-for-buf sdoc) :current) 2)) "
+        "  (assert (nil? (string/find \"Match [\" (log/get-text)))) "
+        "  (completion/clear-search-quiet sdoc) "
+        "  (assert (nil? (completion/search-status-for-buf sdoc))) "
+        "  # 13. Verify paged mode removed, magnifier & Calibre series grid plugin APIs\n"
+        "  (assert (nil? (get (curenv) 'doc/set-mode))) "
+        "  (assert (nil? (get commands/registry \"doc/toggle-paged\"))) "
+        "  (assert (= (get-opt :calibre-library-path) \"~/docs/books/kindle\")) "
+        "  (assert (cfunction? doc/set-magnifier)) "
+        "  (assert (cfunction? doc/magnifier-active?)) "
+        "  (assert (cfunction? doc/set-magnifier-opts)) "
+        "  (assert (= (calibre/format-book-title {:title \"Dune\" :series \"Dune Chronicles\" :series-index 1.0}) \"Dune #1\")) "
+        "  (assert (= (calibre/format-book-title {:title \"Side Story\" :series \"Arc\" :series-index 3.5}) \"Side Story #3.5\")) "
+        "  (assert (= (calibre/format-book-title {:title \"Solo Novel\" :series \"\" :series-index nil}) \"Solo Novel\")) "
+        "  (def grouped (calibre/group-by-series @[{:title \"Solo\" :series \"\" :series-index nil :format \"epub\" :path \"/s\" :author \"A\"}"
+        "                                          {:title \"Two\" :series \"Beta\" :series-index 2.0 :format \"epub\" :path \"/2\" :author \"B\"}"
+        "                                          {:title \"One\" :series \"Beta\" :series-index 1.0 :format \"epub\" :path \"/1\" :author \"B\"}"
+        "                                          {:title \"First\" :series \"Alpha\" :series-index 0.0 :format \"pdf\" :path \"/a\" :author \"C\"}])) "
+        "  (assert (= (length grouped) 4)) "
+        "  (assert (= ((grouped 0) :section) \"Alpha\")) "
+        "  (assert (= ((grouped 0) :title) \"First #0\")) "
+        "  (assert (= ((grouped 1) :title) \"One #1\")) "
+        "  (assert (= ((grouped 2) :title) \"Two #2\")) "
+        "  (assert (= ((grouped 3) :section) \"Standalone\")) "
+        "  (assert (= ((grouped 3) :title) \"Solo\")) "
         "  true)",
         "<verso-runtime-test>", &out, &err));
     if (!janet_truthy(out)) {
@@ -613,7 +707,245 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
     CHECK(janet_truthy(out));
     CHECK(std::filesystem::exists(tmp_dir / "cfg" / "verso" / "init.janet"));
 
-    std::cout << "[PASS] verso v0.1 Janet runtime (no WordNet, Base16+Sans/Mono CSS, init.janet, analytics, EN+JP Yomitan, dialogue, modes)\n";
+    // Verify parse_page_layer_ops parses [:label ...] hint badges with colors & border
+    CHECK(vm.eval_string(
+        "@[[:label 1 12.0 34.0 \"ab\" \"#121212\" 10.5 \"#00afaf\" \"#ffffff\"]]",
+        "<label-ops>", &out, &err));
+    auto parsed_ops = lr::parse_page_layer_ops(out);
+    CHECK(parsed_ops.size() == 1);
+    CHECK(parsed_ops[0].kind == lr::PageLayerOp::Kind::Text);
+    CHECK(parsed_ops[0].page == 1);
+    CHECK(parsed_ops[0].text == "ab");
+    CHECK(parsed_ops[0].has_bg == true);
+
+    std::cout << "[PASS] verso v0.2 Janet runtime (frecency, short which-key, monochrome CSS, label ops, EN+JP Yomitan, analytics, modes)\n";
+}
+
+void test_streaming_http_and_yomitan_auto_download(const std::filesystem::path &tmp_dir) {
+    // Read yomitan_sample.zip bytes so loopback HTTP server streams it twice
+    std::string yom_zip_path = std::string(VERSO_FIXTURES_DIR) + "/yomitan_sample.zip";
+    std::ifstream ifs(yom_zip_path, std::ios::binary);
+    CHECK(ifs.is_open());
+    std::string zip_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    CHECK(!zip_bytes.empty());
+
+    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(srv >= 0);
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(::bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    CHECK(::getsockname(srv, reinterpret_cast<sockaddr *>(&addr), &alen) == 0);
+    int port = ntohs(addr.sin_port);
+    CHECK(::listen(srv, 4) == 0);
+
+    std::thread srv_thr([srv, zip_bytes]() {
+        for (int i = 0; i < 2; ++i) {
+            int cli = ::accept(srv, nullptr, nullptr);
+            if (cli < 0) break;
+            char reqbuf[1024];
+            ssize_t nr = ::read(cli, reqbuf, sizeof(reqbuf));
+            (void)nr;
+            std::string hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/zip\r\n"
+                "Content-Length: " + std::to_string(zip_bytes.size()) + "\r\n"
+                "Connection: close\r\n\r\n";
+            auto send_all = [&](const char *p, size_t n) {
+                size_t off = 0;
+                while (off < n) {
+                    ssize_t w = ::write(cli, p + off, n - off);
+                    if (w <= 0) break;
+                    off += static_cast<size_t>(w);
+                }
+            };
+            send_all(hdr.data(), hdr.size());
+            send_all(zip_bytes.data(), zip_bytes.size());
+            ::close(cli);
+        }
+        ::close(srv);
+    });
+
+    auto &vm = lr::JanetVm::instance();
+    Janet out = janet_wrap_nil();
+    std::string err;
+    std::string stream_dest = (tmp_dir / "streamed_dict.zip").string();
+    std::string url_direct = "http://127.0.0.1:" + std::to_string(port) + "/stream.zip";
+    std::string url_auto = "http://127.0.0.1:" + std::to_string(port) + "/auto_yomitan.zip";
+
+    // 1. Test http/request :output-path + yomitan/import-zip-async
+    CHECK(vm.eval_string(
+        "(var stream-res nil)\n"
+        "(http/request {:method :get :url \"" + url_direct + "\" :output-path \"" + stream_dest + "\" "
+        "  :on-done (fn [r] (yomitan/import-zip-async (r :path) (fn [imp ierr] (set stream-res [r imp ierr]))))})\n"
+        "true",
+        "<stream-http>", &out, &err));
+    pump_until([&]() {
+        Janet v = janet_wrap_nil();
+        vm.eval_string("stream-res", "<stream-chk>", &v, &err);
+        return !janet_checktype(v, JANET_NIL);
+    }, 8000);
+    CHECK(vm.eval_string(
+        "(do "
+        "  (def [r imp ierr] stream-res) "
+        "  (assert (nil? ierr)) "
+        "  (assert (= (r :status) 200)) "
+        "  (assert (= (r :path) \"" + stream_dest + "\")) "
+        "  (assert (> (r :bytes) 100)) "
+        "  (assert (= (imp :terms) 5)) "
+        "  (assert (= (imp :meta) 1)) "
+        "  true)",
+        "<stream-verify>", &out, &err));
+    CHECK(janet_truthy(out));
+    CHECK(std::filesystem::exists(stream_dest));
+
+    // 2. Test yomitan/ensure-default-dicts forced download + second-run skip
+    std::string yom_dir = (tmp_dir / "data" / "verso" / "yomitan").string();
+    CHECK(vm.eval_string(
+        "(var auto-res nil)\n"
+        "(set-opt :yomitan-dict-dir \"" + yom_dir + "\")\n"
+        "(set-opt :yomitan-default-dicts @[{:id \"mock-auto\" :name \"Mock Dict\" :filename \"mock_auto.zip\" :url \"" + url_auto + "\"}])\n"
+        "(yomitan/ensure-default-dicts true (fn [res] (set auto-res res)))\n"
+        "true",
+        "<auto-dl>", &out, &err));
+    pump_until([&]() {
+        Janet v = janet_wrap_nil();
+        vm.eval_string("auto-res", "<auto-chk>", &v, &err);
+        return !janet_checktype(v, JANET_NIL);
+    }, 8000);
+    CHECK(vm.eval_string(
+        "(do "
+        "  (assert (= (length auto-res) 1)) "
+        "  (assert (= ((auto-res 0) :terms) 5)) "
+        "  (assert (> (length (yomitan/lookup \"食べて\")) 0)) "
+        "  (assert (> (length (yomitan/lookup \"computer\")) 0)) "
+        "  (os/setenv \"VERSO_NO_AUTO_DOWNLOAD\" nil) "
+        "  (set-opt :yomitan-auto-download true) "
+        "  (def second (yomitan/ensure-default-dicts false)) "
+        "  (assert (= (length second) 0)) "
+        "  true)",
+        "<auto-verify>", &out, &err));
+    CHECK(janet_truthy(out));
+    setenv("VERSO_NO_AUTO_DOWNLOAD", "1", 1);
+
+    srv_thr.join();
+    std::cout << "[PASS] streaming http :output-path, off-thread yomitan/import-zip-async, and ensure-default-dicts\n";
+}
+
+void test_discord_rpc_mock(const std::filesystem::path &tmp_dir) {
+    std::string sock_path = (tmp_dir / "discord-ipc-mock").string();
+    ::unlink(sock_path.c_str());
+
+    int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(srv >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    CHECK(sock_path.size() < sizeof(addr.sun_path));
+    std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+    CHECK(::bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+    CHECK(::listen(srv, 4) == 0);
+
+    std::string captured_handshake;
+    std::string captured_set;
+    std::string captured_clear;
+    std::thread srv_thr([&]() {
+        int cli = ::accept(srv, nullptr, nullptr);
+        if (cli < 0) return;
+
+        auto read_frame = [&](uint32_t &op, std::string &body) -> bool {
+            uint32_t hdr[2] = {0, 0};
+            ssize_t r = ::recv(cli, hdr, sizeof(hdr), MSG_WAITALL);
+            if (r != static_cast<ssize_t>(sizeof(hdr))) return false;
+            op = hdr[0];
+            uint32_t len = hdr[1];
+            body.assign(len, '\0');
+            if (len > 0) {
+                ssize_t rb = ::recv(cli, body.data(), len, MSG_WAITALL);
+                if (rb != static_cast<ssize_t>(len)) return false;
+            }
+            return true;
+        };
+        auto send_frame = [&](uint32_t op, const std::string &body) {
+            uint32_t hdr[2] = {op, static_cast<uint32_t>(body.size())};
+            (void)::send(cli, hdr, sizeof(hdr), MSG_NOSIGNAL);
+            if (!body.empty()) (void)::send(cli, body.data(), body.size(), MSG_NOSIGNAL);
+        };
+
+        uint32_t op = 0;
+        if (read_frame(op, captured_handshake) && op == 0) {
+            send_frame(1, R"({"cmd":"DISPATCH","evt":"READY","data":{"v":1}})");
+        }
+        if (read_frame(op, captured_set) && op == 1) {
+            send_frame(1, R"({"cmd":"SET_ACTIVITY","data":{},"evt":null})");
+        }
+        if (read_frame(op, captured_clear) && op == 1) {
+            send_frame(1, R"({"cmd":"SET_ACTIVITY","data":null,"evt":null})");
+        }
+        ::close(cli);
+        ::close(srv);
+    });
+
+    auto &vm = lr::JanetVm::instance();
+    Janet out = janet_wrap_nil();
+    std::string err;
+
+    CHECK(vm.eval_string(
+        "(var drpc-conn nil)\n"
+        "(discord/connect \"123456789\" \"" + sock_path + "\" (fn [ok e] (set drpc-conn [ok e])))\n"
+        "true",
+        "<drpc-conn>", &out, &err));
+    pump_until([&]() {
+        Janet v = janet_wrap_nil();
+        vm.eval_string("drpc-conn", "<drpc-conn-wait>", &v, &err);
+        return !janet_checktype(v, JANET_NIL);
+    }, 5000);
+    CHECK(vm.eval_string(
+        "(do (assert (drpc-conn 0)) (assert ((discord/status) :connected)) true)",
+        "<drpc-conn-chk>", &out, &err));
+    CHECK(janet_truthy(out));
+
+    CHECK(vm.eval_string(
+        "(var drpc-act nil)\n"
+        "(discord/set-activity {:details \"Reading SICP\" :state \"Chapter 1 · Page 4 / 10\" :large-image \"verso\"} (fn [ok e] (set drpc-act [ok e])))\n"
+        "true",
+        "<drpc-act>", &out, &err));
+    pump_until([&]() {
+        Janet v = janet_wrap_nil();
+        vm.eval_string("drpc-act", "<drpc-act-wait>", &v, &err);
+        return !janet_checktype(v, JANET_NIL);
+    }, 5000);
+    CHECK(vm.eval_string("(assert (drpc-act 0)) true", "<drpc-act-chk>", &out, &err));
+    CHECK(janet_truthy(out));
+
+    CHECK(vm.eval_string(
+        "(var drpc-clr nil)\n"
+        "(discord/clear-activity (fn [ok e] (set drpc-clr [ok e])))\n"
+        "true",
+        "<drpc-clr>", &out, &err));
+    pump_until([&]() {
+        Janet v = janet_wrap_nil();
+        vm.eval_string("drpc-clr", "<drpc-clr-wait>", &v, &err);
+        return !janet_checktype(v, JANET_NIL);
+    }, 5000);
+    CHECK(vm.eval_string(
+        "(do (assert (drpc-clr 0)) (discord/disconnect) (assert (not ((discord/status) :connected))) true)",
+        "<drpc-clr-chk>", &out, &err));
+    CHECK(janet_truthy(out));
+
+    srv_thr.join();
+    ::unlink(sock_path.c_str());
+
+    CHECK(captured_handshake.find("123456789") != std::string::npos);
+    CHECK(captured_set.find("SET_ACTIVITY") != std::string::npos);
+    CHECK(captured_set.find("Reading SICP") != std::string::npos);
+    CHECK(captured_clear.find("SET_ACTIVITY") != std::string::npos);
+    CHECK(captured_clear.find("\"activity\"") == std::string::npos);
+
+    std::cout << "[PASS] Discord RPC IPC mock handshake, SET_ACTIVITY, clear, disconnect\n";
 }
 
 } // namespace
@@ -628,6 +960,7 @@ int main() {
     setenv("XDG_CONFIG_HOME", (tmp_dir / "cfg").c_str(), 1);
     setenv("XDG_CACHE_HOME", (tmp_dir / "cache").c_str(), 1);
     setenv("XDG_DATA_HOME", (tmp_dir / "data").c_str(), 1);
+    setenv("VERSO_NO_AUTO_DOWNLOAD", "1", 1);
 
     test_janet_vm_gc_and_pcall();
     test_fuzzy_orderless_json_crypto_zip();
@@ -637,6 +970,8 @@ int main() {
     test_ocr_calibre_and_portal_spec();
     test_async_http_and_fs_watch(tmp_dir);
     test_verso_janet_runtime(tmp_dir);
+    test_streaming_http_and_yomitan_auto_download(tmp_dir);
+    test_discord_rpc_mock(tmp_dir);
 
     lr::MainCallbackStore::instance().clear();
     lr::JobRegistry::instance().clear();

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(verso VERSION 0.1.0 LANGUAGES C CXX)
+project(verso VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -60,6 +60,7 @@ add_library(verso_core STATIC
   src/ext/portal_ext.cpp
   src/ext/ocr_ext.cpp
   src/ext/calibre_ext.cpp
+  src/ext/discord_ext.cpp
 )
 
 target_include_directories(verso_core PUBLIC

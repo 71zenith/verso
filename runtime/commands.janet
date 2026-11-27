@@ -2,6 +2,9 @@
 
 (def commands/registry @{})
 (def commands/key-hints @{})
+(var commands/open-path nil)
+(var commands/file-browser nil)
+(var commands/search-status-fn nil)
 
 (defn commands/register [name desc func]
   (def k (string name))
@@ -32,12 +35,16 @@
     (when (or (nil? filter-prefix) (string/has-prefix? filter-prefix nm))
       (def hint (or (get commands/key-hints nm) ""))
       (def desc (or (entry :desc) ""))
+      (def raw-marg (if (empty? hint)
+                      desc
+                      (string "[" hint "] " desc)))
+      (def marg (if (> (length raw-marg) 44)
+                  (string (string/slice raw-marg 0 41) "...")
+                  raw-marg))
       (array/push out {:id nm
                        :title nm
                        :sub desc
                        :hint hint
-                       :marginalia (if (empty? hint)
-                                     desc
-                                     (string "[" hint "] " desc))})))
+                       :marginalia marg})))
   (sort out (fn [a b] (< (a :title) (b :title))))
   out)

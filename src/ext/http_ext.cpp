@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,6 +24,7 @@ struct HttpRequestSpec {
     std::string url;
     std::vector<std::string> headers;
     std::string body;
+    std::string output_path;
     long timeout_ms = 30000;
     uint64_t on_chunk_id = 0;
     uint64_t on_done_id = 0;
@@ -29,17 +33,36 @@ struct HttpRequestSpec {
 };
 
 struct CurlWriteCtx {
+    CURL *curl = nullptr;
     std::string *body = nullptr;
+    std::ofstream *file = nullptr;
+    size_t bytes_written = 0;
+    bool write_failed = false;
     uint64_t on_chunk_id = 0;
 };
 
 size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     size_t total = size * nmemb;
     auto *ctx = static_cast<CurlWriteCtx *>(userdata);
-    if (ctx->body) {
-        ctx->body->append(ptr, total);
+    long resp_code = 0;
+    if (ctx->curl) {
+        curl_easy_getinfo(ctx->curl, CURLINFO_RESPONSE_CODE, &resp_code);
     }
-    if (ctx->on_chunk_id != 0 && total > 0) {
+    if (ctx->file) {
+        if (resp_code >= 300 && resp_code < 400) {
+            return total;
+        }
+        ctx->file->write(ptr, static_cast<std::streamsize>(total));
+        if (!(*ctx->file)) {
+            ctx->write_failed = true;
+            return 0;
+        }
+        ctx->bytes_written += total;
+    } else if (ctx->body) {
+        ctx->body->append(ptr, total);
+        ctx->bytes_written += total;
+    }
+    if (ctx->on_chunk_id != 0 && total > 0 && !(resp_code >= 300 && resp_code < 400)) {
         std::string chunk(ptr, total);
         uint64_t cid = ctx->on_chunk_id;
         WorkerPool::post_main([cid, chunk = std::move(chunk)]() {
@@ -95,8 +118,13 @@ extern "C" Janet cfun_http_request(int32_t argc, Janet *argv) {
         if (auto b = jhelp::opt_string_field(opts, "body")) {
             spec.body = *b;
         }
+        if (auto op = jhelp::opt_string_field(opts, "output-path")) {
+            spec.output_path = *op;
+        }
         if (auto tm = jhelp::opt_number_field(opts, "timeout-ms")) {
             spec.timeout_ms = static_cast<long>(std::max(100.0, *tm));
+        } else if (!spec.output_path.empty()) {
+            spec.timeout_ms = 300000;
         }
 
         Janet hdrs_val = jhelp::opt_field(opts, "headers");
@@ -127,12 +155,29 @@ extern "C" Janet cfun_http_request(int32_t argc, Janet *argv) {
             std::string resp_body;
             std::vector<std::pair<std::string, std::string>> resp_headers;
             std::string err_msg;
+            size_t bytes_written = 0;
+            std::string part_path;
+            std::ofstream out_stream;
 
-            if (!curl) {
+            if (!spec.output_path.empty()) {
+                std::error_code ec;
+                auto parent = std::filesystem::path(spec.output_path).parent_path();
+                if (!parent.empty()) {
+                    std::filesystem::create_directories(parent, ec);
+                }
+                part_path = spec.output_path + ".part." + std::to_string(static_cast<long long>(std::time(nullptr)));
+                out_stream.open(part_path, std::ios::binary | std::ios::trunc);
+                if (!out_stream.is_open()) {
+                    err_msg = "Failed to open download target: " + spec.output_path;
+                }
+            }
+
+            if (err_msg.empty() && !curl) {
                 err_msg = "curl_easy_init failed";
-            } else {
-                CurlWriteCtx wctx{&resp_body, spec.on_chunk_id};
+            } else if (err_msg.empty()) {
+                CurlWriteCtx wctx{curl, spec.output_path.empty() ? &resp_body : nullptr, spec.output_path.empty() ? nullptr : &out_stream, 0, false, spec.on_chunk_id};
                 curl_easy_setopt(curl, CURLOPT_URL, spec.url.c_str());
+                curl_easy_setopt(curl, CURLOPT_USERAGENT, "verso/2.2");
                 curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
                 curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, spec.timeout_ms);
                 curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -161,20 +206,46 @@ extern "C" Janet cfun_http_request(int32_t argc, Janet *argv) {
                 }
 
                 CURLcode rc = curl_easy_perform(curl);
-                if (rc != CURLE_OK) {
+                curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status_code);
+                bytes_written = wctx.bytes_written;
+                if (wctx.write_failed) {
+                    err_msg = "Disk write failed for " + spec.output_path;
+                } else if (rc != CURLE_OK) {
                     err_msg = curl_easy_strerror(rc);
-                } else {
-                    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status_code);
+                } else if (!spec.output_path.empty() && (status_code < 200 || status_code >= 300)) {
+                    err_msg = "HTTP download failed with status " + std::to_string(status_code);
                 }
 
                 if (hdr_list) curl_slist_free_all(hdr_list);
                 curl_easy_cleanup(curl);
+                curl = nullptr;
+            }
+            if (curl) curl_easy_cleanup(curl);
+
+            if (out_stream.is_open()) {
+                out_stream.flush();
+                out_stream.close();
+            }
+
+            if (!part_path.empty()) {
+                std::error_code ec;
+                if (err_msg.empty()) {
+                    std::filesystem::rename(part_path, spec.output_path, ec);
+                    if (ec) {
+                        err_msg = "Failed to rename downloaded file: " + ec.message();
+                        std::filesystem::remove(part_path, ec);
+                    }
+                } else {
+                    std::filesystem::remove(part_path, ec);
+                }
             }
 
             WorkerPool::post_main([job_id = spec.job_id,
                                    on_chunk_id = spec.on_chunk_id,
                                    on_done_id = spec.on_done_id,
                                    on_error_id = spec.on_error_id,
+                                   output_path = std::move(spec.output_path),
+                                   bytes_written,
                                    status_code,
                                    resp_body = std::move(resp_body),
                                    resp_headers = std::move(resp_headers),
@@ -197,10 +268,14 @@ extern "C" Janet cfun_http_request(int32_t argc, Janet *argv) {
                 for (const auto &[k, v] : resp_headers) {
                     janet_table_put(hdr_tbl, jhelp::make_str(k), jhelp::make_str(v));
                 }
-                JanetTable *res = janet_table(3);
+                JanetTable *res = janet_table(5);
                 janet_table_put(res, janet_ckeywordv("status"), janet_wrap_number(static_cast<double>(status_code)));
                 janet_table_put(res, janet_ckeywordv("headers"), janet_wrap_table(hdr_tbl));
                 janet_table_put(res, janet_ckeywordv("body"), jhelp::make_str(resp_body));
+                if (!output_path.empty()) {
+                    janet_table_put(res, janet_ckeywordv("path"), jhelp::make_str(output_path));
+                    janet_table_put(res, janet_ckeywordv("bytes"), janet_wrap_number(static_cast<double>(bytes_written)));
+                }
 
                 Janet res_val = janet_wrap_table(res);
                 JobRegistry::instance().complete(job_id, res_val);

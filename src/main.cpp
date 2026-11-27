@@ -51,7 +51,7 @@ std::filesystem::path resolve_runtime_dir(const std::filesystem::path &self_exe)
 void print_usage() {
     std::printf(
         "Usage: verso [OPTIONS] [FILES...]\n"
-        "  --daemon            Run background GTK 4 + Janet daemon\n"
+        "  --daemon            Run background verso daemon\n"
         "  --socket <path>     Unix domain socket path\n"
         "  -e <expr>           Evaluate S-expression in running daemon\n"
         "  --no-spawn          Fail instead of spawning daemon when unreachable\n"

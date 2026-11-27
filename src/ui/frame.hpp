@@ -82,9 +82,19 @@ public:
     void present_with_token(const std::string &activation_token);
     void close_window();
 
+    bool handle_cancel_action();
+    bool simulate_key_str(const std::string &key_str);
+    bool simulate_repl_text(const std::string &text);
+    bool simulate_corfu_hover(int idx);
+    bool is_corfu_visible() const { return corfu_visible_; }
+    bool is_corfu_doc_visible() const;
+    int corfu_count() const { return static_cast<int>(corfu_items_.size()); }
+    bool save_screenshot(const std::string &out_png_path);
+
 private:
     void build_ui(GtkApplication *app, const std::string &title, int width, int height, BufId initial_buf, PaneId initial_pane);
     void update_corfu_completions();
+    bool update_corfu_doc_popup(int idx);
     void hide_corfu();
     void accept_corfu_selection();
     void move_corfu_selection(int delta);
@@ -95,11 +105,14 @@ private:
     static gboolean on_close_request(GtkWindow *win, gpointer user_data);
     static void on_is_active_notify(GObject *obj, GParamSpec *pspec, gpointer user_data);
     static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer user_data);
+    static void on_right_click_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
     static void on_sidebar_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
     static void on_repl_changed(GtkEditable *editable, gpointer user_data);
     static void on_repl_activate(GtkEntry *entry, gpointer user_data);
     static gboolean on_repl_key(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer user_data);
     static void on_corfu_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
+    static void on_corfu_motion(GtkEventControllerMotion *ctrl, double x, double y, gpointer user_data);
+    static void on_corfu_leave(GtkEventControllerMotion *ctrl, gpointer user_data);
 
     FrameId id_ = 0;
     PaneId focused_pane_ = 0;
@@ -130,9 +143,10 @@ private:
     GtkWidget *sidebar_header_ = nullptr;
     GtkWidget *sidebar_scroll_ = nullptr;
     GtkWidget *sidebar_list_ = nullptr;
-    int sidebar_width_ = 300;
+    int sidebar_width_ = 260;
     std::vector<SidebarItem> sidebar_items_;
     std::string sidebar_mode_ = "none";
+    int sidebar_active_idx_ = -1;
 
     GtkWidget *workspace_box_ = nullptr;
     PaneTree panes_;
@@ -152,8 +166,12 @@ private:
 
     GtkWidget *corfu_popup_ = nullptr;
     GtkWidget *corfu_list_ = nullptr;
+    GtkWidget *corfu_doc_popup_ = nullptr;
+    GtkWidget *corfu_doc_title_ = nullptr;
+    GtkWidget *corfu_doc_body_ = nullptr;
     std::vector<CorfuItem> corfu_items_;
     int corfu_selected_ = -1;
+    int corfu_hovered_ = -1;
     bool corfu_visible_ = false;
 
     std::unique_ptr<OverlayPanel> overlay_;

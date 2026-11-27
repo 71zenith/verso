@@ -13,7 +13,7 @@ AnchoredPopover::AnchoredPopover(GtkOverlay *parent_overlay) : parent_overlay_(p
     gtk_widget_set_halign(card_, GTK_ALIGN_START);
     gtk_widget_set_valign(card_, GTK_ALIGN_START);
 
-    vbox_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    vbox_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_box_append(GTK_BOX(card_), vbox_);
 
     picture_ = gtk_picture_new();
@@ -53,14 +53,14 @@ void AnchoredPopover::show(double anchor_x,
     anchor_h_ = anchor_h;
     max_w_ = std::clamp(max_w, 220, 760);
 
-    gtk_widget_set_size_request(card_, std::min(max_w_, 320), -1);
-    gtk_label_set_max_width_chars(GTK_LABEL(label_), std::max(28, max_w_ / 9));
+    gtk_widget_set_size_request(card_, std::min(max_w_, 260), -1);
+    gtk_label_set_max_width_chars(GTK_LABEL(label_), std::max(24, (max_w_ - 44) / 8));
 
     if (tex_id != 0) {
         if (GdkTexture *tex = App::instance().get_texture(tex_id)) {
             int tw = gdk_texture_get_width(tex);
             int th = gdk_texture_get_height(tex);
-            int disp_w = std::min(tw, max_w_ - 20);
+            int disp_w = std::min(tw, std::max(120, max_w_ - 44));
             int disp_h = tw > 0 ? std::min(280, static_cast<int>(std::round(static_cast<double>(th) * disp_w / tw))) : 120;
             gtk_widget_set_size_request(picture_, disp_w, std::max(40, disp_h));
             gtk_picture_set_paintable(GTK_PICTURE(picture_), GDK_PAINTABLE(tex));

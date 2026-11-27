@@ -121,7 +121,7 @@
            page=excluded.page, y_offset=excluded.y_offset, zoom=excluded.zoom,
            scroll_mode=excluded.scroll_mode, recolor=excluded.recolor, updated_at=excluded.updated_at;"
         @[h (info :page) (info :y-offset) (info :zoom)
-          (string (info :scroll-mode)) (string (info :recolor)) now])
+          "continuous" (string (info :recolor)) now])
       (storage/upsert-library-book (info :path) (or (info :title) (info :path)) "" "" "" "" (info :pages)))))
 
 (defn storage/restore-session [buf-id]
@@ -132,8 +132,6 @@
       (if (> (length rows) 0)
         (let [r (rows 0)]
           (when-let [z (r :zoom)] (doc/set-zoom buf-id z))
-          (when-let [sm (r :scroll_mode)]
-            (doc/set-mode buf-id (if (= sm "paged") :paged :continuous)))
           (when-let [rc (r :recolor)]
             (let [k (keyword rc)
                   info (doc/info buf-id)]
@@ -235,6 +233,13 @@
              (put storage/reload-timers buf-id nil)
              (storage/reload-buffer buf-id))))))
 
+(def storage/pending-page-saves @{})
+
+(defn- cancel-pending-page-save [buf-id]
+  (when-let [tid (get storage/pending-page-saves buf-id)]
+    (try (sys/timer-cancel tid) ([_ _] nil))
+    (put storage/pending-page-saves buf-id nil)))
+
 (hook/add :on-doc-open :storage-open
   (fn [buf-id path]
     (storage/doc-hash buf-id)
@@ -242,16 +247,18 @@
     (def restored (storage/restore-session buf-id))
     (unless restored
       (def is-comic (and info (= (info :kind) :comic)))
-      (def pmode (keyword (if is-comic
-                            (get-opt :comic-default-page-mode :paged)
-                            (get-opt :default-page-mode :continuous))))
       (def fmode (keyword (if is-comic
                             (get-opt :comic-default-fit-mode :best-fit)
                             (get-opt :default-fit-mode :best-fit))))
-      (doc/set-mode buf-id pmode)
       (doc/fit buf-id fmode)
-      (theme/apply-to-buffer buf-id))
-    (storage/save-session buf-id)
+      (def sync-zoom (get (or (doc/info buf-id) {}) :zoom 1.0))
+      (theme/apply-to-buffer buf-id)
+      (sys/timer 80
+        (fn []
+          (when-let [cur-info (doc/info buf-id)]
+            (when (and (< (math/abs (- (get cur-info :zoom 1.0) sync-zoom)) 0.001)
+                       (<= (get cur-info :y-offset 0) 24))
+              (doc/fit buf-id fmode))))))
     (try
       (let [wid (fs/watch path
                   (fn [_p ev]
@@ -263,11 +270,18 @@
 
 (hook/add :on-page-turn :storage-page-save
   (fn [buf-id _page]
-    (storage/save-session buf-id))
+    (cancel-pending-page-save buf-id)
+    (put storage/pending-page-saves buf-id
+         (sys/timer 300
+           (fn []
+             (put storage/pending-page-saves buf-id nil)
+             (when (doc/info buf-id)
+               (storage/save-session buf-id))))))
   {:priority 80})
 
 (hook/add :on-doc-close :storage-close
   (fn [buf-id _path]
+    (cancel-pending-page-save buf-id)
     (storage/save-session buf-id)
     (when-let [tid (get storage/reload-timers buf-id)]
       (sys/timer-cancel tid)

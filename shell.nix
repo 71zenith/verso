@@ -7,6 +7,7 @@ pkgs.mkShell {
     pkg-config
     makeWrapper
     python3
+    dbus
   ];
 
   buildInputs = with pkgs; [

@@ -16,6 +16,7 @@
 (import plugins/footnote :prefix "")
 (import plugins/yomitan :prefix "")
 (import plugins/ocr :prefix "")
+(import plugins/discord :prefix "")
 
 (defn- cur-fid [] (frame/current))
 (defn- cur-pid [] (when-let [fid (cur-fid)] (frame/active-pane fid)))
@@ -101,10 +102,10 @@
            pid (or target-pid (frame/active-pane fid))]
     (do
       (pane/set-buf pid bid)
-      (frame/set-title fid (string "verso — " title))
+      (frame/set-title fid title)
       (ui/refresh-chrome fid)
       (frame/focus fid))
-    (let [fid (frame/new {:title (string "verso — " title) :buf bid})]
+    (let [fid (frame/new {:title title :buf bid})]
       (ui/refresh-chrome fid)))
   bid)
 
@@ -118,7 +119,7 @@
     (overlay/open
       {:mode :password
        :preset :compact
-       :prompt "Password"
+       :placeholder "Enter Password"
        :items @[]
        :on-select (fn [pw]
                     (def s (if (string? pw) pw (get pw :title "")))
@@ -151,6 +152,9 @@
     true res))
 
 (setdyn :verso/open-path verso/open-path)
+(setdyn :verso/file-browser file/open-browser)
+(set commands/open-path verso/open-path)
+(set commands/file-browser file/open-browser)
 
 # ---------- Basic Commands, Navigation, Zoom & Fit ----------
 
@@ -225,10 +229,13 @@
     (jump/record bid)
     (doc/goto bid 1)))
 
-(defcmd doc/goto-bottom "Jump to last page" []
+(defcmd doc/goto-bottom "Jump to last page (or N with count)" [&opt target-page]
   (when-let [bid (cur-buf) info (doc/info bid)]
     (jump/record bid)
-    (doc/goto bid (info :pages))))
+    (def dest (if (number? target-page)
+                (max 1 (min (info :pages) target-page))
+                (info :pages)))
+    (doc/goto bid dest)))
 
 (defcmd doc/zoom-in "Zoom in by configured :zoom-step" []
   (when-let [bid (cur-buf) info (doc/info bid)]
@@ -286,14 +293,6 @@
                 contrast (or (get-opt :dark-mode-contrast) 1.0)]
             (doc/set-recolor bid :sepia {:bg (pal :base00) :fg (pal :base05) :contrast contrast}))
           (doc/set-recolor bid :none))))))
-
-(defcmd doc/toggle-paged "Toggle :paged vs :continuous scroll mode" []
-  (when-let [bid (cur-buf) info (doc/info bid)]
-    (def nxt (if (= (info :scroll-mode) :paged) :continuous :paged))
-    (doc/set-mode bid nxt)
-    (storage/save-session bid)
-    (ui/refresh-chrome)
-    (ui/notify :info (string "Mode: " (string nxt)) {:timeout-ms 1200})))
 
 # ---------- Window / Frame / Pane Commands (SPC w) ----------
 
@@ -359,17 +358,21 @@
     (for i 0 (length bl) (when (= (bl i) cur) (set idx (- i 1))))
     (pane/set-buf pid (bl (mod (+ idx (length bl)) (length bl))))))
 
-(defcmd file/open-portal "Open document via native GDBus portal file chooser" []
+(defcmd file/open-portal "Open document via native GDBus portal or in-app browser fallback" []
   (portal/open-file
     {:title "Open Document in verso"
      :multiple false
      :filters @[{:name "Documents (*.pdf, *.epub, *.cbz)" :globs @["*.pdf" "*.epub" "*.cbz"]}
                 {:name "All Files" :globs @["*"]}]}
     (fn [paths]
-      (when paths
-        (def pid (cur-pid))
-        (each p paths
-          (verso/open-path p pid))))))
+      (cond
+        (and (indexed? paths) (> (length paths) 0))
+        (let [pid (cur-pid)]
+          (each p paths
+            (verso/open-path p pid)))
+
+        (= paths :fallback)
+        (file/open-browser)))))
 
 (defcmd ui/toggle-toc "Toggle left TOC sidebar" [] (ui/toggle-toc-sidebar))
 (defcmd ui/toggle-repl-cmd "Toggle live Janet REPL drawer" []
@@ -399,9 +402,8 @@
     (overlay/open
       {:mode :picker
        :preset :compact
-       :prompt "Bookmark Title"
-       :query def-title
-       :items @[{:id def-title :title def-title :marginalia "Press Enter"}]
+       :placeholder "Bookmark Title"
+       :items @[]
        :on-select (fn [q-or-item]
                     (def t (if (string? q-or-item) q-or-item (get q-or-item :title def-title)))
                     (storage/add-bookmark bid (if (empty? (string/trim t)) def-title t))
@@ -515,14 +517,35 @@
   (prompt :done
     (def info (doc/info bid))
     (when (nil? info) (return :done false))
-    (def page (info :page))
+    (var page (info :page))
+    (var start-idx nil)
+    (when-let [st (get completion/search-state bid)
+               hits (get st :hits)
+               len (when (indexed? hits) (length hits))]
+      (when (> len 0)
+        (def idx (max 0 (min (- len 1) (or (get st :idx) 0))))
+        (def h (hits idx))
+        (when (h :bbox)
+          (def hp (or (h :page) page))
+          (def b (h :bbox))
+          (def hit (doc/stext-hit bid hp (* 0.5 (+ (b 0) (b 2))) (* 0.5 (+ (b 1) (b 3)))))
+          (when (and hit (hit :valid))
+            (set page hp)
+            (set start-idx (hit :char-idx))))))
+    (when (nil? start-idx)
+      (when-let [anc (doc/caret-anchor bid)]
+        (when (number? (get anc :page))
+          (set page (anc :page)))
+        (when (number? (get anc :char-idx))
+          (set start-idx (anc :char-idx)))))
     (def r0 (doc/stext-range bid page 0 1))
     (def total (or (get r0 :total) 0))
     (when (<= total 0)
       (ui/notify :warn "No extractable text on this page" {:timeout-ms 1500})
       (return :done false))
-    (def hit (doc/stext-hit bid page 120 180))
-    (def start-idx (if (and hit (hit :valid)) (hit :char-idx) 0))
+    (when (nil? start-idx)
+      (def hit (doc/stext-hit bid page 120 180))
+      (set start-idx (if (and hit (hit :valid)) (hit :char-idx) 0)))
     (put caret/state bid @{:page page :anchor start-idx :cursor start-idx :total total})
     (draw-caret bid)
     true))
@@ -579,10 +602,18 @@
   (when-let [bid (cur-buf)]
     (yank-active-or-visual bid)))
 
-(defcmd vim/exit-modes "Exit CARET/VISUAL mode, close popovers & clear selection" []
+(defcmd vim/exit-modes "Exit CARET/VISUAL/HINT/MAG modes, close popovers, clear selection & search" []
   (ui/popover-hide)
   (when-let [bid (cur-buf)]
-    (exit-caret-visual bid)))
+    (put hint/state bid nil)
+    (when (= (buf/type bid) :document)
+      (overlay/draw-page-layer bid :hints @[])
+      (doc/set-magnifier bid false))
+    (completion/clear-search-quiet bid)
+    (mode/disable bid :hint-mode)
+    (mode/disable bid :magnifier-mode)
+    (exit-caret-visual bid)
+    (hook/run :on-selection-clear bid)))
 
 (defmode :caret-mode
   {:keymap @{"h" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b (- c))))
@@ -617,56 +648,91 @@
 
 (def- hint-alphabet "asdfghjklqwertyuiopzxcvbnm")
 
-(defn- make-hint-label [idx]
+(defn- generate-hint-labels [total]
   (def n (length hint-alphabet))
-  (def a (div idx n))
-  (def b (mod idx n))
-  (if (= a 0)
-    (string/slice hint-alphabet b (+ b 1))
-    (string (string/slice hint-alphabet (- a 1) a)
-            (string/slice hint-alphabet b (+ b 1)))))
+  (def max-cap (* n n))
+  (def cnt (min total max-cap))
+  (def labels @[])
+  (if (<= cnt n)
+    (for i 0 cnt
+      (array/push labels (string/slice hint-alphabet i (+ i 1))))
+    (for i 0 cnt
+      (def a (div i n))
+      (def b (mod i n))
+      (array/push labels
+        (string (string/slice hint-alphabet a (+ a 1))
+                (string/slice hint-alphabet b (+ b 1))))))
+  labels)
 
-(defcmd hint/start "Show keyboard hint labels on links on current page" []
+(defn- render-hint-layer [bid st]
+  (def pfx (or (get st :prefix) ""))
+  (def ops @[])
+  (each entry (st :ordered)
+    (def lbl (entry :label))
+    (when (string/has-prefix? pfx lbl)
+      (def pg (entry :page))
+      (def l (entry :link))
+      (def b (l :bbox))
+      (def bg (if (empty? pfx) "#00afaf" "#5fafff"))
+      (array/push ops [:rect pg (b 0) (b 1) (max 10 (- (b 2) (b 0))) (max 10 (- (b 3) (b 1))) "#5fafff24"])
+      (array/push ops [:label pg (b 0) (max 0.0 (- (b 1) 14.0)) lbl "#121212" 10.5 bg "#ffffff"])))
+  (overlay/draw-page-layer bid :hints ops))
+
+(defcmd hint/start "Show keyboard hint labels on visible links" []
   (prompt :done
     (def bid (cur-buf))
     (def info (when (and bid (= (buf/type bid) :document)) (doc/info bid)))
     (when (or (nil? bid) (nil? info)) (return :done nil))
-    (def page (info :page))
-    (def links (doc/links bid page))
-    (when (empty? links)
-      (ui/notify :info "No links on current page" {:timeout-ms 1200})
+    (def vpages
+      (let [vp (doc/visible-pages bid)]
+        (if (and (indexed? vp) (> (length vp) 0)) vp @[(info :page)])))
+    (def found @[])
+    (each pg vpages
+      (each l (doc/links bid pg)
+        (array/push found @{:page pg :link l})))
+    (when (empty? found)
+      (ui/notify :info "No links on visible pages" {:timeout-ms 1200})
       (return :done nil))
-    (def pal (theme/palette))
+    (def labels (generate-hint-labels (length found)))
     (def map-items @{})
-    (def ops @[])
-    (for i 0 (length links)
-      (def lbl (make-hint-label i))
-      (def l (links i))
-      (def b (l :bbox))
-      (put map-items lbl l)
-      (array/push ops [:rect page (b 0) (b 1) 24 15 (pal :base0E)])
-      (array/push ops [:label page (+ (b 0) 3) (+ (b 1) 1) lbl (pal :base00) 10]))
-    (put hint/state bid @{:prefix "" :items map-items})
-    (overlay/draw-page-layer bid :hints ops)
+    (def ordered @[])
+    (for i 0 (length labels)
+      (def lbl (labels i))
+      (def item (merge (found i) @{:label lbl}))
+      (put map-items lbl item)
+      (array/push ordered item))
+    (def st @{:prefix "" :items map-items :ordered ordered})
+    (put hint/state bid st)
+    (render-hint-layer bid st)
     (mode/enable bid :hint-mode)))
 
 (defn- hint-handle-key [bid key-str]
-  (if (or (= key-str "ESC") (= key-str "C-g"))
+  (cond
+    (or (= key-str "ESC") (= key-str "C-g"))
     (do
       (put hint/state bid nil)
       (overlay/draw-page-layer bid :hints @[])
       (mode/disable bid :hint-mode))
+
+    (= key-str "BS")
+    (when-let [st (get hint/state bid)]
+      (def pfx (st :prefix))
+      (when (> (length pfx) 0)
+        (put st :prefix (string/slice pfx 0 (- (length pfx) 1)))
+        (render-hint-layer bid st)))
+
+    true
     (when-let [st (get hint/state bid)]
       (def typed (string (st :prefix) key-str))
-      (if-let [link ((st :items) typed)]
-        (do
+      (if-let [entry ((st :items) typed)]
+        (let [link (entry :link)
+              uri (or (link :uri) (link :target) "")]
           (put hint/state bid nil)
           (overlay/draw-page-layer bid :hints @[])
           (mode/disable bid :hint-mode)
-          (def uri (or (link :uri) (link :target) ""))
           (if (and (link :external) (not (empty? uri)))
             (portal/open-uri uri)
-            (when (link :page)
+            (when (and (link :page) (> (link :page) 0))
               (jump/record bid)
               (doc/goto bid (link :page)))))
         (let [matches (filter |(string/has-prefix? typed $) (keys (st :items)))]
@@ -675,7 +741,9 @@
               (put hint/state bid nil)
               (overlay/draw-page-layer bid :hints @[])
               (mode/disable bid :hint-mode))
-            (put st :prefix typed)))))))
+            (do
+              (put st :prefix typed)
+              (render-hint-layer bid st))))))))
 
 (defmode :hint-mode
   {:keymap @{:any (fn [_cnt key-str]
@@ -767,39 +835,51 @@
     "k" "doc/scroll-up"
     "h" "doc/scroll-left"
     "l" "doc/scroll-right"
+    "d" "doc/scroll-half-down"
+    "u" "doc/scroll-half-up"
     "C-d" "doc/scroll-half-down"
     "C-u" "doc/scroll-half-up"
-    "Space" "doc/scroll-half-down"
-    "BackSpace" "doc/scroll-half-up"
-    "Down" "doc/scroll-down"
-    "Up" "doc/scroll-up"
-    "Left" "doc/scroll-left"
-    "Right" "doc/scroll-right"
-    "Page_Down" "doc/next-page"
-    "Page_Up" "doc/prev-page"
+    "C-f" "doc/next-page"
+    "C-b" "doc/prev-page"
+    "BS" "doc/scroll-half-up"
+    "DOWN" "doc/scroll-down"
+    "UP" "doc/scroll-up"
+    "LEFT" "doc/scroll-left"
+    "RIGHT" "doc/scroll-right"
+    "PGDN" "doc/next-page"
+    "PGUP" "doc/prev-page"
+    "HOME" "doc/goto-top"
+    "END" (fn [_ _] (doc/goto-bottom nil))
+    "TAB" "ui/toggle-toc"
     "J" "doc/next-page"
-    "K" "smart/peek-or-lookup"
+    "K" "doc/prev-page"
     "]" "doc/next-chapter"
     "[" "doc/prev-chapter"
     "C-o" "jump/back"
     "C-i" "jump/forward"
-    "g" @{"g" "doc/goto-top" :_label "+goto"}
-    "G" "doc/goto-bottom"
+    "g" @{"g" "doc/goto-top"
+          "k" "smart/peek-or-lookup"
+          :_label "+goto"}
+    "G" (fn [_ _] (doc/goto-bottom modes/*explicit-count*))
     "+" "doc/zoom-in"
     "=" "doc/zoom-in"
     "-" "doc/zoom-out"
     "_" "doc/zoom-out"
     "0" "doc/zoom-reset"
+    "s" "doc/fit-width"
     "W" "doc/fit-width"
-    "f" "doc/fit-best"
+    "a" "doc/fit-best"
+    "f" "hint/start"
+    "F" "hint/start"
+    ";" "hint/start"
     "H" "doc/fit-height"
     "c" "doc/fit-content"
     "z" @{"r" "doc/zoom-reset" :_label "+zoom"}
-    "p" "doc/toggle-paged"
+    "r" "doc/reload-current"
+    "C-r" "doc/toggle-dark"
+    "m" "magnifier/toggle"
     "v" "vim/toggle-caret-visual"
     "y" "doc/yank-selection"
-    "F" "hint/start"
-    ";" "hint/start"
     "/" "completion/open-search"
     "n" "completion/search-next"
     "N" "completion/search-prev"
@@ -875,7 +955,9 @@
     "<" "completion/open-all-buffers"
     "/" "completion/open-search"
     "f" @{"f" "file/open-portal"
+          "o" "file/open-browser"
           "l" "library/open"
+          "c" "calibre/open"
           "r" "completion/open-recents"
           "R" "config/reload"
           "e" "doc/reload-current"
@@ -912,9 +994,10 @@
           "s" "doc/toggle-sepia"
           "T" "theme/toggle"
           "c" "theme/select"
-          "p" "doc/toggle-paged"
           "P" "ui/toggle-header-progress-mode"
           "q" "doc/toggle-dialogue-highlight"
+          "m" "magnifier/toggle"
+          "D" "discord/toggle"
           "z" "ui/toggle-zen"
           "r" "ui/toggle-repl-cmd"
           "b" "ui/toggle-scrollbars"
@@ -923,14 +1006,16 @@
           "b" "completion/open-bookmarks"
           "m" "bookmark/add-prompt"
           "y" "completion/open-yanks"
+          "p" "footnote/peek-at-point"
           "c" "completion/clear-search"
           :_label "+search"}
     "d" @{"d" "yomitan/lookup-at-point"
           "i" "yomitan/import-file"
           "D" "yomitan/download-prompt"
+          "u" "yomitan/download-defaults"
           "o" "ocr/run-page"
           "O" "ocr/run-document"
-          :_label "+dict/ocr"}
+          :_label "+dict"}
     "h" @{"l" "log/open"
           "a" "analytics/open"
           "k" "help/describe-key"
@@ -950,7 +1035,9 @@
 (commands/set-key-hint "completion/open-all-buffers" "SPC <")
 (commands/set-key-hint "completion/open-search" "/ | SPC s s")
 (commands/set-key-hint "file/open-portal" "SPC f f")
+(commands/set-key-hint "file/open-browser" "SPC f o")
 (commands/set-key-hint "library/open" "SPC f l")
+(commands/set-key-hint "calibre/open" "SPC f c")
 (commands/set-key-hint "completion/open-recents" "SPC f r")
 (commands/set-key-hint "config/reload" "SPC f R")
 (commands/set-key-hint "doc/reload-current" "SPC f e")
@@ -962,13 +1049,26 @@
 (commands/set-key-hint "completion/open-toc-jump" "SPC t j")
 (commands/set-key-hint "theme/toggle" "SPC t T")
 (commands/set-key-hint "doc/toggle-dialogue-highlight" "SPC t q")
+(commands/set-key-hint "magnifier/toggle" "m | SPC t m")
+(commands/set-key-hint "discord/toggle" "SPC t D")
 (commands/set-key-hint "ui/toggle-zen" "SPC t z | F11")
 (commands/set-key-hint "ui/toggle-repl-cmd" "SPC t r")
 (commands/set-key-hint "bookmark/add-prompt" "SPC s m")
+(commands/set-key-hint "footnote/peek-at-point" "SPC s p")
 (commands/set-key-hint "completion/clear-search" "SPC s c")
+(commands/set-key-hint "doc/next-page" "J | PGDN")
+(commands/set-key-hint "doc/prev-page" "K | PGUP")
+(commands/set-key-hint "smart/peek-or-lookup" "g k")
+(commands/set-key-hint "log/zoom-in" "+ / = (in *Log*)")
+(commands/set-key-hint "log/zoom-out" "- (in *Log*)")
+(commands/set-key-hint "log/zoom-reset" "0 (in *Log*)")
 (commands/set-key-hint "yomitan/lookup-at-point" "SPC d d")
 (commands/set-key-hint "yomitan/import-file" "SPC d i")
 (commands/set-key-hint "yomitan/download-prompt" "SPC d D")
+(commands/set-key-hint "yomitan/download-defaults" "SPC d u")
+(commands/set-key-hint "doc/fit-width" "s | W")
+(commands/set-key-hint "doc/fit-best" "a")
+(commands/set-key-hint "hint/start" "f | ;")
 (commands/set-key-hint "ocr/run-page" "SPC d o")
 (commands/set-key-hint "log/open" "SPC h l")
 (commands/set-key-hint "analytics/open" "SPC h a")

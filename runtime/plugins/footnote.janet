@@ -61,20 +61,20 @@
                 (ui/popover-show buf-id bbox
                   {:page src-page
                    :tex-id tex-id
-                   :text (string/format "Page %d" dest-page)
-                   :max-w 480}))
-              (let [sr (doc/stext-range buf-id dest-page 0 420)
+                   :text (string/format "Page %d · dbl-click to jump" dest-page)
+                   :max-w 440}))
+              (let [sr (doc/stext-range buf-id dest-page 0 360)
                     txt (string/trim (or (get sr :text) ""))]
                 (ui/popover-show buf-id bbox
                   {:page src-page
-                   :text (if (empty? txt) (string "Target page " dest-page " (" meta-or-err ")") txt)
-                   :max-w 440}))))))
-      (let [sr (doc/stext-range buf-id dest-page 0 480)
+                   :text (if (empty? txt) (string "Page " dest-page " · dbl-click to jump (" meta-or-err ")") txt)
+                   :max-w 420}))))))
+      (let [sr (doc/stext-range buf-id dest-page 0 400)
             txt (string/trim (or (get sr :text) ""))]
         (ui/popover-show buf-id bbox
           {:page src-page
-           :text (if (empty? txt) (string "Page " dest-page) txt)
-           :max-w 440})))))
+           :text (if (empty? txt) (string "Page " dest-page " · dbl-click to jump") txt)
+           :max-w 420})))))
 
 (defn footnote/find-link-at [buf-id page &opt bbox]
   (def links (doc/links buf-id page))
@@ -101,16 +101,32 @@
     (def uri (or (link :uri) (link :target) ""))
     (cond
       (and (link :external) (not (empty? uri)))
+      (let [info (doc/info buf-id)
+            pg (or (get link :src-page) (when info (info :page)) 1)
+            bbox (or (get link :bbox) [40 60 120 80])]
+        (ui/popover-show buf-id bbox
+          {:page pg
+           :text (string uri "\n\nDouble-click to open")
+           :max-w 420}))
+
+      (and (link :page) (> (link :page) 0))
+      (footnote/peek-link buf-id link)))
+  {:priority 40})
+
+(hook/add :on-link-activate :footnote-activate
+  (fn [buf-id link]
+    (ui/popover-hide)
+    (def uri (or (link :uri) (link :target) ""))
+    (cond
+      (and (link :external) (not (empty? uri)))
       (do
         (ui/notify :info (string "Opening URI: " uri) {:timeout-ms 1500})
         (portal/open-uri uri))
 
       (and (link :page) (> (link :page) 0))
-      (if (is-footnote-link? buf-id (or (link :src-page) 1) link)
-        (footnote/peek-link buf-id link)
-        (do
-          (hook/run :on-jump-record buf-id)
-          (doc/goto buf-id (link :page))))))
+      (do
+        (hook/run :on-jump-record buf-id)
+        (doc/goto buf-id (link :page)))))
   {:priority 40})
 
 (defcmd footnote/peek-at-point "Peek internal link or footnote on current page" []

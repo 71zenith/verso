@@ -14,6 +14,9 @@
 (import plugins/footnote :prefix "")
 (import plugins/yomitan :prefix "")
 (import plugins/ocr :prefix "")
+(import plugins/magnifier :prefix "")
+(import plugins/calibre :prefix "")
+(import plugins/discord :prefix "")
 (import welcome :prefix "")
 (import library :prefix "")
 (import ui :prefix "")
@@ -24,6 +27,7 @@
 (storage/init-schema)
 (session/init-schema)
 (analytics/init-schema)
+(completion/init-schema)
 (yomitan/init-schema)
 
 # Give Corfu completion full access to all imported/core symbols
@@ -85,6 +89,13 @@
           (ui/refresh-chrome fid)))))
   {:priority 25})
 
+(hook/add :on-daemon-start :yomitan-auto-download
+  (fn []
+    (sys/timer 800
+      (fn []
+        (yomitan/ensure-default-dicts false))))
+  {:priority 80})
+
 # First-launch user init.janet auto-export + load + fs/watch hot-reload
 (defn- init-user-config []
   (config/ensure-default-init)
@@ -103,10 +114,12 @@
   (ui/set-scrollbars (true? (get-opt :show-scrollbars false)))
   (doc/set-view-opts {:zoom-min (get-opt :zoom-min 0.25)
                       :zoom-max (get-opt :zoom-max 5.0)
-                      :wheel-zoom-on-cursor (true? (get-opt :wheel-zoom-on-cursor true))})
-  (overlay/set-marginalia-style (keyword (or (get-opt :marginalia-style) :full)))
-  (overlay/set-width (max 520 (or (get-opt :overlay-width) 720)))
+                      :wheel-zoom-on-cursor (true? (get-opt :wheel-zoom-on-cursor true))
+                      :smooth-scroll (true? (get-opt :smooth-scroll true))})
+  (overlay/set-marginalia-style (keyword (or (get-opt :marginalia-style) :compact)))
+  (overlay/set-width (max 480 (or (get-opt :overlay-width) 620)))
   (set modes/which-key-delay-ms (or (get-opt :which-key-delay-ms) 280))
+  (magnifier/sync-opts)
   (theme/load (get-opt :theme :verso-dark) true))
 
 (init-user-config)

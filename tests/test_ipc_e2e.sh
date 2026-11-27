@@ -69,18 +69,22 @@ wait_daemon_ready
 RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(+ 40 2)")
 test "$RES" = "42"
 test -f "$XDG_CONFIG_HOME/verso/init.janet"
-for opt_key in ":base00" ":ui-font-sans" ":ui-font-mono" ":dashboard-username" ":scroll-step" ":epub-font-path" ":comic-disable-recolor" ":search-wrap" ":session-auto-restore" ":yomitan-dict-dir"; do
+for opt_key in ":base00" ":ui-font-sans" ":ui-font-mono" ":log-font-size" ":dashboard-username" ":scroll-step" ":epub-font-path" ":comic-disable-recolor" ":search-wrap" ":session-auto-restore" ":yomitan-dict-dir" ":discord-rpc-enabled" ":discord-client-id"; do
     grep -q "$opt_key" "$XDG_CONFIG_HOME/verso/init.janet"
 done
 echo "[PASS] Stale socket recovery, IPC eval, and exhaustive init.janet export"
 
-# 2. Verify *Welcome* dashboard startup & Base16 / mixed Sans+Mono / sharp 0px / generous padding CSS
+# 2. Verify *Welcome* dashboard startup (hidden chrome) & Base16 / Sans+Mono / sharp 0px CSS
 WELCOME_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (set-opt :dashboard-username \"tester\")
   (set-opt :dashboard-accent-color \"#5fafff\")
   (ipc/open-default)
+  (def fid (frame/current))
   (def bid (pane/get-buf (pane/current)))
   (assert (= (buf/title bid) \"*Welcome*\"))
+  (def wcs (frame/chrome-state fid))
+  (assert (not (wcs :topbar)))
+  (assert (not (wcs :modeline)))
   (assert (= (get-opt :theme) :verso-dark))
   (def css config/last-css)
   (assert (string/find \"Google Sans\" css))
@@ -88,11 +92,12 @@ WELCOME_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (assert (string/find \"border-radius: 0px\" css))
   (assert (string/find \"#121212\" css))
   (assert (string/find \"#00afaf\" css))
-  (assert (string/find \"padding: 8px 16px\" css))
-  (assert (string/find \"min-width: 680px\" css))
+  (assert (string/find \".lr-corfu-doc-popup\" css))
+  (assert (string/find \".lr-text-view\" css))
+  (assert (string/find \"min-width: 560px\" css))
   true)")
 test "$WELCOME_CHECKS" = "true"
-echo "[PASS] *Welcome* dashboard default startup & Base16 Sans+Mono sharp UI CSS"
+echo "[PASS] *Welcome* dashboard hidden chrome & Base16 Sans+Mono sharp UI CSS"
 
 # 3. Verify opening PDF via thin client & document deduplication & REPL drawer 0px toggle
 XDG_ACTIVATION_TOKEN="verso-wayland-tok-1" "$BIN" --no-spawn --socket "$SOCK" "$FIXTURES/sample.pdf" >/dev/null
@@ -160,7 +165,7 @@ SEL_YANK_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
 test "$SEL_YANK_CHECKS" = "true"
 echo "[PASS] Selection does NOT auto-yank; explicit y/C-c yanks + toast; ESC/clear leaves clipboard intact"
 
-# 5. Verify Portal GDBus OpenFile spec + TOC + :paged + dialogue highlight + hints + Zen Mode
+# 5. Verify Portal GDBus OpenFile spec + TOC + dialogue highlight + hints + Zen Mode
 PORTAL_ZEN_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (def fid (frame/current))
   (def bid (pane/get-buf (pane/current)))
@@ -376,6 +381,7 @@ AUDIT_RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
       (ui/popover-hide)
       (dispatch-key cf \"ESC\")
       (when (get ui/zen-state cf) (ui/toggle-zen cf))
+      (set-opt :discord-rpc-enabled false)
       (while (> (length (frame/list)) 1)
         (frame/close (last (frame/list))))
       (+= cmd-count 1)))
@@ -383,6 +389,173 @@ AUDIT_RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (string \"spc=\" spc-leaf-count \",cmds=\" cmd-count))")
 echo "Audit result: $AUDIT_RES"
 echo "[PASS] Exhaustive SPC keymap & per-command audit passed ($AUDIT_RES)"
+
+# 10B. Verify v0.2 behavioral contracts: J/K nav, quiet search + ESC clear, single-ESC REPL+Corfu hover,
+#      colorized *Log* font zoom, viewport-anchored Caret, minimal prompts, magnifier, Calibre & Discord RPC toggle
+V22_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+  (def fid (frame/current))
+  (def pid (frame/active-pane fid))
+  (def bid (doc/open \"$FIXTURES/sample.pdf\"))
+  (pane/set-buf pid bid)
+  (doc/goto bid 1)
+  (def cs-doc (frame/chrome-state fid))
+  (assert (cs-doc :topbar))
+  (assert (cs-doc :modeline))
+
+  # J/K paging
+  (dispatch-key fid \"J\")
+  (assert (= ((doc/info bid) :page) 2))
+  (dispatch-key fid \"K\")
+  (assert (= ((doc/info bid) :page) 1))
+
+  # Search match counter without toast + ESC clears highlights
+  (log/clear)
+  (put completion/search-state bid @{:query \"Sample\" :hits @[@{:page 1 :bbox [10 10 80 24] :snippet \"Sample\"} @{:page 2 :bbox [10 10 80 24] :snippet \"Sample\"}] :idx 0})
+  (completion/jump-to-search-hit bid 0)
+  (def st (completion/search-status-for-buf bid))
+  (assert (= (st :current) 1))
+  (assert (= (st :total) 2))
+  (assert (nil? (string/find \"Match [\" (log/get-text))))
+  (dispatch-key fid \"ESC\")
+  (assert (nil? (completion/search-status-for-buf bid)))
+
+  # REPL + Corfu compact & hover doc + single-ESC closes both
+  (assert (sim/repl-text fid \"doc/\"))
+  (def c1 (sim/corfu-state fid))
+  (assert (c1 :repl-open))
+  (assert (c1 :visible))
+  (assert (> (c1 :count) 0))
+  (assert (sim/corfu-hover fid 0))
+  (def c2 (sim/corfu-state fid))
+  (assert (c2 :doc-visible))
+  (assert (sim/key fid \"ESC\"))
+  (assert (= (frame/repl-height fid) 0))
+  (def c3 (sim/corfu-state fid))
+  (assert (not (c3 :repl-open)))
+  (assert (not (c3 :visible)))
+
+  # *Log* zoom controls & :log-mode
+  (log/open)
+  (def log-bid (pane/get-buf (pane/current)))
+  (assert (mode/active? log-bid :log-mode))
+  (dispatch-key fid \"+\")
+  (assert (= (get-opt :log-font-size) 18))
+  (dispatch-key fid \"0\")
+  (assert (= (get-opt :log-font-size) 16))
+  (pane/set-buf pid bid)
+
+  # Viewport-anchored Caret/Visual via doc/caret-anchor
+  (doc/goto bid 1)
+  (doc/set-zoom bid 1.8)
+  (doc/scroll bid 0 280 {:smooth false})
+  (def anc (doc/caret-anchor bid))
+  (assert anc)
+  (dispatch-key fid \"v\")
+  (assert (mode/active? bid :caret-mode))
+  (def cst (get caret/state bid))
+  (assert (= (cst :cursor) (anc :char-idx)))
+  (dispatch-key fid \"ESC\")
+
+  # Paged mode completely removed (continuous only)
+  (assert (nil? (get commands/registry \"doc/toggle-paged\")))
+  (assert (nil? (get (curenv) 'doc/set-mode)))
+  (assert (nil? ((doc/info bid) :scroll-mode)))
+
+  # Universal minimal prompts & placeholders
+  (mx)
+  (def mxst (overlay/state))
+  (assert (mxst :open))
+  (assert (= (mxst :placeholder) \"\"))
+  (assert (not (mxst :prompt-visible)))
+  (assert (mxst :counter-visible))
+  (overlay/close)
+
+  (bookmark/add-prompt)
+  (def bmst (overlay/state))
+  (assert (= (bmst :placeholder) \"Bookmark Title\"))
+  (assert (not (bmst :prompt-visible)))
+  (assert (not (bmst :counter-visible)))
+  (overlay/close)
+
+  # Circular magnifier toggle via 'm' & cancel via ESC
+  (dispatch-key fid \"m\")
+  (assert (mode/active? bid :magnifier-mode))
+  (assert (doc/magnifier-active? bid))
+  (sim/pointer bid 420 320)
+  (dispatch-key fid \"ESC\")
+  (assert (not (mode/active? bid :magnifier-mode)))
+  (assert (not (doc/magnifier-active? bid)))
+
+  # Calibre series-grouped grid plugin
+  (set-opt :calibre-library-path \"$FIXTURES/Calibre_Mock\")
+  (calibre/open)
+  (def cal-bid (pane/get-buf (pane/current)))
+  (assert (= (buf/title cal-bid) \"*Calibre*\"))
+  (assert (mode/active? cal-bid :calibre-mode))
+  (pane/set-buf pid bid)
+
+  # Discord toggle via SPC t D
+  (set-opt :discord-rpc-enabled false)
+  (dispatch-key fid \"SPC\")
+  (dispatch-key fid \"t\")
+  (dispatch-key fid \"D\")
+  (assert (true? (get-opt :discord-rpc-enabled)))
+  (set-opt :discord-rpc-enabled false)
+  true)")
+test "$V22_CHECKS" = "true"
+echo "[PASS] v0.2 UX checks: J/K paging, quiet search/ESC, REPL+Corfu, Log zoom, caret, minimal prompts, magnifier, Calibre & Discord"
+
+# 10b. Verify smooth scrolling convergence, direction-reversal backlog cancellation, mid-page fit & TOC scroll focus
+SCROLL_START=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+  (def fid (frame/current))
+  (def pid (frame/active-pane fid))
+  (def bid (doc/open \"$FIXTURES/sample.pdf\"))
+  (pane/set-buf pid bid)
+  (doc/set-zoom bid 1.8)
+  (doc/goto bid 1)
+  (doc/scroll bid 0 300 {:smooth true})
+  true)")
+test "$SCROLL_START" = "true"
+sleep 0.5
+
+SCROLL_REV=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+  (def fid (frame/current))
+  (def pid (frame/active-pane fid))
+  (def bid (pane/get-buf pid))
+  (def y1 ((doc/info bid) :y-offset))
+  (assert (and (>= y1 300) (<= y1 340)))
+  (doc/scroll bid 0 500 {:smooth true})
+  (doc/scroll bid 0 -120 {:smooth true})
+  true)")
+test "$SCROLL_REV" = "true"
+sleep 0.5
+
+SCROLL_FIT_TOC=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+  (def fid (frame/current))
+  (def pid (frame/active-pane fid))
+  (def bid (pane/get-buf pid))
+  (def y2 ((doc/info bid) :y-offset))
+  (assert (and (>= y2 175) (<= y2 225)))
+  (doc/fit bid :fit-width)
+  (assert (> ((doc/info bid) :y-offset) 50))
+  (unless (get ui/sidebar-state fid false) (ui/toggle-toc))
+  (doc/goto bid 1)
+  (doc/scroll bid 0 600 {:smooth false})
+  (assert (>= ((doc/info bid) :y-offset) 600))
+  (dispatch-key fid \"j\")
+  true)")
+test "$SCROLL_FIT_TOC" = "true"
+sleep 0.45
+
+SCROLL_FINAL=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+  (def fid (frame/current))
+  (def pid (frame/active-pane fid))
+  (def bid (pane/get-buf pid))
+  (assert (>= ((doc/info bid) :y-offset) 680))
+  (when (get ui/sidebar-state fid false) (ui/toggle-toc))
+  true)")
+test "$SCROLL_FINAL" = "true"
+echo "[PASS] Smooth scrolling convergence, direction-reversal cancellation, mid-page fit & TOC sidebar scroll"
 
 # 11. Verify Workspace Session Save & Auto-Restore Across Daemon Restart
 SESS_PREP=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
@@ -450,4 +623,4 @@ wait "$DAEMON_PID"
 DAEMON_PID=""
 test ! -e "$SOCK"
 echo "[PASS] buf/destroy fallback, error resilience & clean daemon shutdown"
-echo "ALL VERSO v0.1 E2E IPC + UI TESTS PASSED"
+echo "ALL VERSO v0.2 E2E IPC + UI TESTS PASSED"

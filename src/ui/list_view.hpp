@@ -25,7 +25,8 @@ LispReadListItem *lr_list_item_new(const std::string &id,
                                    const std::string &meta,
                                    const std::string &thumb_path,
                                    double progress,
-                                   Janet raw_item);
+                                   Janet raw_item,
+                                   const std::string &section = "");
 Janet lr_list_item_raw(LispReadListItem *item);
 
 GtkWidget *lr_list_view_new(BufId buf_id, PaneId pane_id);

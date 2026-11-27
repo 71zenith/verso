@@ -99,6 +99,7 @@ void PaneTree::attach_view_to_leaf(PaneNode *leaf, BufId buf_id) {
         break;
     case BufType::Text: {
         GtkWidget *scrolled = gtk_scrolled_window_new();
+        gtk_widget_add_css_class(scrolled, "lr-text-scroll");
         gtk_widget_set_hexpand(scrolled, TRUE);
         gtk_widget_set_vexpand(scrolled, TRUE);
         GtkWidget *tv = gtk_text_view_new_with_buffer(buf->text_buffer);

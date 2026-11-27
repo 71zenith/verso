@@ -7,12 +7,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace lr {
 
 struct ListItemImpl {
     std::string id;
+    std::string section;
     std::string title;
     std::string sub;
     std::string meta;
@@ -20,7 +23,21 @@ struct ListItemImpl {
     double progress = 0.0;
     JanetRoot raw_item;
     GdkTexture *thumb = nullptr;
-    bool loading_thumb = false;
+};
+
+struct SectionBlock {
+    std::string name;
+    GtkWidget *flow = nullptr;
+    int start_flat = 0;
+    int count = 0;
+};
+
+struct SectionCardRef {
+    GtkWidget *flow = nullptr;
+    GtkWidget *child = nullptr;
+    int section_idx = 0;
+    int local_idx = 0;
+    guint flat_idx = 0;
 };
 
 struct ListViewImpl {
@@ -30,9 +47,16 @@ struct ListViewImpl {
 
     GtkWidget *scrolled = nullptr;
     GtkSingleSelection *selection = nullptr;
-    GtkWidget *active_view = nullptr; // GtkListView or GtkGridView
+    GtkWidget *active_view = nullptr; // GtkListView, GtkGridView, or sectioned GtkBox
+    GtkWidget *sectioned_root = nullptr;
     BufType active_kind = BufType::List;
+    bool active_sectioned = false;
+    bool syncing_selection = false;
     int grid_cols = 4;
+
+    std::vector<SectionBlock> sections;
+    std::vector<SectionCardRef> section_cards;
+    guint selected_flat_idx = 0;
 };
 
 } // namespace lr
@@ -86,6 +110,7 @@ struct CardWidgets {
     double progress = 0.0;
     uint64_t bind_gen = 0;
     LispReadListItem *bound_item = nullptr;
+    bool is_grid = false;
 };
 
 void card_widgets_free(gpointer data) {
@@ -106,17 +131,21 @@ void draw_card_progress(GtkDrawingArea * /*area*/, cairo_t *cr, int width, int h
     }
 }
 
-void start_async_thumb(LispReadListItem *item, GtkListItem *list_item, CardWidgets *cw, uint64_t expected_gen, int target_h) {
-    if (!item || !item->impl || item->impl->thumb_path.empty() || item->impl->loading_thumb) return;
-    item->impl->loading_thumb = true;
+void start_async_thumb(LispReadListItem *item, GtkWidget *pic_widget, CardWidgets *cw, uint64_t expected_gen, int target_h) {
+    if (!item || !item->impl || item->impl->thumb_path.empty() || !pic_widget) return;
+    if (item->impl->thumb) {
+        gtk_picture_set_paintable(GTK_PICTURE(pic_widget), GDK_PAINTABLE(item->impl->thumb));
+        gtk_widget_set_visible(pic_widget, TRUE);
+        return;
+    }
 
     std::string path = item->impl->thumb_path;
     auto *item_weak = new GWeakRef();
     g_weak_ref_init(item_weak, item);
-    auto *li_weak = new GWeakRef();
-    g_weak_ref_init(li_weak, list_item);
+    auto *pic_weak = new GWeakRef();
+    g_weak_ref_init(pic_weak, pic_widget);
 
-    App::instance().worker_pool().post_background([path, target_h, expected_gen, cw, item_weak, li_weak]() {
+    App::instance().worker_pool().post_background([path, target_h, expected_gen, cw, item_weak, pic_weak]() {
         GError *err = nullptr;
         GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), -1, target_h, TRUE, &err);
         if (err) g_error_free(err);
@@ -136,42 +165,36 @@ void start_async_thumb(LispReadListItem *item, GtkListItem *list_item, CardWidge
             g_object_unref(pb);
         }
 
-        WorkerPool::post_main([bytes, w, h, stride, has_alpha, expected_gen, cw, item_weak, li_weak]() {
+        WorkerPool::post_main([bytes, w, h, stride, has_alpha, expected_gen, cw, item_weak, pic_weak]() {
             auto *it = static_cast<LispReadListItem *>(g_weak_ref_get(item_weak));
-            auto *li = static_cast<GtkListItem *>(g_weak_ref_get(li_weak));
+            auto *pic = static_cast<GtkWidget *>(g_weak_ref_get(pic_weak));
             if (it && it->impl) {
-                it->impl->loading_thumb = false;
                 if (bytes && w > 0 && h > 0) {
                     GdkMemoryFormat fmt = has_alpha ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_R8G8B8;
                     GdkTexture *tex = gdk_memory_texture_new(w, h, fmt, bytes, static_cast<gsize>(stride));
                     if (it->impl->thumb) g_object_unref(it->impl->thumb);
                     it->impl->thumb = tex;
-                    // Generation guard prevents recycled cells showing stale covers
-                    if (li && cw && cw->bind_gen == expected_gen && cw->bound_item == it && GTK_IS_PICTURE(cw->picture)) {
-                        gtk_picture_set_paintable(GTK_PICTURE(cw->picture), GDK_PAINTABLE(tex));
-                        gtk_widget_set_visible(cw->picture, TRUE);
+                    if (pic && GTK_IS_PICTURE(pic) &&
+                        (!cw || (cw->bind_gen == expected_gen && cw->bound_item == it))) {
+                        gtk_picture_set_paintable(GTK_PICTURE(pic), GDK_PAINTABLE(tex));
+                        gtk_widget_set_visible(pic, TRUE);
                     }
                 }
             }
             if (bytes) g_bytes_unref(bytes);
             if (it) g_object_unref(it);
-            if (li) g_object_unref(li);
+            if (pic) g_object_unref(pic);
             g_weak_ref_clear(item_weak);
-            g_weak_ref_clear(li_weak);
+            g_weak_ref_clear(pic_weak);
             delete item_weak;
-            delete li_weak;
+            delete pic_weak;
         });
     });
 }
 
-void on_factory_setup(GtkSignalListItemFactory * /*factory*/, GtkListItem *list_item, gpointer user_data) {
-    auto *impl = static_cast<ListViewImpl *>(user_data);
-    auto buf = App::instance().get_buffer(impl->buf_id);
-    bool is_grid = (buf && buf->type == BufType::Grid);
-    int thumb_h = buf ? buf->thumb_h : 200;
-
+CardWidgets *create_card_widgets(bool is_grid, int thumb_h, bool multi_line_title) {
     auto *cw = new CardWidgets();
-    GtkWidget *box = gtk_box_new(is_grid ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *box = gtk_box_new(is_grid ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_widget_add_css_class(box, "lr-list-card");
 
     GtkWidget *pic = gtk_picture_new();
@@ -184,13 +207,18 @@ void on_factory_setup(GtkSignalListItemFactory * /*factory*/, GtkListItem *list_
     gtk_widget_set_visible(pic, FALSE);
     gtk_box_append(GTK_BOX(box), pic);
 
-    GtkWidget *txt_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    GtkWidget *txt_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_widget_set_hexpand(txt_box, TRUE);
-    gtk_widget_set_valign(txt_box, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(txt_box, is_grid ? GTK_ALIGN_START : GTK_ALIGN_CENTER);
 
     GtkWidget *title = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
+    if (multi_line_title) {
+        gtk_label_set_wrap(GTK_LABEL(title), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_lines(GTK_LABEL(title), 3);
+    }
     gtk_widget_add_css_class(title, "lr-list-title");
 
     GtkWidget *sub = gtk_label_new("");
@@ -220,17 +248,12 @@ void on_factory_setup(GtkSignalListItemFactory * /*factory*/, GtkListItem *list_
     cw->sub_lbl = sub;
     cw->meta_lbl = meta;
     cw->prog_area = prog;
-
-    g_object_set_data_full(G_OBJECT(list_item), "lr-card", cw, card_widgets_free);
-    gtk_list_item_set_child(list_item, box);
+    cw->is_grid = is_grid;
+    return cw;
 }
 
-void on_factory_bind(GtkSignalListItemFactory * /*factory*/, GtkListItem *list_item, gpointer user_data) {
-    auto *impl = static_cast<ListViewImpl *>(user_data);
-    auto *cw = static_cast<CardWidgets *>(g_object_get_data(G_OBJECT(list_item), "lr-card"));
-    auto *item = LR_LIST_ITEM(gtk_list_item_get_item(list_item));
+void bind_card_widgets(CardWidgets *cw, LispReadListItem *item, int thumb_h) {
     if (!cw || !item || !item->impl) return;
-
     ++cw->bind_gen;
     cw->bound_item = item;
     cw->progress = item->impl->progress;
@@ -242,7 +265,7 @@ void on_factory_bind(GtkSignalListItemFactory * /*factory*/, GtkListItem *list_i
     gtk_label_set_text(GTK_LABEL(cw->meta_lbl), item->impl->meta.c_str());
     gtk_widget_set_visible(cw->meta_lbl, !item->impl->meta.empty());
 
-    gtk_widget_set_visible(cw->prog_area, item->impl->progress >= 0.0 && !item->impl->meta.empty());
+    gtk_widget_set_visible(cw->prog_area, item->impl->progress > 0.0 && !item->impl->meta.empty());
     gtk_widget_queue_draw(cw->prog_area);
 
     if (item->impl->thumb) {
@@ -250,14 +273,32 @@ void on_factory_bind(GtkSignalListItemFactory * /*factory*/, GtkListItem *list_i
         gtk_widget_set_visible(cw->picture, TRUE);
     } else if (!item->impl->thumb_path.empty()) {
         gtk_picture_set_paintable(GTK_PICTURE(cw->picture), nullptr);
-        gtk_widget_set_visible(cw->picture, FALSE);
-        auto buf = App::instance().get_buffer(impl->buf_id);
-        int th = buf ? buf->thumb_h : 200;
-        start_async_thumb(item, list_item, cw, cw->bind_gen, th);
+        gtk_widget_set_visible(cw->picture, cw->is_grid ? TRUE : FALSE);
+        start_async_thumb(item, cw->picture, cw, cw->bind_gen, thumb_h);
     } else {
         gtk_picture_set_paintable(GTK_PICTURE(cw->picture), nullptr);
         gtk_widget_set_visible(cw->picture, FALSE);
     }
+}
+
+void on_factory_setup(GtkSignalListItemFactory * /*factory*/, GtkListItem *list_item, gpointer user_data) {
+    auto *impl = static_cast<ListViewImpl *>(user_data);
+    auto buf = App::instance().get_buffer(impl->buf_id);
+    bool is_grid = (buf && buf->type == BufType::Grid);
+    int thumb_h = buf ? buf->thumb_h : 200;
+
+    CardWidgets *cw = create_card_widgets(is_grid, thumb_h, false);
+    g_object_set_data_full(G_OBJECT(list_item), "lr-card", cw, card_widgets_free);
+    gtk_list_item_set_child(list_item, cw->root);
+}
+
+void on_factory_bind(GtkSignalListItemFactory * /*factory*/, GtkListItem *list_item, gpointer user_data) {
+    auto *impl = static_cast<ListViewImpl *>(user_data);
+    auto *cw = static_cast<CardWidgets *>(g_object_get_data(G_OBJECT(list_item), "lr-card"));
+    auto *item = LR_LIST_ITEM(gtk_list_item_get_item(list_item));
+    auto buf = App::instance().get_buffer(impl->buf_id);
+    int th = buf ? buf->thumb_h : 200;
+    bind_card_widgets(cw, item, th);
 }
 
 void on_factory_unbind(GtkSignalListItemFactory * /*factory*/, GtkListItem *list_item, gpointer /*user_data*/) {
@@ -284,13 +325,10 @@ void on_item_activate(GtkWidget * /*view*/, guint pos, gpointer user_data) {
     g_object_unref(item);
 }
 
-void on_selection_changed(GtkSingleSelection *sel, GParamSpec * /*pspec*/, gpointer user_data) {
-    auto *impl = static_cast<ListViewImpl *>(user_data);
+void emit_select_pos(ListViewImpl *impl, guint pos) {
     auto buf = App::instance().get_buffer(impl->buf_id);
     if (!buf || !buf->list_store) return;
-
-    guint pos = gtk_single_selection_get_selected(sel);
-    if (pos == GTK_INVALID_LIST_POSITION) return;
+    if (pos >= g_list_model_get_n_items(G_LIST_MODEL(buf->list_store))) return;
     auto *item = LR_LIST_ITEM(g_list_model_get_item(G_LIST_MODEL(buf->list_store), pos));
     if (!item) return;
     if (JanetFunction *fn = buf->list_on_select.as_function()) {
@@ -300,14 +338,206 @@ void on_selection_changed(GtkSingleSelection *sel, GParamSpec * /*pspec*/, gpoin
     g_object_unref(item);
 }
 
+void on_selection_changed(GtkSingleSelection *sel, GParamSpec * /*pspec*/, gpointer user_data) {
+    auto *impl = static_cast<ListViewImpl *>(user_data);
+    guint pos = gtk_single_selection_get_selected(sel);
+    if (pos == GTK_INVALID_LIST_POSITION) return;
+    emit_select_pos(impl, pos);
+}
+
+void select_section_flat_index(ListViewImpl *impl, guint flat_idx, bool scroll_into_view) {
+    if (!impl || impl->section_cards.empty()) return;
+    guint clamped = std::min(flat_idx, static_cast<guint>(impl->section_cards.size() - 1));
+    const auto &ref = impl->section_cards[clamped];
+
+    impl->syncing_selection = true;
+    for (const auto &sec : impl->sections) {
+        if (sec.flow && sec.flow != ref.flow) {
+            gtk_flow_box_unselect_all(GTK_FLOW_BOX(sec.flow));
+        }
+    }
+    if (ref.flow && ref.child) {
+        gtk_flow_box_select_child(GTK_FLOW_BOX(ref.flow), GTK_FLOW_BOX_CHILD(ref.child));
+    }
+    impl->syncing_selection = false;
+    impl->selected_flat_idx = clamped;
+
+    if (scroll_into_view && impl->scrolled && impl->sectioned_root && ref.child) {
+        GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(impl->scrolled));
+        graphene_rect_t b{};
+        if (vadj && gtk_widget_compute_bounds(ref.child, impl->sectioned_root, &b)) {
+            double val = gtk_adjustment_get_value(vadj);
+            double page = gtk_adjustment_get_page_size(vadj);
+            if (page > 1.0) {
+                if (b.origin.y < val) {
+                    gtk_adjustment_set_value(vadj, std::max(0.0, static_cast<double>(b.origin.y) - 24.0));
+                } else if (b.origin.y + b.size.height > val + page) {
+                    gtk_adjustment_set_value(vadj, std::max(0.0, static_cast<double>(b.origin.y + b.size.height) - page + 16.0));
+                }
+            }
+        }
+    }
+    emit_select_pos(impl, clamped);
+}
+
+void on_section_selected_changed(GtkFlowBox *flow, gpointer user_data) {
+    auto *impl = static_cast<ListViewImpl *>(user_data);
+    if (!impl || impl->syncing_selection) return;
+    GList *sel = gtk_flow_box_get_selected_children(flow);
+    if (!sel) return;
+    GtkWidget *child = GTK_WIDGET(sel->data);
+    g_list_free(sel);
+
+    guint flat_idx = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(child), "lr-flat-idx"));
+    impl->syncing_selection = true;
+    for (const auto &sec : impl->sections) {
+        if (sec.flow && GTK_FLOW_BOX(sec.flow) != flow) {
+            gtk_flow_box_unselect_all(GTK_FLOW_BOX(sec.flow));
+        }
+    }
+    impl->syncing_selection = false;
+    impl->selected_flat_idx = flat_idx;
+    emit_select_pos(impl, flat_idx);
+}
+
+void on_section_child_activated(GtkFlowBox *flow, GtkFlowBoxChild *child, gpointer user_data) {
+    auto *impl = static_cast<ListViewImpl *>(user_data);
+    if (!impl || !child) return;
+    guint flat_idx = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(child), "lr-flat-idx"));
+    impl->selected_flat_idx = flat_idx;
+    on_item_activate(GTK_WIDGET(flow), flat_idx, impl);
+}
+
 void on_list_click(GtkGestureClick * /*gesture*/, int /*n_press*/, double /*x*/, double /*y*/, gpointer user_data) {
     auto *impl = static_cast<ListViewImpl *>(user_data);
     App::instance().focus_pane_by_id(impl->pane_id);
 }
 
+void build_sectioned_grid(ListViewImpl *impl, const BufferModel *buf) {
+    impl->sections.clear();
+    impl->section_cards.clear();
+    impl->selected_flat_idx = 0;
+
+    impl->grid_cols = std::clamp(buf->grid_cols, 2, 12);
+    int thumb_h = std::max(80, buf->thumb_h);
+    impl->active_kind = BufType::Grid;
+    impl->active_sectioned = true;
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
+    gtk_widget_add_css_class(root, "lr-sectioned-grid");
+
+    guint n = g_list_model_get_n_items(G_LIST_MODEL(buf->list_store));
+    guint i = 0;
+    while (i < n) {
+        auto *first = LR_LIST_ITEM(g_list_model_get_item(G_LIST_MODEL(buf->list_store), i));
+        std::string sec_name = (first && first->impl && !first->impl->section.empty())
+                                   ? first->impl->section
+                                   : "Standalone";
+        if (first) g_object_unref(first);
+
+        guint sec_start = i;
+        std::vector<LispReadListItem *> sec_items;
+        while (i < n) {
+            auto *it = LR_LIST_ITEM(g_list_model_get_item(G_LIST_MODEL(buf->list_store), i));
+            std::string nm = (it && it->impl && !it->impl->section.empty()) ? it->impl->section : "Standalone";
+            if (nm != sec_name) {
+                if (it) g_object_unref(it);
+                break;
+            }
+            if (it) sec_items.push_back(it);
+            ++i;
+        }
+
+        GtkWidget *sec_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+        gtk_widget_add_css_class(hdr, "lr-series-header");
+
+        GtkWidget *hdr_title = gtk_label_new(sec_name.c_str());
+        gtk_label_set_xalign(GTK_LABEL(hdr_title), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(hdr_title), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_hexpand(hdr_title, TRUE);
+        gtk_widget_add_css_class(hdr_title, "lr-series-title");
+
+        std::string cnt_str = std::to_string(sec_items.size()) +
+                              (sec_items.size() == 1 ? " book" : " books");
+        GtkWidget *hdr_count = gtk_label_new(cnt_str.c_str());
+        gtk_widget_add_css_class(hdr_count, "lr-series-count");
+
+        gtk_box_append(GTK_BOX(hdr), hdr_title);
+        gtk_box_append(GTK_BOX(hdr), hdr_count);
+        gtk_box_append(GTK_BOX(sec_box), hdr);
+
+        GtkWidget *flow = gtk_flow_box_new();
+        gtk_widget_add_css_class(flow, "lr-series-flow");
+        gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(flow), TRUE);
+        gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(flow), 2);
+        gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(flow), static_cast<guint>(impl->grid_cols));
+        gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(flow), 12);
+        gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(flow), 12);
+        gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(flow), GTK_SELECTION_SINGLE);
+        gtk_flow_box_set_activate_on_single_click(GTK_FLOW_BOX(flow), FALSE);
+
+        int sec_idx = static_cast<int>(impl->sections.size());
+        SectionBlock blk;
+        blk.name = sec_name;
+        blk.flow = flow;
+        blk.start_flat = static_cast<int>(sec_start);
+        blk.count = static_cast<int>(sec_items.size());
+        impl->sections.push_back(blk);
+
+        for (int local = 0; local < static_cast<int>(sec_items.size()); ++local) {
+            guint flat = sec_start + static_cast<guint>(local);
+            LispReadListItem *item = sec_items[static_cast<size_t>(local)];
+
+            CardWidgets *cw = create_card_widgets(true, thumb_h, true);
+            bind_card_widgets(cw, item, thumb_h);
+            g_object_set_data_full(G_OBJECT(cw->root), "lr-card", cw, card_widgets_free);
+
+            gtk_flow_box_insert(GTK_FLOW_BOX(flow), cw->root, -1);
+            GtkFlowBoxChild *fbc = gtk_flow_box_get_child_at_index(GTK_FLOW_BOX(flow), local);
+            if (fbc) {
+                g_object_set_data(G_OBJECT(fbc), "lr-flat-idx", GUINT_TO_POINTER(flat));
+            }
+            SectionCardRef cref;
+            cref.flow = flow;
+            cref.child = fbc ? GTK_WIDGET(fbc) : nullptr;
+            cref.section_idx = sec_idx;
+            cref.local_idx = local;
+            cref.flat_idx = flat;
+            impl->section_cards.push_back(cref);
+
+            g_object_unref(item);
+        }
+
+        g_signal_connect(flow, "selected-children-changed", G_CALLBACK(on_section_selected_changed), impl);
+        g_signal_connect(flow, "child-activated", G_CALLBACK(on_section_child_activated), impl);
+        gtk_box_append(GTK_BOX(sec_box), flow);
+        gtk_box_append(GTK_BOX(root), sec_box);
+    }
+
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(impl->scrolled), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    impl->active_view = root;
+    impl->sectioned_root = root;
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(impl->scrolled), root);
+    if (!impl->section_cards.empty()) {
+        select_section_flat_index(impl, 0, false);
+    }
+}
+
 void rebuild_inner_view(ListViewImpl *impl) {
     auto buf = App::instance().get_buffer(impl->buf_id);
     if (!buf || !buf->list_store) return;
+
+    if (buf->list_sectioned) {
+        build_sectioned_grid(impl, buf.get());
+        return;
+    }
+
+    impl->active_sectioned = false;
+    impl->sectioned_root = nullptr;
+    impl->sections.clear();
+    impl->section_cards.clear();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(impl->scrolled), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
 
     if (!impl->selection) {
         impl->selection = gtk_single_selection_new(G_LIST_MODEL(g_object_ref(buf->list_store)));
@@ -386,9 +616,11 @@ LispReadListItem *lr_list_item_new(const std::string &id,
                                    const std::string &meta,
                                    const std::string &thumb_path,
                                    double progress,
-                                   Janet raw_item) {
+                                   Janet raw_item,
+                                   const std::string &section) {
     auto *item = LR_LIST_ITEM(g_object_new(LR_TYPE_LIST_ITEM, nullptr));
     item->impl->id = id;
+    item->impl->section = section;
     item->impl->title = title;
     item->impl->sub = sub;
     item->impl->meta = meta;
@@ -416,7 +648,16 @@ void lr_list_view_sync_layout(LispReadListView *view) {
 }
 
 void lr_list_view_move_selection(LispReadListView *view, int delta) {
-    if (!view || !view->impl || !view->impl->selection) return;
+    if (!view || !view->impl) return;
+    if (view->impl->active_sectioned) {
+        if (view->impl->section_cards.empty()) return;
+        int n = static_cast<int>(view->impl->section_cards.size());
+        int cur = static_cast<int>(view->impl->selected_flat_idx);
+        int next = std::clamp(cur + delta, 0, n - 1);
+        select_section_flat_index(view->impl, static_cast<guint>(next), true);
+        return;
+    }
+    if (!view->impl->selection) return;
     guint n = g_list_model_get_n_items(G_LIST_MODEL(view->impl->selection));
     if (n == 0) return;
     guint cur = gtk_single_selection_get_selected(view->impl->selection);
@@ -432,12 +673,60 @@ void lr_list_view_move_selection(LispReadListView *view, int delta) {
 
 void lr_list_view_move_selection_2d(LispReadListView *view, int dx, int dy) {
     if (!view || !view->impl) return;
+    if (view->impl->active_sectioned) {
+        auto &cards = view->impl->section_cards;
+        auto &secs = view->impl->sections;
+        if (cards.empty() || secs.empty()) return;
+
+        int cur_flat = std::clamp(static_cast<int>(view->impl->selected_flat_idx),
+                                  0, static_cast<int>(cards.size()) - 1);
+        if (dx != 0) {
+            cur_flat = std::clamp(cur_flat + dx, 0, static_cast<int>(cards.size()) - 1);
+        }
+        if (dy != 0) {
+            const auto &ref = cards[static_cast<size_t>(cur_flat)];
+            int sidx = ref.section_idx;
+            int local = ref.local_idx;
+            int cols = std::max(2, view->impl->grid_cols);
+            int col = local % cols;
+            if (dy > 0) {
+                if (local + cols < secs[static_cast<size_t>(sidx)].count) {
+                    cur_flat = secs[static_cast<size_t>(sidx)].start_flat + local + cols;
+                } else if (sidx + 1 < static_cast<int>(secs.size())) {
+                    const auto &nxt = secs[static_cast<size_t>(sidx + 1)];
+                    cur_flat = nxt.start_flat + std::min(std::max(0, nxt.count - 1), col);
+                } else {
+                    cur_flat = static_cast<int>(cards.size()) - 1;
+                }
+            } else {
+                if (local - cols >= 0) {
+                    cur_flat = secs[static_cast<size_t>(sidx)].start_flat + local - cols;
+                } else if (sidx > 0) {
+                    const auto &prv = secs[static_cast<size_t>(sidx - 1)];
+                    int last_row_start = ((prv.count - 1) / cols) * cols;
+                    cur_flat = prv.start_flat + std::min(std::max(0, prv.count - 1), last_row_start + col);
+                } else {
+                    cur_flat = 0;
+                }
+            }
+        }
+        select_section_flat_index(view->impl, static_cast<guint>(cur_flat), true);
+        return;
+    }
     int cols = (view->impl->active_kind == BufType::Grid) ? std::max(1, view->impl->grid_cols) : 1;
     lr_list_view_move_selection(view, dx + dy * cols);
 }
 
 void lr_list_view_activate_selected(LispReadListView *view) {
-    if (!view || !view->impl || !view->impl->selection) return;
+    if (!view || !view->impl) return;
+    if (view->impl->active_sectioned) {
+        if (view->impl->section_cards.empty()) return;
+        guint cur = std::min(view->impl->selected_flat_idx,
+                             static_cast<guint>(view->impl->section_cards.size() - 1));
+        on_item_activate(view->impl->active_view, cur, view->impl);
+        return;
+    }
+    if (!view->impl->selection) return;
     guint cur = gtk_single_selection_get_selected(view->impl->selection);
     if (cur == GTK_INVALID_LIST_POSITION) return;
     on_item_activate(view->impl->active_view, cur, view->impl);

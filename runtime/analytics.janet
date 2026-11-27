@@ -153,28 +153,28 @@
     (def tot-books (string (math/round (get tot-row :b 0))))
     (def cur-streak (string (streak-days) "d"))
 
-    (array/push ops [:text pad 22 "READING ANALYTICS" {:color (pal :base07) :size 16 :font sans :bold true}])
-    (def card-w (/ (- cw (* 2 pad) (* 3 14)) 4))
-    (def card-y 54)
-    (def card-h 72)
-    (def kpis @[ ["TOTAL TIME" tot-hrs (pal :base0B)]
-                 ["BOOKS TRACKED" tot-books (pal :base08)]
-                 ["PAGES LOGGED" tot-pages (pal :base0D)]
-                 ["DAY STREAK" cur-streak (pal :base0E)] ])
+    (array/push ops [:text pad 22 "ANALYTICS" {:color (pal :base06) :size 15 :font sans :bold true}])
+    (def card-w (/ (- cw (* 2 pad) (* 3 12)) 4))
+    (def card-y 52)
+    (def card-h 68)
+    (def kpis @[ ["TOTAL TIME" tot-hrs (pal :base06)]
+                 ["BOOKS TRACKED" tot-books (pal :base06)]
+                 ["PAGES LOGGED" tot-pages (pal :base06)]
+                 ["DAY STREAK" cur-streak (pal :base07)] ])
     (for i 0 4
-      (def x (+ pad (* i (+ card-w 14))))
+      (def x (+ pad (* i (+ card-w 12))))
       (def [lbl val col] (kpis i))
       (array/push ops [:rect x card-y card-w card-h (pal :base01)])
       (array/push ops [:border x card-y card-w card-h 1 (pal :base02)])
-      (array/push ops [:text (+ x 16) (+ card-y 14) lbl {:color (pal :base04) :size 11 :font mono}])
-      (array/push ops [:text (+ x 16) (+ card-y 36) val {:color col :size 20 :font mono :bold true}]))
+      (array/push ops [:text (+ x 14) (+ card-y 12) lbl {:color (pal :base04) :size 11 :font mono}])
+      (array/push ops [:text (+ x 14) (+ card-y 34) val {:color col :size 19 :font mono :bold true}]))
 
     (def day-rows (sys/db-query "SELECT day_key, SUM(duration_sec) AS sec FROM page_events GROUP BY day_key;"))
     (def day-map @{})
     (each r day-rows (put day-map (r :day_key) (r :sec)))
 
-    (def cal-y (+ card-y card-h 28))
-    (array/push ops [:text pad cal-y "DAILY ACTIVITY HEATMAP (18 WEEKS)" {:color (pal :base08) :size 12 :font mono :bold true}])
+    (def cal-y (+ card-y card-h 24))
+    (array/push ops [:text pad cal-y "DAILY ACTIVITY (18 WEEKS)" {:color (pal :base04) :size 11.5 :font mono :bold true}])
     (def weeks 18)
     (def cell 14)
     (def gap 4)
@@ -203,7 +203,7 @@
     (def tod-inline (< (+ tod-x (* 24 14)) (- cw pad)))
     (def tx (if tod-inline tod-x pad))
     (def ty (if tod-inline cal-y (+ cal-top (* 7 (+ cell gap)) 28)))
-    (array/push ops [:text tx ty "TIME OF DAY (WEEKDAY x HOUR)" {:color (pal :base08) :size 12 :font mono :bold true}])
+    (array/push ops [:text tx ty "TIME OF DAY (WEEKDAY x HOUR)" {:color (pal :base04) :size 11.5 :font mono :bold true}])
     (def all-events (sys/db-query "SELECT ts_start, duration_sec FROM page_events ORDER BY id DESC LIMIT 4000;"))
     (def grid @{})
     (each ev all-events
@@ -226,7 +226,7 @@
 
     (def chart-y (+ (if tod-inline cal-top (+ ty 24)) (* 7 (+ cell gap)) 38))
     (def col-w (/ (- cw (* 2 pad) 24) 2))
-    (array/push ops [:text pad chart-y "WEEKLY HOURS (8 WEEKS)" {:color (pal :base0B) :size 12 :font mono :bold true}])
+    (array/push ops [:text pad chart-y "WEEKLY HOURS (8 WEEKS)" {:color (pal :base04) :size 11.5 :font mono :bold true}])
     (array/push ops [:rect pad (+ chart-y 22) col-w 160 (pal :base01)])
     (array/push ops [:border pad (+ chart-y 22) col-w 160 1 (pal :base02)])
     (def wk-bins (array/new-filled 8 0))
@@ -246,7 +246,7 @@
       (array/push ops [:rect bx by (max 8 (- bw 8)) bh (pal :base0B)]))
 
     (def hx (+ pad col-w 24))
-    (array/push ops [:text hx chart-y "DWELL TIME DISTRIBUTION (SEC/PAGE)" {:color (pal :base0E) :size 12 :font mono :bold true}])
+    (array/push ops [:text hx chart-y "DWELL TIME (SEC/PAGE)" {:color (pal :base04) :size 11.5 :font mono :bold true}])
     (array/push ops [:rect hx (+ chart-y 22) col-w 160 (pal :base01)])
     (array/push ops [:border hx (+ chart-y 22) col-w 160 1 (pal :base02)])
     (def dbins (array/new-filled 5 0))
@@ -263,7 +263,7 @@
       (def bh (max 3 (* frac 98)))
       (def bx (+ hx 16 (* i dbw) 6))
       (def by (+ chart-y 22 122 (- bh)))
-      (array/push ops [:rect bx by (max 10 (- dbw 12)) bh (pal :base0E)])
+      (array/push ops [:rect bx by (max 10 (- dbw 12)) bh (pal :base07)])
       (array/push ops [:text bx (+ chart-y 150) (dlabels i) {:color (pal :base04) :size 11 :font mono}]))
 
     (canvas/draw target ops)))

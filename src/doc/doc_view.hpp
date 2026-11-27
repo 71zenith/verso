@@ -30,11 +30,16 @@ void lr_doc_view_scroll(LispReadDocView *view, double dx, double dy, bool smooth
 void lr_doc_view_set_zoom(LispReadDocView *view, double zoom);
 void lr_doc_view_set_zoom_anchored(LispReadDocView *view, double zoom, double anchor_x, double anchor_y);
 void lr_doc_view_fit(LispReadDocView *view, FitMode mode);
-void lr_doc_view_sync_mode(LispReadDocView *view);
 int lr_doc_view_current_page(LispReadDocView *view);
 double lr_doc_view_zoom(LispReadDocView *view);
 double lr_doc_view_scroll_y(LispReadDocView *view);
 void lr_doc_view_viewport_size(LispReadDocView *view, int *out_w, int *out_h);
 bool lr_doc_view_page_rect_to_widget(LispReadDocView *view, int page_1b, const RectF &doc_bbox, graphene_rect_t *out_rect);
+void lr_doc_view_simulate_click(LispReadDocView *view, double x, double y, int button = 1, int n_press = 1);
+std::vector<int> lr_doc_view_visible_pages(LispReadDocView *view);
+bool lr_doc_view_caret_anchor(LispReadDocView *view, int *out_page, int *out_char_idx);
+void lr_doc_view_set_magnifier(LispReadDocView *view, bool active);
+bool lr_doc_view_magnifier_active(LispReadDocView *view);
+void lr_doc_view_set_pointer(LispReadDocView *view, double x, double y);
 
 } // namespace lr

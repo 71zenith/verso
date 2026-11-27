@@ -9,8 +9,14 @@
 #endif
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,6 +46,10 @@ struct PortalFileReq {
     guint export_timeout_id = 0;
     GtkWindow *parent_win = nullptr;
     std::string wayland_handle;
+    std::string parent_window_id;
+    std::vector<std::string> impl_backends;
+    size_t impl_idx = 0;
+    std::string initial_err;
     bool dispatched = false;
     bool finished = false;
 };
@@ -182,16 +192,238 @@ void on_portal_response(GDBusConnection * /*conn*/,
     finish_portal_req(req, out_arg);
 }
 
+std::string trim_ws(std::string s) {
+    auto not_space = [](unsigned char c) { return !std::isspace(c); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
+    s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
+    return s;
+}
+
+void push_unique_backend(std::vector<std::string> &out, std::unordered_set<std::string> &seen, const std::string &name) {
+    if (name.empty() || name == "none" || name == "*") return;
+    std::string full = (name.find('.') != std::string::npos)
+                           ? name
+                           : ("org.freedesktop.impl.portal.desktop." + name);
+    if (seen.insert(full).second) {
+        out.push_back(std::move(full));
+    }
+}
+
+void parse_portals_conf_file(const std::filesystem::path &path,
+                             std::vector<std::string> &out,
+                             std::unordered_set<std::string> &seen) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) return;
+    std::ifstream in(path);
+    if (!in.is_open()) return;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::string t = trim_ws(line);
+        if (t.empty() || t[0] == '#' || t[0] == '[') continue;
+        auto eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = trim_ws(t.substr(0, eq));
+        std::string val = trim_ws(t.substr(eq + 1));
+        if (key == "org.freedesktop.impl.portal.FileChooser" || key == "default") {
+            size_t start = 0;
+            while (start < val.size()) {
+                size_t semi = val.find(';', start);
+                std::string tok = trim_ws(semi == std::string::npos ? val.substr(start) : val.substr(start, semi - start));
+                push_unique_backend(out, seen, tok);
+                if (semi == std::string::npos) break;
+                start = semi + 1;
+            }
+        }
+    }
+}
+
+std::vector<std::string> discover_impl_file_chooser_backends(GDBusConnection *bus) {
+    std::vector<std::string> backends;
+    std::unordered_set<std::string> seen;
+
+    std::vector<std::filesystem::path> conf_dirs;
+    if (const char *xdg_cfg = std::getenv("XDG_CONFIG_HOME"); xdg_cfg && *xdg_cfg) {
+        conf_dirs.push_back(std::filesystem::path(xdg_cfg) / "xdg-desktop-portal");
+    } else if (const char *home = std::getenv("HOME"); home && *home) {
+        conf_dirs.push_back(std::filesystem::path(home) / ".config" / "xdg-desktop-portal");
+    }
+    conf_dirs.emplace_back("/etc/xdg-desktop-portal");
+
+    for (const auto &dir : conf_dirs) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(dir, ec)) continue;
+        for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+            std::string fn = entry.path().filename().string();
+            if (fn.size() >= 12 && fn.rfind("portals.conf") == fn.size() - 12) {
+                parse_portals_conf_file(entry.path(), backends, seen);
+            }
+        }
+    }
+
+    if (bus) {
+        const char *methods[2] = {"ListNames", "ListActivatableNames"};
+        for (const char *method : methods) {
+            GError *err = nullptr;
+            GVariant *res = g_dbus_connection_call_sync(
+                bus,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                method,
+                nullptr,
+                G_VARIANT_TYPE("(as)"),
+                G_DBUS_CALL_FLAGS_NONE,
+                1000,
+                nullptr,
+                &err);
+            if (err) g_error_free(err);
+            if (res) {
+                GVariantIter *iter = nullptr;
+                g_variant_get(res, "(as)", &iter);
+                const char *name = nullptr;
+                while (iter && g_variant_iter_next(iter, "&s", &name)) {
+                    if (!name) continue;
+                    std::string s = name;
+                    if (s.rfind("org.freedesktop.impl.portal.desktop.", 0) == 0 &&
+                        s != "org.freedesktop.impl.portal.desktop.verso") {
+                        push_unique_backend(backends, seen, s);
+                    }
+                }
+                if (iter) g_variant_iter_free(iter);
+                g_variant_unref(res);
+            }
+        }
+    }
+
+    return backends;
+}
+
+GVariant *build_file_chooser_opts(const PortalOpenSpec &spec, bool include_token) {
+    GVariantBuilder opts;
+    g_variant_builder_init(&opts, G_VARIANT_TYPE_VARDICT);
+    if (include_token) {
+        g_variant_builder_add(&opts, "{sv}", "handle_token", g_variant_new_string(spec.token.c_str()));
+    }
+    g_variant_builder_add(&opts, "{sv}", "modal", g_variant_new_boolean(TRUE));
+    g_variant_builder_add(&opts, "{sv}", "multiple", g_variant_new_boolean(spec.multiple ? TRUE : FALSE));
+
+    if (!spec.dir.empty()) {
+        GVariant *folder_v = g_variant_new_fixed_array(
+            G_VARIANT_TYPE_BYTE, spec.dir.c_str(), spec.dir.size() + 1, sizeof(gchar));
+        g_variant_builder_add(&opts, "{sv}", "current_folder", folder_v);
+    }
+
+    if (!spec.filters.empty()) {
+        GVariantBuilder farr;
+        g_variant_builder_init(&farr, G_VARIANT_TYPE("a(sa(us))"));
+        for (const auto &fs : spec.filters) {
+            GVariantBuilder pat_b;
+            g_variant_builder_init(&pat_b, G_VARIANT_TYPE("a(us)"));
+            for (const auto &glob : fs.globs) {
+                g_variant_builder_add(&pat_b, "(us)", static_cast<guint32>(0), glob.c_str());
+            }
+            g_variant_builder_add(&farr, "(s@a(us))", fs.name.c_str(), g_variant_builder_end(&pat_b));
+        }
+        g_variant_builder_add(&opts, "{sv}", "filters", g_variant_builder_end(&farr));
+    }
+
+    return g_variant_builder_end(&opts);
+}
+
+void try_next_impl_backend(PortalFileReq *req);
+
+void on_impl_open_file_done(GObject *source, GAsyncResult *res, gpointer user_data) {
+    auto *req = static_cast<PortalFileReq *>(user_data);
+    if (!req || req->finished) return;
+    GError *err = nullptr;
+    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
+    if (!reply) {
+        if (err) g_error_free(err);
+        try_next_impl_backend(req);
+        return;
+    }
+
+    guint32 response_code = 1;
+    GVariant *results = nullptr;
+    g_variant_get(reply, "(u@a{sv})", &response_code, &results);
+
+    Janet out_arg = janet_wrap_nil();
+    if (response_code == 0 && results) {
+        GVariant *uris_v = g_variant_lookup_value(results, "uris", G_VARIANT_TYPE_STRING_ARRAY);
+        if (uris_v) {
+            JanetArray *paths = janet_array(4);
+            GVariantIter iter;
+            const char *uri = nullptr;
+            g_variant_iter_init(&iter, uris_v);
+            while (g_variant_iter_next(&iter, "&s", &uri)) {
+                if (!uri) continue;
+                GError *ferr = nullptr;
+                char *fpath = g_filename_from_uri(uri, nullptr, &ferr);
+                if (fpath) {
+                    janet_array_push(paths, jhelp::make_str(fpath));
+                    g_free(fpath);
+                } else {
+                    janet_array_push(paths, jhelp::make_str(uri));
+                }
+                if (ferr) g_error_free(ferr);
+            }
+            if (paths->count > 0) {
+                out_arg = janet_wrap_array(paths);
+            }
+            g_variant_unref(uris_v);
+        }
+    }
+    if (results) g_variant_unref(results);
+    g_variant_unref(reply);
+    finish_portal_req(req, out_arg);
+}
+
+void try_next_impl_backend(PortalFileReq *req) {
+    if (!req || req->finished) return;
+    if (!req->bus || req->impl_idx >= req->impl_backends.size()) {
+        std::string msg = req->initial_err.empty()
+                              ? "Desktop portal unavailable; opening built-in file browser"
+                              : ("Portal unavailable (" + req->initial_err + "); opening built-in file browser");
+        App::instance().notify("warn", msg, 3500);
+        finish_portal_req(req, janet_ckeywordv("fallback"));
+        return;
+    }
+
+    const std::string backend = req->impl_backends[req->impl_idx++];
+    g_dbus_connection_call(
+        req->bus,
+        backend.c_str(),
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.impl.portal.FileChooser",
+        "OpenFile",
+        g_variant_new("(osss@a{sv})",
+                      req->spec.request_path.c_str(),
+                      "verso",
+                      req->parent_window_id.c_str(),
+                      req->spec.title.c_str(),
+                      build_file_chooser_opts(req->spec, false)),
+        G_VARIANT_TYPE("(ua{sv})"),
+        G_DBUS_CALL_FLAGS_NONE,
+        G_MAXINT,
+        nullptr,
+        on_impl_open_file_done,
+        req);
+}
+
 void on_open_file_call_done(GObject *source, GAsyncResult *res, gpointer user_data) {
     auto *req = static_cast<PortalFileReq *>(user_data);
     GError *err = nullptr;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
     if (!reply) {
-        std::string msg = "Portal OpenFile D-Bus error: ";
-        msg += (err && err->message) ? err->message : "unknown failure";
+        req->initial_err = (err && err->message) ? err->message : "unknown failure";
         if (err) g_error_free(err);
-        App::instance().notify("error", msg, 5000);
-        finish_portal_req(req, janet_wrap_nil());
+        if (req->sub_id != 0 && req->bus) {
+            g_dbus_connection_signal_unsubscribe(req->bus, req->sub_id);
+            req->sub_id = 0;
+        }
+        req->impl_backends = discover_impl_file_chooser_backends(req->bus);
+        req->impl_idx = 0;
+        try_next_impl_backend(req);
         return;
     }
 
@@ -220,6 +452,7 @@ void on_open_file_call_done(GObject *source, GAsyncResult *res, gpointer user_da
 void dispatch_dbus_open_file(PortalFileReq *req, const std::string &parent_window_id) {
     if (!req || req->dispatched || req->finished) return;
     req->dispatched = true;
+    req->parent_window_id = parent_window_id;
     if (req->export_timeout_id != 0) {
         g_source_remove(req->export_timeout_id);
         req->export_timeout_id = 0;
@@ -228,11 +461,11 @@ void dispatch_dbus_open_file(PortalFileReq *req, const std::string &parent_windo
     GError *err = nullptr;
     req->bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
     if (!req->bus) {
-        std::string msg = "Portal session D-Bus error: ";
+        std::string msg = "Portal session D-Bus unavailable: ";
         msg += (err && err->message) ? err->message : "session bus unavailable";
         if (err) g_error_free(err);
-        App::instance().notify("error", msg, 5000);
-        finish_portal_req(req, janet_wrap_nil());
+        App::instance().notify("warn", msg + "; opening built-in file browser", 3500);
+        finish_portal_req(req, janet_ckeywordv("fallback"));
         return;
     }
 
@@ -255,32 +488,6 @@ void dispatch_dbus_open_file(PortalFileReq *req, const std::string &parent_windo
         req,
         nullptr);
 
-    GVariantBuilder opts;
-    g_variant_builder_init(&opts, G_VARIANT_TYPE_VARDICT);
-    g_variant_builder_add(&opts, "{sv}", "handle_token", g_variant_new_string(req->spec.token.c_str()));
-    g_variant_builder_add(&opts, "{sv}", "modal", g_variant_new_boolean(TRUE));
-    g_variant_builder_add(&opts, "{sv}", "multiple", g_variant_new_boolean(req->spec.multiple ? TRUE : FALSE));
-
-    if (!req->spec.dir.empty()) {
-        GVariant *folder_v = g_variant_new_fixed_array(
-            G_VARIANT_TYPE_BYTE, req->spec.dir.c_str(), req->spec.dir.size() + 1, sizeof(gchar));
-        g_variant_builder_add(&opts, "{sv}", "current_folder", folder_v);
-    }
-
-    if (!req->spec.filters.empty()) {
-        GVariantBuilder farr;
-        g_variant_builder_init(&farr, G_VARIANT_TYPE("a(sa(us))"));
-        for (const auto &fs : req->spec.filters) {
-            GVariantBuilder pat_b;
-            g_variant_builder_init(&pat_b, G_VARIANT_TYPE("a(us)"));
-            for (const auto &glob : fs.globs) {
-                g_variant_builder_add(&pat_b, "(us)", static_cast<guint32>(0), glob.c_str());
-            }
-            g_variant_builder_add(&farr, "(s@a(us))", fs.name.c_str(), g_variant_builder_end(&pat_b));
-        }
-        g_variant_builder_add(&opts, "{sv}", "filters", g_variant_builder_end(&farr));
-    }
-
     g_dbus_connection_call(
         req->bus,
         "org.freedesktop.portal.Desktop",
@@ -290,7 +497,7 @@ void dispatch_dbus_open_file(PortalFileReq *req, const std::string &parent_windo
         g_variant_new("(ss@a{sv})",
                       parent_window_id.c_str(),
                       req->spec.title.c_str(),
-                      g_variant_builder_end(&opts)),
+                      build_file_chooser_opts(req->spec, true)),
         G_VARIANT_TYPE("(o)"),
         G_DBUS_CALL_FLAGS_NONE,
         -1,
@@ -395,17 +602,39 @@ extern "C" Janet cfun_portal_build_spec(int32_t argc, Janet *argv) {
     });
 }
 
+struct PortalUriReq {
+    uint64_t cb_id = 0;
+    std::string uri;
+};
+
+bool spawn_xdg_open_uri(const std::string &uri) {
+    if (uri.empty()) return false;
+    gchar *argv[3] = {const_cast<gchar *>("xdg-open"), const_cast<gchar *>(uri.c_str()), nullptr};
+    GError *err = nullptr;
+    gboolean ok = g_spawn_async(nullptr, argv, nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, &err);
+    if (err) g_error_free(err);
+    return ok == TRUE;
+}
+
 void on_open_uri_done(GObject *source, GAsyncResult *res, gpointer user_data) {
-    uint64_t cb_id = reinterpret_cast<uintptr_t>(user_data);
-    JanetRoot cb = MainCallbackStore::instance().take(cb_id);
+    auto *ureq = static_cast<PortalUriReq *>(user_data);
+    JanetRoot cb = MainCallbackStore::instance().take(ureq->cb_id);
+    std::string uri = std::move(ureq->uri);
+    delete ureq;
+
     GError *err = nullptr;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
     bool ok = (reply != nullptr);
     std::string err_str = err ? err->message : "";
     if (err) g_error_free(err);
     if (reply) g_variant_unref(reply);
-    if (!ok && !err_str.empty()) {
-        App::instance().notify("error", "Portal OpenURI error: " + err_str, 4000);
+    if (!ok) {
+        if (spawn_xdg_open_uri(uri)) {
+            ok = true;
+            err_str.clear();
+        } else if (!err_str.empty()) {
+            App::instance().notify("error", "Portal OpenURI error: " + err_str, 4000);
+        }
     }
 
     if (JanetFunction *fn = cb.as_function()) {
@@ -430,14 +659,19 @@ extern "C" Janet cfun_portal_open_uri(int32_t argc, Janet *argv) {
         if (!bus) {
             std::string msg = err ? err->message : "D-Bus session unavailable";
             if (err) g_error_free(err);
-            App::instance().notify("error", "Portal OpenURI error: " + msg, 4000);
+            bool spawned = spawn_xdg_open_uri(uri);
+            if (!spawned) {
+                App::instance().notify("error", "Portal OpenURI error: " + msg, 4000);
+            }
             JanetRoot cb = MainCallbackStore::instance().take(cb_id);
             if (JanetFunction *fn = cb.as_function()) {
-                Janet args[2] = {janet_wrap_false(), jhelp::make_str(msg)};
+                Janet args[2] = {janet_wrap_boolean(spawned ? 1 : 0),
+                                 spawned ? janet_wrap_nil() : jhelp::make_str(msg)};
                 JanetVm::instance().pcall(fn, 2, args);
             }
-            return janet_wrap_false();
+            return janet_wrap_boolean(spawned ? 1 : 0);
         }
+        auto *ureq = new PortalUriReq{cb_id, uri};
         GVariantBuilder opts;
         g_variant_builder_init(&opts, G_VARIANT_TYPE_VARDICT);
         g_dbus_connection_call(
@@ -452,16 +686,33 @@ extern "C" Janet cfun_portal_open_uri(int32_t argc, Janet *argv) {
             -1,
             nullptr,
             on_open_uri_done,
-            reinterpret_cast<gpointer>(static_cast<uintptr_t>(cb_id)));
+            ureq);
         g_object_unref(bus);
         return janet_wrap_true();
     });
 }
 
+extern "C" Janet cfun_portal_discover_backends(int32_t argc, Janet * /*argv*/) {
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        GError *err = nullptr;
+        GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+        if (err) g_error_free(err);
+        auto names = discover_impl_file_chooser_backends(bus);
+        if (bus) g_object_unref(bus);
+        JanetArray *arr = janet_array(static_cast<int32_t>(names.size()));
+        for (const auto &n : names) {
+            janet_array_push(arr, jhelp::make_str(n));
+        }
+        return janet_wrap_array(arr);
+    });
+}
+
 const JanetReg portal_cfuns[] = {
     {"open-file", cfun_portal_open_file, "(portal/open-file &opt opts callback)\nOpen native Wayland portal FileChooser via GDBus."},
-    {"open-uri", cfun_portal_open_uri, "(portal/open-uri uri &opt callback)\nOpen an external URI via org.freedesktop.portal.OpenURI."},
+    {"open-uri", cfun_portal_open_uri, "(portal/open-uri uri &opt callback)\nOpen an external URI via org.freedesktop.portal.OpenURI or xdg-open fallback."},
     {"build-open-file-spec", cfun_portal_build_spec, "(portal/build-open-file-spec &opt opts sender)\nConstruct portal OpenFile request metadata for testing/inspection."},
+    {"discover-impl-backends", cfun_portal_discover_backends, "(portal/discover-impl-backends)\nDiscover configured or running org.freedesktop.impl.portal.FileChooser backends."},
     {nullptr, nullptr, nullptr},
 };
 

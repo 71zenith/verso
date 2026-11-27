@@ -151,6 +151,96 @@
   (when-let [res (resolve-binding-with-source frame-id path)]
     (res :action)))
 
+(var modes/*explicit-count* nil)
+
+(def modes/short-labels
+  @{"mx" "commands"
+    "completion/open-unified-switcher" "switch"
+    "completion/open-all-buffers" "all buffers"
+    "completion/open-search" "search"
+    "file/open-portal" "open"
+    "file/open-browser" "browse"
+    "library/open" "library"
+    "calibre/open" "calibre"
+    "completion/open-recents" "recents"
+    "config/reload" "reload cfg"
+    "doc/reload-current" "reload doc"
+    "completion/open-buffers" "buffers"
+    "buf/kill-current" "kill"
+    "buf/next" "next"
+    "buf/prev" "prev"
+    "welcome/open" "welcome"
+    "pane/focus-left" "left"
+    "pane/focus-down" "down"
+    "pane/focus-up" "up"
+    "pane/focus-right" "right"
+    "pane/swap-left" "swap L"
+    "pane/swap-down" "swap D"
+    "pane/swap-up" "swap U"
+    "pane/swap-right" "swap R"
+    "pane/split-vertical" "vsplit"
+    "pane/split-horizontal" "hsplit"
+    "pane/close-current" "close"
+    "pane/maximize" "only"
+    "pane/balance-layout" "balance"
+    "pane/layout-undo" "undo"
+    "pane/layout-redo" "redo"
+    "frame/new-window" "new frame"
+    "ui/toggle-toc" "toc"
+    "completion/open-toc-jump" "toc jump"
+    "doc/toggle-dark" "dark"
+    "doc/toggle-sepia" "sepia"
+    "theme/toggle" "flip theme"
+    "theme/select" "theme"
+    "ui/toggle-header-progress-mode" "progress"
+    "doc/toggle-dialogue-highlight" "dialogue"
+    "magnifier/toggle" "magnifier"
+    "discord/toggle" "discord"
+    "ui/toggle-zen" "zen"
+    "ui/toggle-repl-cmd" "repl"
+    "ui/toggle-scrollbars" "scrollbars"
+    "completion/open-bookmarks" "bookmarks"
+    "bookmark/add-prompt" "add mark"
+    "completion/open-yanks" "yanks"
+    "completion/clear-search" "clear"
+    "yomitan/lookup-at-point" "lookup"
+    "yomitan/import-file" "import"
+    "yomitan/download-prompt" "dl url"
+    "yomitan/download-defaults" "dl EN+JP"
+    "ocr/run-page" "ocr page"
+    "ocr/run-document" "ocr doc"
+    "log/open" "log"
+    "analytics/open" "analytics"
+    "help/describe-key" "key help"
+    "help/bindings" "bindings"
+    "app/quit" "quit"
+    "session/save" "save"
+    "session/restore" "restore"
+    "doc/goto-top" "first page"})
+
+(defn modes/short-label [val]
+  (cond
+    (or (table? val) (struct? val))
+    (let [lbl (string (or (get val :_label) "+prefix"))]
+      (if (> (length lbl) 16) (string/slice lbl 0 16) lbl))
+
+    (or (string? val) (symbol? val) (keyword? val))
+    (let [s (string val)]
+      (or (get modes/short-labels s)
+          (let [slashes (or (string/find-all "/" s) @[])
+                tail (if (> (length slashes) 0)
+                       (string/slice s (+ (last slashes) 1))
+                       s)
+                clean (->> tail
+                           (string/replace-all "-" " ")
+                           (string/trim))]
+            (if (> (length clean) 16)
+              (string/slice clean 0 16)
+              clean))))
+
+    (function? val) "fn"
+    true (let [s (string val)] (if (> (length s) 16) (string/slice s 0 16) s))))
+
 (defn- describe-action [val]
   (cond
     (or (table? val) (struct? val)) (or (get val :_label) "+prefix")
@@ -177,7 +267,7 @@
             (array/push items {:id k
                                :hint k
                                :group (or (table? v) (struct? v))
-                               :title (describe-action v)}))))))
+                               :title (modes/short-label v)}))))))
   (collect-from modes/overlay-map)
   (when bid
     (each mode-kw (mode/list bid)
@@ -188,7 +278,7 @@
   (sort items (fn [a b] (< (a :hint) (b :hint))))
   (when (> (length items) 0)
     (overlay/open {:mode :which-key
-                   :preset :wide
+                   :preset :compact
                    :prompt (string/join prefix-path " ")
                    :items items})))
 
@@ -298,16 +388,19 @@
           true)
 
         true
-        (let [cnt (if (> (length key-count-str) 0) (scan-number key-count-str) 1)]
+        (let [has-count? (> (length key-count-str) 0)
+              cnt (if has-count? (scan-number key-count-str) 1)]
           (reset-key-state)
-          (cond
-            (function? resolved) (resolved cnt key-str)
-            (or (string? resolved) (symbol? resolved) (keyword? resolved))
-            (let [cname (string resolved)
-                  entry (get commands/registry cname)]
-              (when entry
-                (def f (entry :fn))
-                (for _ 0 (min (or cnt 1) 100)
-                  (f))))
-            true nil)
+          (set modes/*explicit-count* (if has-count? cnt nil))
+          (defer (set modes/*explicit-count* nil)
+            (cond
+              (function? resolved) (resolved cnt key-str)
+              (or (string? resolved) (symbol? resolved) (keyword? resolved))
+              (let [cname (string resolved)
+                    entry (get commands/registry cname)]
+                (when entry
+                  (def f (entry :fn))
+                  (for _ 0 (min (or cnt 1) 100)
+                    (f))))
+              true nil))
           true)))))

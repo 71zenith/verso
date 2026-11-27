@@ -6,6 +6,7 @@
 (import log :prefix "")
 
 (var yomitan/last-hover nil)
+(var yomitan/auto-running false)
 
 (hook/add :on-word-hover :yomitan-track-hover
   (fn [buf-id word bbox]
@@ -43,7 +44,15 @@
        mode TEXT NOT NULL,
        data TEXT NOT NULL
      );")
-  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_ym_expr ON yomitan_meta(expression);"))
+  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_ym_expr ON yomitan_meta(expression);")
+  (sys/db-exec
+    "CREATE TABLE IF NOT EXISTS yomitan_auto_state (
+       dict_id TEXT PRIMARY KEY,
+       url TEXT NOT NULL,
+       zip_path TEXT DEFAULT '',
+       title TEXT DEFAULT '',
+       installed_at INTEGER NOT NULL
+     );"))
 
 (defn- pango-escape [s]
   (->> (string (or s ""))
@@ -144,27 +153,121 @@
      (ui/notify :error (string "Yomitan import failed: " err))
      (error err))))
 
-(defn yomitan/download-zip [url &opt dest-name]
-  (def dir (get-opt :yomitan-dict-dir))
+(defn- ensure-dir-p [dir]
   (var cur (if (string/has-prefix? "/" dir) "/" ""))
   (each part (string/split "/" dir)
     (unless (empty? part)
       (set cur (cond (= cur "/") (string "/" part) (empty? cur) part (string cur "/" part)))
-      (unless (os/stat cur) (try (os/mkdir cur) ([_ _] nil)))))
+      (unless (os/stat cur) (try (os/mkdir cur) ([_ _] nil))))))
+
+(defn yomitan/download-zip [url &opt dest-name on-done]
+  (yomitan/init-schema)
+  (def dir (get-opt :yomitan-dict-dir))
+  (ensure-dir-p dir)
   (def fname (or dest-name "downloaded-yomitan.zip"))
   (def out-path (string dir "/" fname))
-  (ui/notify :info (string "Downloading Yomitan zip: " fname))
+  (ui/notify :info (string "Downloading Yomitan zip: " fname) {:timeout-ms 2500})
   (http/request
     {:method :get
      :url url
+     :output-path out-path
+     :timeout-ms 300000
      :on-done (fn [resp]
-                (try
-                  (do
-                    (spit out-path (or (resp :body) ""))
-                    (yomitan/import-zip out-path))
-                  ([err _fib] (ui/notify :error (string "Yomitan import error: " err)))))
+                (def fpath (or (resp :path) out-path))
+                (yomitan/import-zip-async fpath
+                  (fn [imp err]
+                    (if err
+                      (ui/notify :error (string "Yomitan import error: " err))
+                      (ui/notify :info (string/format "Imported '%s': %d terms"
+                                                      (get imp :title fname) (get imp :terms 0))
+                                 {:timeout-ms 2500}))
+                    (when on-done (on-done imp err)))))
      :on-error (fn [err]
-                 (ui/notify :error (string "Yomitan download failed: " err)))}))
+                 (ui/notify :error (string "Yomitan download failed: " err))
+                 (when on-done (on-done nil err)))}))
+
+(defn- dict-installed? [dict-id]
+  (def rows (sys/db-query "SELECT title FROM yomitan_auto_state WHERE dict_id = ?1;" @[dict-id]))
+  (if (empty? rows)
+    false
+    (let [t (or (get (rows 0) :title) "")
+          drows (if (empty? t)
+                  (sys/db-query "SELECT COUNT(*) AS c FROM yomitan_terms;" @[])
+                  (sys/db-query "SELECT id FROM yomitan_dicts WHERE title = ?1;" @[t]))]
+      (if (empty? t)
+        (> (get (drows 0) :c 0) 0)
+        (> (length drows) 0)))))
+
+(defn yomitan/ensure-default-dicts [&opt force on-all-done]
+  (yomitan/init-schema)
+  (def no-env? (not (empty? (or (os/getenv "VERSO_NO_AUTO_DOWNLOAD") ""))))
+  (cond
+    (and (not force) (or no-env? (not (true? (get-opt :yomitan-auto-download true)))))
+    (do (when on-all-done (on-all-done :skipped)) :skipped)
+
+    yomitan/auto-running
+    (do (when on-all-done (on-all-done :busy)) :busy)
+
+    true
+    (let [specs (or (get-opt :yomitan-default-dicts) @[])
+          pending (filter (fn [s] (and (or force (not (dict-installed? (s :id))))
+                                       (s :url) (not (empty? (s :url)))))
+                          specs)]
+      (if (empty? pending)
+        (do (when on-all-done (on-all-done @[])) @[])
+        (do
+          (set yomitan/auto-running true)
+          (def results @[])
+          (var step-fn nil)
+          (set step-fn
+            (fn [idx]
+              (if (>= idx (length pending))
+                (do
+                  (set yomitan/auto-running false)
+                  (when on-all-done (on-all-done results)))
+                (let [spec (pending idx)
+                      did (string (or (spec :id) (string "dict-" idx)))
+                      nm (string (or (spec :name) did))
+                      fnm (string (or (spec :filename) (string did ".zip")))
+                      dir (get-opt :yomitan-dict-dir)
+                      zpath (string dir "/" fnm)]
+                  (ensure-dir-p dir)
+                  (defn finish-entry [imp err]
+                    (if err
+                      (ui/notify :warn (string "Yomitan " nm ": " err) {:timeout-ms 3000})
+                      (let [ttl (string (or (when imp (get imp :title)) nm))]
+                        (sys/db-exec
+                          "INSERT INTO yomitan_auto_state(dict_id, url, zip_path, title, installed_at)
+                           VALUES(?1, ?2, ?3, ?4, ?5)
+                           ON CONFLICT(dict_id) DO UPDATE SET
+                             url=excluded.url, zip_path=excluded.zip_path, title=excluded.title, installed_at=excluded.installed_at;"
+                          @[did (spec :url) zpath ttl (os/time)])
+                        (array/push results @{:id did :title ttl :terms (get imp :terms 0)})
+                        (ui/notify :info (string/format "Yomitan ready: %s (%d terms)" ttl (get imp :terms 0))
+                                   {:timeout-ms 2500})))
+                    (step-fn (+ idx 1)))
+                  (def st (try (os/stat zpath) ([_ _] nil)))
+                  (if (and st (= (st :mode) :file) (> (or (st :size) 0) 0))
+                    (do
+                      (ui/notify :info (string "Importing cached dictionary: " nm) {:timeout-ms 2000})
+                      (yomitan/import-zip-async zpath finish-entry))
+                    (do
+                      (ui/notify :info (string "Downloading dictionary: " nm) {:timeout-ms 2500})
+                      (http/request
+                        {:method :get
+                         :url (spec :url)
+                         :output-path zpath
+                         :timeout-ms 300000
+                         :on-done (fn [resp]
+                                    (yomitan/import-zip-async (or (resp :path) zpath) finish-entry))
+                         :on-error (fn [err]
+                                     (ui/notify :warn (string "Dictionary download failed (" nm "): " err) {:timeout-ms 3000})
+                                     (step-fn (+ idx 1)))})))))))
+          (step-fn 0)
+          :started)))))
+
+(defcmd yomitan/download-defaults "Download & import default EN + JP Yomitan dictionaries" []
+  (yomitan/ensure-default-dicts true))
 
 # ---------- Unicode Script Detection & Automatic Deinflection ----------
 
@@ -316,17 +419,17 @@
     (def p (or page (when info (info :page)) 1))
     (def lines @[])
     (each r (array/slice results 0 (min max-res (length results)))
-      (def rd (if (empty? (or (r :reading) "")) "" (string "  <span foreground=\"" (pal :base0C) "\">[" (pango-escape (r :reading)) "]</span>")))
-      (def tg (if (empty? (or (r :tags) "")) "" (string "  <span foreground=\"" (pal :base03) "\">" (pango-escape (r :tags)) "</span>")))
-      (def dname (string "<span foreground=\"" (pal :base03) "\">(" (pango-escape (r :dict_title)) ")</span>"))
+      (def rd (if (empty? (or (r :reading) "")) "" (string "  <span foreground=\"" (pal :base07) "\">[" (pango-escape (r :reading)) "]</span>")))
+      (def tg (if (empty? (or (r :tags) "")) "" (string "  <span foreground=\"" (pal :base04) "\">" (pango-escape (r :tags)) "</span>")))
+      (def dname (string "<span foreground=\"" (pal :base04) "\">(" (pango-escape (r :dict_title)) ")</span>"))
       (def hdr (string "<span size=\"large\" foreground=\"" (pal :base06) "\"><b>" (pango-escape (r :expression)) "</b></span>" rd tg " " dname))
       (var meta-line "")
       (when (> (length (r :meta)) 0)
         (def ms (map |(string ($ :mode) ": " ($ :data)) (r :meta)))
-        (set meta-line (string "\n<span foreground=\"" (pal :base0E) "\">" (pango-escape (string/join ms " · ")) "</span>")))
+        (set meta-line (string "\n<span foreground=\"" (pal :base04) "\">" (pango-escape (string/join ms " · ")) "</span>")))
       (array/push lines (string hdr meta-line "\n<span foreground=\"" (pal :base05) "\">" (pango-escape (r :glossary)) "</span>")))
     (ui/popover-show buf-id (or bbox [60 90 140 110])
-      {:page p :text (string/join lines "\n\n") :markup true :max-w 500}))
+      {:page p :text (string/join lines "\n\n") :markup true :max-w 460}))
   results)
 
 (defcmd yomitan/import-file "Import a Yomitan .zip dictionary via portal picker" []
@@ -336,16 +439,26 @@
      :filters @[{:name "Yomitan Dictionaries (*.zip)" :globs @["*.zip"]}
                 {:name "All Files" :globs @["*"]}]}
     (fn [paths]
-      (when paths
+      (cond
+        (indexed? paths)
         (each p paths
           (when (string/has-suffix? ".zip" (string/ascii-lower p))
-            (yomitan/import-zip p)))))))
+            (yomitan/import-zip-async p
+              (fn [imp err]
+                (if err
+                  (ui/notify :error (string "Yomitan import failed: " err))
+                  (ui/notify :info (string/format "Imported '%s': %d terms"
+                                                  (get imp :title p) (get imp :terms 0))))))))
+
+        (= paths :fallback)
+        (when-let [browser (or commands/file-browser (dyn :verso/file-browser))]
+          (browser))))))
 
 (defcmd yomitan/download-prompt "Download and import a Yomitan .zip dictionary URL" []
   (overlay/open
     {:mode :picker
      :preset :wide
-     :prompt "Yomitan ZIP URL"
+     :placeholder "Yomitan ZIP URL"
      :items @[]
      :on-select (fn [u]
                   (def url (string/trim (if (string? u) u (get u :title ""))))
@@ -356,7 +469,7 @@
   (overlay/open
     {:mode :picker
      :preset :compact
-     :prompt "Yomitan"
+     :placeholder "Lookup Word"
      :items @[]
      :on-select (fn [q-or-item]
                   (def w (if (string? q-or-item) q-or-item (get q-or-item :title "")))

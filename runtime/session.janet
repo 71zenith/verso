@@ -50,8 +50,6 @@
           (put doc-cache path res)
           (pane/set-buf pid res)
           (when-let [z (get node :zoom)] (doc/set-zoom res z))
-          (when-let [sm (get node :scroll-mode)]
-            (doc/set-mode res (if (= sm "paged") :paged :continuous)))
           (when-let [rc (get node :recolor)]
             (let [k (keyword rc)]
               (when (not= k :none) (doc/set-recolor res k))))
