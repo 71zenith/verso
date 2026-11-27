@@ -216,7 +216,18 @@
     "app/quit" "quit"
     "session/save" "save"
     "session/restore" "restore"
-    "doc/goto-top" "first page"})
+    "doc/goto-top" "first page"
+    "tts/play-pause" "play/pause"
+    "tts/stop" "stop"
+    "tts/bake-chapter" "bake chap"
+    "tts/bake-book" "bake book"
+    "tts/cast-editor" "cast"
+    "tts/chapter-picker" "chapters"
+    "tts/skip-back" "-10s"
+    "tts/skip-forward" "+10s"
+    "tts/speed-up" "faster"
+    "tts/speed-down" "slower"
+    "tts/toggle-bar" "toggle bar"})
 
 (defn modes/short-label [val]
   (cond

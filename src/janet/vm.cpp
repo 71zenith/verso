@@ -92,7 +92,7 @@ bool JanetVm::pcall(JanetFunction *fn, int32_t argc, const Janet *argv, Janet *o
     return true;
 }
 
-bool JanetVm::eval_string(const std::string &code, const std::string &source_name, Janet *out, std::string *err_out) {
+bool JanetVm::eval_string(const std::string &code, const std::string &source_name, Janet *out, std::string *err_out, bool report) {
     if (!initialized_ || !env_) {
         if (err_out) *err_out = "Janet VM not initialized";
         return false;
@@ -128,7 +128,7 @@ bool JanetVm::eval_string(const std::string &code, const std::string &source_nam
                     msg += "\n" + format_fiber_error(cres.macrofiber, janet_wrap_string(cres.error));
                 }
                 if (err_out) *err_out = msg;
-                report_error(msg);
+                if (report) report_error(msg);
                 return false;
             }
             JanetFunction *fn = janet_thunk(cres.funcdef);
@@ -143,7 +143,7 @@ bool JanetVm::eval_string(const std::string &code, const std::string &source_nam
                 std::string msg = format_fiber_error(fiber, ret);
                 if (msg.empty()) msg = format_value(ret);
                 if (err_out) *err_out = msg;
-                report_error(msg);
+                if (report) report_error(msg);
                 return false;
             }
         }
@@ -169,7 +169,7 @@ bool JanetVm::eval_string(const std::string &code, const std::string &source_nam
                               std::to_string(parser->column) + ": parse error: " +
                               janet_parser_error(parser);
             if (err_out) *err_out = msg;
-            report_error(msg);
+            if (report) report_error(msg);
             return false;
         }
         if (st == JANET_PARSE_DEAD && !janet_parser_has_more(parser)) {

@@ -60,15 +60,15 @@
     (ui/set-progress-ticks-visible fid (true? (get-opt :header-progress-ticks true)))
     (ui/set-sidebar-width fid (max 180 (or (get-opt :sidebar-width) 260)))
 
-    (def is-welcome (= btitle "*Welcome*"))
+    (def is-reader (= btype :document))
     (unless (get ui/zen-state fid)
-      (if is-welcome
-        (do
-          (ui/toggle-topbar fid false)
-          (ui/toggle-modeline fid false))
+      (if is-reader
         (do
           (ui/toggle-topbar fid (true? (get-opt :show-headerline true)))
-          (ui/toggle-modeline fid (true? (get-opt :show-modeline true))))))
+          (ui/toggle-modeline fid (true? (get-opt :show-modeline true))))
+        (do
+          (ui/toggle-topbar fid false)
+          (ui/toggle-modeline fid false))))
 
     # Determine Vim state & active minor modes cleanly
     (var vim-state "NORMAL")
@@ -119,9 +119,9 @@
                 pages (max 1 (info :pages))
                 lbl (or (info :page-label) "")
                 major (cond
-                        (= (info :kind) :comic) "comic"
-                        (info :reflowable) "epub"
-                        true "pdf")
+                        (= (info :kind) :comic) "COMIC"
+                        (info :reflowable) "EPUB"
+                        true "PDF")
                 toc (doc/toc bid)
                 chap (ui/find-active-chapter toc p pages)
                 chap-title (if chap (chap :title) "")
@@ -258,6 +258,7 @@
             (put ui/sidebar-state fid false)
             (ui/set-sidebar fid :none nil)))
         (frame/set-fullscreen fid (true? (get saved :fullscreen false)))
+        (hook/run :on-zen-toggle fid false)
         (ui/refresh-chrome fid)
         (ui/notify :info "Zen mode OFF" {:timeout-ms 1000}))
       (let [cs (frame/chrome-state fid)]
@@ -270,21 +271,16 @@
         (ui/set-scrollbars false)
         (when (true? (get-opt :zen-fullscreen true))
           (frame/set-fullscreen fid true))
+        (hook/run :on-zen-toggle fid true)
         (ui/refresh-chrome fid)
         (ui/notify :info "Zen mode ON" {:timeout-ms 1000})))))
 
 (hook/add :on-opt-change :ui-chrome-opts
-  (fn [k v]
+  (fn [k _v]
     (cond
-      (= k :show-headerline)
+      (or (= k :show-headerline) (= k :show-modeline))
       (each fid (frame/list)
-        (unless (get ui/zen-state fid)
-          (ui/toggle-topbar fid (true? v))))
-
-      (= k :show-modeline)
-      (each fid (frame/list)
-        (unless (get ui/zen-state fid)
-          (ui/toggle-modeline fid (true? v))))
+        (ui/refresh-chrome fid))
 
       (or (= k :header-progress-ticks) (= k :sidebar-width) (= k :header-progress-mode))
       (ui/refresh-chrome)))

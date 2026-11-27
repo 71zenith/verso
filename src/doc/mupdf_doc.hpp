@@ -66,6 +66,7 @@ public:
     StextRangeResult stext_range(int page_1b, int start_idx, int end_idx) const override;
     StextHit stext_hit_test(int page_1b, float pt_x, float pt_y) const override;
     StextHit stext_char_info(int page_1b, int char_idx) const override;
+    std::vector<StextWord> stext_words(int page_1b) const override;
 
     void search_async(const std::string &query,
                       const SearchOptions &opts,

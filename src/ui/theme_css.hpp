@@ -371,10 +371,10 @@ window.lr-window {
   border: 1px solid #383838;
   border-left: 3px solid #9a9a9a;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.65);
-  padding: 7px 12px;
+  padding: 8px 14px;
   color: #e6e6e6;
   font-family: "Google Sans", "IBM Plex Sans", sans-serif;
-  font-size: 12.5px;
+  font-size: 14px;
 }
 
 .lr-toast-info {
@@ -410,7 +410,8 @@ window.lr-window {
 
 .lr-list-view,
 .lr-grid-view,
-.lr-sectioned-grid {
+.lr-sectioned-grid,
+.lr-sectioned-list {
   background-color: #121212;
   color: #e6e6e6;
   padding: 12px 16px;
@@ -475,6 +476,66 @@ window.lr-window {
   color: #888888;
   font-family: "Helix Mono", "IBM Plex Mono", monospace;
   font-size: 11.5px;
+}
+
+/* Collapsible mini audio player bar (always dark monochrome) */
+.lr-audio-bar {
+  background-color: #262626;
+  border-top: 1px solid #3a3a3a;
+  color: #e6e6e6;
+  min-height: 34px;
+  padding: 4px 14px;
+}
+
+.lr-audio-btn {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  color: #e6e6e6;
+  font-family: "Helix Mono", "IBM Plex Mono", monospace;
+  font-size: 12.5px;
+  min-width: 26px;
+  min-height: 24px;
+  padding: 2px 6px;
+}
+
+.lr-audio-btn:hover {
+  background-color: #3a3a3a;
+  color: #ffffff;
+}
+
+.lr-audio-time {
+  color: #9a9a9a;
+  font-family: "Helix Mono", "IBM Plex Mono", monospace;
+  font-size: 11.5px;
+}
+
+.lr-audio-speaker {
+  background-color: #1c1c1c;
+  border: 1px solid #3a3a3a;
+  color: #5fafff;
+  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+}
+
+.lr-audio-speed {
+  background-color: #1c1c1c;
+  background-image: none;
+  border: 1px solid #3a3a3a;
+  box-shadow: none;
+  color: #e6e6e6;
+  font-family: "Helix Mono", "IBM Plex Mono", monospace;
+  font-size: 11.5px;
+  min-height: 22px;
+  padding: 1px 8px;
+}
+
+.lr-audio-speed:hover {
+  background-color: #3a3a3a;
+  color: #ffffff;
 }
 
 /* Monochrome-first scrollbars */

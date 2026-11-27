@@ -1,11 +1,14 @@
 #include "ui/frame.hpp"
 #include "doc/doc_view.hpp"
+#include "ext/extensions.hpp"
 #include "janet/helpers.hpp"
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
 
 namespace lr {
@@ -148,6 +151,10 @@ Frame::Frame(FrameId id,
 }
 
 Frame::~Frame() {
+    if (audio_bar_cb_id_ != 0) {
+        MainCallbackStore::instance().erase(audio_bar_cb_id_);
+        audio_bar_cb_id_ = 0;
+    }
     if (window_ && !closing_) {
         closing_ = true;
         gtk_window_destroy(GTK_WINDOW(window_));
@@ -241,6 +248,69 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     panes_.init_root(workspace_box_, id_, initial_pane, initial_buf);
     panes_.update_focus_styles(focused_pane_);
 
+    // Collapsible mini audio player bar (docked directly above modeline; 0px when hidden)
+    audio_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_add_css_class(audio_bar_, "lr-audio-bar");
+    gtk_widget_set_vexpand(audio_bar_, FALSE);
+    gtk_widget_set_visible(audio_bar_, FALSE);
+
+    GtkWidget *audio_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    auto make_audio_btn = [&](const char *glyph, const char *act, const char *tip) -> GtkWidget * {
+        GtkWidget *b = gtk_button_new_with_label(glyph);
+        gtk_widget_add_css_class(b, "lr-audio-btn");
+        gtk_widget_set_focusable(b, FALSE);
+        gtk_widget_set_tooltip_text(b, tip);
+        g_object_set_data(G_OBJECT(b), "lr-audio-act", const_cast<char *>(act));
+        g_signal_connect(b, "clicked", G_CALLBACK(on_audio_btn_clicked), this);
+        gtk_box_append(GTK_BOX(audio_btns), b);
+        return b;
+    };
+    make_audio_btn("|◀", "prev-chapter", "Previous chapter");
+    make_audio_btn("«", "skip-back", "Skip back 10s");
+    audio_play_btn_ = make_audio_btn("▶", "play-pause", "Play / Pause");
+    make_audio_btn("»", "skip-fwd", "Skip forward 10s");
+    make_audio_btn("■", "stop", "Stop");
+    gtk_box_append(GTK_BOX(audio_bar_), audio_btns);
+
+    audio_seek_area_ = gtk_drawing_area_new();
+    gtk_widget_set_hexpand(audio_seek_area_, TRUE);
+    gtk_widget_set_valign(audio_seek_area_, GTK_ALIGN_CENTER);
+    gtk_widget_set_size_request(audio_seek_area_, 80, 22);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(audio_seek_area_), draw_audio_seekbar, this, nullptr);
+
+    GtkGesture *seek_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(seek_click), GDK_BUTTON_PRIMARY);
+    g_signal_connect(seek_click, "pressed", G_CALLBACK(on_audio_seek_pressed), this);
+    gtk_widget_add_controller(audio_seek_area_, GTK_EVENT_CONTROLLER(seek_click));
+
+    GtkGesture *seek_drag = gtk_gesture_drag_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(seek_drag), GDK_BUTTON_PRIMARY);
+    g_signal_connect(seek_drag, "drag-begin", G_CALLBACK(on_audio_seek_drag_begin), this);
+    g_signal_connect(seek_drag, "drag-update", G_CALLBACK(on_audio_seek_drag_update), this);
+    g_signal_connect(seek_drag, "drag-end", G_CALLBACK(on_audio_seek_drag_end), this);
+    gtk_widget_add_controller(audio_seek_area_, GTK_EVENT_CONTROLLER(seek_drag));
+    gtk_box_append(GTK_BOX(audio_bar_), audio_seek_area_);
+
+    GtkWidget *audio_right = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    audio_time_lbl_ = gtk_label_new("00:00 / 00:00");
+    gtk_widget_add_css_class(audio_time_lbl_, "lr-audio-time");
+    gtk_box_append(GTK_BOX(audio_right), audio_time_lbl_);
+
+    audio_speaker_lbl_ = gtk_label_new("");
+    gtk_widget_add_css_class(audio_speaker_lbl_, "lr-audio-speaker");
+    gtk_widget_set_visible(audio_speaker_lbl_, FALSE);
+    gtk_box_append(GTK_BOX(audio_right), audio_speaker_lbl_);
+
+    audio_speed_btn_ = gtk_button_new_with_label("1.0x");
+    gtk_widget_add_css_class(audio_speed_btn_, "lr-audio-speed");
+    gtk_widget_set_focusable(audio_speed_btn_, FALSE);
+    gtk_widget_set_tooltip_text(audio_speed_btn_, "Cycle playback speed");
+    g_object_set_data(G_OBJECT(audio_speed_btn_), "lr-audio-act", const_cast<char *>("cycle-speed"));
+    g_signal_connect(audio_speed_btn_, "clicked", G_CALLBACK(on_audio_btn_clicked), this);
+    gtk_box_append(GTK_BOX(audio_right), audio_speed_btn_);
+    gtk_box_append(GTK_BOX(audio_bar_), audio_right);
+    gtk_box_append(GTK_BOX(main_vbox_), audio_bar_);
+
     // Bottom Modeline
     modeline_box_ = gtk_center_box_new();
     gtk_widget_add_css_class(modeline_box_, "lr-modeline");
@@ -262,20 +332,33 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     gtk_widget_set_size_request(repl_box_, -1, 190);
     gtk_widget_set_visible(repl_box_, FALSE);
 
-    GtkWidget *repl_scroll = gtk_scrolled_window_new();
-    gtk_widget_set_vexpand(repl_scroll, TRUE);
+    repl_scroll_ = gtk_scrolled_window_new();
+    gtk_widget_set_hexpand(repl_scroll_, TRUE);
+    gtk_widget_set_vexpand(repl_scroll_, TRUE);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(repl_scroll_), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(repl_scroll_), FALSE);
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(repl_scroll_), 120);
+    gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(repl_scroll_), TRUE);
+
     repl_history_buf_ = gtk_text_buffer_new(nullptr);
+    GtkTextIter repl_init_end;
+    gtk_text_buffer_get_end_iter(repl_history_buf_, &repl_init_end);
+    repl_end_mark_ = gtk_text_buffer_create_mark(repl_history_buf_, "lr-repl-end", &repl_init_end, FALSE);
+
     repl_history_view_ = gtk_text_view_new_with_buffer(repl_history_buf_);
     g_object_unref(repl_history_buf_);
     gtk_text_view_set_editable(GTK_TEXT_VIEW(repl_history_view_), FALSE);
     gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(repl_history_view_), FALSE);
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(repl_history_view_), GTK_WRAP_WORD_CHAR);
     gtk_widget_add_css_class(repl_history_view_, "lr-repl-history");
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(repl_scroll), repl_history_view_);
-    gtk_box_append(GTK_BOX(repl_box_), repl_scroll);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(repl_scroll_), repl_history_view_);
+    gtk_box_append(GTK_BOX(repl_box_), repl_scroll_);
 
     GtkWidget *prompt_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     gtk_widget_add_css_class(prompt_bar, "lr-repl-prompt-bar");
+    GtkEventController *repl_prompt_scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+    g_signal_connect(repl_prompt_scroll, "scroll", G_CALLBACK(on_repl_prompt_scroll), this);
+    gtk_widget_add_controller(prompt_bar, repl_prompt_scroll);
     GtkWidget *prompt_lbl = gtk_label_new(">");
     gtk_widget_add_css_class(prompt_lbl, "lr-repl-prompt-label");
     repl_entry_ = gtk_entry_new();
@@ -299,14 +382,14 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     gtk_widget_set_visible(corfu_popup_, FALSE);
     gtk_widget_set_halign(corfu_popup_, GTK_ALIGN_FILL);
     gtk_widget_set_valign(corfu_popup_, GTK_ALIGN_FILL);
-    GtkWidget *corfu_scroll = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(corfu_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(corfu_scroll), 240);
-    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(corfu_scroll), 220);
-    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(corfu_scroll), TRUE);
-    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(corfu_scroll), TRUE);
-    gtk_widget_set_hexpand(corfu_scroll, TRUE);
-    gtk_widget_set_vexpand(corfu_scroll, TRUE);
+    corfu_scroll_ = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(corfu_scroll_), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(corfu_scroll_), 240);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(corfu_scroll_), 220);
+    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(corfu_scroll_), TRUE);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(corfu_scroll_), TRUE);
+    gtk_widget_set_hexpand(corfu_scroll_, TRUE);
+    gtk_widget_set_vexpand(corfu_scroll_, TRUE);
     corfu_list_ = gtk_list_box_new();
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(corfu_list_), GTK_SELECTION_SINGLE);
     gtk_widget_add_css_class(corfu_list_, "lr-corfu-list");
@@ -315,8 +398,8 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     g_signal_connect(corfu_motion, "motion", G_CALLBACK(on_corfu_motion), this);
     g_signal_connect(corfu_motion, "leave", G_CALLBACK(on_corfu_leave), this);
     gtk_widget_add_controller(corfu_list_, corfu_motion);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(corfu_scroll), corfu_list_);
-    gtk_box_append(GTK_BOX(corfu_popup_), corfu_scroll);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(corfu_scroll_), corfu_list_);
+    gtk_box_append(GTK_BOX(corfu_popup_), corfu_scroll_);
     gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), corfu_popup_);
 
     corfu_doc_popup_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
@@ -367,6 +450,11 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(rclick), GTK_PHASE_CAPTURE);
     g_signal_connect(rclick, "pressed", G_CALLBACK(on_right_click_pressed), this);
     gtk_widget_add_controller(root_overlay_, GTK_EVENT_CONTROLLER(rclick));
+
+    auto ibuf = App::instance().get_buffer(initial_buf);
+    bool is_reader = (ibuf && ibuf->type == BufType::Document);
+    set_topbar_visible(is_reader);
+    set_modeline_visible(is_reader);
 
     append_repl_line("[OK] verso REPL ready.");
     gtk_window_present(GTK_WINDOW(window_));
@@ -619,6 +707,7 @@ void Frame::toggle_repl(bool show) {
     gtk_widget_set_visible(repl_box_, show ? TRUE : FALSE);
     if (show) {
         App::instance().set_capture_mode(false);
+        scroll_repl_to_bottom();
         gtk_widget_grab_focus(repl_entry_);
     } else {
         hide_corfu();
@@ -639,16 +728,233 @@ int Frame::repl_height() const {
     return gtk_widget_get_height(repl_box_);
 }
 
+namespace {
+
+std::string format_audio_ms(int64_t ms) {
+    int64_t total_sec = std::max<int64_t>(0, ms) / 1000;
+    int64_t hrs = total_sec / 3600;
+    int64_t mins = (total_sec % 3600) / 60;
+    int64_t secs = total_sec % 60;
+    char buf[32];
+    if (hrs > 0) {
+        std::snprintf(buf, sizeof(buf), "%lld:%02lld:%02lld",
+                      static_cast<long long>(hrs), static_cast<long long>(mins), static_cast<long long>(secs));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%02lld:%02lld",
+                      static_cast<long long>(mins), static_cast<long long>(secs));
+    }
+    return std::string(buf);
+}
+
+std::string format_speed_label(double sp) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%.2fx", sp);
+    std::string out(buf);
+    if (out.size() >= 4 && out.substr(out.size() - 2) == "0x" && out[out.size() - 3] != '.') {
+        out.erase(out.size() - 2, 1);
+    }
+    return out;
+}
+
+} // namespace
+
+void Frame::set_audio_bar(const AudioBarState &state) {
+    int64_t kept_pos = audio_bar_state_.pos_ms;
+    audio_bar_state_ = state;
+    if (audio_scrubbing_) {
+        audio_bar_state_.pos_ms = kept_pos;
+    }
+    audio_bar_visible_ = state.visible;
+    if (audio_bar_) {
+        gtk_widget_set_visible(audio_bar_, state.visible ? TRUE : FALSE);
+        if (!state.title.empty()) {
+            gtk_widget_set_tooltip_text(audio_bar_, state.title.c_str());
+        } else {
+            gtk_widget_set_tooltip_text(audio_bar_, nullptr);
+        }
+    }
+    if (audio_play_btn_) {
+        gtk_button_set_label(GTK_BUTTON(audio_play_btn_), state.playing ? "⏸" : "▶");
+    }
+    if (audio_time_lbl_) {
+        std::string txt = format_audio_ms(audio_bar_state_.pos_ms) + " / " + format_audio_ms(state.duration_ms);
+        gtk_label_set_text(GTK_LABEL(audio_time_lbl_), txt.c_str());
+    }
+    if (audio_speaker_lbl_) {
+        if (state.speaker.empty()) {
+            gtk_widget_set_visible(audio_speaker_lbl_, FALSE);
+            gtk_label_set_text(GTK_LABEL(audio_speaker_lbl_), "");
+        } else {
+            RgbaColor parsed{};
+            std::string col = parse_hex_color(state.speaker_color, parsed) ? state.speaker_color : "#5fafff";
+            gchar *esc_col = g_markup_escape_text(col.c_str(), -1);
+            gchar *esc_spk = g_markup_escape_text(state.speaker.c_str(), -1);
+            gchar *markup = g_strdup_printf("<span foreground=\"%s\">%s</span>", esc_col, esc_spk);
+            gtk_label_set_markup(GTK_LABEL(audio_speaker_lbl_), markup);
+            g_free(markup);
+            g_free(esc_spk);
+            g_free(esc_col);
+            gtk_widget_set_visible(audio_speaker_lbl_, TRUE);
+        }
+    }
+    if (audio_speed_btn_) {
+        std::string sp = format_speed_label(state.speed);
+        gtk_button_set_label(GTK_BUTTON(audio_speed_btn_), sp.c_str());
+    }
+    if (audio_seek_area_) {
+        gtk_widget_queue_draw(audio_seek_area_);
+    }
+}
+
+void Frame::set_audio_bar_action_cb(uint64_t cb_id) {
+    if (audio_bar_cb_id_ != 0 && audio_bar_cb_id_ != cb_id) {
+        MainCallbackStore::instance().erase(audio_bar_cb_id_);
+    }
+    audio_bar_cb_id_ = cb_id;
+}
+
+int Frame::audio_bar_height() const {
+    if (!audio_bar_visible_ || !audio_bar_ || !gtk_widget_get_visible(audio_bar_)) {
+        return 0;
+    }
+    return gtk_widget_get_height(audio_bar_);
+}
+
+void Frame::invoke_audio_bar_action(const char *action, Janet value) {
+    if (!action || audio_bar_cb_id_ == 0) return;
+    JanetRoot cb = MainCallbackStore::instance().get(audio_bar_cb_id_);
+    if (JanetFunction *fn = cb.as_function()) {
+        Janet args[2] = {janet_ckeywordv(action), value};
+        JanetVm::instance().pcall(fn, 2, args);
+    }
+}
+
+void Frame::seek_audio_from_x(double x, bool emit_action) {
+    if (!audio_seek_area_) return;
+    int w = gtk_widget_get_width(audio_seek_area_);
+    if (w <= 0) return;
+    double frac = std::clamp(x / static_cast<double>(w), 0.0, 1.0);
+    int64_t dur = std::max<int64_t>(0, audio_bar_state_.duration_ms);
+    int64_t ms = static_cast<int64_t>(std::llround(frac * static_cast<double>(dur)));
+    audio_bar_state_.pos_ms = ms;
+    if (audio_time_lbl_) {
+        std::string txt = format_audio_ms(ms) + " / " + format_audio_ms(dur);
+        gtk_label_set_text(GTK_LABEL(audio_time_lbl_), txt.c_str());
+    }
+    gtk_widget_queue_draw(audio_seek_area_);
+    if (emit_action) {
+        invoke_audio_bar_action("seek-ms", janet_wrap_number(static_cast<double>(ms)));
+    }
+}
+
+void Frame::draw_audio_seekbar(GtkDrawingArea * /*area*/, cairo_t *cr, int width, int height, gpointer user_data) {
+    auto *self = static_cast<Frame *>(user_data);
+    double track_h = 4.0;
+    double track_y = (static_cast<double>(height) - track_h) * 0.5;
+    cairo_set_source_rgba(cr, 0.2275, 0.2275, 0.2275, 1.0); // #3a3a3a
+    cairo_rectangle(cr, 0.0, track_y, static_cast<double>(width), track_h);
+    cairo_fill(cr);
+
+    double frac = 0.0;
+    if (self->audio_bar_state_.duration_ms > 0) {
+        frac = std::clamp(
+            static_cast<double>(self->audio_bar_state_.pos_ms) /
+                static_cast<double>(self->audio_bar_state_.duration_ms),
+            0.0, 1.0);
+    }
+    double fill_w = frac * static_cast<double>(width);
+    if (fill_w > 0.0) {
+        cairo_set_source_rgba(cr, 0.3725, 0.6863, 1.0, 1.0); // #5fafff
+        cairo_rectangle(cr, 0.0, track_y, fill_w, track_h);
+        cairo_fill(cr);
+    }
+    double head_x = std::clamp(fill_w - 1.0, 0.0, std::max(0.0, static_cast<double>(width) - 2.0));
+    double head_y = (static_cast<double>(height) - 12.0) * 0.5;
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+    cairo_rectangle(cr, head_x, head_y, 2.0, 12.0);
+    cairo_fill(cr);
+}
+
+void Frame::on_audio_seek_pressed(GtkGestureClick * /*gesture*/, int /*n_press*/, double x, double /*y*/, gpointer user_data) {
+    auto *self = static_cast<Frame *>(user_data);
+    self->seek_audio_from_x(x, true);
+}
+
+void Frame::on_audio_seek_drag_begin(GtkGestureDrag * /*gesture*/, double start_x, double /*start_y*/, gpointer user_data) {
+    auto *self = static_cast<Frame *>(user_data);
+    self->audio_scrubbing_ = true;
+    self->audio_drag_start_x_ = start_x;
+}
+
+void Frame::on_audio_seek_drag_update(GtkGestureDrag * /*gesture*/, double offset_x, double /*offset_y*/, gpointer user_data) {
+    auto *self = static_cast<Frame *>(user_data);
+    if (!self->audio_scrubbing_) return;
+    self->seek_audio_from_x(self->audio_drag_start_x_ + offset_x, false);
+}
+
+void Frame::on_audio_seek_drag_end(GtkGestureDrag * /*gesture*/, double offset_x, double /*offset_y*/, gpointer user_data) {
+    auto *self = static_cast<Frame *>(user_data);
+    if (!self->audio_scrubbing_) return;
+    self->audio_scrubbing_ = false;
+    self->seek_audio_from_x(self->audio_drag_start_x_ + offset_x, true);
+}
+
+void Frame::on_audio_btn_clicked(GtkButton *btn, gpointer user_data) {
+    auto *self = static_cast<Frame *>(user_data);
+    const char *act = static_cast<const char *>(g_object_get_data(G_OBJECT(btn), "lr-audio-act"));
+    self->invoke_audio_bar_action(act, janet_wrap_nil());
+}
+
+void Frame::scroll_repl_to_bottom() {
+    if (!repl_history_buf_ || !repl_history_view_) return;
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(repl_history_buf_, &end);
+    if (!repl_end_mark_) {
+        repl_end_mark_ = gtk_text_buffer_create_mark(repl_history_buf_, "lr-repl-end", &end, FALSE);
+    } else {
+        gtk_text_buffer_move_mark(repl_history_buf_, repl_end_mark_, &end);
+    }
+    gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(repl_history_view_), repl_end_mark_, 0.0, TRUE, 0.0, 1.0);
+    if (repl_scroll_) {
+        if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(repl_scroll_))) {
+            double lower = gtk_adjustment_get_lower(vadj);
+            double upper = gtk_adjustment_get_upper(vadj);
+            double page = gtk_adjustment_get_page_size(vadj);
+            if (upper > page && page > 1.0) {
+                gtk_adjustment_set_value(vadj, std::max(lower, upper - page));
+            }
+        }
+    }
+}
+
+void Frame::scroll_repl_by(double dy) {
+    if (!repl_scroll_) return;
+    GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(repl_scroll_));
+    if (!vadj) return;
+    double lower = gtk_adjustment_get_lower(vadj);
+    double upper = gtk_adjustment_get_upper(vadj);
+    double page = gtk_adjustment_get_page_size(vadj);
+    double max_val = std::max(lower, upper - page);
+    double cur = gtk_adjustment_get_value(vadj);
+    gtk_adjustment_set_value(vadj, std::clamp(cur + dy, lower, max_val));
+}
+
 void Frame::append_repl_line(const std::string &line) {
     if (!window_ || !repl_history_buf_) return;
+    bool stick_to_bottom = true;
+    if (repl_scroll_) {
+        if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(repl_scroll_))) {
+            double lower = gtk_adjustment_get_lower(vadj);
+            double max_val = std::max(lower,
+                                      gtk_adjustment_get_upper(vadj) - gtk_adjustment_get_page_size(vadj));
+            stick_to_bottom = gtk_adjustment_get_value(vadj) >= max_val - 8.0;
+        }
+    }
     GtkTextIter end;
     gtk_text_buffer_get_end_iter(repl_history_buf_, &end);
     std::string text = line + "\n";
     gtk_text_buffer_insert(repl_history_buf_, &end, text.c_str(), static_cast<gint>(text.size()));
-    if (repl_history_view_) {
-        gtk_text_buffer_get_end_iter(repl_history_buf_, &end);
-        gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(repl_history_view_), &end, 0.0, FALSE, 0.0, 1.0);
-    }
+    if (stick_to_bottom) scroll_repl_to_bottom();
 }
 
 void Frame::set_scrollbars_visible(bool visible) {
@@ -807,6 +1113,11 @@ void Frame::update_corfu_completions() {
     }
     corfu_visible_ = true;
     gtk_widget_set_visible(corfu_popup_, TRUE);
+    if (corfu_scroll_) {
+        if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(corfu_scroll_))) {
+            gtk_adjustment_set_value(vadj, 0.0);
+        }
+    }
     gtk_widget_queue_allocate(root_overlay_);
 }
 
@@ -816,6 +1127,30 @@ void Frame::move_corfu_selection(int delta) {
     corfu_selected_ = (corfu_selected_ + delta + n) % n;
     if (GtkListBoxRow *r = gtk_list_box_get_row_at_index(GTK_LIST_BOX(corfu_list_), corfu_selected_)) {
         gtk_list_box_select_row(GTK_LIST_BOX(corfu_list_), r);
+        if (corfu_scroll_) {
+            if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(corfu_scroll_))) {
+                double val = gtk_adjustment_get_value(vadj);
+                double page = gtk_adjustment_get_page_size(vadj);
+                double upper = gtk_adjustment_get_upper(vadj);
+                graphene_rect_t b{};
+                if (page > 1.0 && gtk_widget_compute_bounds(GTK_WIDGET(r), corfu_list_, &b) && b.size.height > 0.0f) {
+                    if (b.origin.y < val) {
+                        gtk_adjustment_set_value(vadj, std::max(0.0, static_cast<double>(b.origin.y)));
+                    } else if (b.origin.y + b.size.height > val + page) {
+                        gtk_adjustment_set_value(vadj, std::min(std::max(0.0, upper - page),
+                                                                static_cast<double>(b.origin.y + b.size.height) - page));
+                    }
+                } else if (upper > page && n > 0) {
+                    double row_h = upper / static_cast<double>(n);
+                    double ry = static_cast<double>(corfu_selected_) * row_h;
+                    if (ry < val) {
+                        gtk_adjustment_set_value(vadj, std::max(0.0, ry));
+                    } else if (ry + row_h > val + page) {
+                        gtk_adjustment_set_value(vadj, std::min(std::max(0.0, upper - page), ry + row_h - page));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -892,6 +1227,45 @@ bool Frame::simulate_repl_text(const std::string &text) {
     updating_repl_entry_ = false;
     update_corfu_completions();
     return true;
+}
+
+bool Frame::simulate_repl_eval(const std::string &code) {
+    if (!repl_entry_) return false;
+    if (!repl_open_) toggle_repl(true);
+    hide_corfu();
+    updating_repl_entry_ = true;
+    gtk_editable_set_text(GTK_EDITABLE(repl_entry_), code.c_str());
+    gtk_editable_set_position(GTK_EDITABLE(repl_entry_), static_cast<int>(code.size()));
+    updating_repl_entry_ = false;
+    on_repl_activate(GTK_ENTRY(repl_entry_), this);
+    return true;
+}
+
+std::string Frame::repl_history_text() const {
+    if (!repl_history_buf_) return {};
+    GtkTextIter start, end;
+    gtk_text_buffer_get_start_iter(repl_history_buf_, &start);
+    gtk_text_buffer_get_end_iter(repl_history_buf_, &end);
+    char *txt = gtk_text_buffer_get_text(repl_history_buf_, &start, &end, FALSE);
+    std::string out = txt ? txt : "";
+    if (txt) g_free(txt);
+    return out;
+}
+
+double Frame::repl_scroll_value() const {
+    if (!repl_scroll_) return 0.0;
+    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(repl_scroll_))) {
+        return gtk_adjustment_get_value(vadj);
+    }
+    return 0.0;
+}
+
+double Frame::corfu_scroll_value() const {
+    if (!corfu_scroll_) return 0.0;
+    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(corfu_scroll_))) {
+        return gtk_adjustment_get_value(vadj);
+    }
+    return 0.0;
 }
 
 bool Frame::simulate_corfu_hover(int idx) {
@@ -1073,6 +1447,10 @@ bool Frame::simulate_key_str(const std::string &key_str) {
         return true;
     }
 
+    if (repl_open_ && on_repl_key(nullptr, keyval, 0, state, this) == TRUE) {
+        return true;
+    }
+
     return on_key_pressed(nullptr, keyval, 0, state, this) == TRUE;
 }
 
@@ -1133,6 +1511,15 @@ void Frame::on_sidebar_row_activated(GtkListBox * /*box*/, GtkListBoxRow *row, g
     }
 }
 
+gboolean Frame::on_repl_prompt_scroll(GtkEventControllerScroll *ctrl, double /*dx*/, double dy, gpointer user_data) {
+    auto *self = static_cast<Frame *>(user_data);
+    if (!self) return FALSE;
+    GdkScrollUnit unit = gtk_event_controller_scroll_get_unit(ctrl);
+    double step = (unit == GDK_SCROLL_UNIT_SURFACE) ? dy : (dy * 48.0);
+    self->scroll_repl_by(step);
+    return TRUE;
+}
+
 void Frame::on_repl_changed(GtkEditable * /*editable*/, gpointer user_data) {
     auto *self = static_cast<Frame *>(user_data);
     if (self->updating_repl_entry_ || !self->repl_open_) return;
@@ -1158,10 +1545,11 @@ void Frame::on_repl_activate(GtkEntry *entry, gpointer user_data) {
 
     Janet out = janet_wrap_nil();
     std::string err;
-    if (JanetVm::instance().eval_string(code, "<repl>", &out, &err)) {
+    if (JanetVm::instance().eval_string(code, "<repl>", &out, &err, /*report=*/false)) {
         self->append_repl_line("[OK] " + JanetVm::instance().format_value(out));
     } else {
         self->append_repl_line("[ERR] " + err);
+        App::instance().log_to_janet("error", err);
     }
 }
 
@@ -1170,6 +1558,26 @@ gboolean Frame::on_repl_key(GtkEventControllerKey * /*ctrl*/, guint keyval, guin
     bool ctrl = (state & GDK_CONTROL_MASK) != 0;
     if (keyval == GDK_KEY_Escape || (ctrl && (keyval == GDK_KEY_g || keyval == GDK_KEY_G))) {
         self->toggle_repl(false);
+        return TRUE;
+    }
+    if (keyval == GDK_KEY_Page_Up || (!self->corfu_visible_ && ctrl && (keyval == GDK_KEY_u || keyval == GDK_KEY_U))) {
+        double step = 80.0;
+        if (self->repl_scroll_) {
+            if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->repl_scroll_))) {
+                step = std::max(80.0, gtk_adjustment_get_page_size(vadj) * 0.8);
+            }
+        }
+        self->scroll_repl_by(-step);
+        return TRUE;
+    }
+    if (keyval == GDK_KEY_Page_Down || (!self->corfu_visible_ && ctrl && (keyval == GDK_KEY_d || keyval == GDK_KEY_D))) {
+        double step = 80.0;
+        if (self->repl_scroll_) {
+            if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->repl_scroll_))) {
+                step = std::max(80.0, gtk_adjustment_get_page_size(vadj) * 0.8);
+            }
+        }
+        self->scroll_repl_by(step);
         return TRUE;
     }
     if (self->corfu_visible_) {

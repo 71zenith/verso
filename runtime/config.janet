@@ -188,7 +188,7 @@
     ".lr-wk-desc { font-family: " sans "; font-size: " sz-mono "px; color: " b5 "; }\n"
     ".lr-popover-card { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 10px 26px rgba(0,0,0,0.78); padding: " (px (* 10 sc)) " " (px (* 12 sc)) "; }\n"
     ".lr-popover-text { font-family: " sans "; font-size: 13px; line-height: 1.4; color: " b5 "; }\n"
-    ".lr-toast { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 6px 18px rgba(0,0,0,0.65); padding: 7px 12px; color: " b5 "; font-family: " sans "; font-size: 12.5px; }\n"
+    ".lr-toast { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 6px 18px rgba(0,0,0,0.65); padding: 8px 14px; color: " b5 "; font-family: " sans "; font-size: 14px; }\n"
     ".lr-toast-info { border-left: 3px solid " b7 "; }\n"
     ".lr-toast-warn { border-left: 3px solid " b9 "; }\n"
     ".lr-toast-error { border-left: 3px solid " bA "; }\n"
@@ -206,6 +206,13 @@
     ".lr-list-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 600; color: " b6 "; }\n"
     ".lr-list-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
     ".lr-list-meta { font-family: " mono "; font-size: 11.5px; color: " b4 "; }\n"
+    ".lr-audio-bar { background-color: #262626; border-top: 1px solid " ((theme/palette :verso-dark) :base02) "; color: " ((theme/palette :verso-dark) :base05) "; min-height: 34px; padding: " (px (* 4 sc)) " " (px (* 14 sc)) "; }\n"
+    ".lr-audio-btn { background-color: transparent; background-image: none; border: none; box-shadow: none; color: " ((theme/palette :verso-dark) :base05) "; font-family: " mono "; font-size: " sz-mono "px; min-width: 26px; min-height: 24px; padding: 2px 6px; }\n"
+    ".lr-audio-btn:hover { background-color: " ((theme/palette :verso-dark) :base02) "; color: " ((theme/palette :verso-dark) :base06) "; }\n"
+    ".lr-audio-time { color: " ((theme/palette :verso-dark) :base04) "; font-family: " mono "; font-size: 11.5px; }\n"
+    ".lr-audio-speaker { background-color: " ((theme/palette :verso-dark) :base01) "; border: 1px solid " ((theme/palette :verso-dark) :base02) "; color: " ((theme/palette :verso-dark) :base0B) "; font-family: " sans "; font-size: 11.5px; font-weight: 600; padding: 1px 6px; }\n"
+    ".lr-audio-speed { background-color: " ((theme/palette :verso-dark) :base01) "; background-image: none; border: 1px solid " ((theme/palette :verso-dark) :base02) "; box-shadow: none; color: " ((theme/palette :verso-dark) :base05) "; font-family: " mono "; font-size: 11.5px; min-height: 22px; padding: 1px 8px; }\n"
+    ".lr-audio-speed:hover { background-color: " ((theme/palette :verso-dark) :base02) "; color: " ((theme/palette :verso-dark) :base06) "; }\n"
     ".vr-hide-scrollbars scrollbar { min-width: 0px; min-height: 0px; opacity: 0; margin: 0px; padding: 0px; }\n"
     ".vr-hide-scrollbars scrollbar slider { min-width: 0px; min-height: 0px; }\n"))
 
@@ -496,6 +503,19 @@
 (defopt :discord-show-page true {:doc "Include current page / total in Discord Rich Presence" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-show-page v))})
 (defopt :discord-idle-text "On the dashboard" {:doc "Activity status text when no document is open" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-idle-text v))})
 
+# 11. Offline Multi-Voice TTS
+(defopt :tts-baker-cmd "uv run --project tools/verso_tts_baker verso-bake" {:doc "External CLI command used to bake chapter TTS audio & alignment"})
+(defopt :tts-audio-dir "" {:doc "Cache directory for baked TTS audio/manifests (empty uses $XDG_CACHE_HOME/verso/tts)"})
+(defopt :tts-engine :pocket {:doc "TTS synthesis engine (:pocket or :kitten)"})
+(defopt :tts-model "" {:doc "Optional TTS engine model override"})
+(defopt :tts-attribution-mode :llm {:doc "Speaker attribution mode (:llm, :heuristic, or :narrator-only)"})
+(defopt :tts-llm-endpoint "http://127.0.0.1:52625/v1" {:doc "OpenAI-compatible FastFlowLM endpoint for speaker attribution"})
+(defopt :tts-llm-model "" {:doc "FastFlowLM model ID override (blank auto-detects)"})
+(defopt :tts-narrator-voice "alba" {:doc "Default narrator voice ID"})
+(defopt :tts-default-speed 1.0 {:doc "Default TTS playback speed factor (0.5 .. 3.0)"})
+(defopt :tts-pause-dialogue-ms 180 {:doc "Pause duration before/after dialogue turns (ms)"})
+(defopt :tts-pause-paragraph-ms 350 {:doc "Pause duration between paragraphs (ms)"})
+
 # ---------- Exhaustive ~/.config/verso/init.janet Template ----------
 
 (defn config/user-init-path []
@@ -620,6 +640,19 @@
 # (set-opt :discord-show-chapter true)
 # (set-opt :discord-show-page true)
 # (set-opt :discord-idle-text "On the dashboard")
+
+# ── 11. Offline Multi-Voice TTS ───────────────────────────────────────────────
+# (set-opt :tts-baker-cmd "uv run --project tools/verso_tts_baker verso-bake")
+# (set-opt :tts-audio-dir "")                      # Empty uses $XDG_CACHE_HOME/verso/tts
+# (set-opt :tts-engine :pocket)                    # :pocket | :kitten
+# (set-opt :tts-model "")
+# (set-opt :tts-attribution-mode :llm)             # :llm | :heuristic | :narrator-only
+# (set-opt :tts-llm-endpoint "http://127.0.0.1:52625/v1")
+# (set-opt :tts-llm-model "")
+# (set-opt :tts-narrator-voice "alba")
+# (set-opt :tts-default-speed 1.0)                 # 0.5 .. 3.0
+# (set-opt :tts-pause-dialogue-ms 180)
+# (set-opt :tts-pause-paragraph-ms 350)
 ```)
 
 (defn- mkdir-p [dir]

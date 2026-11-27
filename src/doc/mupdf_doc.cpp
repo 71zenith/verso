@@ -1073,6 +1073,91 @@ StextHit MuPdfDocState::stext_char_info(int page_1b, int char_idx) const {
     return fill_hit_from_idx(st->chars, idx, true);
 }
 
+namespace {
+bool is_stext_ws(int cp) {
+    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' ||
+           cp == 0x00A0 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+}
+} // namespace
+
+std::vector<StextWord> MuPdfDocState::stext_words(int page_1b) const {
+    std::lock_guard lk(doc_mu_);
+    std::vector<StextWord> words;
+    if (!doc_ || !doc_ctx_ || page_1b < 1 || page_1b > page_count_) return words;
+
+    const CachedStext *st = const_cast<MuPdfDocState *>(this)->get_stext_locked(doc_ctx_, page_1b - 1);
+    if (!st || !st->raw) return words;
+
+    int next_idx = 0;
+    int block_no = 0;
+    for (fz_stext_block *b = st->raw->first_block; b != nullptr; b = b->next, ++block_no) {
+        if (b->type != FZ_STEXT_BLOCK_TEXT) continue;
+        int line_no = 0;
+        for (fz_stext_line *l = b->u.t.first_line; l != nullptr; l = l->next, ++line_no) {
+            std::string cur_text;
+            RectF cur_rect{};
+            bool has_char = false;
+
+            auto flush_word = [&]() {
+                if (!has_char || cur_text.empty()) {
+                    cur_text.clear();
+                    has_char = false;
+                    return;
+                }
+                bool merged = false;
+                if (!words.empty() &&
+                    (words.back().block != block_no || words.back().line != line_no) &&
+                    g_unichar_islower(g_utf8_get_char(cur_text.c_str()))) {
+                    auto &prev_t = words.back().text;
+                    if (prev_t.size() > 1 && prev_t.back() == '-') {
+                        prev_t.pop_back();
+                        prev_t += cur_text;
+                        words.back().bboxes.push_back(cur_rect);
+                        merged = true;
+                    } else if (prev_t.size() > 2 && prev_t.ends_with("\xC2\xAD")) {
+                        prev_t.resize(prev_t.size() - 2);
+                        prev_t += cur_text;
+                        words.back().bboxes.push_back(cur_rect);
+                        merged = true;
+                    }
+                }
+                if (!merged) {
+                    StextWord w;
+                    w.idx = next_idx++;
+                    w.page = page_1b;
+                    w.block = block_no;
+                    w.line = line_no;
+                    w.text = std::move(cur_text);
+                    w.bboxes.push_back(cur_rect);
+                    words.push_back(std::move(w));
+                }
+                cur_text.clear();
+                has_char = false;
+            };
+
+            for (fz_stext_char *c = l->first_char; c != nullptr; c = c->next) {
+                if (is_stext_ws(c->c)) {
+                    flush_word();
+                    continue;
+                }
+                RectF cb = rect_from_quad(c->quad);
+                if (!has_char) {
+                    cur_rect = cb;
+                    has_char = true;
+                } else {
+                    cur_rect.x0 = std::min(cur_rect.x0, cb.x0);
+                    cur_rect.y0 = std::min(cur_rect.y0, cb.y0);
+                    cur_rect.x1 = std::max(cur_rect.x1, cb.x1);
+                    cur_rect.y1 = std::max(cur_rect.y1, cb.y1);
+                }
+                append_utf8(c->c, cur_text);
+            }
+            flush_word();
+        }
+    }
+    return words;
+}
+
 void MuPdfDocState::search_async(const std::string &query,
                                  const SearchOptions &opts,
                                  WorkerPool &pool,

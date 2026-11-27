@@ -61,5 +61,9 @@ void register_portal_ext(JanetTable *env);
 void register_ocr_ext(JanetTable *env);
 void register_calibre_ext(JanetTable *env);
 void register_discord_ext(JanetTable *env);
+void register_audio_ext(JanetTable *env);
+void shutdown_audio_ext();
+void register_proc_ext(JanetTable *env);
+void shutdown_proc_ext();
 
 } // namespace lr

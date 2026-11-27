@@ -7,6 +7,7 @@ import sqlite3
 import struct
 import subprocess
 import tempfile
+import wave
 import zipfile
 import zlib
 from pathlib import Path
@@ -93,7 +94,9 @@ def make_pdf(path: Path) -> None:
             b"0 -28 Td /F1 12 Tf ([1] Footnote definition explaining lexical closures.) Tj ET"
         ),
         12: stream_obj(
-            b"BT /F1 16 Tf 72 720 Td (Chapter 3 Evaluators and Compilers) Tj ET"
+            b"BT /F1 16 Tf 72 720 Td (Chapter 3 Evaluators and Compilers) Tj "
+            b"0 -24 Td /F1 12 Tf (Cross-line hyphen-) Tj "
+            b"0 -18 Td (ated word check.) Tj ET"
         ),
         13: (
             b"<< /Type /Annot /Subtype /Link /Rect [72 650 180 676] "
@@ -334,6 +337,15 @@ def make_calibre_mock(cal_dir: Path, sample_pdf: Path) -> None:
     conn.close()
 
 
+def make_silent_wav(path: Path, duration_ms: int = 1000, sample_rate: int = 16000) -> None:
+    n_frames = int(sample_rate * duration_ms / 1000)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * n_frames)
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     sample_pdf = OUT_DIR / "sample.pdf"
@@ -343,10 +355,11 @@ def main() -> None:
     make_cbz(OUT_DIR / "sample.cbz")
     make_zip(OUT_DIR / "sample.zip")
     make_png(OUT_DIR / "sample.png")
+    make_silent_wav(OUT_DIR / "silent_1s.wav")
     make_ocr_fixtures(OUT_DIR / "ocr_sample.png", OUT_DIR / "ocr_sample.pdf")
     make_yomitan_zip(OUT_DIR / "yomitan_sample.zip")
     make_calibre_mock(OUT_DIR / "calibre_mock", sample_pdf)
-    print(f"Generated v0.1 fixtures in {OUT_DIR}")
+    print(f"Generated v0.2 fixtures in {OUT_DIR}")
 
 
 if __name__ == "__main__":

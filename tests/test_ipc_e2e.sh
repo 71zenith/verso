@@ -25,6 +25,7 @@ mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
 
 export VERSO_DB_PATH="$DB"
 export VERSO_RUNTIME_DIR="$ROOT_DIR/runtime"
+export VERSO_AUDIO_NULL="1"
 
 DAEMON_PID=""
 
@@ -356,7 +357,7 @@ AUDIT_RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (assert (>= spc-leaf-count 45))
 
   # B. Execute every registered defcmd cleanly and verify zero errors
-  (def skip-cmds @{\"app/quit\" true \"file/open-portal\" true \"yomitan/import-file\" true})
+  (def skip-cmds @{\"app/quit\" true \"file/open-portal\" true \"yomitan/import-file\" true \"tts/bake-chapter\" true \"tts/bake-book\" true})
   (var cmd-count 0)
   (def sorted-cmds (sort (keys commands/registry)))
   (each cname sorted-cmds
@@ -381,6 +382,7 @@ AUDIT_RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
       (ui/popover-hide)
       (dispatch-key cf \"ESC\")
       (when (get ui/zen-state cf) (ui/toggle-zen cf))
+      (tts/stop)
       (set-opt :discord-rpc-enabled false)
       (while (> (length (frame/list)) 1)
         (frame/close (last (frame/list))))
@@ -434,14 +436,14 @@ V22_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (assert (not (c3 :repl-open)))
   (assert (not (c3 :visible)))
 
-  # *Log* zoom controls & :log-mode
+  # *Log* font size is config-only & :log-mode
   (log/open)
   (def log-bid (pane/get-buf (pane/current)))
   (assert (mode/active? log-bid :log-mode))
-  (dispatch-key fid \"+\")
+  (assert (nil? (get (get-in modes/registry [:log-mode :keymap]) \"+\")))
+  (set-opt :log-font-size 18)
   (assert (= (get-opt :log-font-size) 18))
-  (dispatch-key fid \"0\")
-  (assert (= (get-opt :log-font-size) 16))
+  (set-opt :log-font-size 16)
   (pane/set-buf pid bid)
 
   # Viewport-anchored Caret/Visual via doc/caret-anchor
@@ -556,6 +558,150 @@ SCROLL_FINAL=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   true)")
 test "$SCROLL_FINAL" = "true"
 echo "[PASS] Smooth scrolling convergence, direction-reversal cancellation, mid-page fit & TOC sidebar scroll"
+
+# 10c. Offline multi-voice TTS bake-and-play, cast lock preservation, pre-baked playback & mini audio bar
+cat > "$TMP_ROOT/mock-baker.sh" <<EOF
+#!/usr/bin/env python3
+import json, shutil, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+manifest = Path(args[args.index("--manifest") + 1])
+out_dir = Path(args[args.index("--output-dir") + 1])
+out_dir.mkdir(parents=True, exist_ok=True)
+m = json.loads(manifest.read_text(encoding="utf-8"))
+ch_idx = int(m["chapter_idx"])
+audio_out = out_dir / f"ch_{ch_idx}.wav"
+shutil.copyfile("$FIXTURES/silent_1s.wav", audio_out)
+print(json.dumps({"type": "progress", "fraction": 0.5, "stage": "synthesizing 1/2"}), flush=True)
+print(json.dumps({"type": "log", "level": "info", "msg": "mock bake running"}), flush=True)
+words_out = []
+for i, w in enumerate(m["words"][:5]):
+    words_out.append({
+        "start_ms": i * 180,
+        "end_ms": (i + 1) * 180,
+        "page": w["page"],
+        "word_idx": w["idx"],
+        "speaker": "Alice" if i > 0 else "Narrator",
+        "bboxes": w["bboxes"],
+    })
+aligned = {
+    "doc_hash": m["doc_hash"],
+    "chapter_idx": ch_idx,
+    "audio_path": str(audio_out),
+    "duration_ms": 1000,
+    "engine": m["config"]["engine"],
+    "cast": [
+        {"speaker": "Narrator", "aliases": [], "voice_id": "alba", "speed": 1.0, "color_hex": "#5fafff", "locked": False},
+        {"speaker": "Alice", "aliases": ["Ali"], "voice_id": "fantine", "speed": 1.0, "color_hex": "#00afaf", "locked": False},
+    ],
+    "words": words_out,
+}
+aligned_path = out_dir / f"ch_{ch_idx}.aligned.json"
+aligned_path.write_text(json.dumps(aligned), encoding="utf-8")
+print(json.dumps({"type": "done", "audio_path": str(audio_out), "aligned_path": str(aligned_path), "duration_ms": 1000, "cast": aligned["cast"]}), flush=True)
+EOF
+chmod +x "$TMP_ROOT/mock-baker.sh"
+
+TTS_PREP=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+  (def fid (frame/current))
+  (def pid (frame/active-pane fid))
+  (def bid (doc/open \"$FIXTURES/sample.pdf\"))
+  (pane/set-buf pid bid)
+  (doc/goto bid 1)
+
+  # Verify word extraction & cross-line hyphen merge
+  (def w1 (doc/stext-words bid 1))
+  (assert (not (nil? (find |(= ($ :text) \"Alice\") w1))))
+  (def w3 (doc/stext-words bid 3))
+  (def hw (find |(= ($ :text) \"hyphenated\") w3))
+  (assert (and hw (= (length (hw :bboxes)) 2)))
+
+  # Audio bar starts hidden at 0px
+  (def cs0 (frame/chrome-state fid))
+  (assert (not (cs0 :audio-bar)))
+  (assert (= (cs0 :audio-bar-height) 0))
+
+  # Lock Alice in tts_cast BEFORE baking to verify locked=1 preservation
+  (def dh (storage/doc-hash bid))
+  (sys/db-exec
+    \"INSERT OR REPLACE INTO tts_cast (doc_hash, speaker, aliases_json, voice_id, speed, color_hex, locked) VALUES (?1, 'Alice', '[]', 'custom-locked', 1.0, '#00afaf', 1);\"
+    @[dh])
+  (set-opt :tts-baker-cmd \"$TMP_ROOT/mock-baker.sh\")
+  (tts/bake-chapter)
+  true)")
+test "$TTS_PREP" = "true"
+
+# Poll until mock baker finishes & SQLite ingestion commits
+TTS_BAKED=""
+for _ in $(seq 1 60); do
+    TTS_BAKED=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+      (def bid (pane/get-buf (pane/current)))
+      (def dh (storage/doc-hash bid))
+      (def chs (sys/db-query \"SELECT chapter_idx FROM tts_chapters WHERE doc_hash = ?1 AND chapter_idx = 0;\" @[dh]))
+      (> (length chs) 0))" 2>/dev/null || echo "false")
+    if test "$TTS_BAKED" = "true"; then
+        break
+    fi
+    sleep 0.1
+done
+test "$TTS_BAKED" = "true"
+
+TTS_PLAY=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+  (def fid (frame/current))
+  (def bid (pane/get-buf (pane/current)))
+  (def dh (storage/doc-hash bid))
+  (def acast (sys/db-query \"SELECT voice_id, locked FROM tts_cast WHERE doc_hash = ?1 AND speaker = 'Alice';\" @[dh]))
+  (assert (= ((acast 0) :voice_id) \"custom-locked\"))
+  (assert (= ((acast 0) :locked) 1))
+  (def ncast (sys/db-query \"SELECT voice_id FROM tts_cast WHERE doc_hash = ?1 AND speaker = 'Narrator';\" @[dh]))
+  (assert (= ((ncast 0) :voice_id) \"alba\"))
+  (def wrows (sys/db-query \"SELECT count(*) AS cnt FROM tts_words WHERE doc_hash = ?1 AND chapter_idx = 0;\" @[dh]))
+  (assert (= ((wrows 0) :cnt) 5))
+  (assert (not (nil? (string/find \"[TTS] mock bake running\" (log/get-text)))))
+  (doc/goto bid 1)
+  (tts/play-pause)
+  (assert (= ((audio/state) :status) :playing))
+  true)")
+test "$TTS_PLAY" = "true"
+sleep 0.12
+
+TTS_ACTIVE=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+  (def fid (frame/current))
+  (def cs (frame/chrome-state fid))
+  (assert (cs :audio-bar))
+  (assert (>= (cs :audio-bar-height) 30))
+  (assert (>= (tts/state :last-seq) 0))
+  (assert (> (length (tts/state :last-ops)) 0))
+  (def bid (pane/get-buf (pane/current)))
+  # Verify Zen hides mini audio bar and restores it on exit
+  (set-opt :zen-fullscreen false)
+  (ui/toggle-zen fid)
+  (assert (not ((frame/chrome-state fid) :audio-bar)))
+  (ui/toggle-zen fid)
+  (assert ((frame/chrome-state fid) :audio-bar))
+  # Stop hides audio bar back to 0px
+  (tts/stop)
+  (assert (not ((frame/chrome-state fid) :audio-bar)))
+  (assert (= ((frame/chrome-state fid) :audio-bar-height) 0))
+  (assert (= ((audio/state) :status) :stopped))
+
+  # Verify pre-baked DB playback directly with zero baking
+  (def dh (storage/doc-hash bid))
+  (sys/db-exec
+    \"INSERT OR REPLACE INTO tts_chapters (doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine, updated_at) VALUES (?1, 1, 'Prebaked Ch 2', 2, 2, ?2, 1000, 'pocket', 1);\"
+    @[dh \"$FIXTURES/silent_1s.wav\"])
+  (sys/db-exec
+    \"INSERT OR REPLACE INTO tts_words (doc_hash, chapter_idx, seq, start_ms, end_ms, page, word_idx, speaker, bboxes_json) VALUES (?1, 1, 0, 0, 400, 2, 0, 'Narrator', '[[72,100,130,116]]');\"
+    @[dh])
+  (doc/goto bid 2)
+  (tts/play-pause)
+  (assert (= ((audio/state) :status) :playing))
+  (assert (= (tts/state :chapter-idx) 1))
+  (tts/stop)
+  true)")
+test "$TTS_ACTIVE" = "true"
+echo "[PASS] Offline multi-voice TTS bake-and-play, cast lock preservation, pre-baked DB playback & mini audio bar"
 
 # 11. Verify Workspace Session Save & Auto-Restore Across Daemon Restart
 SESS_PREP=$("$BIN" --no-spawn --socket "$SOCK" -e "(do

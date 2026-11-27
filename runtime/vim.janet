@@ -28,6 +28,8 @@
 (def caret/state @{})
 (def hint/state @{})
 (def jump/stacks @{}) # buf-id -> @{:back @[] :fwd @[]}
+(setdyn :verso/caret-state caret/state)
+(setdyn :verso/selection-state selection/mouse-state)
 
 (defn yank/perform
   "Copy `text` to system clipboard, record in SQLite, notify user & log to *Log*."
@@ -289,7 +291,7 @@
       (do
         (mode/disable bid :dark-mode)
         (if (mode/toggle bid :sepia-mode)
-          (let [pal (theme/palette)
+          (let [pal (theme/palette :sepia)
                 contrast (or (get-opt :dark-mode-contrast) 1.0)]
             (doc/set-recolor bid :sepia {:bg (pal :base00) :fg (pal :base05) :contrast contrast}))
           (doc/set-recolor bid :none))))))
@@ -378,9 +380,15 @@
 (defcmd ui/toggle-repl-cmd "Toggle live Janet REPL drawer" []
   (when-let [fid (cur-fid)] (ui/toggle-repl fid)))
 (defcmd ui/toggle-modeline-cmd "Toggle bottom modeline visibility" []
-  (when-let [fid (cur-fid)] (ui/toggle-modeline fid)))
+  (when-let [fid (cur-fid)
+             bid (cur-buf)
+             _reader (= (buf/type bid) :document)]
+    (ui/toggle-modeline fid)))
 (defcmd ui/toggle-topbar-cmd "Toggle top headerbar visibility" []
-  (when-let [fid (cur-fid)] (ui/toggle-topbar fid)))
+  (when-let [fid (cur-fid)
+             bid (cur-buf)
+             _reader (= (buf/type bid) :document)]
+    (ui/toggle-topbar fid)))
 
 (defcmd ui/toggle-header-progress-mode "Toggle header progress bar between :book and :chapter" []
   (def cur (keyword (get-opt :header-progress-mode :book)))
@@ -1021,6 +1029,18 @@
           "k" "help/describe-key"
           "b" "help/bindings"
           :_label "+help"}
+    "a" @{"p" "tts/play-pause"
+          "s" "tts/stop"
+          "b" "tts/bake-chapter"
+          "B" "tts/bake-book"
+          "c" "tts/cast-editor"
+          "j" "tts/chapter-picker"
+          "h" "tts/skip-back"
+          "l" "tts/skip-forward"
+          "+" "tts/speed-up"
+          "-" "tts/speed-down"
+          "v" "tts/toggle-bar"
+          :_label "+audio"}
     "q" @{"q" "app/quit"
           "s" "session/save"
           "r" "session/restore"
@@ -1059,9 +1079,6 @@
 (commands/set-key-hint "doc/next-page" "J | PGDN")
 (commands/set-key-hint "doc/prev-page" "K | PGUP")
 (commands/set-key-hint "smart/peek-or-lookup" "g k")
-(commands/set-key-hint "log/zoom-in" "+ / = (in *Log*)")
-(commands/set-key-hint "log/zoom-out" "- (in *Log*)")
-(commands/set-key-hint "log/zoom-reset" "0 (in *Log*)")
 (commands/set-key-hint "yomitan/lookup-at-point" "SPC d d")
 (commands/set-key-hint "yomitan/import-file" "SPC d i")
 (commands/set-key-hint "yomitan/download-prompt" "SPC d D")
@@ -1074,6 +1091,17 @@
 (commands/set-key-hint "analytics/open" "SPC h a")
 (commands/set-key-hint "help/describe-key" "SPC h k")
 (commands/set-key-hint "help/bindings" "SPC h b")
+(commands/set-key-hint "tts/play-pause" "SPC a p")
+(commands/set-key-hint "tts/stop" "SPC a s")
+(commands/set-key-hint "tts/bake-chapter" "SPC a b")
+(commands/set-key-hint "tts/bake-book" "SPC a B")
+(commands/set-key-hint "tts/cast-editor" "SPC a c")
+(commands/set-key-hint "tts/chapter-picker" "SPC a j")
+(commands/set-key-hint "tts/skip-back" "SPC a h")
+(commands/set-key-hint "tts/skip-forward" "SPC a l")
+(commands/set-key-hint "tts/speed-up" "SPC a +")
+(commands/set-key-hint "tts/speed-down" "SPC a -")
+(commands/set-key-hint "tts/toggle-bar" "SPC a v")
 (commands/set-key-hint "session/save" "SPC q s")
 (commands/set-key-hint "session/restore" "SPC q r")
 (commands/set-key-hint "app/quit" "SPC q q")

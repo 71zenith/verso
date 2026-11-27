@@ -75,22 +75,11 @@
     (def greeting-markup
       (string "<span foreground=\"" (pal :base05) "\">Hello, </span>"
               "<span foreground=\"" (pango-escape accent) "\">" (pango-escape uname) "</span>"))
-    (def hints-markup
-      (string "<span foreground=\"" (pal :base06) "\" weight=\"bold\">SPC f f</span>"
-              "<span foreground=\"" (pal :base04) "\"> open   </span>"
-              "<span foreground=\"" (pal :base06) "\" weight=\"bold\">SPC f o</span>"
-              "<span foreground=\"" (pal :base04) "\"> browse   </span>"
-              "<span foreground=\"" (pal :base06) "\" weight=\"bold\">SPC f l</span>"
-              "<span foreground=\"" (pal :base04) "\"> library   </span>"
-              "<span foreground=\"" (pal :base06) "\" weight=\"bold\">M-x</span>"
-              "<span foreground=\"" (pal :base04) "\"> commands</span>"))
 
     (def ops
       @[[:clear (pal :base00)]
         [:text cx cy greeting-markup
-         {:size 42 :font sans :bold true :markup true :align :center :color (pal :base05)}]
-        [:text cx (+ cy 58) hints-markup
-         {:size 13.5 :font mono :markup true :align :center :color (pal :base04)}]])
+         {:size 60 :font sans :bold true :markup true :align :center :color (pal :base05)}]])
     (canvas/draw target ops)))
 
 (defn welcome/ensure-buffer []

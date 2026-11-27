@@ -204,6 +204,26 @@ void test_mupdf_pdf_epub_and_render_region(const std::filesystem::path &tmp_dir)
     CHECK(ch0.valid);
     CHECK(ch0.line_end > ch0.line_start);
 
+    // Word geometry extraction + hyphenated line-break merging
+    auto words_p1 = pdf->stext_words(1);
+    CHECK(!words_p1.empty());
+    bool saw_alice = false;
+    for (const auto &w : words_p1) {
+        CHECK(!w.bboxes.empty());
+        if (w.text == "Alice") saw_alice = true;
+    }
+    CHECK(saw_alice);
+
+    auto words_p3 = pdf->stext_words(3);
+    bool saw_hyphenated = false;
+    for (const auto &w : words_p3) {
+        if (w.text == "hyphenated") {
+            CHECK(w.bboxes.size() == 2);
+            saw_hyphenated = true;
+        }
+    }
+    CHECK(saw_hyphenated);
+
     // Search smart-case vs case-sensitive vs regex
     bool search_done = false;
     std::vector<lr::SearchHit> search_hits;
@@ -649,9 +669,10 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (not (nil? (string/find \"colorized error line\" ltxt)))) "
         "  (def lbid (log/buffer-id)) "
         "  (assert (mode/active? lbid :log-mode)) "
-        "  (log/zoom-in) (assert (= (get-opt :log-font-size) 18)) "
-        "  (log/zoom-out) (assert (= (get-opt :log-font-size) 16)) "
-        "  (log/zoom-reset) (assert (= (get-opt :log-font-size) 16)) "
+        "  (assert (nil? (get (curenv) 'log/zoom-in))) "
+        "  (assert (nil? (get (get-in modes/registry [:log-mode :keymap]) \"+\"))) "
+        "  (set-opt :log-font-size 18) (assert (= (get-opt :log-font-size) 18)) "
+        "  (set-opt :log-font-size 16) "
         "  (set-opt :dashboard-username \"\") "
         "  (set-opt :dashboard-accent-color \"\") "
         "  (os/setenv \"USER\" \"env_reader_42\") "
@@ -948,6 +969,95 @@ void test_discord_rpc_mock(const std::filesystem::path &tmp_dir) {
     std::cout << "[PASS] Discord RPC IPC mock handshake, SET_ACTIVITY, clear, disconnect\n";
 }
 
+void test_audio_proc_and_tts() {
+    auto &vm = lr::JanetVm::instance();
+    Janet out = janet_wrap_nil();
+    std::string err;
+    std::string wav_path = std::string(VERSO_FIXTURES_DIR) + "/silent_1s.wav";
+
+    // 1. Test miniaudio engine via audio/* cfuns
+    CHECK(vm.eval_string(
+        "(var audio-ended false)\n"
+        "(assert (audio/load \"" + wav_path + "\" {:on-end (fn [] (set audio-ended true))}))\n"
+        "(assert (>= (audio/duration-ms) 990))\n"
+        "(assert (<= (audio/duration-ms) 1010))\n"
+        "(assert (audio/seek-ms 500))\n"
+        "(def pm (audio/position-ms))\n"
+        "(assert (and (>= pm 490) (<= pm 510)))\n"
+        "(assert (audio/set-speed 1.5))\n"
+        "(def st1 (audio/state))\n"
+        "(assert (= (st1 :speed) 1.5))\n"
+        "(assert (audio/set-speed 5.0))\n"
+        "(assert (= ((audio/state) :speed) 3.0))\n"
+        "(assert (audio/set-speed 0.1))\n"
+        "(assert (= ((audio/state) :speed) 0.5))\n"
+        "(assert (audio/set-speed 1.0))\n"
+        "(assert (audio/play))\n"
+        "(assert (= ((audio/state) :status) :playing))\n"
+        "(assert (audio/pause))\n"
+        "(assert (= ((audio/state) :status) :paused))\n"
+        "(assert (audio/stop))\n"
+        "(assert (= ((audio/state) :status) :stopped))\n"
+        "(assert (= (audio/position-ms) 0))\n"
+        "true",
+        "<audio-test>", &out, &err));
+    CHECK(janet_truthy(out));
+
+    // 2. Test proc/spawn-lines JSONL streaming + exit code
+    CHECK(vm.eval_string(
+        "(var proc-lines @[])\n"
+        "(var proc-done nil)\n"
+        "(def pid (proc/spawn-lines [\"/bin/sh\" \"-c\" \"printf '{\\\"type\\\":\\\"progress\\\",\\\"fraction\\\":0.5}\\n{\\\"type\\\":\\\"done\\\"}\\n'\"]\n"
+        "  {:on-line (fn [l] (array/push proc-lines l))\n"
+        "   :on-done (fn [rc se] (set proc-done [rc se]))}))\n"
+        "(assert (number? pid))\n"
+        "true",
+        "<proc-spawn>", &out, &err));
+    CHECK(janet_truthy(out));
+    pump_until([&]() {
+        Janet v = janet_wrap_nil();
+        vm.eval_string("proc-done", "<proc-wait>", &v, &err);
+        return !janet_checktype(v, JANET_NIL);
+    }, 5000);
+    CHECK(vm.eval_string(
+        "(do\n"
+        "  (assert (= (proc-done 0) 0))\n"
+        "  (assert (= (length proc-lines) 2))\n"
+        "  (assert (= ((json/decode (proc-lines 0)) :fraction) 0.5))\n"
+        "  (assert (= ((json/decode (proc-lines 1)) :type) \"done\"))\n"
+        "  true)",
+        "<proc-verify>", &out, &err));
+    CHECK(janet_truthy(out));
+
+    // 3. Test TTS schema, options, word binary search & SPC a short labels
+    CHECK(vm.eval_string(
+        "(do\n"
+        "  (assert (= (get-opt :tts-engine) :pocket))\n"
+        "  (assert (= (get-opt :tts-attribution-mode) :llm))\n"
+        "  (assert (= (get-opt :tts-narrator-voice) \"alba\"))\n"
+        "  (assert (= (get-opt :tts-default-speed) 1.0))\n"
+        "  (tts/init-schema)\n"
+        "  (def tbls (map |($ :name) (sys/db-query \"SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tts_%';\")))\n"
+        "  (assert (not (nil? (find |(= $ \"tts_cast\") tbls))))\n"
+        "  (assert (not (nil? (find |(= $ \"tts_chapters\") tbls))))\n"
+        "  (assert (not (nil? (find |(= $ \"tts_words\") tbls))))\n"
+        "  (def sample-words @[{:seq 0 :start_ms 0 :end_ms 200 :speaker \"Narrator\" :page 1 :bboxes [[0 0 10 10]]}\n"
+        "                      {:seq 1 :start_ms 250 :end_ms 500 :speaker \"Alice\" :page 1 :bboxes [[12 0 30 10]]}])\n"
+        "  (assert (= ((tts/find-word-at-ms sample-words 100) :seq) 0))\n"
+        "  (assert (nil? (tts/find-word-at-ms sample-words 220)))\n"
+        "  (assert (= ((tts/find-word-at-ms sample-words 300) :speaker) \"Alice\"))\n"
+        "  (def audio-map (get doom-leader-map \"a\"))\n"
+        "  (assert (table? audio-map))\n"
+        "  (eachp [k v] audio-map\n"
+        "    (when (string? k)\n"
+        "      (assert (<= (length (modes/short-label v)) 18))))\n"
+        "  true)",
+        "<tts-meta>", &out, &err));
+    CHECK(janet_truthy(out));
+
+    std::cout << "[PASS] miniaudio engine (load/seek/speed/state), proc/spawn-lines JSONL & TTS runtime\n";
+}
+
 } // namespace
 
 int main() {
@@ -961,6 +1071,7 @@ int main() {
     setenv("XDG_CACHE_HOME", (tmp_dir / "cache").c_str(), 1);
     setenv("XDG_DATA_HOME", (tmp_dir / "data").c_str(), 1);
     setenv("VERSO_NO_AUTO_DOWNLOAD", "1", 1);
+    setenv("VERSO_AUDIO_NULL", "1", 1);
 
     test_janet_vm_gc_and_pcall();
     test_fuzzy_orderless_json_crypto_zip();
@@ -972,11 +1083,14 @@ int main() {
     test_verso_janet_runtime(tmp_dir);
     test_streaming_http_and_yomitan_auto_download(tmp_dir);
     test_discord_rpc_mock(tmp_dir);
+    test_audio_proc_and_tts();
 
+    lr::shutdown_proc_ext();
+    lr::App::instance().worker_pool().shutdown();
+    lr::shutdown_audio_ext();
     lr::MainCallbackStore::instance().clear();
     lr::JobRegistry::instance().clear();
     lr::Database::instance().close();
-    lr::App::instance().worker_pool().shutdown();
     lr::JanetVm::instance().shutdown();
     std::filesystem::remove_all(tmp_dir);
     std::cout << "ALL VERSO CORE TESTS PASSED\n";

@@ -72,6 +72,15 @@ struct StextHit {
     RectF char_bbox{};
 };
 
+struct StextWord {
+    int idx = 0;
+    int page = 1;
+    int block = 0;
+    int line = 0;
+    std::string text;
+    std::vector<RectF> bboxes;
+};
+
 struct TileKey {
     uint64_t gen = 0;
     int page = 0;           // 0-based
@@ -118,6 +127,7 @@ public:
     virtual StextRangeResult stext_range(int /*page_1b*/, int /*start_idx*/, int /*end_idx*/) const { return {}; }
     virtual StextHit stext_hit_test(int /*page_1b*/, float /*pt_x*/, float /*pt_y*/) const { return {}; }
     virtual StextHit stext_char_info(int /*page_1b*/, int /*char_idx*/) const { return {}; }
+    virtual std::vector<StextWord> stext_words(int /*page_1b*/) const { return {}; }
 
     virtual void search_async(const std::string & /*query*/,
                               const SearchOptions & /*opts*/,

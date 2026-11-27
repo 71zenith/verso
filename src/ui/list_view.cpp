@@ -413,18 +413,18 @@ void on_list_click(GtkGestureClick * /*gesture*/, int /*n_press*/, double /*x*/,
     App::instance().focus_pane_by_id(impl->pane_id);
 }
 
-void build_sectioned_grid(ListViewImpl *impl, const BufferModel *buf) {
+void build_sectioned_view(ListViewImpl *impl, const BufferModel *buf, bool is_grid) {
     impl->sections.clear();
     impl->section_cards.clear();
     impl->selected_flat_idx = 0;
 
-    impl->grid_cols = std::clamp(buf->grid_cols, 2, 12);
+    impl->grid_cols = is_grid ? std::clamp(buf->grid_cols, 2, 12) : 1;
     int thumb_h = std::max(80, buf->thumb_h);
-    impl->active_kind = BufType::Grid;
+    impl->active_kind = is_grid ? BufType::Grid : BufType::List;
     impl->active_sectioned = true;
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
-    gtk_widget_add_css_class(root, "lr-sectioned-grid");
+    gtk_widget_add_css_class(root, is_grid ? "lr-sectioned-grid" : "lr-sectioned-list");
 
     guint n = g_list_model_get_n_items(G_LIST_MODEL(buf->list_store));
     guint i = 0;
@@ -470,7 +470,7 @@ void build_sectioned_grid(ListViewImpl *impl, const BufferModel *buf) {
         GtkWidget *flow = gtk_flow_box_new();
         gtk_widget_add_css_class(flow, "lr-series-flow");
         gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(flow), TRUE);
-        gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(flow), 2);
+        gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(flow), is_grid ? 2 : 1);
         gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(flow), static_cast<guint>(impl->grid_cols));
         gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(flow), 12);
         gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(flow), 12);
@@ -489,7 +489,7 @@ void build_sectioned_grid(ListViewImpl *impl, const BufferModel *buf) {
             guint flat = sec_start + static_cast<guint>(local);
             LispReadListItem *item = sec_items[static_cast<size_t>(local)];
 
-            CardWidgets *cw = create_card_widgets(true, thumb_h, true);
+            CardWidgets *cw = create_card_widgets(is_grid, thumb_h, is_grid);
             bind_card_widgets(cw, item, thumb_h);
             g_object_set_data_full(G_OBJECT(cw->root), "lr-card", cw, card_widgets_free);
 
@@ -529,7 +529,7 @@ void rebuild_inner_view(ListViewImpl *impl) {
     if (!buf || !buf->list_store) return;
 
     if (buf->list_sectioned) {
-        build_sectioned_grid(impl, buf.get());
+        build_sectioned_view(impl, buf.get(), buf->type == BufType::Grid);
         return;
     }
 
@@ -687,7 +687,7 @@ void lr_list_view_move_selection_2d(LispReadListView *view, int dx, int dy) {
             const auto &ref = cards[static_cast<size_t>(cur_flat)];
             int sidx = ref.section_idx;
             int local = ref.local_idx;
-            int cols = std::max(2, view->impl->grid_cols);
+            int cols = std::max(view->impl->active_kind == BufType::Grid ? 2 : 1, view->impl->grid_cols);
             int col = local % cols;
             if (dy > 0) {
                 if (local + cols < secs[static_cast<size_t>(sidx)].count) {

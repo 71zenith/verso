@@ -1,4 +1,4 @@
-# runtime/log.janet — Unified Colorized & Zoomable *Log* Buffer
+# runtime/log.janet — Unified Colorized *Log* Buffer (font size from :log-font-size)
 
 (import hooks :prefix "")
 (import commands :prefix "")
@@ -42,7 +42,7 @@
   (def pal (theme/palette))
   (string
     "<span foreground=\"" (pal :base07) "\" weight=\"bold\">verso *Log*</span>"
-    "<span foreground=\"" (pal :base04) "\">   (+/- zoom  ·  0 reset  ·  c clear)</span>\n\n"))
+    "<span foreground=\"" (pal :base04) "\">   (c clear)</span>\n\n"))
 
 (defn- ensure-log-mode [bid]
   (when bid
@@ -99,43 +99,12 @@
     (or (text/get-content bid) "")
     ""))
 
-(defn- apply-log-font-size [sz]
-  (def clamped (max 10 (min 36 sz)))
-  (set-opt :log-font-size clamped)
-  (try
-    (do
-      (def css (config/build-theme-css))
-      (set config/last-css css)
-      (ui/load-css css))
-    ([_ _] nil))
-  (ui/notify :info (string "Log font: " clamped "px") {:timeout-ms 900})
-  clamped)
-
-(defcmd log/zoom-in "Increase *Log* window font size" []
-  (apply-log-font-size (+ (or (get-opt :log-font-size) 16) 2)))
-
-(defcmd log/zoom-out "Decrease *Log* window font size" []
-  (apply-log-font-size (- (or (get-opt :log-font-size) 16) 2)))
-
-(defcmd log/zoom-reset "Reset *Log* window font size to 16px" []
-  (apply-log-font-size 16))
-
 (defcmd log/clear-cmd "Clear all entries in *Log*" []
   (log/clear)
   (ui/notify :info "*Log* cleared" {:timeout-ms 900}))
 
 (defmode :log-mode
-  {:keymap @{"+" "log/zoom-in"
-             "=" "log/zoom-in"
-             "C-=" "log/zoom-in"
-             "C-plus" "log/zoom-in"
-             "-" "log/zoom-out"
-             "_" "log/zoom-out"
-             "C--" "log/zoom-out"
-             "C-minus" "log/zoom-out"
-             "0" "log/zoom-reset"
-             "C-0" "log/zoom-reset"
-             "c" "log/clear-cmd"}
+  {:keymap @{"c" "log/clear-cmd"}
    :modeline "LOG"})
 
 (defcmd log/open "Open unified *Log* buffer" []

@@ -17,6 +17,7 @@
 (import plugins/magnifier :prefix "")
 (import plugins/calibre :prefix "")
 (import plugins/discord :prefix "")
+(import plugins/tts :prefix "")
 (import welcome :prefix "")
 (import library :prefix "")
 (import ui :prefix "")
@@ -29,14 +30,23 @@
 (analytics/init-schema)
 (completion/init-schema)
 (yomitan/init-schema)
+(tts/init-schema)
 
 # Give Corfu completion full access to all imported/core symbols
 (repl/set-env (curenv))
 
 (defn- apply-frame-chrome-opts [fid]
   (when (and fid (not (get ui/zen-state fid)))
-    (ui/toggle-topbar fid (true? (get-opt :show-headerline true)))
-    (ui/toggle-modeline fid (true? (get-opt :show-modeline true)))))
+    (def pid (frame/active-pane fid))
+    (def bid (when pid (pane/get-buf pid)))
+    (def reader? (and bid (= (buf/type bid) :document)))
+    (if reader?
+      (do
+        (ui/toggle-topbar fid (true? (get-opt :show-headerline true)))
+        (ui/toggle-modeline fid (true? (get-opt :show-modeline true))))
+      (do
+        (ui/toggle-topbar fid false)
+        (ui/toggle-modeline fid false)))))
 
 # IPC Handlers invoked by C++ daemon socket
 (defn ipc/set-activation-token [tok]
@@ -97,6 +107,8 @@
   {:priority 80})
 
 # First-launch user init.janet auto-export + load + fs/watch hot-reload
+(var user-init-reload-timer nil)
+
 (defn- init-user-config []
   (config/ensure-default-init)
   (def user-init (config/user-init-path))
@@ -109,7 +121,14 @@
       (fs/watch user-init
         (fn [_p ev]
           (when (or (= ev :changed) (= ev :created) (= ev :renamed))
-            (config/reload))))
+            (when user-init-reload-timer
+              (sys/timer-cancel user-init-reload-timer)
+              (set user-init-reload-timer nil))
+            (set user-init-reload-timer
+              (sys/timer 180
+                (fn []
+                  (set user-init-reload-timer nil)
+                  (config/reload)))))))
       ([_err _f] nil)))
   (ui/set-scrollbars (true? (get-opt :show-scrollbars false)))
   (doc/set-view-opts {:zoom-min (get-opt :zoom-min 0.25)

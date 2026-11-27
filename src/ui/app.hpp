@@ -28,6 +28,7 @@ struct WatchEntry {
     WatchId id = 0;
     std::string path;
     GFileMonitor *monitor = nullptr;
+    gint64 last_changed_us = 0;
     JanetRoot callback;
 };
 

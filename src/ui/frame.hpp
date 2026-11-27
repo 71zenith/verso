@@ -26,6 +26,17 @@ struct CorfuItem {
     std::string doc;
 };
 
+struct AudioBarState {
+    bool visible = false;
+    bool playing = false;
+    int64_t pos_ms = 0;
+    int64_t duration_ms = 0;
+    double speed = 1.0;
+    std::string speaker;
+    std::string speaker_color = "#5fafff";
+    std::string title;
+};
+
 class Frame {
 public:
     Frame(FrameId id,
@@ -78,6 +89,12 @@ public:
     void set_fullscreen(bool fs);
     bool is_fullscreen() const { return fullscreen_; }
 
+    void set_audio_bar(const AudioBarState &state);
+    void set_audio_bar_action_cb(uint64_t cb_id);
+    bool is_audio_bar_visible() const { return audio_bar_visible_; }
+    int audio_bar_height() const;
+    const AudioBarState &audio_bar_state() const { return audio_bar_state_; }
+
     void push_toast(const std::string &level, const std::string &msg, int timeout_ms);
     void present_with_token(const std::string &activation_token);
     void close_window();
@@ -85,10 +102,14 @@ public:
     bool handle_cancel_action();
     bool simulate_key_str(const std::string &key_str);
     bool simulate_repl_text(const std::string &text);
+    bool simulate_repl_eval(const std::string &code);
     bool simulate_corfu_hover(int idx);
     bool is_corfu_visible() const { return corfu_visible_; }
     bool is_corfu_doc_visible() const;
     int corfu_count() const { return static_cast<int>(corfu_items_.size()); }
+    std::string repl_history_text() const;
+    double repl_scroll_value() const;
+    double corfu_scroll_value() const;
     bool save_screenshot(const std::string &out_png_path);
 
 private:
@@ -99,8 +120,18 @@ private:
     void accept_corfu_selection();
     void move_corfu_selection(int delta);
     std::string current_repl_token(int *out_start_pos = nullptr) const;
+    void invoke_audio_bar_action(const char *action, Janet value);
+    void seek_audio_from_x(double x, bool emit_action);
+    void scroll_repl_to_bottom();
+    void scroll_repl_by(double dy);
 
     static void draw_progress_bar(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user_data);
+    static void draw_audio_seekbar(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user_data);
+    static void on_audio_seek_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
+    static void on_audio_seek_drag_begin(GtkGestureDrag *gesture, double start_x, double start_y, gpointer user_data);
+    static void on_audio_seek_drag_update(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data);
+    static void on_audio_seek_drag_end(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data);
+    static void on_audio_btn_clicked(GtkButton *btn, gpointer user_data);
     static gboolean get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widget, GdkRectangle *alloc, gpointer user_data);
     static gboolean on_close_request(GtkWindow *win, gpointer user_data);
     static void on_is_active_notify(GObject *obj, GParamSpec *pspec, gpointer user_data);
@@ -110,6 +141,7 @@ private:
     static void on_repl_changed(GtkEditable *editable, gpointer user_data);
     static void on_repl_activate(GtkEntry *entry, gpointer user_data);
     static gboolean on_repl_key(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer user_data);
+    static gboolean on_repl_prompt_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, gpointer user_data);
     static void on_corfu_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
     static void on_corfu_motion(GtkEventControllerMotion *ctrl, double x, double y, gpointer user_data);
     static void on_corfu_leave(GtkEventControllerMotion *ctrl, gpointer user_data);
@@ -156,15 +188,30 @@ private:
     GtkWidget *modeline_center_ = nullptr;
     GtkWidget *modeline_right_ = nullptr;
 
+    GtkWidget *audio_bar_ = nullptr;
+    GtkWidget *audio_play_btn_ = nullptr;
+    GtkWidget *audio_seek_area_ = nullptr;
+    GtkWidget *audio_time_lbl_ = nullptr;
+    GtkWidget *audio_speaker_lbl_ = nullptr;
+    GtkWidget *audio_speed_btn_ = nullptr;
+    bool audio_bar_visible_ = false;
+    bool audio_scrubbing_ = false;
+    double audio_drag_start_x_ = 0.0;
+    AudioBarState audio_bar_state_{};
+    uint64_t audio_bar_cb_id_ = 0;
+
     GtkWidget *repl_box_ = nullptr;
+    GtkWidget *repl_scroll_ = nullptr;
     GtkWidget *repl_history_view_ = nullptr;
     GtkTextBuffer *repl_history_buf_ = nullptr;
+    GtkTextMark *repl_end_mark_ = nullptr;
     GtkWidget *repl_entry_ = nullptr;
     std::vector<std::string> repl_cmd_history_;
     int repl_history_cursor_ = -1;
     bool updating_repl_entry_ = false;
 
     GtkWidget *corfu_popup_ = nullptr;
+    GtkWidget *corfu_scroll_ = nullptr;
     GtkWidget *corfu_list_ = nullptr;
     GtkWidget *corfu_doc_popup_ = nullptr;
     GtkWidget *corfu_doc_title_ = nullptr;

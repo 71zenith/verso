@@ -69,11 +69,16 @@
               (when (= library/buf-id (when-let [fid (frame/current) pid (frame/active-pane fid)] (pane/get-buf pid)))
                 (list/set-items library/buf-id library/items))))))))
 
+  (def series (string/trim (or (get row :series) "")))
+  (def sidx (or (get row :series-index) (get row :series_index)))
   @{:id path
     :path path
     :title title
     :author author
     :sub author
+    :series series
+    :series-index sidx
+    :section (if (empty? series) "Standalone" series)
     :meta (string/join meta-parts " · ")
     :thumb-path thumb
     :progress prog})
@@ -111,13 +116,31 @@
         (when (and (not (empty? (or (cb :thumb-path) ""))) (empty? (or (existing :thumb_path) "")))
           (put existing :thumb_path (cb :thumb-path)))
         (when (not (empty? (or (cb :title) "")))
-          (put existing :title (cb :title))))
+          (put existing :title (cb :title)))
+        (when (and (not (empty? (or (cb :series) ""))) (empty? (or (existing :series) "")))
+          (put existing :series (cb :series)))
+        (when (and (number? (get cb :series-index)) (nil? (get existing :series-index)))
+          (put existing :series-index (cb :series-index))))
       (put by-path p cb)))
 
   (def out @[])
   (eachp [_ r] by-path
     (array/push out (format-book-item r)))
-  (sort out (fn [a b] (< (string/ascii-lower (a :title)) (string/ascii-lower (b :title)))))
+  (sort out
+        (fn [a b]
+          (def sa (or (a :section) "Standalone"))
+          (def sb (or (b :section) "Standalone"))
+          (cond
+            (and (= sa "Standalone") (not= sb "Standalone")) false
+            (and (= sb "Standalone") (not= sa "Standalone")) true
+            (not= sa sb) (< (string/ascii-lower sa) (string/ascii-lower sb))
+            :else
+            (let [ia (or (a :series-index) 1000000000.0)
+                  ib (or (b :series-index) 1000000000.0)]
+              (if (not= ia ib)
+                (< ia ib)
+                (< (string/ascii-lower (or (a :title) ""))
+                   (string/ascii-lower (or (b :title) ""))))))))
   (set library/items out)
   (when library/buf-id
     (list/set-items library/buf-id library/items))
@@ -138,10 +161,16 @@
                 (put library/calibre-cache (b :path) b)))
             (library/rebuild-items)))))))
 
-(defcmd library/toggle-view "Toggle *Library* between :grid and :list layout" []
+(defn- library/layout-kind [layout]
+  (case layout
+    :grid :sectioned-grid
+    :list :sectioned-list
+    :grid))
+
+(defcmd library/toggle-view "Toggle *Library* between series-grouped grid and list layout" []
   (set library/layout (if (= library/layout :grid) :list :grid))
   (when library/buf-id
-    (list/set-layout library/buf-id library/layout {:cols 4 :thumb-h 190})
+    (list/set-layout library/buf-id (library/layout-kind library/layout) {:cols 4 :thumb-h 190})
     (ui/notify :info (string "Library layout: " (string library/layout)) {:timeout-ms 1200})))
 
 (defcmd library/filter "Filter *Library* catalog using Orderless" []
@@ -179,7 +208,7 @@
   (def alive? (and library/buf-id (find |(= $ library/buf-id) (buf/list))))
   (unless alive?
     (set library/buf-id (buf/create :grid {:title "*Library*" :internal true}))
-    (list/set-layout library/buf-id library/layout {:cols 4 :thumb-h 190})
+    (list/set-layout library/buf-id (library/layout-kind library/layout) {:cols 4 :thumb-h 190})
     (list/on-activate library/buf-id
       (fn [item]
         (when (and (or (table? item) (struct? item)) (item :path))

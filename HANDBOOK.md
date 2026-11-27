@@ -190,7 +190,7 @@ saving changes triggers `config/reload` automatically.
 | `analytics.janet` | Page dwell tracking, reading ETA estimation, canvas statistics dashboard |
 | `dialogue.janet` | Dialogue quote-span detection and highlighting mode |
 | `repl.janet` | Symbol completion & documentation extraction for the live REPL |
-| `log.janet` | Unified colorized & interactively zoomable `*Log*` buffer (`:log-mode`) |
+| `log.janet` | Unified colorized `*Log*` buffer (`:log-mode`); font size from `:log-font-size` |
 | `welcome.janet` | Minimal centered `*Welcome*` canvas dashboard with env username and rotating Base16 accents |
 | `library.janet` | `*Library*` grid/list catalog browser, thumbnail cache, Calibre import merge |
 | `plugins/footnote.janet` | Link click/double-click handling, cursor tracking, theme-aware peek popovers |
@@ -199,6 +199,7 @@ saving changes triggers `config/reload` automatically.
 | `plugins/magnifier.janet` | Circular magnifier lens mode (`m` / `SPC t m`), lens zoom/radius adjustments |
 | `plugins/calibre.janet` | Series-divided Calibre grid (`*Calibre*`, `SPC f c`), `#series_index` card formatting |
 | `plugins/discord.janet` | Discord Rich Presence lifecycle, activity formatting, `1.5s` debounce, `30s` reconnect backoff |
+| `plugins/tts.janet` | Offline bake-and-play multi-voice TTS read-along (`SPC a`), 30ms word highlights & mini player bar |
 
 ### `src/` — native core subsystems
 
@@ -207,8 +208,9 @@ saving changes triggers `config/reload` automatically.
 | `src/janet/` | `vm.*`, `bindings.*`, `helpers.hpp` | VM lifecycle, core & extension cfuns, Janet↔C++ bindings |
 | `src/core/` | `types.hpp`, `database.*`, `jobs.*`, `ipc.*`, `worker_pool.*` | Typed IDs, SQLite WAL engine, job registry, socket IPC, thread pool |
 | `src/doc/` | `doc_backend.hpp`, `mupdf_doc.*`, `cbz_doc.*`, `doc_view.*` | Document backends, GPU recoloring, hit-testing, viewport easing, selection |
-| `src/ui/` | `app.*`, `frame.*`, `pane.*`, `buffer.*`, `overlay.*`, `popover.*`, `canvas_view.*`, `list_view.*`, `theme_css.hpp` | Frame window tree, key/mouse dispatch, Corfu & hover doc popups, default stylesheet |
-| `src/ext/` | `http_ext.*`, `json_ext.*`, `fs_watch_ext.*`, `fuzzy_ext.*`, `img_ext.*`, `zip_ext.*`, `crypto_ext.*`, `portal_ext.*`, `ocr_ext.*`, `calibre_ext.*`, `discord_ext.*` | Asynchronous/extension builtins and desktop/external IPC clients |
+| `src/ui/` | `app.*`, `frame.*`, `pane.*`, `buffer.*`, `overlay.*`, `popover.*`, `canvas_view.*`, `list_view.*`, `theme_css.hpp` | Frame window tree, mini audio bar, key/mouse dispatch, Corfu & hover popups, CSS |
+| `src/ext/` | `http_ext.*`, `json_ext.*`, `fs_watch_ext.*`, `fuzzy_ext.*`, `img_ext.*`, `zip_ext.*`, `crypto_ext.*`, `portal_ext.*`, `ocr_ext.*`, `calibre_ext.*`, `discord_ext.*`, `audio_ext.*`, `proc_ext.*` | Asynchronous/extension builtins, miniaudio engine, line subprocess runner & IPC clients |
+| `third_party/` | `janet/`, `miniaudio/` | Vendored Janet 1.43.1 amalgamation & miniaudio 0.11.21 (`FLAC`/`WAV`/`MP3`) |
 | `src/main.cpp` | — | CLI parsing, runtime resolution, client/daemon fork handoff |
 
 ### `tests/`
@@ -665,7 +667,7 @@ there is nothing to link or import. Names are `<prefix>/<name>` because `binding
 | `(frame/list)` | array of `FrameId` | |
 | `(frame/set-fullscreen frame-id &opt bool)` | bool | **No arg = toggle**; explicit arg sets state. |
 | `(frame/is-fullscreen frame-id)` | bool | |
-| `(frame/chrome-state frame-id)` | table or nil | `:topbar :modeline :sidebar :repl :scrollbars :fullscreen` (all bool). |
+| `(frame/chrome-state frame-id)` | table or nil | `:topbar :modeline :sidebar :repl :scrollbars :fullscreen :audio-bar` (bool) and `:audio-bar-height` (`int`). |
 | `(frame/serialize frame-id)` | table or nil | `:frame-id :width :height :focused-pane :tree` — see [§8](#8-data-shapes-cheat-sheet). |
 | `(frame/screenshot frame-id path)` / `(frame/screenshot path)` | bool | Saves a PNG of the frame; used by tests/simulations. |
 
@@ -731,6 +733,7 @@ buffer, else the first attached pane.
 | `(doc/search buf-id query &opt opts callback)` | async; callback gets **one** argument: array of hits. opts `:case-mode` (`:smart` default, `:sensitive`, `:insensitive`), `:regex`. Caps at 1500 hits. |
 | `(doc/stext-range buf-id page start end)` | `{:text :quads :total}`; character indices. |
 | `(doc/stext-hit buf-id page x y)` / `(doc/stext-char buf-id page idx)` | hit table (see [§8](#8-data-shapes-cheat-sheet)) or nil. |
+| `(doc/stext-words buf-id page)` | array of `{:idx :page :block :line :text :bboxes}` with merged cross-line hyphens. |
 | `(doc/caret-anchor buf-id)` | `{:page :char-idx}` for the visible viewport text start, or nil. |
 | `(doc/links buf-id page)` | array of link tables. |
 | `(doc/screen-point buf-id page bbox)` | `{:x :y :w :h}` in widget/root-overlay coordinates; bbox is `[x0 y0 x1 y1]` or `{:x0 :y0 :x1 :y1}`. |
@@ -850,6 +853,8 @@ Real example (`vim.janet`, hint labels):
 | `(ui/set-scrollbars bool)` | global |
 | `(ui/popover-show buf-id [x0 y0 x1 y1] {:page :text :tex-id :max-w :markup})` | anchor bbox is **document-space** |
 | `(ui/popover-hide)` | nil |
+| `(ui/set-audio-bar frame-id opts)` | show/hide & update docked mini player bar (`:visible :playing :pos-ms :duration-ms :speed :speaker :speaker-color :title`) |
+| `(ui/on-audio-bar-action frame-id callback)` | callback `(action value)` for `:play-pause`, `:stop`, `:seek-ms`, `:skip-back`, `:skip-fwd`, `:prev-chapter`, `:cycle-speed` |
 
 ### 6.10 `input/*` — input mode & clipboard
 
@@ -1016,6 +1021,28 @@ RPC framing protocol on `$XDG_RUNTIME_DIR/discord-ipc-0..9` (and Flatpak/Snap va
 activity payload builder `discord/build-activity` (honoring `:discord-show-title`,
 `:discord-show-chapter`, `:discord-show-page`, `:discord-idle-text`), `1.5s` debounced sync on
 buffer/page/option events, and `30s` reconnect backoff on socket failure.
+
+### 7.12 `audio/*` — Sample-accurate offline audio engine
+
+Backed by vendored `miniaudio` (`src/ext/audio_ext.cpp`, `third_party/miniaudio/`), supporting native `.flac`, `.wav`, and `.mp3` decoding plus PipeWire/PulseAudio/ALSA playback (with automatic `ma_backend_null` fallback or forced via `VERSO_AUDIO_NULL=1`):
+
+| Call | Returns / behavior |
+|---|---|
+| `(audio/load path &opt {:on-end fn})` | bool; streams audio file, fires `:on-end` on GTK main thread |
+| `(audio/play)` / `(audio/pause)` / `(audio/stop)` | bool |
+| `(audio/seek-ms ms)` | bool; frame-accurate seek clamped `0..duration` |
+| `(audio/position-ms)` / `(audio/duration-ms)` | integer milliseconds |
+| `(audio/set-speed factor)` | bool; clamps `0.5`–`3.0` |
+| `(audio/state)` | `{:status :playing\|:paused\|:stopped :pos-ms N :duration-ms N :speed F :path str}` |
+
+### 7.13 `proc/*` — Async line-streaming subprocess runner
+
+Runs external CLI processes on `WorkerPool` (`src/ext/proc_ext.cpp`) so `sys/job-spawn`-style main-thread blocking never freezes the UI:
+
+| Call | Returns / behavior |
+|---|---|
+| `(proc/spawn-lines argv &opt {:on-line fn :on-done fn :cwd str})` | returns `proc-id`; streams stdout lines (`(on-line line)`) via `g_idle_add`, invokes `(on-done exit-code stderr)` on completion |
+| `(proc/kill proc-id)` | bool; sends `SIGTERM` cleanly |
 
 ---
 
@@ -1235,6 +1262,7 @@ Defined as `doom-leader-map` in `vim.janet` and installed with
 | `SPC s` | `s` search, `b` bookmarks, `m` add mark, `y` yanks, `p` footnote/link peek at point, `c` clear search |
 | `SPC d` | `d` Yomitan lookup, `i` import, `D` download URL, `u` download EN+JP defaults, `o`/`O` OCR page/document |
 | `SPC h` | `l` log (`+`/`=`/`-`/`_`/`0`/`c` in `:log-mode`), `a` analytics, `k` describe-key, `b` bindings |
+| `SPC a` | `p` play/pause, `s` stop, `b` bake chap, `B` bake book, `c` cast, `j` chapters, `h`/`l` `-10s`/`+10s`, `+`/`-` faster/slower, `v` toggle bar |
 | `SPC q` | `q` quit, `s` save session, `r` restore session |
 
 `C-w` is a parallel window-prefix map. `C-c` yanks, `F11` toggles zen, `C-h/j/k/l` focus panes.
@@ -1314,6 +1342,7 @@ Groups:
 8. **Sessions/reload/zen**: `:session-auto-restore`, `:session-save-debounce-ms`, `:auto-reload`, `:auto-reload-debounce-ms`, `:zen-fullscreen`
 9. **Plugins**: `:calibre-library-path` (`"~/docs/books/kindle"`), `:yomitan-dict-dir`, `:yomitan-auto-download`, `:yomitan-default-dicts`, `:yomitan-auto-script-route`, `:yomitan-max-results`, `:ocr-language`, `:dialogue-quote-pairs`, `:dialogue-dim-narration`, `:analytics-min-dwell-sec`, `:analytics-max-dwell-sec`, `:default-pages-per-min`, `:magnifier-radius`, `:magnifier-zoom`, `:magnifier-border-width`, `:magnifier-border-color`
 10. **Discord RPC**: `:discord-rpc-enabled`, `:discord-client-id`, `:discord-show-title`, `:discord-show-chapter`, `:discord-show-page`, `:discord-idle-text`
+11. **Offline Multi-Voice TTS**: `:tts-baker-cmd` (`"uv run --project tools/verso_tts_baker verso-bake"`), `:tts-audio-dir` (`""` -> `$XDG_CACHE_HOME/verso/tts`), `:tts-engine` (`:pocket` | `:kitten`), `:tts-model`, `:tts-attribution-mode` (`:llm` | `:heuristic` | `:narrator-only`), `:tts-llm-endpoint`, `:tts-llm-model`, `:tts-narrator-voice` (`"alba"`), `:tts-default-speed` (`1.0`), `:tts-pause-dialogue-ms` (`180`), `:tts-pause-paragraph-ms` (`350`)
 
 ### Themes and stylesheet generation
 
@@ -1321,8 +1350,9 @@ Groups:
 chrome/overlays/popovers via `(theme/palette theme-kw)` in `config/build-theme-css`. Built-in themes
 are `:verso-dark` (`:dark`), `:mono-light` (`:none`), and `:sepia` (`:sepia`), cycled by `theme/toggle`
 (`SPC t T`). Inline footnote link peeks (`doc/render-region`) apply the buffer's active `:recolor`
-matrix so peek previews match `:dark`, `:sepia`, or light rendering faithfully. Define more variants with
-`(define-theme :name (merge config/default-base16 {:recolor :sepia}))`.
+matrix so peek previews match `:dark`, `:sepia`, or light rendering faithfully. `.lr-audio-bar` always
+uses `(theme/palette :verso-dark)` (`#262626` / `base02`) so the collapsible mini audio bar stays dark
+regardless of active reading theme. Define more variants with `(define-theme :name (merge config/default-base16 {:recolor :sepia}))`.
 
 `theme/palette` merges the default Base16 map, the registered theme, and user-set color overrides
 (`:base00`–`:base0F` when `:verso-dark` is active). `css-font-stack` automatically quotes unquoted
@@ -1348,7 +1378,8 @@ and regenerated by `config/build-theme-css`): `window.lr-window`, `.lr-header-wr
 `.lr-popover-card`, `.lr-popover-text`, `.lr-toast` (+ `-info/-warn/-error`), `.lr-text-scroll`,
 `.lr-text-view`, `.lr-list-view`, `.lr-grid-view`, `.lr-sectioned-grid`, `.lr-series-header`,
 `.lr-series-title`, `.lr-series-count`, `.lr-series-flow`, `.lr-list-card`, `.lr-list-title`,
-`.lr-list-sub`, `.lr-list-meta`.
+`.lr-list-sub`, `.lr-list-meta`, `.lr-audio-bar`, `.lr-audio-btn`, `.lr-audio-time`,
+`.lr-audio-speaker`, `.lr-audio-speed`.
 
 > No application emblem appears in chrome (topbar shows document title only; REPL prompt is `">"`).
 
@@ -1375,6 +1406,9 @@ Database path: `$VERSO_DB_PATH`, else `$XDG_DATA_HOME/verso/verso.db`, else
 | `completion_history(scope, item_key, use_count, last_used)` | `completion` | **frecency** for pickers |
 | `yomitan_dicts`, `yomitan_terms`, `yomitan_meta`, `yomitan_auto_state` | `yomitan` | dictionaries + auto-download bookkeeping |
 | `ocr_pages_fts` (FTS5) | C++ `ocr/document` | OCR text (append-only) |
+| `tts_cast(doc_hash, speaker, aliases_json, voice_id, speed, color_hex, locked)` | `tts` | detected speakers, voice assignments & lock bit |
+| `tts_chapters(doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine, updated_at)` | `tts` | baked chapter audio index |
+| `tts_words(doc_hash, chapter_idx, seq, start_ms, end_ms, page, word_idx, speaker, bboxes_json)` | `tts` | word-level timestamps & bboxes (`idx_tts_words_time`, `idx_tts_words_page`) |
 
 Use `sys/db-query` / `sys/db-exec` directly for anything custom. Always use `?1`-style parameters,
 never string interpolation, and wrap optional schema migrations in `try`.
@@ -1524,8 +1558,9 @@ Key invariants maintained across the v0.2 codebase:
 - **REPL & Corfu completions:** Corfu lists display symbol names cleanly without inline doc bloat,
   revealing full documentation in a side hover popup (`.lr-corfu-doc-popup`). A single `ESC`/`C-g`
   closes both popups and drawer and restores focus to the active pane.
-- **Colorized zoomable `*Log*`:** `log.janet` emits Pango-marked timestamped lines via
-  `text/append-markup`, starts at `:log-font-size 16`, and binds `:log-mode` (`+`/`=`/`-`/`_`/`0`/`c`).
+- **Colorized `*Log*`:** `log.janet` emits Pango-marked timestamped lines via
+  `text/append-markup`; font size comes from `:log-font-size` (default `16`) in config, and `:log-mode`
+  only binds `c` (clear).
 - **3-tier file picker:** `portal/open-file` tries `org.freedesktop.portal.Desktop`, then discovered
   `org.freedesktop.impl.portal.desktop.*` backends (3 s timeout), then invokes `:fallback` so
   `commands/file-browser` opens the in-app navigator cleanly.

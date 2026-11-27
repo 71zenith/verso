@@ -32,6 +32,15 @@ target_include_directories(janet PUBLIC
 target_compile_options(janet PRIVATE -w -O2)
 target_link_libraries(janet PUBLIC m dl pthread)
 
+add_library(miniaudio STATIC
+  third_party/miniaudio/miniaudio.c
+)
+target_include_directories(miniaudio PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio
+)
+target_compile_options(miniaudio PRIVATE -w -O2)
+target_link_libraries(miniaudio PUBLIC m dl pthread)
+
 add_library(verso_core STATIC
   src/core/worker_pool.cpp
   src/core/database.cpp
@@ -61,11 +70,14 @@ add_library(verso_core STATIC
   src/ext/ocr_ext.cpp
   src/ext/calibre_ext.cpp
   src/ext/discord_ext.cpp
+  src/ext/audio_ext.cpp
+  src/ext/proc_ext.cpp
 )
 
 target_include_directories(verso_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party/janet
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio
 )
 
 target_compile_options(verso_core PRIVATE
@@ -82,6 +94,7 @@ target_compile_definitions(verso_core PUBLIC
 
 target_link_libraries(verso_core PUBLIC
   janet
+  miniaudio
   PkgConfig::GTK4
   PkgConfig::MUPDF
   PkgConfig::SQLITE3

@@ -126,8 +126,10 @@ int App::run_daemon(const std::filesystem::path &sock_path, const std::filesyste
     textures_.clear();
 
     ipc_.stop();
+    shutdown_proc_ext();
     pool_.shutdown();
     JobRegistry::instance().clear();
+    shutdown_audio_ext();
     MainCallbackStore::instance().clear();
     JanetVm::instance().shutdown();
     Database::instance().close();
@@ -707,6 +709,17 @@ void on_file_monitor_changed(GFileMonitor * /*monitor*/, GFile *file, GFile * /*
         ev != G_FILE_MONITOR_EVENT_DELETED &&
         ev != G_FILE_MONITOR_EVENT_RENAMED) {
         return;
+    }
+    gint64 now = g_get_monotonic_time();
+    if (ev == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT) {
+        if (we->last_changed_us > 0 && (now - we->last_changed_us) < 500000) {
+            return;
+        }
+        we->last_changed_us = now;
+    } else if (ev == G_FILE_MONITOR_EVENT_CHANGED) {
+        we->last_changed_us = now;
+    } else {
+        we->last_changed_us = 0;
     }
     const char *ev_kw = "changed";
     switch (ev) {

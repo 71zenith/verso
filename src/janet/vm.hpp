@@ -94,7 +94,11 @@ public:
     void report_error(const std::string &err);
 
     bool pcall(JanetFunction *fn, int32_t argc, const Janet *argv, Janet *out = nullptr, std::string *err_out = nullptr);
-    bool eval_string(const std::string &code, const std::string &source_name, Janet *out = nullptr, std::string *err_out = nullptr);
+    bool eval_string(const std::string &code,
+                     const std::string &source_name,
+                     Janet *out = nullptr,
+                     std::string *err_out = nullptr,
+                     bool report = true);
     bool eval_file(const std::filesystem::path &path, Janet *out = nullptr, std::string *err_out = nullptr);
     bool call_global(const char *symbol_name, const std::vector<Janet> &args = {}, Janet *out = nullptr, std::string *err_out = nullptr);
     bool load_runtime(const std::filesystem::path &runtime_dir, std::string *err_out = nullptr);

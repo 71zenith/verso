@@ -29,6 +29,7 @@
         tesseract
         leptonica
         libarchive
+        libpulseaudio # miniaudio dlopens libpulse; PipeWire serves the PulseAudio socket
       ];
       versoPkg = pkgs.stdenv.mkDerivation {
         pname = "verso";
@@ -45,7 +46,8 @@
         postFixup = ''
           wrapProgram $out/bin/verso \
             --set-default TESSDATA_PREFIX "${pkgs.tesseract}/share/tessdata" \
-            --set-default VERSO_RUNTIME_DIR "$out/share/verso/runtime"
+            --set-default VERSO_RUNTIME_DIR "$out/share/verso/runtime" \
+            --prefix LD_LIBRARY_PATH : "${pkgs.libpulseaudio}/lib"
         '';
 
         meta = with pkgs.lib; {

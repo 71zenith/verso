@@ -9,6 +9,7 @@
 (var calibre/buf-id nil)
 (var calibre/raw-books @[])
 (var calibre/items @[])
+(var calibre/layout :sectioned-grid)
 
 (defn calibre/format-series-index
   "Format numeric series index without trailing .0 (preserving fractional indices like 3.5)."
@@ -136,15 +137,22 @@
              "UP" (fn [_cnt _] (when calibre/buf-id (list/move-selection-2d calibre/buf-id 0 -1)))
              "RET" (fn [_cnt _] (when calibre/buf-id (list/activate-selected calibre/buf-id)))
              "/" "calibre/filter"
+             "v" "calibre/toggle-view"
              "g" @{"r" "calibre/refresh"
                    :_label "+calibre"}}
    :modeline "CALIBRE"})
+
+(defcmd calibre/toggle-view "Toggle *Calibre* between series-grouped grid and list layout" []
+  (set calibre/layout (if (= calibre/layout :sectioned-grid) :sectioned-list :sectioned-grid))
+  (when calibre/buf-id
+    (list/set-layout calibre/buf-id calibre/layout {:cols 5 :thumb-h 196})
+    (ui/notify :info (string "Calibre layout: " (string calibre/layout)) {:timeout-ms 1200})))
 
 (defn calibre/ensure-buffer []
   (def alive? (and calibre/buf-id (find |(= $ calibre/buf-id) (buf/list))))
   (unless alive?
     (set calibre/buf-id (buf/create :grid {:title "*Calibre*" :internal true}))
-    (list/set-layout calibre/buf-id :sectioned-grid {:cols 5 :thumb-h 196})
+    (list/set-layout calibre/buf-id calibre/layout {:cols 5 :thumb-h 196})
     (list/on-activate calibre/buf-id
       (fn [item]
         (when (and (or (table? item) (struct? item)) (item :path))
