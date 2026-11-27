@@ -1,0 +1,112 @@
+# runtime/init.janet — verso Main Janet Entrypoint
+
+(import hooks :prefix "")
+(import log :prefix "")
+(import commands :prefix "")
+(import modes :prefix "")
+(import config :prefix "")
+(import repl :prefix "")
+(import storage :prefix "")
+(import session :prefix "")
+(import analytics :prefix "")
+(import dialogue :prefix "")
+(import completion :prefix "")
+(import plugins/footnote :prefix "")
+(import plugins/yomitan :prefix "")
+(import plugins/ocr :prefix "")
+(import welcome :prefix "")
+(import library :prefix "")
+(import ui :prefix "")
+(import vim :prefix "")
+
+# Initialize unified *Log* buffer and SQLite WAL schemas
+(log/init)
+(storage/init-schema)
+(session/init-schema)
+(analytics/init-schema)
+(yomitan/init-schema)
+
+# Give Corfu completion full access to all imported/core symbols
+(repl/set-env (curenv))
+
+(defn- apply-frame-chrome-opts [fid]
+  (when (and fid (not (get ui/zen-state fid)))
+    (ui/toggle-topbar fid (true? (get-opt :show-headerline true)))
+    (ui/toggle-modeline fid (true? (get-opt :show-modeline true)))))
+
+# IPC Handlers invoked by C++ daemon socket
+(defn ipc/set-activation-token [tok]
+  (when (and tok (not (empty? tok)))
+    (daemon/set-activation-token tok)))
+
+(defn ipc/open-files [paths &opt tok]
+  (ipc/set-activation-token tok)
+  (each p paths
+    (verso/open-path p))
+  (when-let [fid (frame/current)]
+    (apply-frame-chrome-opts fid)
+    (ui/refresh-chrome fid)
+    fid))
+
+(defn ipc/open-default [&opt tok]
+  (ipc/set-activation-token tok)
+  (if-let [fid (frame/current)]
+    (do
+      (frame/focus fid)
+      (apply-frame-chrome-opts fid)
+      (ui/refresh-chrome fid)
+      fid)
+    (let [sview (keyword (get-opt :startup-view :welcome))
+          auto? (or (true? (get-opt :session-auto-restore false)) (= sview :session))]
+      (if (and auto? (session/restore true) (frame/current))
+        (let [rfid (frame/current)]
+          (apply-frame-chrome-opts rfid)
+          (ui/refresh-chrome rfid)
+          rfid)
+        (if (= sview :library)
+          (let [lib-bid (library/ensure-buffer)]
+            (library/refresh)
+            (def fid (frame/new {:title "verso" :buf lib-bid}))
+            (apply-frame-chrome-opts fid)
+            (ui/refresh-chrome fid)
+            fid)
+          (let [wb (welcome/ensure-buffer)]
+            (def fid (frame/new {:title "verso" :buf wb}))
+            (apply-frame-chrome-opts fid)
+            (ui/refresh-chrome fid)
+            fid))))))
+
+(hook/add :on-daemon-start :session-auto-restore
+  (fn []
+    (when (and (empty? (frame/list)) (true? (get-opt :session-auto-restore false)))
+      (when (session/restore true)
+        (each fid (frame/list)
+          (apply-frame-chrome-opts fid)
+          (ui/refresh-chrome fid)))))
+  {:priority 25})
+
+# First-launch user init.janet auto-export + load + fs/watch hot-reload
+(defn- init-user-config []
+  (config/ensure-default-init)
+  (def user-init (config/user-init-path))
+  (when (= :file ((or (os/stat user-init) {}) :mode))
+    (try
+      (dofile user-init)
+      ([err _fib]
+       (ui/notify :error (string "init.janet error: " err))))
+    (try
+      (fs/watch user-init
+        (fn [_p ev]
+          (when (or (= ev :changed) (= ev :created) (= ev :renamed))
+            (config/reload))))
+      ([_err _f] nil)))
+  (ui/set-scrollbars (true? (get-opt :show-scrollbars false)))
+  (doc/set-view-opts {:zoom-min (get-opt :zoom-min 0.25)
+                      :zoom-max (get-opt :zoom-max 5.0)
+                      :wheel-zoom-on-cursor (true? (get-opt :wheel-zoom-on-cursor true))})
+  (overlay/set-marginalia-style (keyword (or (get-opt :marginalia-style) :full)))
+  (overlay/set-width (max 520 (or (get-opt :overlay-width) 720)))
+  (set modes/which-key-delay-ms (or (get-opt :which-key-delay-ms) 280))
+  (theme/load (get-opt :theme :verso-dark) true))
+
+(init-user-config)

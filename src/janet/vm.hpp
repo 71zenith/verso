@@ -1,0 +1,116 @@
+#pragma once
+
+#include <janet.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace lr {
+
+class JanetRoot {
+public:
+    JanetRoot() = default;
+    explicit JanetRoot(Janet v) { reset(v); }
+    ~JanetRoot() { reset(); }
+
+    JanetRoot(const JanetRoot &other) {
+        if (other.rooted_) {
+            reset(other.val_);
+        }
+    }
+    JanetRoot &operator=(const JanetRoot &other) {
+        if (this != &other) {
+            if (other.rooted_) {
+                reset(other.val_);
+            } else {
+                reset();
+            }
+        }
+        return *this;
+    }
+
+    JanetRoot(JanetRoot &&other) noexcept
+        : val_(other.val_), rooted_(other.rooted_) {
+        other.val_ = janet_wrap_nil();
+        other.rooted_ = false;
+    }
+    JanetRoot &operator=(JanetRoot &&other) noexcept {
+        if (this != &other) {
+            reset();
+            val_ = other.val_;
+            rooted_ = other.rooted_;
+            other.val_ = janet_wrap_nil();
+            other.rooted_ = false;
+        }
+        return *this;
+    }
+
+    void reset() {
+        if (rooted_) {
+            janet_gcunroot(val_);
+            rooted_ = false;
+            val_ = janet_wrap_nil();
+        }
+    }
+
+    void reset(Janet v) {
+        if (rooted_) {
+            janet_gcunroot(val_);
+            rooted_ = false;
+        }
+        val_ = v;
+        if (!janet_checktype(v, JANET_NIL)) {
+            janet_gcroot(val_);
+            rooted_ = true;
+        }
+    }
+
+    Janet get() const { return val_; }
+    bool is_nil() const { return janet_checktype(val_, JANET_NIL); }
+    bool is_function() const { return janet_checktype(val_, JANET_FUNCTION); }
+    JanetFunction *as_function() const {
+        return janet_checktype(val_, JANET_FUNCTION) ? janet_unwrap_function(val_) : nullptr;
+    }
+
+private:
+    Janet val_ = janet_wrap_nil();
+    bool rooted_ = false;
+};
+
+class JanetVm {
+public:
+    using ErrorSink = std::function<void(const std::string &)>;
+
+    static JanetVm &instance();
+
+    bool init();
+    void shutdown();
+
+    JanetTable *env() const { return env_; }
+    void set_error_sink(ErrorSink sink) { error_sink_ = std::move(sink); }
+    void report_error(const std::string &err);
+
+    bool pcall(JanetFunction *fn, int32_t argc, const Janet *argv, Janet *out = nullptr, std::string *err_out = nullptr);
+    bool eval_string(const std::string &code, const std::string &source_name, Janet *out = nullptr, std::string *err_out = nullptr);
+    bool eval_file(const std::filesystem::path &path, Janet *out = nullptr, std::string *err_out = nullptr);
+    bool call_global(const char *symbol_name, const std::vector<Janet> &args = {}, Janet *out = nullptr, std::string *err_out = nullptr);
+    bool load_runtime(const std::filesystem::path &runtime_dir, std::string *err_out = nullptr);
+
+    std::string format_value(Janet v) const;
+    std::string format_fiber_error(JanetFiber *fiber, Janet err);
+
+private:
+    JanetVm() = default;
+    ~JanetVm() = default;
+
+    bool initialized_ = false;
+    JanetTable *env_ = nullptr;
+    JanetRoot env_root_;
+    JanetRoot format_error_fn_;
+    ErrorSink error_sink_;
+};
+
+} // namespace lr

@@ -1,0 +1,202 @@
+# runtime/library.janet — *Library* Grid/List Dashboard, Cover Cache & Calibre Merge
+
+(import hooks :prefix "")
+(import commands :prefix "")
+(import modes :prefix "")
+(import config :prefix "")
+(import storage :prefix "")
+(import analytics :prefix "")
+
+(var library/buf-id nil)
+(var library/layout :grid)
+(var library/items @[])
+(def library/calibre-cache @{})
+(def library/pending-covers @{})
+
+(defn- cache-covers-dir []
+  (def base (or (os/getenv "XDG_CACHE_HOME")
+                (string (or (os/getenv "HOME") "") "/.cache")))
+  (string base "/verso/covers"))
+
+(defn- ensure-dir [dir]
+  (var cur (if (string/has-prefix? "/" dir) "/" ""))
+  (each p (string/split "/" dir)
+    (unless (empty? p)
+      (set cur (cond (= cur "/") (string "/" p) (empty? cur) p (string cur "/" p)))
+      (unless (os/stat cur)
+        (try (os/mkdir cur) ([_ _] nil))))))
+
+(defn- format-book-item [row]
+  (def path (get row :path ""))
+  (def title (let [t (or (get row :title) "")] (if (empty? t) path t)))
+  (def author (or (get row :author) ""))
+  (def total (or (get row :total_pages) (get row :total-pages) 0))
+  (def page (or (get row :page) 1))
+  (def doc-hash (get row :hash (when (not (empty? path)) (crypto/xxhash path))))
+  (def prog (if (> total 0) (min 1.0 (max 0.0 (/ page total))) 0.0))
+  (def pct-str (if (> total 0) (string/format "%d%%" (math/round (* 100 prog))) ""))
+  (def eta (if (and doc-hash (> total 0)) (analytics/book-eta doc-hash page total) ""))
+  (def ext
+    (let [lo (string/ascii-lower path)]
+      (cond
+        (string/has-suffix? ".epub" lo) "EPUB"
+        (string/has-suffix? ".pdf" lo) "PDF"
+        (string/has-suffix? ".cbz" lo) "CBZ"
+        true "DOC")))
+  (def meta-parts @[ext])
+  (when (not (empty? pct-str)) (array/push meta-parts pct-str))
+  (when (not (empty? eta)) (array/push meta-parts eta))
+
+  (def cov-dir (cache-covers-dir))
+  (def cov-cache (if doc-hash (string cov-dir "/" doc-hash ".png") ""))
+  (var thumb (or (get row :thumb_path) (get row :thumb-path) ""))
+  (when (or (empty? thumb) (nil? (os/stat thumb)))
+    (if (= :file ((or (os/stat cov-cache) {}) :mode))
+      (set thumb cov-cache)
+      (when (and (not (empty? path))
+                 (= :file ((or (os/stat path) {}) :mode))
+                 (not (get library/pending-covers path)))
+        (ensure-dir cov-dir)
+        (put library/pending-covers path true)
+        (doc/extract-cover path cov-cache 220
+          (fn [ok _out]
+            (put library/pending-covers path nil)
+            (when (and ok library/buf-id)
+              (each it library/items
+                (when (= (it :path) path)
+                  (put it :thumb-path cov-cache)))
+              (when (= library/buf-id (when-let [fid (frame/current) pid (frame/active-pane fid)] (pane/get-buf pid)))
+                (list/set-items library/buf-id library/items))))))))
+
+  @{:id path
+    :path path
+    :title title
+    :author author
+    :sub author
+    :meta (string/join meta-parts " · ")
+    :thumb-path thumb
+    :progress prog})
+
+(defn library/rebuild-items []
+  (def by-path @{})
+  # 1. Local SQLite library + sessions
+  (def rows
+    (sys/db-query
+      "SELECT lb.path, lb.title, lb.author, lb.series, lb.tags, lb.thumb_path, lb.total_pages,
+              d.hash, COALESCE(s.page, 1) AS page, COALESCE(s.updated_at, lb.added_at, 0) AS sort_ts
+       FROM library_books lb
+       LEFT JOIN documents d ON d.path = lb.path
+       LEFT JOIN sessions s ON s.doc_hash = d.hash
+       UNION
+       SELECT d.path, COALESCE(d.title, d.path) AS title, '' AS author, '' AS series, '' AS tags,
+              '' AS thumb_path, COALESCE(bs.total_pages, 0) AS total_pages,
+              d.hash, COALESCE(s.page, 1) AS page, COALESCE(s.updated_at, d.updated_at, 0) AS sort_ts
+       FROM documents d
+       LEFT JOIN library_books lb ON lb.path = d.path
+       LEFT JOIN sessions s ON s.doc_hash = d.hash
+       LEFT JOIN book_stats bs ON bs.doc_hash = d.hash
+       WHERE lb.path IS NULL
+       ORDER BY sort_ts DESC;"))
+  (each r rows
+    (when-let [p (r :path)]
+      (put by-path p (merge r @{}))))
+
+  # 2. Merge Calibre catalog (already fetched async)
+  (eachp [p cb] library/calibre-cache
+    (if-let [existing (get by-path p)]
+      (do
+        (when (and (not (empty? (or (cb :author) ""))) (empty? (or (existing :author) "")))
+          (put existing :author (cb :author)))
+        (when (and (not (empty? (or (cb :thumb-path) ""))) (empty? (or (existing :thumb_path) "")))
+          (put existing :thumb_path (cb :thumb-path)))
+        (when (not (empty? (or (cb :title) "")))
+          (put existing :title (cb :title))))
+      (put by-path p cb)))
+
+  (def out @[])
+  (eachp [_ r] by-path
+    (array/push out (format-book-item r)))
+  (sort out (fn [a b] (< (string/ascii-lower (a :title)) (string/ascii-lower (b :title)))))
+  (set library/items out)
+  (when library/buf-id
+    (list/set-items library/buf-id library/items))
+  out)
+
+(defcmd library/refresh "Refresh *Library* catalog and merge Calibre metadata" []
+  (library/rebuild-items)
+  (def cdir (string/trim (or (get-opt :calibre-library-path) "")))
+  (when (not (empty? cdir))
+    (calibre/load-library cdir
+      (fn [books err]
+        (if err
+          (ui/notify :warn (string "Calibre: " err) {:timeout-ms 2000})
+          (do
+            (table/clear library/calibre-cache)
+            (each b books
+              (when (b :path)
+                (put library/calibre-cache (b :path) b)))
+            (library/rebuild-items)))))))
+
+(defcmd library/toggle-view "Toggle *Library* between :grid and :list layout" []
+  (set library/layout (if (= library/layout :grid) :list :grid))
+  (when library/buf-id
+    (list/set-layout library/buf-id library/layout {:cols 4 :thumb-h 220})
+    (ui/notify :info (string "Library layout: " (string library/layout)) {:timeout-ms 1200})))
+
+(defcmd library/filter "Filter *Library* catalog using Orderless" []
+  (library/rebuild-items)
+  (def fid (frame/current))
+  (def pid (when fid (frame/active-pane fid)))
+  (overlay/open
+    {:mode :picker
+     :preset :wide
+     :prompt "Library"
+     :items (fn [q]
+              (if (empty? q)
+                library/items
+                (map |($ :item) (orderless/filter q library/items {:key :title :limit 150}))))
+     :on-select (fn [item]
+                  (when (and (or (table? item) (struct? item)) (item :path))
+                    (let [open-fn (or (dyn :verso/open-path) doc/open)]
+                      (open-fn (item :path) pid))))}))
+
+(defmode :library-mode
+  {:keymap @{"h" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id -1 0)))
+             "l" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 1 0)))
+             "j" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 0 1)))
+             "k" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 0 -1)))
+             "RET" (fn [_cnt _] (when library/buf-id (list/activate-selected library/buf-id)))
+             "v" "library/toggle-view"
+             "/" "library/filter"
+             "g" @{"r" "library/refresh"
+                   :_label "+library"}}
+   :modeline "LIB"})
+
+(defn library/ensure-buffer []
+  (def alive? (and library/buf-id (find |(= $ library/buf-id) (buf/list))))
+  (unless alive?
+    (set library/buf-id (buf/create :grid {:title "*Library*" :internal true}))
+    (list/set-layout library/buf-id library/layout {:cols 4 :thumb-h 220})
+    (list/on-activate library/buf-id
+      (fn [item]
+        (when (and (or (table? item) (struct? item)) (item :path))
+          (let [open-fn (or (dyn :verso/open-path) doc/open)
+                fid (frame/current)
+                pid (when fid (frame/active-pane fid))]
+            (open-fn (item :path) pid)))))
+    (mode/enable library/buf-id :library-mode))
+  library/buf-id)
+
+(defcmd library/open "Open *Library* book browser" []
+  (def bid (library/ensure-buffer))
+  (library/refresh)
+  (when-let [fid (frame/current)
+             pid (frame/active-pane fid)]
+    (pane/set-buf pid bid))
+  bid)
+
+# C++ destroy_buffer fallback when no non-internal buffer remains open
+(defn buf/on-last-closed []
+  (def bid (library/ensure-buffer))
+  (library/rebuild-items)
+  bid)

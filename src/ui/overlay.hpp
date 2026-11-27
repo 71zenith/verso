@@ -1,0 +1,96 @@
+#pragma once
+
+#include "core/types.hpp"
+#include "janet/vm.hpp"
+
+#include <gtk/gtk.h>
+
+#include <string>
+#include <vector>
+
+namespace lr {
+
+enum class OverlayMode {
+    None,
+    Picker,
+    Search,
+    WhichKey,
+    Password,
+};
+
+enum class MarginaliaMode {
+    Full,
+    Compact,
+    Hidden,
+};
+
+struct OverlayItem {
+    std::string id;
+    std::string title;
+    std::string sub;
+    std::string hint;
+    bool group_header = false;
+    bool group = false;
+    JanetRoot raw;
+};
+
+class OverlayPanel {
+public:
+    OverlayPanel();
+    ~OverlayPanel();
+
+    GtkWidget *widget() const { return root_; }
+    bool is_open() const { return mode_ != OverlayMode::None; }
+    OverlayMode mode() const { return mode_; }
+    MarginaliaMode marginalia_mode() const { return marginalia_; }
+
+    void open(FrameId owner_frame, Janet opts);
+    void close(bool invoke_callback = true);
+    void set_items(Janet items_val, const std::string &counter_override = {});
+    void move_selection(int delta);
+    void activate_selected();
+    void cycle_marginalia();
+    void set_marginalia_mode(MarginaliaMode mode);
+    void set_default_width(int px);
+    std::string current_query() const;
+
+private:
+    void rebuild_rows();
+    void refresh_from_source(const std::string &query);
+    void update_counter();
+    void fire_highlight();
+    int first_selectable_idx() const;
+
+    static void on_entry_changed(GtkEditable *editable, gpointer user_data);
+    static void on_entry_activate(GtkEntry *entry, gpointer user_data);
+    static gboolean on_entry_key(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer user_data);
+    static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
+
+    FrameId owner_frame_ = 0;
+    OverlayMode mode_ = OverlayMode::None;
+    MarginaliaMode marginalia_ = MarginaliaMode::Full;
+    int default_width_ = 720;
+    bool prev_capture_mode_ = true;
+    bool updating_text_ = false;
+
+    GtkWidget *root_ = nullptr;
+    GtkWidget *header_box_ = nullptr;
+    GtkWidget *prompt_lbl_ = nullptr;
+    GtkWidget *entry_ = nullptr;
+    GtkWidget *counter_lbl_ = nullptr;
+    GtkWidget *scroll_ = nullptr;
+    GtkWidget *list_box_ = nullptr;
+    GtkWidget *which_grid_ = nullptr;
+
+    JanetRoot items_source_;
+    JanetRoot on_change_;
+    JanetRoot on_highlight_;
+    JanetRoot on_select_;
+    JanetRoot on_close_;
+
+    std::vector<OverlayItem> items_;
+    int selected_idx_ = -1;
+    std::string counter_override_;
+};
+
+} // namespace lr

@@ -1,0 +1,25 @@
+# Build & Nix artifacts
+build/
+result
+result-*
+.direnv/
+.cache/
+
+# SQLite databases & generated test fixtures
+*.db
+*.db-wal
+*.db-shm
+build/test_fixtures/
+
+# Editor / Python swap & cache files
+*.swp
+*.swo
+*~
+__pycache__/
+*.pyc
+.DS_Store
+
+# Keep vendored Janet amalgamation tracked for offline pure nix builds
+!third_party/
+!third_party/janet/
+!third_party/janet/*

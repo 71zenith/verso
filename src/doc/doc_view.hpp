@@ -1,0 +1,40 @@
+#pragma once
+
+#include "core/types.hpp"
+#include "doc/doc_backend.hpp"
+
+#include <gtk/gtk.h>
+
+G_BEGIN_DECLS
+
+#define LR_TYPE_DOC_VIEW (lr_doc_view_get_type())
+G_DECLARE_FINAL_TYPE(LispReadDocView, lr_doc_view, LR, DOC_VIEW, GtkWidget)
+
+G_END_DECLS
+
+namespace lr {
+
+enum class FitMode {
+    Original,
+    FitWidth,
+    FitHeight,
+    BestFit,
+    FitContent,
+};
+
+GtkWidget *lr_doc_view_new(BufId buf_id, PaneId pane_id);
+void lr_doc_view_invalidate(LispReadDocView *view);
+void lr_doc_view_on_reloaded(LispReadDocView *view);
+void lr_doc_view_goto(LispReadDocView *view, int page_1b, double y_offset_ratio);
+void lr_doc_view_scroll(LispReadDocView *view, double dx, double dy, bool smooth);
+void lr_doc_view_set_zoom(LispReadDocView *view, double zoom);
+void lr_doc_view_set_zoom_anchored(LispReadDocView *view, double zoom, double anchor_x, double anchor_y);
+void lr_doc_view_fit(LispReadDocView *view, FitMode mode);
+void lr_doc_view_sync_mode(LispReadDocView *view);
+int lr_doc_view_current_page(LispReadDocView *view);
+double lr_doc_view_zoom(LispReadDocView *view);
+double lr_doc_view_scroll_y(LispReadDocView *view);
+void lr_doc_view_viewport_size(LispReadDocView *view, int *out_w, int *out_h);
+bool lr_doc_view_page_rect_to_widget(LispReadDocView *view, int page_1b, const RectF &doc_bbox, graphene_rect_t *out_rect);
+
+} // namespace lr

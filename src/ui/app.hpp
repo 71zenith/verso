@@ -1,0 +1,152 @@
+#pragma once
+
+#include "core/ipc.hpp"
+#include "core/types.hpp"
+#include "core/worker_pool.hpp"
+#include "janet/vm.hpp"
+#include "ui/buffer.hpp"
+#include "ui/frame.hpp"
+
+#include <gio/gio.h>
+#include <gtk/gtk.h>
+
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace lr {
+
+struct TimerEntry {
+    TimerId id = 0;
+    guint source_id = 0;
+    JanetRoot callback;
+};
+
+struct WatchEntry {
+    WatchId id = 0;
+    std::string path;
+    GFileMonitor *monitor = nullptr;
+    JanetRoot callback;
+};
+
+class App {
+public:
+    static App &instance();
+
+    int run_daemon(const std::filesystem::path &sock_path, const std::filesystem::path &runtime_dir);
+    void quit();
+
+    WorkerPool &worker_pool() { return pool_; }
+    bool is_daemon_running() const { return daemon_running_; }
+
+    // Input & Theme & Scrollbars
+    bool is_capture_mode() const { return capture_mode_; }
+    void set_capture_mode(bool capture);
+    void load_css(const std::string &css);
+    bool scrollbars_visible() const { return scrollbars_visible_; }
+    void set_scrollbars_visible(bool visible);
+    void set_view_opts(double zoom_min, double zoom_max, bool wheel_zoom_on_cursor) {
+        zoom_min_ = std::clamp(zoom_min, 0.05, 1.0);
+        zoom_max_ = std::clamp(zoom_max, 1.0, 16.0);
+        wheel_zoom_on_cursor_ = wheel_zoom_on_cursor;
+    }
+    double zoom_min() const { return zoom_min_; }
+    double zoom_max() const { return zoom_max_; }
+    bool wheel_zoom_on_cursor() const { return wheel_zoom_on_cursor_; }
+    void set_activation_token(const std::string &tok) { activation_token_ = tok; }
+    const std::string &activation_token() const { return activation_token_; }
+
+    // Frames & Panes
+    FrameId create_frame(const std::string &title, int width, int height, BufId buf_id);
+    bool close_frame(FrameId fid);
+    Frame *get_frame(FrameId fid);
+    Frame *current_frame();
+    FrameId current_frame_id() const { return current_frame_id_; }
+    std::vector<FrameId> frame_ids() const;
+    void set_current_frame(FrameId fid);
+    void on_frame_destroyed(FrameId fid);
+
+    PaneId split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id);
+    bool close_pane(PaneId pane_id);
+    bool close_other_panes(PaneId pane_id);
+    void balance_panes(FrameId fid);
+    bool focus_pane_dir(FrameId fid, const std::string &dir);
+    bool swap_pane_dir(FrameId fid, const std::string &dir);
+    bool undo_pane_layout(FrameId fid);
+    bool redo_pane_layout(FrameId fid);
+    void sync_frame_panes(FrameId fid);
+    bool set_pane_buf(PaneId pane_id, BufId buf_id);
+    bool focus_pane_by_id(PaneId pane_id);
+    PaneNode *find_pane(PaneId pane_id, Frame **out_frame = nullptr);
+
+    // Buffers
+    BufId create_buffer(BufType type, const std::string &title = "", bool is_internal = false);
+    BufId open_document_buffer(const std::string &path, std::string &err_out);
+    void notify_doc_unlocked(BufId bid);
+    bool destroy_buffer(BufId bid);
+    std::shared_ptr<BufferModel> get_buffer(BufId bid);
+    std::vector<BufId> list_buffers() const;
+    void attach_pane_to_buffer(PaneId pid, BufId bid);
+    void detach_pane_from_buffer(PaneId pid, BufId bid);
+    void redraw_buffer_panes(BufId bid);
+
+    // Notifications / Clipboard
+    void notify(const std::string &level, const std::string &msg, int timeout_ms);
+    void log_to_janet(const std::string &level, const std::string &msg);
+    void clipboard_set(const std::string &text);
+    void clipboard_get_async(Janet callback);
+    std::string clipboard_get_sync();
+
+    // Textures (img/* + render-region)
+    TexId register_texture(GdkTexture *tex);
+    GdkTexture *get_texture(TexId id);
+    bool free_texture(TexId id);
+
+    // Timers (sys/timer)
+    TimerId add_timer(int ms, Janet callback);
+    bool cancel_timer(TimerId id);
+
+    // File watches (fs/watch)
+    WatchId add_watch(const std::string &path, Janet callback, std::string &err_out);
+    bool remove_watch(WatchId id);
+
+private:
+    App() = default;
+    ~App() = default;
+
+    static void on_app_activate(GtkApplication *gtk_app, gpointer user_data);
+    void init_css();
+    void call_hook_safe(const char *hook_name, const std::vector<Janet> &args);
+
+    WorkerPool pool_;
+    IpcServer ipc_;
+    std::filesystem::path sock_path_;
+    std::filesystem::path runtime_dir_;
+
+    GtkApplication *gtk_app_ = nullptr;
+    GtkCssProvider *css_provider_ = nullptr;
+    bool daemon_running_ = false;
+    bool held_ = false;
+    bool capture_mode_ = true;
+    bool scrollbars_visible_ = false;
+    double zoom_min_ = 0.25;
+    double zoom_max_ = 5.0;
+    bool wheel_zoom_on_cursor_ = true;
+    bool notifying_ = false;
+    std::string activation_token_;
+
+    std::unordered_map<FrameId, std::unique_ptr<Frame>> frames_;
+    FrameId current_frame_id_ = 0;
+
+    std::unordered_map<BufId, std::shared_ptr<BufferModel>> buffers_;
+    std::vector<BufId> buffer_order_;
+    std::unordered_map<PaneId, FrameId> pane_to_frame_;
+
+    std::unordered_map<TexId, GdkTexture *> textures_;
+    std::unordered_map<TimerId, std::unique_ptr<TimerEntry>> timers_;
+    std::unordered_map<WatchId, std::unique_ptr<WatchEntry>> watches_;
+};
+
+} // namespace lr

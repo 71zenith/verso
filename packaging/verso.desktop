@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=verso
+GenericName=Document Reader
+Comment=Daemonized Wayland GTK 4 + MuPDF + Janet Lisp Reader
+Exec=verso %U
+Terminal=false
+Type=Application
+Categories=Office;Viewer;Graphics;
+MimeType=application/pdf;application/epub+zip;application/vnd.comicbook+zip;
+StartupNotify=true

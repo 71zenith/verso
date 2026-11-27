@@ -1,0 +1,367 @@
+# runtime/plugins/yomitan.janet — Unified Yomitan Dictionary (English + Japanese Unicode Script Routing)
+
+(import hooks :prefix "")
+(import commands :prefix "")
+(import config :prefix "")
+(import log :prefix "")
+
+(var yomitan/last-hover nil)
+
+(hook/add :on-word-hover :yomitan-track-hover
+  (fn [buf-id word bbox]
+    (set yomitan/last-hover @{:buf-id buf-id :word word :bbox bbox}))
+  {:priority 75})
+
+(defn yomitan/init-schema []
+  (sys/db-exec
+    "CREATE TABLE IF NOT EXISTS yomitan_dicts (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       title TEXT UNIQUE NOT NULL,
+       revision TEXT DEFAULT '',
+       format INTEGER DEFAULT 3,
+       imported_at INTEGER NOT NULL
+     );")
+  (sys/db-exec
+    "CREATE TABLE IF NOT EXISTS yomitan_terms (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       dict_id INTEGER NOT NULL,
+       expression TEXT NOT NULL,
+       reading TEXT DEFAULT '',
+       tags TEXT DEFAULT '',
+       rules TEXT DEFAULT '',
+       score INTEGER DEFAULT 0,
+       glossary TEXT NOT NULL
+     );")
+  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_yt_expr ON yomitan_terms(expression);")
+  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_yt_expr_lo ON yomitan_terms(LOWER(expression));")
+  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_yt_read ON yomitan_terms(reading);")
+  (sys/db-exec
+    "CREATE TABLE IF NOT EXISTS yomitan_meta (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       dict_id INTEGER NOT NULL,
+       expression TEXT NOT NULL,
+       mode TEXT NOT NULL,
+       data TEXT NOT NULL
+     );")
+  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_ym_expr ON yomitan_meta(expression);"))
+
+(defn- pango-escape [s]
+  (->> (string (or s ""))
+       (string/replace-all "&" "&amp;")
+       (string/replace-all "<" "&lt;")
+       (string/replace-all ">" "&gt;")
+       (string/replace-all "\"" "&quot;")))
+
+(defn- flatten-glossary [val out]
+  (cond
+    (string? val)
+    (when (not (empty? (string/trim val)))
+      (array/push out (string/trim val)))
+
+    (or (array? val) (tuple? val))
+    (each sub val
+      (flatten-glossary sub out))
+
+    (or (table? val) (struct? val))
+    (when-let [c (or (get val :content) (get val :text))]
+      (flatten-glossary c out))))
+
+(defn- extract-glossary-text [gval]
+  (def parts @[])
+  (flatten-glossary gval parts)
+  (string/join parts "; "))
+
+(defn yomitan/import-zip
+  "Import a Yomitan .zip dictionary archive into SQLite yomitan_* tables."
+  [zip-path]
+  (yomitan/init-schema)
+  (def entries (zip/list zip-path))
+  (def has-index (find |(= ($ :name) "index.json") entries))
+  (unless has-index
+    (error (string "Invalid Yomitan archive (missing index.json): " zip-path)))
+
+  (def idx-raw (zip/read-entry zip-path "index.json"))
+  (def idx-meta (json/decode idx-raw))
+  (def title (or (get idx-meta :title) zip-path))
+  (def rev (string (or (get idx-meta :revision) "")))
+  (def fmt (or (get idx-meta :format) 3))
+
+  (sys/db-exec "BEGIN TRANSACTION;")
+  (var dict-id nil)
+  (var term-count 0)
+  (var meta-count 0)
+  (try
+    (do
+      (sys/db-exec
+        "INSERT INTO yomitan_dicts(title, revision, format, imported_at)
+         VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(title) DO UPDATE SET revision=excluded.revision, format=excluded.format, imported_at=excluded.imported_at;"
+        @[title rev fmt (os/time)])
+      (def drow (sys/db-query "SELECT id FROM yomitan_dicts WHERE title = ?1;" @[title]))
+      (set dict-id (get (drow 0) :id))
+      (sys/db-exec "DELETE FROM yomitan_terms WHERE dict_id = ?1;" @[dict-id])
+      (sys/db-exec "DELETE FROM yomitan_meta WHERE dict_id = ?1;" @[dict-id])
+
+      (each e entries
+        (def nm (e :name))
+        (cond
+          (string/has-prefix? "term_bank_" nm)
+          (let [rows (json/decode (zip/read-entry zip-path nm))]
+            (when (or (array? rows) (tuple? rows))
+              (each row rows
+                (when (and (or (array? row) (tuple? row)) (>= (length row) 6))
+                  (def expr (string (row 0)))
+                  (def rd (string (or (row 1) "")))
+                  (def tags (string (or (row 2) "")))
+                  (def rules (string (or (row 3) "")))
+                  (def sc (if (number? (row 4)) (row 4) 0))
+                  (def gl (extract-glossary-text (row 5)))
+                  (sys/db-exec
+                    "INSERT INTO yomitan_terms(dict_id, expression, reading, tags, rules, score, glossary)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);"
+                    @[dict-id expr rd tags rules sc gl])
+                  (+= term-count 1)))))
+
+          (string/has-prefix? "term_meta_bank_" nm)
+          (let [rows (json/decode (zip/read-entry zip-path nm))]
+            (when (or (array? rows) (tuple? rows))
+              (each row rows
+                (when (and (or (array? row) (tuple? row)) (>= (length row) 3))
+                  (def expr (string (row 0)))
+                  (def mode (string (row 1)))
+                  (def payload (json/encode (row 2)))
+                  (sys/db-exec
+                    "INSERT INTO yomitan_meta(dict_id, expression, mode, data)
+                     VALUES(?1, ?2, ?3, ?4);"
+                    @[dict-id expr mode payload])
+                  (+= meta-count 1)))))))
+      (sys/db-exec "COMMIT;")
+      (ui/notify :info (string/format "Imported Yomitan '%s': %d terms, %d meta" title term-count meta-count)
+                 {:timeout-ms 2500})
+      @{:title title :terms term-count :meta meta-count})
+    ([err _fib]
+     (try (sys/db-exec "ROLLBACK;") ([_ _] nil))
+     (ui/notify :error (string "Yomitan import failed: " err))
+     (error err))))
+
+(defn yomitan/download-zip [url &opt dest-name]
+  (def dir (get-opt :yomitan-dict-dir))
+  (var cur (if (string/has-prefix? "/" dir) "/" ""))
+  (each part (string/split "/" dir)
+    (unless (empty? part)
+      (set cur (cond (= cur "/") (string "/" part) (empty? cur) part (string cur "/" part)))
+      (unless (os/stat cur) (try (os/mkdir cur) ([_ _] nil)))))
+  (def fname (or dest-name "downloaded-yomitan.zip"))
+  (def out-path (string dir "/" fname))
+  (ui/notify :info (string "Downloading Yomitan zip: " fname))
+  (http/request
+    {:method :get
+     :url url
+     :on-done (fn [resp]
+                (try
+                  (do
+                    (spit out-path (or (resp :body) ""))
+                    (yomitan/import-zip out-path))
+                  ([err _fib] (ui/notify :error (string "Yomitan import error: " err)))))
+     :on-error (fn [err]
+                 (ui/notify :error (string "Yomitan download failed: " err)))}))
+
+# ---------- Unicode Script Detection & Automatic Deinflection ----------
+
+(defn- decode-utf8-codepoints [s]
+  (def cps @[])
+  (var i 0)
+  (def n (length s))
+  (while (< i n)
+    (def b0 (s i))
+    (cond
+      (< b0 0x80)
+      (do (array/push cps b0) (+= i 1))
+      (and (>= b0 0xC0) (< b0 0xE0) (< (+ i 1) n))
+      (do (array/push cps (bor (blshift (band b0 0x1F) 6) (band (s (+ i 1)) 0x3F))) (+= i 2))
+      (and (>= b0 0xE0) (< b0 0xF0) (< (+ i 2) n))
+      (do (array/push cps (bor (blshift (band b0 0x0F) 12)
+                               (blshift (band (s (+ i 1)) 0x3F) 6)
+                               (band (s (+ i 2)) 0x3F)))
+        (+= i 3))
+      (and (>= b0 0xF0) (< (+ i 3) n))
+      (do (array/push cps (bor (blshift (band b0 0x07) 18)
+                               (blshift (band (s (+ i 1)) 0x3F) 12)
+                               (blshift (band (s (+ i 2)) 0x3F) 6)
+                               (band (s (+ i 3)) 0x3F)))
+        (+= i 4))
+      true (+= i 1)))
+  cps)
+
+(defn- utf8-prefix-slices [s max-chars]
+  (def offsets @[0])
+  (var i 0)
+  (def n (length s))
+  (while (and (< i n) (< (length offsets) (+ max-chars 1)))
+    (def b0 (s i))
+    (def step (cond (< b0 0x80) 1 (< b0 0xE0) 2 (< b0 0xF0) 3 true 4))
+    (+= i step)
+    (when (<= i n) (array/push offsets i)))
+  (def out @[])
+  (var k (- (length offsets) 1))
+  (while (> k 0)
+    (array/push out (string/slice s 0 (offsets k)))
+    (-= k 1))
+  out)
+
+(defn yomitan/japanese-script? [s]
+  (prompt :jp
+    (each cp (decode-utf8-codepoints s)
+      (when (or (and (>= cp 0x3040) (<= cp 0x309F))  # Hiragana
+                (and (>= cp 0x30A0) (<= cp 0x30FF))  # Katakana
+                (and (>= cp 0x4E00) (<= cp 0x9FFF))  # CJK Unified Ideographs
+                (and (>= cp 0x3400) (<= cp 0x4DBF))) # CJK Extension A
+        (return :jp true)))
+    false))
+
+(def- jp-rules
+  [["っています" "う"] ["ています" "る"] ["きました" "く"] ["ぎました" "ぐ"]
+   ["しました" "す"] ["ちました" "つ"] ["にました" "ぬ"] ["びました" "ぶ"]
+   ["みました" "む"] ["りました" "る"]
+   ["ている" "る"] ["ていた" "る"] ["ます" "る"] ["ない" "る"] ["たい" "る"]
+   ["られる" "る"] ["させる" "る"]
+   ["かった" "い"] ["くて" "い"] ["くない" "い"]
+   ["った" "う"] ["った" "つ"] ["った" "る"]
+   ["って" "う"] ["って" "つ"] ["って" "る"]
+   ["んだ" "む"] ["んだ" "ぶ"] ["んだ" "ぬ"]
+   ["んで" "む"] ["んで" "ぶ"] ["んで" "ぬ"]
+   ["した" "する"] ["して" "する"] ["いた" "く"] ["いて" "く"]
+   ["て" "る"] ["た" "る"]])
+
+(defn- strip-edge-punct [s]
+  (var a 0)
+  (var b (length s))
+  (defn punct? [ch] (or (<= ch 32) (not (nil? (find |(= $ ch) @[(chr ".") (chr ",") (chr "!") (chr "?") (chr ":") (chr ";") (chr "\"") (chr "'") (chr "(") (chr ")") (chr "[") (chr "]")])))))
+  (while (and (< a b) (punct? (s a))) (+= a 1))
+  (while (and (> b a) (punct? (s (- b 1)))) (-= b 1))
+  (string/slice s a b))
+
+(defn yomitan/candidate-forms [raw-text]
+  (def s (strip-edge-punct (string/trim (or raw-text ""))))
+  (def cands @[])
+  (def seen @{})
+  (defn add-c [c]
+    (when (and (not (empty? c)) (not (get seen c)))
+      (put seen c true)
+      (array/push cands c)))
+
+  (unless (empty? s)
+    (def route-auto (true? (get-opt :yomitan-auto-script-route true)))
+    (if (and route-auto (yomitan/japanese-script? s))
+      # Longest-first sliding prefix window (up to 12 chars) + Japanese deinflections
+      (each pfx (utf8-prefix-slices s 12)
+        (add-c pfx)
+        (each [suf rep] jp-rules
+          (when (string/has-suffix? suf pfx)
+            (add-c (string (string/slice pfx 0 (- (length pfx) (length suf))) rep)))))
+      # Latin: exact + lowercased + English inflections (-ies->-y, -es, -s, -ed/-d, -ing/+e + doubled consonant)
+      (let [lo (string/ascii-lower s)]
+        (add-c s)
+        (add-c lo)
+        (when (and (> (length lo) 4) (string/has-suffix? "ies" lo))
+          (add-c (string (string/slice lo 0 (- (length lo) 3)) "y")))
+        (when (and (> (length lo) 3) (string/has-suffix? "es" lo))
+          (add-c (string/slice lo 0 (- (length lo) 2))))
+        (when (and (> (length lo) 2) (string/has-suffix? "s" lo))
+          (add-c (string/slice lo 0 (- (length lo) 1))))
+        (when (and (> (length lo) 3) (string/has-suffix? "ed" lo))
+          (add-c (string/slice lo 0 (- (length lo) 2)))
+          (add-c (string/slice lo 0 (- (length lo) 1)))
+          (add-c (string (string/slice lo 0 (- (length lo) 2)) "e")))
+        (when (and (> (length lo) 4) (string/has-suffix? "ing" lo))
+          (let [stem (string/slice lo 0 (- (length lo) 3))
+                slen (length stem)]
+            (add-c stem)
+            (add-c (string stem "e"))
+            (when (and (>= slen 2) (= (stem (- slen 1)) (stem (- slen 2))))
+              (add-c (string/slice stem 0 (- slen 1)))))))))
+  cands)
+
+(defn yomitan/lookup
+  "Look up `word` in imported SQLite Yomitan dictionaries with auto script routing & Base16 popover."
+  [word &opt buf-id bbox page]
+  (yomitan/init-schema)
+  (def cands (yomitan/candidate-forms word))
+  (def max-res (max 1 (or (get-opt :yomitan-max-results) 8)))
+  (def pal (theme/palette))
+  (def results @[])
+  (def seen-ids @{})
+
+  (each c cands
+    (when (< (length results) max-res)
+      (def lo (string/ascii-lower c))
+      (def rows
+        (sys/db-query
+          "SELECT t.id, t.expression, t.reading, t.tags, t.score, t.glossary, d.title AS dict_title
+           FROM yomitan_terms t
+           JOIN yomitan_dicts d ON d.id = t.dict_id
+           WHERE LOWER(t.expression) = ?1 OR LOWER(t.reading) = ?1
+           ORDER BY t.score DESC
+           LIMIT ?2;"
+          @[lo max-res]))
+      (each r rows
+        (when (and (< (length results) max-res) (not (get seen-ids (r :id))))
+          (put seen-ids (r :id) true)
+          (def meta
+            (sys/db-query "SELECT mode, data FROM yomitan_meta WHERE expression = ?1;" @[(r :expression)]))
+          (array/push results (merge r {:meta meta}))))))
+
+  (when (and (> (length results) 0) buf-id)
+    (def info (doc/info buf-id))
+    (def p (or page (when info (info :page)) 1))
+    (def lines @[])
+    (each r (array/slice results 0 (min max-res (length results)))
+      (def rd (if (empty? (or (r :reading) "")) "" (string "  <span foreground=\"" (pal :base0C) "\">[" (pango-escape (r :reading)) "]</span>")))
+      (def tg (if (empty? (or (r :tags) "")) "" (string "  <span foreground=\"" (pal :base03) "\">" (pango-escape (r :tags)) "</span>")))
+      (def dname (string "<span foreground=\"" (pal :base03) "\">(" (pango-escape (r :dict_title)) ")</span>"))
+      (def hdr (string "<span size=\"large\" foreground=\"" (pal :base06) "\"><b>" (pango-escape (r :expression)) "</b></span>" rd tg " " dname))
+      (var meta-line "")
+      (when (> (length (r :meta)) 0)
+        (def ms (map |(string ($ :mode) ": " ($ :data)) (r :meta)))
+        (set meta-line (string "\n<span foreground=\"" (pal :base0E) "\">" (pango-escape (string/join ms " · ")) "</span>")))
+      (array/push lines (string hdr meta-line "\n<span foreground=\"" (pal :base05) "\">" (pango-escape (r :glossary)) "</span>")))
+    (ui/popover-show buf-id (or bbox [60 90 140 110])
+      {:page p :text (string/join lines "\n\n") :markup true :max-w 500}))
+  results)
+
+(defcmd yomitan/import-file "Import a Yomitan .zip dictionary via portal picker" []
+  (portal/open-file
+    {:title "Import Yomitan Dictionary (.zip)"
+     :multiple false
+     :filters @[{:name "Yomitan Dictionaries (*.zip)" :globs @["*.zip"]}
+                {:name "All Files" :globs @["*"]}]}
+    (fn [paths]
+      (when paths
+        (each p paths
+          (when (string/has-suffix? ".zip" (string/ascii-lower p))
+            (yomitan/import-zip p)))))))
+
+(defcmd yomitan/download-prompt "Download and import a Yomitan .zip dictionary URL" []
+  (overlay/open
+    {:mode :picker
+     :preset :wide
+     :prompt "Yomitan ZIP URL"
+     :items @[]
+     :on-select (fn [u]
+                  (def url (string/trim (if (string? u) u (get u :title ""))))
+                  (when (not (empty? url))
+                    (yomitan/download-zip url)))}))
+
+(defcmd yomitan/lookup-prompt "Look up word or term in Yomitan SQLite dictionaries" []
+  (overlay/open
+    {:mode :picker
+     :preset :compact
+     :prompt "Yomitan"
+     :items @[]
+     :on-select (fn [q-or-item]
+                  (def w (if (string? q-or-item) q-or-item (get q-or-item :title "")))
+                  (when (not (empty? (string/trim w)))
+                    (def bid (when-let [fid (frame/current) pid (frame/active-pane fid)] (pane/get-buf pid)))
+                    (def hits (yomitan/lookup (string/trim w) bid))
+                    (when (empty? hits)
+                      (ui/notify :info (string "No Yomitan entry for: " w)))))}))

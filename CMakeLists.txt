@@ -1,0 +1,122 @@
+cmake_minimum_required(VERSION 3.24)
+project(verso VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+include(GNUInstallDirs)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.16)
+pkg_check_modules(MUPDF REQUIRED IMPORTED_TARGET mupdf)
+pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
+pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
+pkg_check_modules(YYJSON REQUIRED IMPORTED_TARGET yyjson)
+pkg_check_modules(LIBZIP REQUIRED IMPORTED_TARGET libzip)
+pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
+pkg_check_modules(GDK_PIXBUF REQUIRED IMPORTED_TARGET gdk-pixbuf-2.0)
+pkg_check_modules(GRAPHENE REQUIRED IMPORTED_TARGET graphene-gobject-1.0)
+pkg_check_modules(OPENSSL REQUIRED IMPORTED_TARGET openssl)
+pkg_check_modules(TESSERACT REQUIRED IMPORTED_TARGET tesseract)
+pkg_check_modules(LEPTONICA REQUIRED IMPORTED_TARGET lept)
+
+add_library(janet STATIC
+  third_party/janet/janet.c
+)
+target_include_directories(janet PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/janet
+)
+target_compile_options(janet PRIVATE -w -O2)
+target_link_libraries(janet PUBLIC m dl pthread)
+
+add_library(verso_core STATIC
+  src/core/worker_pool.cpp
+  src/core/database.cpp
+  src/core/jobs.cpp
+  src/core/ipc.cpp
+  src/janet/vm.cpp
+  src/janet/bindings.cpp
+  src/doc/mupdf_doc.cpp
+  src/doc/cbz_doc.cpp
+  src/doc/doc_view.cpp
+  src/ui/buffer.cpp
+  src/ui/pane.cpp
+  src/ui/frame.cpp
+  src/ui/overlay.cpp
+  src/ui/popover.cpp
+  src/ui/canvas_view.cpp
+  src/ui/list_view.cpp
+  src/ui/app.cpp
+  src/ext/http_ext.cpp
+  src/ext/json_ext.cpp
+  src/ext/fs_watch_ext.cpp
+  src/ext/fuzzy_ext.cpp
+  src/ext/img_ext.cpp
+  src/ext/zip_ext.cpp
+  src/ext/crypto_ext.cpp
+  src/ext/portal_ext.cpp
+  src/ext/ocr_ext.cpp
+  src/ext/calibre_ext.cpp
+)
+
+target_include_directories(verso_core PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/janet
+)
+
+target_compile_options(verso_core PRIVATE
+  -Wall
+  -Wextra
+  -Wno-unused-parameter
+)
+
+target_compile_definitions(verso_core PUBLIC
+  VERSO_SOURCE_RUNTIME_DIR="${CMAKE_SOURCE_DIR}/runtime"
+  VERSO_INSTALL_RUNTIME_DIR="${CMAKE_INSTALL_PREFIX}/share/verso/runtime"
+  VERSO_VERSION="${PROJECT_VERSION}"
+)
+
+target_link_libraries(verso_core PUBLIC
+  janet
+  PkgConfig::GTK4
+  PkgConfig::MUPDF
+  PkgConfig::SQLITE3
+  PkgConfig::CURL
+  PkgConfig::YYJSON
+  PkgConfig::LIBZIP
+  PkgConfig::XXHASH
+  PkgConfig::GDK_PIXBUF
+  PkgConfig::GRAPHENE
+  PkgConfig::OPENSSL
+  PkgConfig::TESSERACT
+  PkgConfig::LEPTONICA
+)
+
+add_executable(verso
+  src/main.cpp
+)
+target_link_libraries(verso PRIVATE verso_core)
+
+configure_file(
+  ${CMAKE_CURRENT_SOURCE_DIR}/packaging/verso.service.in
+  ${CMAKE_CURRENT_BINARY_DIR}/verso.service
+  @ONLY
+)
+
+install(TARGETS verso RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(DIRECTORY runtime/ DESTINATION ${CMAKE_INSTALL_DATADIR}/verso/runtime)
+install(FILES packaging/verso.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/verso.service DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/user)
+
+enable_testing()
+add_executable(verso-tests
+  tests/test_core.cpp
+)
+target_link_libraries(verso-tests PRIVATE verso_core)
+target_compile_definitions(verso-tests PRIVATE
+  VERSO_FIXTURES_DIR="${CMAKE_BINARY_DIR}/test_fixtures"
+)
+add_test(NAME verso_core_tests COMMAND verso-tests)

@@ -1,0 +1,600 @@
+# runtime/config.janet — Exhaustive v0.1 Options, Base16 :verso-dark Theme, Fonts & init.janet
+
+(import hooks :prefix "")
+(import commands :prefix "")
+(import modes :prefix "")
+
+(def config/options @{})
+(def config/values @{})
+(def theme/registry @{})
+
+(defn config/register-opt [name default-val &opt spec]
+  (default spec {})
+  (def k (keyword name))
+  (put config/options k {:name k
+                         :default default-val
+                         :doc (or (spec :doc) "")
+                         :on-change (spec :on-change)})
+  (unless (has-key? config/values k)
+    (put config/values k default-val))
+  k)
+
+(defmacro defopt
+  "Declare a user-configurable verso option with default value and optional metadata."
+  [name default-val &opt spec]
+  (default spec {})
+  ~(upscope
+     (config/register-opt ,(keyword name) ,default-val ,spec)))
+
+(defn get-opt [name &opt fallback]
+  (def k (keyword name))
+  (if (has-key? config/values k)
+    (get config/values k)
+    (if-let [spec (get config/options k)]
+      (spec :default)
+      fallback)))
+
+(defn set-opt [name val]
+  (def k (keyword name))
+  (put config/values k val)
+  (when-let [spec (get config/options k)
+             cb (spec :on-change)]
+    (try
+      (cb val)
+      ([err _fib] (ui/notify :error (string "Option " k " handler error: " err)))))
+  (hook/run :on-opt-change k val)
+  val)
+
+(defn config/list-options []
+  (def out @[])
+  (eachp [k spec] config/options
+    (array/push out {:name k
+                     :value (get-opt k)
+                     :default (spec :default)
+                     :doc (spec :doc)}))
+  (sort out (fn [a b] (< (string (a :name)) (string (b :name)))))
+  out)
+
+# ---------- Base16 Themes ----------
+
+(def config/default-base16
+  {:base00 "#121212"
+   :base01 "#262626"
+   :base02 "#3a3a3a"
+   :base03 "#4e4e4e"
+   :base04 "#e4e4e4"
+   :base05 "#eeeeee"
+   :base06 "#ffffff"
+   :base07 "#00afaf"
+   :base08 "#5fd7d7"
+   :base09 "#ffaf00"
+   :base0A "#ff5f87"
+   :base0B "#5fafff"
+   :base0C "#ff87af"
+   :base0D "#5faf5f"
+   :base0E "#af87ff"
+   :base0F "#87d7ff"})
+
+(defn theme/register [name spec]
+  (def k (keyword name))
+  (put theme/registry k spec)
+  k)
+
+(defmacro define-theme
+  "Define a verso theme using Base16 palette slots and :recolor mode."
+  [name spec]
+  ~(upscope
+     (theme/register ,(keyword name) ,spec)))
+
+(defn theme/palette [&opt theme-kw]
+  (def tname (keyword (or theme-kw (get-opt :theme :verso-dark))))
+  (def base (merge config/default-base16 (or (get theme/registry tname) {})))
+  (def pal @{})
+  (each k [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
+           :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F]
+    (def base-v (get base k))
+    (def user-v (get config/values k nil))
+    # Only override default :verso-dark base00..0F with user set-opt if non-nil when using :verso-dark,
+    # or always allow explicit overrides in config/values when set by user!
+    (put pal k (if (and (= tname :verso-dark) (string? user-v)) user-v base-v)))
+  (put pal :recolor (or (get base :recolor) :none))
+  pal)
+
+(defn- px [val] (string (math/round val) "px"))
+
+(var config/last-css "")
+
+(defn config/build-theme-css [&opt theme-kw]
+  (def p (theme/palette theme-kw))
+  (def b0 (p :base00)) (def b1 (p :base01)) (def b2 (p :base02)) (def b3 (p :base03))
+  (def b4 (p :base04)) (def b5 (p :base05)) (def b6 (p :base06)) (def b7 (p :base07))
+  (def b8 (p :base08)) (def b9 (p :base09)) (def bA (p :base0A)) (def bB (p :base0B))
+  (def bC (p :base0C)) (def bD (p :base0D)) (def bE (p :base0E)) (def bF (p :base0F))
+
+  (def sans (or (get-opt :ui-font-sans) "\"Google Sans\", \"IBM Plex Sans\", sans-serif"))
+  (def mono (or (get-opt :ui-font-mono) "\"Helix Mono\", \"IBM Plex Mono\", monospace"))
+  (def sc (max 0.7 (min 1.8 (or (get-opt :ui-padding-scale) 1.0))))
+  (def sz-title (or (get-opt :ui-font-size-title) 16))
+  (def sz-body (or (get-opt :ui-font-size-body) 14))
+  (def sz-meta (or (get-opt :ui-font-size-meta) 12.5))
+  (def sz-mono (or (get-opt :ui-font-size-mono) 13.5))
+  (def bar-h (max 28 (or (get-opt :ui-bar-height) 38)))
+  (def sw (max 200 (or (get-opt :sidebar-width) 300)))
+
+  (string
+    "* { border-radius: 0px; }\n"
+    "window.lr-window { background-color: " b0 "; color: " b5 "; font-family: " sans "; font-size: " sz-body "px; }\n"
+    ".lr-header-wrap { background-color: " b1 "; border-bottom: 1px solid " b2 "; }\n"
+    ".lr-topbar { background-color: " b1 "; padding: " (px (* 8 sc)) " " (px (* 16 sc)) "; min-height: " bar-h "px; }\n"
+    ".lr-topbar-lambda { font-family: " mono "; font-size: " sz-title "px; font-weight: 700; color: " b7 "; margin-right: 12px; }\n"
+    ".lr-topbar-title { font-family: " sans "; font-size: " sz-title "px; font-weight: 500; color: " b6 "; }\n"
+    ".lr-topbar-chapter { font-family: " sans "; font-size: 13px; color: " b8 "; margin-left: 12px; }\n"
+    ".lr-sidebar { background-color: " b1 "; border-right: 1px solid " b2 "; min-width: " sw "px; padding: " (px (* 14 sc)) "; }\n"
+    ".lr-section-label { font-family: " mono "; font-size: " sz-meta "px; font-weight: 600; letter-spacing: 0.08em; color: " b7 "; padding: 4px 10px 10px 10px; margin-bottom: 6px; border-bottom: 1px solid " b2 "; }\n"
+    ".lr-sidebar-list { background-color: transparent; color: " b5 "; }\n"
+    ".lr-sidebar-list row { font-family: " sans "; padding: " (px (* 7 sc)) " " (px (* 10 sc)) "; color: " b4 "; font-size: " sz-body "px; margin-bottom: 2px; }\n"
+    ".lr-sidebar-list row:hover { background-color: " b2 "; }\n"
+    ".lr-sidebar-list row:selected { background-color: " b2 "; border-left: 3px solid " b7 "; color: " b6 "; font-weight: 500; }\n"
+    ".lr-sidebar-meta { font-family: " mono "; font-size: 12px; color: " bF "; margin-left: 12px; }\n"
+    ".lr-pane-focused { border: 1px solid " b3 "; }\n"
+    ".lr-pane-unfocused { border: 1px solid " b1 "; }\n"
+    "paned > separator { background-color: " b2 "; min-width: 1px; min-height: 1px; }\n"
+    ".lr-modeline { background-color: " b1 "; border-top: 1px solid " b2 "; padding: " (px (* 8 sc)) " " (px (* 16 sc)) "; min-height: " (max 28 (- bar-h 2)) "px; }\n"
+    ".lr-modeline-label { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n"
+    ".lr-modeline-right { font-family: " mono "; font-size: " sz-meta "px; color: " b5 "; }\n"
+    ".lr-repl-drawer { background-color: " b1 "; border-top: 1px solid " b2 "; padding: 4px 0px; }\n"
+    ".lr-repl-history { background-color: " b0 "; color: " b5 "; font-family: " mono "; font-size: " sz-mono "px; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
+    ".lr-repl-history text { background-color: " b0 "; color: " b5 "; }\n"
+    ".lr-repl-prompt-bar { background-color: " b1 "; border-top: 1px solid " b2 "; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
+    ".lr-repl-prompt-label { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " bE "; margin-right: 10px; }\n"
+    ".lr-repl-entry { background-color: " b0 "; color: " b5 "; border: 1px solid " b3 "; box-shadow: none; font-family: " mono "; font-size: " sz-mono "px; padding: 8px 12px; }\n"
+    ".lr-corfu-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 10px 28px rgba(0,0,0,0.72); padding: 10px 12px; }\n"
+    ".lr-corfu-list row { padding: 7px 12px; margin-bottom: 2px; }\n"
+    ".lr-corfu-list row:selected { background-color: " b2 "; }\n"
+    ".lr-corfu-sym { font-family: " mono "; font-size: " sz-mono "px; font-weight: 600; color: " bE "; }\n"
+    ".lr-corfu-meta { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
+    ".lr-overlay-panel { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 14px 36px rgba(0,0,0,0.78); padding: " (px (* 16 sc)) " " (px (* 20 sc)) "; min-width: 680px; }\n"
+    ".lr-overlay-header { border-bottom: 1px solid " b2 "; padding-bottom: 12px; margin-bottom: 10px; }\n"
+    ".lr-overlay-prompt { font-family: " mono "; font-size: " sz-title "px; font-weight: 700; color: " b7 "; margin-right: 12px; }\n"
+    ".lr-overlay-entry { background-color: " b0 "; color: " b6 "; border: 1px solid " b3 "; padding: " (px (* 10 sc)) " " (px (* 14 sc)) "; font-family: " sans "; font-size: " sz-body "px; }\n"
+    ".lr-overlay-counter { font-family: " mono "; font-size: " sz-meta "px; color: " bF "; margin-left: 12px; }\n"
+    ".lr-overlay-list row { padding: " (px (* 8 sc)) " " (px (* 14 sc)) "; margin-bottom: 2px; }\n"
+    ".lr-overlay-list row:selected, .lr-overlay-row-active { background-color: " b2 "; }\n"
+    ".lr-overlay-group { font-family: " mono "; font-size: 12px; font-weight: 700; color: " b8 "; letter-spacing: 0.06em; border-bottom: 1px solid " b2 "; padding-top: 8px; padding-bottom: 4px; margin-top: 4px; }\n"
+    ".lr-overlay-item-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 500; color: " b5 "; }\n"
+    ".lr-overlay-item-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
+    ".lr-overlay-item-hint { font-family: " mono "; font-size: 12px; color: " bE "; margin-left: 16px; }\n"
+    ".lr-wk-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " bE "; }\n"
+    ".lr-wk-prefix-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " bA "; }\n"
+    ".lr-wk-group { font-family: " sans "; font-size: " sz-mono "px; font-weight: 500; color: " b8 "; }\n"
+    ".lr-wk-desc { font-family: " sans "; font-size: " sz-mono "px; color: " b5 "; }\n"
+    ".lr-popover-card { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 12px 32px rgba(0,0,0,0.76); padding: " (px (* 14 sc)) " " (px (* 18 sc)) "; }\n"
+    ".lr-popover-text { font-family: " sans "; font-size: " sz-body "px; line-height: 1.45; color: " b5 "; }\n"
+    ".lr-toast { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 22px rgba(0,0,0,0.68); padding: 10px 16px; color: " b5 "; font-family: " sans "; font-size: 13px; }\n"
+    ".lr-toast-info { border-left: 3px solid " bD "; }\n"
+    ".lr-toast-warn { border-left: 3px solid " b9 "; }\n"
+    ".lr-toast-error { border-left: 3px solid " bA "; }\n"
+    ".lr-text-view { background-color: " b0 "; color: " b5 "; font-family: " mono "; font-size: " sz-mono "px; padding: " (px (* 20 sc)) "; }\n"
+    ".lr-text-view text { background-color: " b0 "; color: " b5 "; }\n"
+    ".lr-list-view, .lr-grid-view { background-color: " b0 "; color: " b5 "; padding: " (px (* 24 sc)) "; }\n"
+    ".lr-list-card { background-color: " b1 "; border: 1px solid " b2 "; padding: " (px (* 12 sc)) "; margin: " (px (* 9 sc)) "; }\n"
+    ".lr-list-view row:selected .lr-list-card, .lr-grid-view child:selected .lr-list-card { background-color: " b2 "; border-color: " b7 "; }\n"
+    ".lr-list-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 500; color: " b6 "; }\n"
+    ".lr-list-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
+    ".lr-list-meta { font-family: " mono "; font-size: 12px; color: " bF "; }\n"
+    ".vr-hide-scrollbars scrollbar { min-width: 0px; min-height: 0px; opacity: 0; margin: 0px; padding: 0px; }\n"
+    ".vr-hide-scrollbars scrollbar slider { min-width: 0px; min-height: 0px; }\n"))
+
+(defn theme/apply-to-buffer [buf-id &opt theme-kw]
+  (when (= (buf/type buf-id) :document)
+    (def info (doc/info buf-id))
+    (if (and info (= (info :kind) :comic) (true? (get-opt :comic-disable-recolor true)))
+      (do
+        (mode/disable buf-id :dark-mode)
+        (mode/disable buf-id :sepia-mode)
+        (doc/set-recolor buf-id :none))
+      (let [pal (theme/palette theme-kw)
+            rec (or (pal :recolor) :none)
+            contrast (or (get-opt :dark-mode-contrast) 1.0)]
+        (cond
+          (= rec :dark)
+          (do (mode/disable buf-id :sepia-mode) (mode/enable buf-id :dark-mode))
+          (= rec :sepia)
+          (do (mode/disable buf-id :dark-mode) (mode/enable buf-id :sepia-mode))
+          true
+          (do (mode/disable buf-id :dark-mode) (mode/disable buf-id :sepia-mode)))
+        (doc/set-recolor buf-id rec {:bg (pal :base00) :fg (pal :base05) :contrast contrast})))))
+
+(defcmd theme/load "Load and activate named Base16 theme" [&opt theme-kw quiet]
+  (def k (keyword (or theme-kw (get-opt :theme :verso-dark))))
+  (if (get theme/registry k)
+    (do
+      (put config/values :theme k)
+      (def css (config/build-theme-css k))
+      (set config/last-css css)
+      (ui/load-css css)
+      (def pal (theme/palette k))
+      (each fid (frame/list)
+        (ui/set-progress-colors fid (pal :base02) (pal :base0B) (pal :base07))
+        (ui/set-sidebar-width fid (max 200 (or (get-opt :sidebar-width) 300))))
+      (overlay/set-width (max 520 (or (get-opt :overlay-width) 720)))
+      (overlay/set-marginalia-style (keyword (or (get-opt :marginalia-style) :full)))
+      (each bid (buf/list)
+        (theme/apply-to-buffer bid k))
+      (hook/run :on-theme-change k)
+      (unless quiet
+        (ui/notify :info (string "Theme: " (string k)) {:timeout-ms 1500}))
+      k)
+    (do
+      (ui/notify :warn (string "Unknown theme: " k))
+      nil)))
+
+(defcmd theme/toggle "Toggle between configured :toggle-themes pair" []
+  (def pair (get-opt :toggle-themes [:verso-dark :mono-light]))
+  (def cur (keyword (get-opt :theme :verso-dark)))
+  (def nxt
+    (if (empty? pair)
+      (if (= cur :verso-dark) :mono-light :verso-dark)
+      (do
+        (var idx nil)
+        (for i 0 (length pair)
+          (when (= (keyword (pair i)) cur)
+            (set idx i)))
+        (if idx
+          (keyword (pair (mod (+ idx 1) (length pair))))
+          (keyword (pair 0))))))
+  (theme/load nxt))
+
+(defcmd theme/rotate "Cycle through all registered themes" []
+  (def names (sort (map keyword (keys theme/registry)) |(< (string $0) (string $1))))
+  (when (> (length names) 0)
+    (def cur (keyword (get-opt :theme :verso-dark)))
+    (var idx 0)
+    (for i 0 (length names)
+      (when (= (names i) cur)
+        (set idx (+ i 1))))
+    (theme/load (names (mod idx (length names))))))
+
+# ---------- EPUB Layout & @font-face Builder ----------
+
+(defn config/build-epub-css []
+  (def fpath (or (get-opt :epub-font-path) ""))
+  (def ffam (or (get-opt :epub-font-family) "serif"))
+  (def fsize (or (get-opt :epub-font-size) 16))
+  (def lh (or (get-opt :epub-line-height) 1.5))
+  (def mx (or (get-opt :epub-margin-x) "2rem"))
+  (def my (or (get-opt :epub-margin-y) "1.5rem"))
+  (def talign (or (get-opt :epub-text-align) "left"))
+  (def extra (or (get-opt :epub-custom-css) ""))
+  (def buf @"")
+  (var effective-fam ffam)
+  (when (and (string? fpath) (not (empty? (string/trim fpath))))
+    (def url-path (if (string/has-prefix? "file://" fpath) fpath (string "file://" fpath)))
+    (buffer/push buf
+      (string/format "@font-face { font-family: \"verso-epub-custom\"; src: url(\"%s\"); }\n" url-path))
+    (set effective-fam (string "\"verso-epub-custom\", " ffam)))
+  (buffer/push buf
+    (string/format
+      "body { font-family: %s !important; font-size: %spx !important; line-height: %s !important; margin: %s %s !important; text-align: %s !important; }\n"
+      effective-fam (string fsize) (string lh) my mx talign))
+  (when (not (empty? (string/trim extra)))
+    (buffer/push buf extra "\n"))
+  (string buf))
+
+(defn config/apply-epub-layout [&opt target-bid cb]
+  (def css (config/build-epub-css))
+  (def fsize (or (get-opt :epub-font-size) 16))
+  (def ignore-pub (true? (get-opt :epub-ignore-publisher-css)))
+  (def def-w (or (get-opt :epub-page-width) 680))
+  (def def-h (or (get-opt :epub-page-height) 900))
+  (def targets
+    (if target-bid
+      @[target-bid]
+      (filter (fn [bid]
+                (and (= (buf/type bid) :document)
+                     (let [info (doc/info bid)]
+                       (and info (info :reflowable)))))
+              (buf/list))))
+  (each bid targets
+    (when-let [info (doc/info bid)]
+      (when (info :reflowable)
+        (def opts @{:width (max 360 (or (info :viewport-w) def-w))
+                    :height (max 480 (or (info :viewport-h) def-h))
+                    :font-size fsize
+                    :ignore-publisher-css ignore-pub
+                    :css css})
+        (if cb
+          (doc/set-epub-layout bid opts cb)
+          (doc/set-epub-layout bid opts))))))
+
+# ---------- Built-in Themes ----------
+
+(define-theme :verso-dark
+  (merge config/default-base16 {:recolor :dark}))
+
+(define-theme :mono-light
+  {:base00 "#F4F4F4"
+   :base01 "#EAEAEA"
+   :base02 "#D4D4D4"
+   :base03 "#B0B0B0"
+   :base04 "#4F4F4F"
+   :base05 "#181818"
+   :base06 "#000000"
+   :base07 "#007A7A"
+   :base08 "#006B8F"
+   :base09 "#B25900"
+   :base0A "#B02048"
+   :base0B "#1D5FB8"
+   :base0C "#9E2A6B"
+   :base0D "#2E7D32"
+   :base0E "#6A3FA0"
+   :base0F "#0E6B8F"
+   :recolor :none})
+
+(define-theme :sepia
+  {:base00 "#F4ECD8"
+   :base01 "#EBE1C8"
+   :base02 "#DDD0B0"
+   :base03 "#B5A584"
+   :base04 "#5B4A38"
+   :base05 "#3B2F23"
+   :base06 "#241910"
+   :base07 "#007878"
+   :base08 "#286E75"
+   :base09 "#A65E00"
+   :base0A "#A8324C"
+   :base0B "#2D5F9A"
+   :base0C "#8F3A62"
+   :base0D "#3D6E3D"
+   :base0E "#6C458E"
+   :base0F "#2B6A88"
+   :recolor :sepia})
+
+# ---------- All v0.1 Standard Options ----------
+
+(defn- refresh-theme-soon [_] (theme/load (get-opt :theme :verso-dark) true))
+(defn- sync-view-opts [_]
+  (doc/set-view-opts {:zoom-min (get-opt :zoom-min 0.25)
+                      :zoom-max (get-opt :zoom-max 5.0)
+                      :wheel-zoom-on-cursor (true? (get-opt :wheel-zoom-on-cursor true))}))
+(defn- refresh-epub [_] (config/apply-epub-layout))
+
+# 1. Theme & Base16 Colors
+(eachp [k v] config/default-base16
+  (config/register-opt k v {:doc (string "Base16 color slot " k) :on-change refresh-theme-soon}))
+(defopt :theme :verso-dark {:doc "Active theme (:verso-dark, :mono-light, :sepia, or custom)" :on-change (fn [v] (theme/load v true))})
+(defopt :toggle-themes [:verso-dark :mono-light] {:doc "Pair of themes cycled by `theme/toggle` (SPC t T)"})
+(defopt :dark-mode-contrast 1.0 {:doc "GPU recolor contrast factor (0.5 to 1.5)" :on-change refresh-theme-soon})
+
+# 2. Typography & Spacing
+(defopt :ui-font-sans "\"Google Sans\", \"IBM Plex Sans\", sans-serif" {:doc "Sans-serif font stack for UI content" :on-change refresh-theme-soon})
+(defopt :ui-font-mono "\"Helix Mono\", \"IBM Plex Mono\", monospace" {:doc "Monospace font stack for technical chrome" :on-change refresh-theme-soon})
+(defopt :ui-font-size-title 16 {:doc "Header & section title font size (px)" :on-change refresh-theme-soon})
+(defopt :ui-font-size-body 14 {:doc "Primary UI item & popover font size (px)" :on-change refresh-theme-soon})
+(defopt :ui-font-size-meta 12.5 {:doc "Metadata, modeline & secondary text size (px)" :on-change refresh-theme-soon})
+(defopt :ui-font-size-mono 13.5 {:doc "REPL & which-key monospace size (px)" :on-change refresh-theme-soon})
+(defopt :ui-padding-scale 1.0 {:doc "Global multiplier for UI padding and spacing" :on-change refresh-theme-soon})
+(defopt :ui-bar-height 38 {:doc "Top headerline & bottom modeline min height (px)" :on-change refresh-theme-soon})
+(defopt :sidebar-width 300 {:doc "TOC sidebar width in pixels" :on-change refresh-theme-soon})
+(defopt :overlay-width 720 {:doc "Default overlay picker width in pixels" :on-change (fn [v] (overlay/set-width (max 520 v)))})
+
+# 3. Chrome & Dashboard
+(defopt :show-headerline true {:doc "Show top headerline bar by default" :on-change (fn [_] (hook/run :on-header-refresh))})
+(defopt :show-modeline true {:doc "Show bottom modeline bar by default" :on-change (fn [_] (hook/run :on-header-refresh))})
+(defopt :show-scrollbars false {:doc "Display GTK scrollbars in viewports" :on-change (fn [v] (ui/set-scrollbars (true? v)))})
+(defopt :header-progress-mode :book {:doc "Header progress bar mode (:book or :chapter)" :on-change (fn [_] (hook/run :on-header-refresh))})
+(defopt :header-progress-ticks true {:doc "Show chapter boundary tick marks on progress bar" :on-change (fn [_] (hook/run :on-header-refresh))})
+(defopt :headerline-format :default {:doc "Headerline layout preset (:default or custom fn)"})
+(defopt :modeline-format :default {:doc "Modeline layout preset (:default or custom fn)"})
+(defopt :startup-view :welcome {:doc "Initial buffer on bare startup (:welcome, :library, or :session)"})
+(defopt :dashboard-username (or (os/getenv "USER") "reader") {:doc "Username displayed in *Welcome* dashboard greeting"})
+(defopt :dashboard-accent-color "#5fafff" {:doc "Accent hex color for username in *Welcome* dashboard"})
+
+# 4. Scrolling, Zoom & Page Layout
+(defopt :smooth-scroll true {:doc "Enable smooth animated keyboard scrolling"})
+(defopt :scroll-step 96 {:doc "Pixels scrolled per j/k/arrow keypress"})
+(defopt :move-screen-ratio 0.5 {:doc "Fraction of viewport scrolled by C-d/C-u"})
+(defopt :default-page-mode :continuous {:doc "Default layout for PDF/EPUB (:continuous or :paged)"})
+(defopt :default-fit-mode :best-fit {:doc "Initial zoom/fit mode (:best-fit, :fit-width, :fit-height, :fit-content, :original)"})
+(defopt :zoom-step 1.15 {:doc "Multiplicative factor per zoom-in step"})
+(defopt :zoom-min 0.25 {:doc "Minimum zoom scale factor" :on-change sync-view-opts})
+(defopt :zoom-max 5.0 {:doc "Maximum zoom scale factor" :on-change sync-view-opts})
+(defopt :wheel-zoom-on-cursor true {:doc "Anchor Ctrl+wheel zoom on pointer cursor" :on-change sync-view-opts})
+
+# 5. EPUB Reflow & Typography
+(defopt :epub-page-width 680 {:doc "Fallback EPUB reflow width (px)" :on-change refresh-epub})
+(defopt :epub-page-height 900 {:doc "Fallback EPUB reflow height (px)" :on-change refresh-epub})
+(defopt :epub-font-size 16 {:doc "EPUB base font size (px)" :on-change refresh-epub})
+(defopt :epub-font-family "serif" {:doc "EPUB CSS font-family" :on-change refresh-epub})
+(defopt :epub-font-path "" {:doc "Path to custom .ttf/.otf font for EPUB @font-face" :on-change refresh-epub})
+(defopt :epub-line-height 1.5 {:doc "EPUB CSS line-height" :on-change refresh-epub})
+(defopt :epub-margin-x "2rem" {:doc "EPUB CSS horizontal body margin" :on-change refresh-epub})
+(defopt :epub-margin-y "1.5rem" {:doc "EPUB CSS vertical body margin" :on-change refresh-epub})
+(defopt :epub-text-align "left" {:doc "EPUB CSS text-align (left, justify)" :on-change refresh-epub})
+(defopt :epub-ignore-publisher-css false {:doc "Ignore publisher stylesheets in EPUB" :on-change refresh-epub})
+(defopt :epub-custom-css "" {:doc "Extra CSS injected into EPUB layout" :on-change refresh-epub})
+
+# 6. Comics (CBZ)
+(defopt :comic-disable-recolor true {:doc "Skip dark/sepia GPU recolor for CBZ comic pages"})
+(defopt :comic-default-page-mode :paged {:doc "Default scroll mode for CBZ comics (:paged or :continuous)"})
+(defopt :comic-default-fit-mode :best-fit {:doc "Default fit mode for CBZ comics"})
+
+# 7. Search & Completion
+(defopt :search-case-mode :smart {:doc "Search case matching (:smart, :insensitive, :sensitive)"})
+(defopt :search-regex false {:doc "Use ECMAScript regex syntax in search queries"})
+(defopt :search-wrap true {:doc "Wrap next/prev search navigation around document ends"})
+(defopt :search-debounce-ms 200 {:doc "Debounced live search delay (ms)"})
+(defopt :search-highlight-all true {:doc "Render all search matches on page"})
+(defopt :marginalia-style :full {:doc "Initial Marginalia density (:full, :compact, :hidden)" :on-change (fn [v] (overlay/set-marginalia-style (keyword v)))})
+(defopt :which-key-delay-ms 280 {:doc "Delay before which-key popup appears (ms)" :on-change (fn [v] (set modes/which-key-delay-ms (or v 280)))})
+
+# 8. Session, Reload & Zen
+(defopt :session-auto-restore false {:doc "Auto-restore saved workspace session on daemon start"})
+(defopt :session-save-debounce-ms 1500 {:doc "Debounce delay before auto-saving workspace session (ms)"})
+(defopt :auto-reload true {:doc "Watch open files and auto-reload on external writes"})
+(defopt :auto-reload-debounce-ms 300 {:doc "Debounce delay for file auto-reload (ms)"})
+(defopt :zen-fullscreen true {:doc "Toggle OS window fullscreen when entering zen-mode"})
+
+# 9. Plugins & Paths (Yomitan-only)
+(defopt :calibre-library-path "" {:doc "Directory containing Calibre metadata.db"})
+(defopt :yomitan-dict-dir
+  (string (or (os/getenv "XDG_DATA_HOME") (string (or (os/getenv "HOME") "") "/.local/share")) "/verso/yomitan")
+  {:doc "Directory for downloaded/imported Yomitan zip dictionaries"})
+(defopt :yomitan-auto-script-route true {:doc "Route Latin vs CJK lookups automatically in Yomitan"})
+(defopt :yomitan-max-results 8 {:doc "Maximum dictionary results displayed in popover"})
+(defopt :ocr-language "eng" {:doc "Tesseract OCR language code"})
+(defopt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["«" "»"]] {:doc "Quote delimiter pairs for dialogue-highlight-mode"})
+(defopt :dialogue-dim-narration false {:doc "Dim non-dialogue narration text in dialogue-highlight-mode"})
+(defopt :analytics-min-dwell-sec 5 {:doc "Minimum page dwell time (sec) counted by analytics"})
+(defopt :analytics-max-dwell-sec 120 {:doc "Maximum capped page dwell time (sec) in analytics"})
+(defopt :default-pages-per-min 1.0 {:doc "Default reading pace before analytics history builds"})
+
+# ---------- Comprehensive Exhaustive ~/.config/verso/init.janet Template ----------
+
+(defn config/user-init-path []
+  (def cfg-home (or (os/getenv "XDG_CONFIG_HOME")
+                    (string (or (os/getenv "HOME") "") "/.config")))
+  (string cfg-home "/verso/init.janet"))
+
+(def config/default-init-template
+  ```# ~/.config/verso/init.janet — verso v0.1 complete configuration (hot-reloaded on save)
+# Any call to `(set-opt :key value)` takes effect on launch and when saving.
+
+# ── 1. Theme & Base16 Colors ──────────────────────────────────────────────────
+# (set-opt :theme :verso-dark)                     # :verso-dark | :mono-light | :sepia
+# (set-opt :toggle-themes [:verso-dark :mono-light])
+# (set-opt :dark-mode-contrast 1.0)                 # 0.5 .. 1.5
+# (set-opt :base00 "#121212")                       # Viewport background
+# (set-opt :base01 "#262626")                       # Bars, sidebar, cards, overlays
+# (set-opt :base02 "#3a3a3a")                       # Active rows, progress track, dividers
+# (set-opt :base03 "#4e4e4e")                       # Borders, muted icons, subtle rules
+# (set-opt :base04 "#e4e4e4")                       # Secondary readable text
+# (set-opt :base05 "#eeeeee")                       # Primary foreground text
+# (set-opt :base06 "#ffffff")                       # Bright emphasis / active titles
+# (set-opt :base07 "#00afaf")                       # Teal: lambda emblem, active chapter
+# (set-opt :base08 "#5fd7d7")                       # Cyan: CARET badge, links, chapters
+# (set-opt :base09 "#ffaf00")                       # Amber: VISUAL badge, warnings
+# (set-opt :base0A "#ff5f87")                       # Pink/Red: errors, which-key prefix keys
+# (set-opt :base0B "#5fafff")                       # Blue: NORMAL badge, username, progress bar
+# (set-opt :base0C "#ff87af")                       # Light pink: minor badges, Yomitan readings
+# (set-opt :base0D "#5faf5f")                       # Green: major mode badges, info toasts
+# (set-opt :base0E "#af87ff")                       # Purple: REPL prompt, Marginalia hints
+# (set-opt :base0F "#87d7ff")                       # Sky blue: counters, timestamps, % progress
+
+# ── 2. Typography & Spacing ───────────────────────────────────────────────────
+# (set-opt :ui-font-sans "\"Google Sans\", \"IBM Plex Sans\", sans-serif")
+# (set-opt :ui-font-mono "\"Helix Mono\", \"IBM Plex Mono\", monospace")
+# (set-opt :ui-font-size-title 16)
+# (set-opt :ui-font-size-body 14)
+# (set-opt :ui-font-size-meta 12.5)
+# (set-opt :ui-font-size-mono 13.5)
+# (set-opt :ui-padding-scale 1.0)
+# (set-opt :ui-bar-height 38)
+# (set-opt :sidebar-width 300)
+# (set-opt :overlay-width 720)
+
+# ── 3. Chrome & Dashboard ─────────────────────────────────────────────────────
+# (set-opt :show-headerline true)
+# (set-opt :show-modeline true)
+# (set-opt :show-scrollbars false)
+# (set-opt :header-progress-mode :book)             # :book | :chapter
+# (set-opt :header-progress-ticks true)
+# (set-opt :headerline-format :default)
+# (set-opt :modeline-format :default)
+# (set-opt :startup-view :welcome)                  # :welcome | :library | :session
+# (set-opt :dashboard-username "zen")
+# (set-opt :dashboard-accent-color "#5fafff")
+
+# ── 4. Scrolling, Zoom & Page Layout ──────────────────────────────────────────
+# (set-opt :smooth-scroll true)
+# (set-opt :scroll-step 96)
+# (set-opt :move-screen-ratio 0.5)
+# (set-opt :default-page-mode :continuous)          # :continuous | :paged
+# (set-opt :default-fit-mode :best-fit)             # :best-fit | :fit-width | :fit-height | :fit-content | :original
+# (set-opt :zoom-step 1.15)
+# (set-opt :zoom-min 0.25)
+# (set-opt :zoom-max 5.0)
+# (set-opt :wheel-zoom-on-cursor true)
+
+# ── 5. EPUB Layout ────────────────────────────────────────────────────────────
+# (set-opt :epub-page-width 680)
+# (set-opt :epub-page-height 900)
+# (set-opt :epub-font-size 16)
+# (set-opt :epub-font-family "serif")
+# (set-opt :epub-font-path "")                      # Path to .ttf / .otf font file
+# (set-opt :epub-line-height 1.5)
+# (set-opt :epub-margin-x "2rem")
+# (set-opt :epub-margin-y "1.5rem")
+# (set-opt :epub-text-align "left")
+# (set-opt :epub-ignore-publisher-css false)
+# (set-opt :epub-custom-css "")
+
+# ── 6. Comics (CBZ) ───────────────────────────────────────────────────────────
+# (set-opt :comic-disable-recolor true)
+# (set-opt :comic-default-page-mode :paged)
+# (set-opt :comic-default-fit-mode :best-fit)
+
+# ── 7. Search & Completion ────────────────────────────────────────────────────
+# (set-opt :search-case-mode :smart)                # :smart | :insensitive | :sensitive
+# (set-opt :search-regex false)
+# (set-opt :search-wrap true)
+# (set-opt :search-debounce-ms 200)
+# (set-opt :search-highlight-all true)
+# (set-opt :marginalia-style :full)                 # :full | :compact | :hidden
+# (set-opt :which-key-delay-ms 280)
+
+# ── 8. Workspace Sessions, Auto-Reload & Zen ──────────────────────────────────
+# (set-opt :session-auto-restore false)
+# (set-opt :session-save-debounce-ms 1500)
+# (set-opt :auto-reload true)
+# (set-opt :auto-reload-debounce-ms 300)
+# (set-opt :zen-fullscreen true)
+
+# ── 9. Plugins, Yomitan, OCR & Analytics ──────────────────────────────────────
+# (set-opt :calibre-library-path "")                # Directory containing metadata.db
+# (set-opt :yomitan-dict-dir "~/.local/share/verso/yomitan")
+# (set-opt :yomitan-auto-script-route true)
+# (set-opt :yomitan-max-results 8)
+# (set-opt :ocr-language "eng")
+# (set-opt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["«" "»"]])
+# (set-opt :dialogue-dim-narration false)
+# (set-opt :analytics-min-dwell-sec 5)
+# (set-opt :analytics-max-dwell-sec 120)
+# (set-opt :default-pages-per-min 1.0)
+```)
+
+(defn- mkdir-p [dir]
+  (var cur (if (string/has-prefix? "/" dir) "/" ""))
+  (each p (string/split "/" dir)
+    (unless (empty? p)
+      (set cur (cond (= cur "/") (string "/" p) (empty? cur) p (string cur "/" p)))
+      (unless (os/stat cur)
+        (try (os/mkdir cur) ([_ _] nil))))))
+
+(defn config/ensure-default-init [&opt target-path]
+  (def path (or target-path (config/user-init-path)))
+  (when (nil? (os/stat path))
+    (def slash-idx (last (or (string/find-all "/" path) @[])))
+    (when slash-idx
+      (mkdir-p (string/slice path 0 slash-idx)))
+    (let [body (if (string/has-suffix? "\n" config/default-init-template)
+                 config/default-init-template
+                 (string config/default-init-template "\n"))]
+      (spit path body))
+    true))
+
+(defcmd config/reload "Reload user ~/.config/verso/init.janet" []
+  (def p (config/user-init-path))
+  (if (= :file ((or (os/stat p) {}) :mode))
+    (try
+      (do
+        (dofile p)
+        (theme/load (get-opt :theme :verso-dark) true)
+        (ui/set-scrollbars (true? (get-opt :show-scrollbars false)))
+        (sync-view-opts nil)
+        (config/apply-epub-layout)
+        (hook/run :on-header-refresh)
+        (ui/notify :info "Reloaded init.janet"))
+      ([err _fib]
+       (ui/notify :error (string "init.janet error: " err))))
+    (ui/notify :info (string "No config file at " p))))
