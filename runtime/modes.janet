@@ -15,6 +15,8 @@
 (var modes/which-key-delay-ms 280)
 (var describe-key-active false)
 (var describe-prefix-keys @[])
+(def modes/pre-key-hooks @[])
+(var modes/key-interceptor nil)
 
 (defn modes/register [name spec]
   (put modes/registry name
@@ -161,12 +163,11 @@
     "file/open-portal" "open"
     "file/open-browser" "browse"
     "library/open" "library"
-    "calibre/open" "calibre"
     "completion/open-recents" "recents"
     "config/reload" "reload cfg"
-    "doc/reload-current" "reload doc"
+    "doc/reload-active" "reload doc"
     "completion/open-buffers" "buffers"
-    "buf/kill-current" "kill"
+    "buf/kill" "kill"
     "buf/next" "next"
     "buf/prev" "prev"
     "welcome/open" "welcome"
@@ -182,24 +183,31 @@
     "pane/split-horizontal" "hsplit"
     "pane/close-current" "close"
     "pane/maximize" "only"
-    "pane/balance-layout" "balance"
-    "pane/layout-undo" "undo"
-    "pane/layout-redo" "redo"
+    "pane/balance" "balance"
+    "pane/resize-wider" "wider"
+    "pane/resize-narrower" "narrower"
+    "pane/resize-taller" "taller"
+    "pane/resize-shorter" "shorter"
+    "pane/undo" "undo"
+    "pane/redo" "redo"
     "frame/new-window" "new frame"
     "ui/toggle-toc" "toc"
     "completion/open-toc-jump" "toc jump"
-    "doc/toggle-dark" "dark"
-    "doc/toggle-sepia" "sepia"
+    "doc/recolor-dark" "dark"
+    "doc/recolor-sepia" "sepia"
     "theme/toggle" "flip theme"
     "theme/select" "theme"
-    "ui/toggle-header-progress-mode" "progress"
-    "doc/toggle-dialogue-highlight" "dialogue"
+    "ui/toggle-progress" "progress"
+    "dialogue/toggle" "dialogue"
     "magnifier/toggle" "magnifier"
     "discord/toggle" "discord"
     "ui/toggle-zen" "zen"
-    "ui/toggle-repl-cmd" "repl"
+    "ui/toggle-repl-drawer" "repl"
+    "repl/toggle-window" "repl window"
+    "repl/toggle-mode" "repl mode"
+    "eval/expression" "eval"
     "completion/open-bookmarks" "bookmarks"
-    "bookmark/add-prompt" "add mark"
+    "bookmark/add" "add mark"
     "completion/open-yanks" "yanks"
     "completion/clear-search" "clear"
     "yomitan/lookup-at-point" "lookup"
@@ -207,23 +215,23 @@
     "yomitan/download-prompt" "dl url"
     "yomitan/download-defaults" "dl EN+JP"
     "ocr/run-page" "ocr page"
+    "ocr/run-region" "ocr region"
     "ocr/run-document" "ocr doc"
     "log/open" "log"
     "analytics/open" "analytics"
     "help/describe-key" "key help"
     "help/bindings" "bindings"
-    "app/quit" "quit"
     "session/save" "save"
     "session/restore" "restore"
     "doc/goto-top" "first page"
-    "tts/play-pause" "play/pause"
+    "tts/toggle-play" "play/pause"
     "tts/stop" "stop"
     "tts/bake-chapter" "bake chap"
     "tts/bake-book" "bake book"
     "tts/cast-editor" "cast"
     "tts/chapter-picker" "chapters"
-    "tts/skip-back" "-10s"
-    "tts/skip-forward" "+10s"
+    "tts/seek-back" "-10s"
+    "tts/seek-forward" "+10s"
     "tts/speed-up" "faster"
     "tts/speed-down" "slower"
     "tts/toggle-bar" "toggle bar"
@@ -338,6 +346,8 @@
 (defn dispatch-key
   "Main synchronous key dispatch called from GTK 4 CAPTURE controller."
   [frame-id key-str]
+  (each f modes/pre-key-hooks
+    (try (f frame-id key-str) ([_ _] nil)))
   (cond
     # One-shot Help Describe Key inspection
     describe-key-active
@@ -371,6 +381,10 @@
                                      (describe-action (res :action)))
                        {:timeout-ms 4500})
             true))))
+
+    # Active buffer-local key interceptor (e.g. inline search / filter bar)
+    (and modes/key-interceptor (modes/key-interceptor frame-id key-str))
+    true
 
     # Cancel pending prefix/count on ESC or C-g
     (and (or (> (length pending-prefix-keys) 0) (> (length key-count-str) 0))

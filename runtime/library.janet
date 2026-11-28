@@ -87,7 +87,7 @@
   (def by-path @{})
   # 1. Local SQLite library + sessions
   (def rows
-    (sys/db-query
+    (db/query
       "SELECT lb.path, lb.title, lb.author, lb.series, lb.tags, lb.thumb_path, lb.total_pages,
               d.hash, COALESCE(s.page, 1) AS page, COALESCE(s.updated_at, lb.added_at, 0) AS sort_ts
        FROM library_books lb
@@ -188,19 +188,47 @@
                     (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/open)]
                       (open-fn (item :path) pid))))}))
 
+(defcmd library/clear-filter "Reset *Library* list and jump to top item" []
+  (library/rebuild-items)
+  (when library/buf-id
+    (list/select-index library/buf-id 0)))
+
 (defmode :library-mode
-  {:keymap @{"h" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id -1 0)))
-             "l" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 1 0)))
-             "j" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 0 1)))
-             "k" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 0 -1)))
-             "LEFT" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id -1 0)))
-             "RIGHT" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 1 0)))
-             "DOWN" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 0 1)))
-             "UP" (fn [_cnt _] (when library/buf-id (list/move-selection-2d library/buf-id 0 -1)))
+  {:keymap @{"h" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id -1 0)))
+             "l" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 1 0)))
+             "j" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 0 1)))
+             "k" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 0 -1)))
+             "LEFT" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id -1 0)))
+             "RIGHT" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 1 0)))
+             "DOWN" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 0 1)))
+             "UP" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 0 -1)))
              "RET" (fn [_cnt _] (when library/buf-id (list/activate-selected library/buf-id)))
              "v" "library/toggle-view"
              "/" "library/filter"
-             "g" @{"r" "library/refresh"
+             "]" (fn [cnt _] (when library/buf-id (list/jump-section library/buf-id (max 1 (or cnt 1)))))
+             "[" (fn [cnt _] (when library/buf-id (list/jump-section library/buf-id (- (max 1 (or cnt 1))))))
+             "d" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* 0.5 (max 1 (or cnt 1))))))
+             "C-d" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* 0.5 (max 1 (or cnt 1))))))
+             "u" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* -0.5 (max 1 (or cnt 1))))))
+             "C-u" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* -0.5 (max 1 (or cnt 1))))))
+             "C-f" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* 1.0 (max 1 (or cnt 1))))))
+             "PGDN" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* 1.0 (max 1 (or cnt 1))))))
+             "C-b" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* -1.0 (max 1 (or cnt 1))))))
+             "PGUP" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* -1.0 (max 1 (or cnt 1))))))
+             "HOME" (fn [_cnt _] (when library/buf-id (list/select-index library/buf-id 0)))
+             "G" (fn [_cnt _] (when (and library/buf-id (> (length library/items) 0))
+                                (list/select-index library/buf-id (- (length library/items) 1))))
+             "END" (fn [_cnt _] (when (and library/buf-id (> (length library/items) 0))
+                                  (list/select-index library/buf-id (- (length library/items) 1))))
+             "ESC" "library/clear-filter"
+             "g" @{"g" (fn [_cnt _] (when library/buf-id (list/select-index library/buf-id 0)))
+                   "e" (fn [_cnt _] (when (and library/buf-id (> (length library/items) 0))
+                                      (list/select-index library/buf-id (- (length library/items) 1))))
+                   "n" (fn [cnt _] (when library/buf-id (list/jump-section library/buf-id (max 1 (or cnt 1)))))
+                   "p" (fn [cnt _] (when library/buf-id (list/jump-section library/buf-id (- (max 1 (or cnt 1))))))
+                   "r" "library/refresh"
+                   "v" "library/toggle-view"
+                   "0" "library/clear-filter"
                    :_label "+library"}}
    :modeline "LIB"})
 

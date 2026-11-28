@@ -4,6 +4,7 @@
 #include "janet/helpers.hpp"
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
+#include "ui/readline_keys.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -81,7 +82,7 @@ std::string normalize_key_event(guint keyval, GdkModifierType state) {
 
 bool is_sym_char(char c) {
     unsigned char u = static_cast<unsigned char>(c);
-    return std::isalnum(u) || c == '-' || c == '_' || c == '/' || c == '*' ||
+    return std::isalnum(u) || c == ':' || c == '-' || c == '_' || c == '/' || c == '*' ||
            c == '?' || c == '!' || c == '+' || c == '<' || c == '>' || c == '=';
 }
 
@@ -154,6 +155,11 @@ Frame::~Frame() {
     if (audio_bar_cb_id_ != 0) {
         MainCallbackStore::instance().erase(audio_bar_cb_id_);
         audio_bar_cb_id_ = 0;
+    }
+    active_repl_entry_ = nullptr;
+    active_repl_scroll_ = nullptr;
+    if (repl_history_buf_) {
+        g_clear_object(&repl_history_buf_);
     }
     if (window_ && !closing_) {
         closing_ = true;
@@ -329,7 +335,7 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     repl_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_add_css_class(repl_box_, "lr-repl-drawer");
     gtk_widget_set_vexpand(repl_box_, FALSE);
-    gtk_widget_set_size_request(repl_box_, -1, 190);
+    gtk_widget_set_size_request(repl_box_, -1, repl_preferred_height_);
     gtk_widget_set_visible(repl_box_, FALSE);
 
     repl_scroll_ = gtk_scrolled_window_new();
@@ -346,7 +352,6 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     repl_end_mark_ = gtk_text_buffer_create_mark(repl_history_buf_, "lr-repl-end", &repl_init_end, FALSE);
 
     repl_history_view_ = gtk_text_view_new_with_buffer(repl_history_buf_);
-    g_object_unref(repl_history_buf_);
     gtk_text_view_set_editable(GTK_TEXT_VIEW(repl_history_view_), FALSE);
     gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(repl_history_view_), FALSE);
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(repl_history_view_), GTK_WRAP_WORD_CHAR);
@@ -407,20 +412,33 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     gtk_widget_set_visible(corfu_doc_popup_, FALSE);
     gtk_widget_set_halign(corfu_doc_popup_, GTK_ALIGN_FILL);
     gtk_widget_set_valign(corfu_doc_popup_, GTK_ALIGN_FILL);
-    gtk_widget_set_can_target(corfu_doc_popup_, FALSE);
+    gtk_widget_set_can_target(corfu_doc_popup_, TRUE);
     corfu_doc_title_ = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(corfu_doc_title_), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(corfu_doc_title_), PANGO_ELLIPSIZE_END);
-    gtk_label_set_max_width_chars(GTK_LABEL(corfu_doc_title_), 36);
+    gtk_label_set_max_width_chars(GTK_LABEL(corfu_doc_title_), 44);
+    gtk_label_set_selectable(GTK_LABEL(corfu_doc_title_), FALSE);
     gtk_widget_add_css_class(corfu_doc_title_, "lr-corfu-doc-title");
+    gtk_box_append(GTK_BOX(corfu_doc_popup_), corfu_doc_title_);
+
+    corfu_doc_scroll_ = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(corfu_doc_scroll_), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(corfu_doc_scroll_), 240);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(corfu_doc_scroll_), TRUE);
+    gtk_widget_set_vexpand(corfu_doc_scroll_, TRUE);
+    gtk_widget_add_css_class(corfu_doc_scroll_, "lr-corfu-doc-scroll");
+
     corfu_doc_body_ = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(corfu_doc_body_), 0.0f);
+    gtk_label_set_yalign(GTK_LABEL(corfu_doc_body_), 0.0f);
     gtk_label_set_wrap(GTK_LABEL(corfu_doc_body_), TRUE);
     gtk_label_set_wrap_mode(GTK_LABEL(corfu_doc_body_), PANGO_WRAP_WORD_CHAR);
-    gtk_label_set_max_width_chars(GTK_LABEL(corfu_doc_body_), 44);
+    gtk_label_set_max_width_chars(GTK_LABEL(corfu_doc_body_), 48);
+    gtk_label_set_selectable(GTK_LABEL(corfu_doc_body_), FALSE);
+    gtk_widget_set_can_focus(corfu_doc_body_, FALSE);
     gtk_widget_add_css_class(corfu_doc_body_, "lr-corfu-doc-body");
-    gtk_box_append(GTK_BOX(corfu_doc_popup_), corfu_doc_title_);
-    gtk_box_append(GTK_BOX(corfu_doc_popup_), corfu_doc_body_);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(corfu_doc_scroll_), corfu_doc_body_);
+    gtk_box_append(GTK_BOX(corfu_doc_popup_), corfu_doc_scroll_);
     gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), corfu_doc_popup_);
 
     // Unified Vertico/Consult Overlay + Anchored Popover + Toast Stack
@@ -432,13 +450,15 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     toast_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_set_halign(toast_box_, GTK_ALIGN_END);
     gtk_widget_set_valign(toast_box_, GTK_ALIGN_START);
-    gtk_widget_set_margin_top(toast_box_, 42);
+    gtk_widget_set_margin_top(toast_box_, 64);
     gtk_widget_set_margin_end(toast_box_, 16);
     gtk_widget_set_can_target(toast_box_, FALSE);
     gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), toast_box_);
 
     g_signal_connect(window_, "close-request", G_CALLBACK(on_close_request), this);
     g_signal_connect(window_, "notify::is-active", G_CALLBACK(on_is_active_notify), this);
+    g_signal_connect(window_, "notify::default-width", G_CALLBACK(on_window_size_notify), this);
+    g_signal_connect(window_, "notify::default-height", G_CALLBACK(on_window_size_notify), this);
 
     GtkEventController *win_key = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(win_key, GTK_PHASE_CAPTURE);
@@ -451,12 +471,15 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width, i
     g_signal_connect(rclick, "pressed", G_CALLBACK(on_right_click_pressed), this);
     gtk_widget_add_controller(root_overlay_, GTK_EVENT_CONTROLLER(rclick));
 
+    GtkEventController *root_motion = gtk_event_controller_motion_new();
+    g_signal_connect(root_motion, "motion", G_CALLBACK(on_root_motion), this);
+    gtk_widget_add_controller(root_overlay_, root_motion);
+
     auto ibuf = App::instance().get_buffer(initial_buf);
     bool is_reader = (ibuf && ibuf->type == BufType::Document);
     set_topbar_visible(is_reader);
     set_modeline_visible(is_reader);
 
-    append_repl_line("[OK] verso REPL ready.");
     gtk_window_present(GTK_WINDOW(window_));
 }
 
@@ -495,13 +518,13 @@ gboolean Frame::get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widge
         int oh = gtk_widget_get_height(GTK_WIDGET(overlay));
         GtkRequisition min_r{}, nat_r{};
         gtk_widget_get_preferred_size(self->corfu_popup_, &min_r, &nat_r);
-        int w = std::clamp(nat_r.width > 0 ? nat_r.width + 16 : 280, 260, std::max(260, std::min(380, ow - 40)));
+        int w = std::clamp(nat_r.width > 0 ? nat_r.width + 16 : 280, 260, std::max(260, std::min(620, ow - 40)));
         int h = std::clamp(nat_r.height > 0 ? nat_r.height : 120, 32, 220);
         int x = 36;
         int y = std::max(16, oh - self->repl_height() - h - 4);
-        if (self->repl_entry_) {
+        if (GtkWidget *ew = self->active_repl_entry_widget()) {
             graphene_rect_t eb{};
-            if (gtk_widget_compute_bounds(self->repl_entry_, GTK_WIDGET(overlay), &eb)) {
+            if (gtk_widget_compute_bounds(ew, GTK_WIDGET(overlay), &eb)) {
                 x = std::clamp(static_cast<int>(eb.origin.x), 12, std::max(12, ow - w - 12));
                 y = std::max(16, static_cast<int>(eb.origin.y) - h - 6);
             }
@@ -517,23 +540,23 @@ gboolean Frame::get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widge
         int oh = gtk_widget_get_height(GTK_WIDGET(overlay));
         GtkRequisition min_cr{}, nat_cr{};
         gtk_widget_get_preferred_size(self->corfu_popup_, &min_cr, &nat_cr);
-        int cw = std::clamp(nat_cr.width > 0 ? nat_cr.width + 16 : 280, 260, std::max(260, std::min(380, ow - 40)));
+        int cw = std::clamp(nat_cr.width > 0 ? nat_cr.width + 16 : 280, 260, std::max(260, std::min(620, ow - 40)));
         int ch = std::clamp(nat_cr.height > 0 ? nat_cr.height : 120, 32, 220);
         int cx = 36;
         int cy = std::max(16, oh - self->repl_height() - ch - 4);
-        if (self->repl_entry_) {
+        if (GtkWidget *ew = self->active_repl_entry_widget()) {
             graphene_rect_t eb{};
-            if (gtk_widget_compute_bounds(self->repl_entry_, GTK_WIDGET(overlay), &eb)) {
+            if (gtk_widget_compute_bounds(ew, GTK_WIDGET(overlay), &eb)) {
                 cx = std::clamp(static_cast<int>(eb.origin.x), 12, std::max(12, ow - cw - 12));
                 cy = std::max(16, static_cast<int>(eb.origin.y) - ch - 6);
             }
         }
         GtkRequisition min_dr{}, nat_dr{};
         gtk_widget_get_preferred_size(self->corfu_doc_popup_, &min_dr, &nat_dr);
-        int dw = std::clamp(nat_dr.width > 0 ? nat_dr.width + 16 : 300, 240, std::max(240, std::min(400, ow - 40)));
-        int dh = std::clamp(nat_dr.height > 0 ? nat_dr.height : 64, 36, 220);
+        int dw = std::clamp(nat_dr.width > 0 ? nat_dr.width + 16 : 340, 260, std::max(260, std::min(720, ow - 40)));
+        int dh = std::clamp(nat_dr.height > 0 ? nat_dr.height : 72, 40, std::min(280, std::max(120, oh - 48)));
         int dx = (cx + cw + 6 + dw <= ow - 12) ? (cx + cw + 6) : std::max(12, cx - dw - 6);
-        int dy = std::clamp(cy, 16, std::max(16, oh - self->repl_height() - dh - 6));
+        int dy = std::clamp(cy, 16, std::max(16, oh - dh - 16));
         alloc->x = dx;
         alloc->y = dy;
         alloc->width = dw;
@@ -562,9 +585,22 @@ gboolean Frame::get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widge
 }
 
 void Frame::set_focused_pane(PaneId pid) {
-    if (panes_.find_pane(pid)) {
+    if (PaneNode *pn = panes_.find_pane(pid)) {
         focused_pane_ = pid;
         panes_.update_focus_styles(pid);
+        if (pn->view_type == BufType::Repl && pn->view_widget) {
+            GtkWidget *re = static_cast<GtkWidget *>(g_object_get_data(G_OBJECT(pn->view_widget), "lr-repl-entry"));
+            GtkWidget *rs = static_cast<GtkWidget *>(g_object_get_data(G_OBJECT(pn->view_widget), "lr-repl-scroll"));
+            if (re) active_repl_entry_ = re;
+            if (rs) active_repl_scroll_ = rs;
+            App::instance().set_capture_mode(false);
+            if (re) gtk_widget_grab_focus(re);
+        } else if (!repl_open_ && (!overlay_ || !overlay_->is_open())) {
+            active_repl_entry_ = nullptr;
+            active_repl_scroll_ = nullptr;
+            App::instance().set_capture_mode(true);
+            if (pn->view_widget) gtk_widget_grab_focus(pn->view_widget);
+        }
     }
 }
 
@@ -724,10 +760,14 @@ void Frame::toggle_repl(bool show) {
     repl_open_ = show;
     gtk_widget_set_visible(repl_box_, show ? TRUE : FALSE);
     if (show) {
+        active_repl_entry_ = repl_entry_;
+        active_repl_scroll_ = repl_scroll_;
         App::instance().set_capture_mode(false);
         scroll_repl_to_bottom();
         gtk_widget_grab_focus(repl_entry_);
     } else {
+        if (active_repl_entry_ == repl_entry_) active_repl_entry_ = nullptr;
+        if (active_repl_scroll_ == repl_scroll_) active_repl_scroll_ = nullptr;
         hide_corfu();
         App::instance().set_capture_mode(true);
         if (focused_pane_) {
@@ -744,6 +784,116 @@ int Frame::repl_height() const {
         return 0;
     }
     return gtk_widget_get_height(repl_box_);
+}
+
+void Frame::set_repl_height(int px) {
+    repl_preferred_height_ = std::clamp(px, 140, 720);
+    if (repl_box_) {
+        gtk_widget_set_size_request(repl_box_, -1, repl_preferred_height_);
+    }
+}
+
+GtkWidget *Frame::active_repl_entry_widget() const {
+    if (active_repl_entry_ && GTK_IS_ENTRY(active_repl_entry_) && gtk_widget_get_visible(active_repl_entry_)) {
+        return active_repl_entry_;
+    }
+    return repl_entry_;
+}
+
+GtkWidget *Frame::active_repl_scroll_widget() const {
+    if (active_repl_scroll_ && GTK_IS_SCROLLED_WINDOW(active_repl_scroll_) && gtk_widget_get_visible(active_repl_scroll_)) {
+        return active_repl_scroll_;
+    }
+    return repl_scroll_;
+}
+
+GtkWidget *Frame::create_repl_pane_widget(PaneId pid, BufId /*bid*/) {
+    GtkWidget *pane_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(pane_box, "lr-repl-pane");
+    gtk_widget_set_hexpand(pane_box, TRUE);
+    gtk_widget_set_vexpand(pane_box, TRUE);
+
+    GtkWidget *sw = gtk_scrolled_window_new();
+    gtk_widget_set_hexpand(sw, TRUE);
+    gtk_widget_set_vexpand(sw, TRUE);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(sw), TRUE);
+
+    GtkWidget *tv = gtk_text_view_new_with_buffer(repl_history_buf_);
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(tv), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(tv), FALSE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(tv), GTK_WRAP_WORD_CHAR);
+    gtk_widget_add_css_class(tv, "lr-repl-history");
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), tv);
+    gtk_box_append(GTK_BOX(pane_box), sw);
+
+    GtkWidget *prompt_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_add_css_class(prompt_bar, "lr-repl-prompt-bar");
+    GtkWidget *prompt_lbl = gtk_label_new(">");
+    gtk_widget_add_css_class(prompt_lbl, "lr-repl-prompt-label");
+    GtkWidget *entry = gtk_entry_new();
+    gtk_widget_set_hexpand(entry, TRUE);
+    gtk_widget_add_css_class(entry, "lr-repl-entry");
+    gtk_box_append(GTK_BOX(prompt_bar), prompt_lbl);
+    gtk_box_append(GTK_BOX(prompt_bar), entry);
+    gtk_box_append(GTK_BOX(pane_box), prompt_bar);
+
+    g_object_set_data(G_OBJECT(pane_box), "lr-repl-entry", entry);
+    g_object_set_data(G_OBJECT(pane_box), "lr-repl-scroll", sw);
+    g_object_set_data(G_OBJECT(pane_box), "lr-repl-view", tv);
+    g_object_set_data(G_OBJECT(entry), "lr-repl-pane-id", reinterpret_cast<gpointer>(static_cast<uintptr_t>(pid)));
+
+    g_signal_connect(entry, "changed", G_CALLBACK(on_repl_changed), this);
+    g_signal_connect(entry, "activate", G_CALLBACK(on_repl_activate), this);
+
+    GtkEventController *rkey = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(rkey, GTK_PHASE_CAPTURE);
+    g_signal_connect(rkey, "key-pressed", G_CALLBACK(on_repl_key), this);
+    gtk_widget_add_controller(entry, rkey);
+
+    auto *focus_ctrl = gtk_event_controller_focus_new();
+    g_object_set_data(G_OBJECT(focus_ctrl), "lr-frame", this);
+    g_object_set_data(G_OBJECT(focus_ctrl), "lr-sw", sw);
+    g_signal_connect(focus_ctrl, "enter", G_CALLBACK(+[](GtkEventControllerFocus *fc, gpointer ed_ptr) {
+        auto *self = static_cast<Frame *>(g_object_get_data(G_OBJECT(fc), "lr-frame"));
+        auto *scroll_w = static_cast<GtkWidget *>(g_object_get_data(G_OBJECT(fc), "lr-sw"));
+        GtkWidget *ed = GTK_WIDGET(ed_ptr);
+        if (!self || self->closing_) return;
+        self->active_repl_entry_ = ed;
+        self->active_repl_scroll_ = scroll_w;
+        PaneId pane_id = static_cast<PaneId>(reinterpret_cast<uintptr_t>(g_object_get_data(G_OBJECT(ed), "lr-repl-pane-id")));
+        if (pane_id != 0 && self->focused_pane_ != pane_id) {
+            self->focused_pane_ = pane_id;
+            self->panes_.update_focus_styles(pane_id);
+        }
+        App::instance().set_capture_mode(false);
+    }), entry);
+    gtk_widget_add_controller(entry, GTK_EVENT_CONTROLLER(focus_ctrl));
+
+    g_signal_connect(entry, "destroy", G_CALLBACK(+[](GtkWidget *w, gpointer ud) {
+        auto *self = static_cast<Frame *>(ud);
+        if (self && self->active_repl_entry_ == w) self->active_repl_entry_ = nullptr;
+    }), this);
+    g_signal_connect(sw, "destroy", G_CALLBACK(+[](GtkWidget *w, gpointer ud) {
+        auto *self = static_cast<Frame *>(ud);
+        if (self && self->active_repl_scroll_ == w) self->active_repl_scroll_ = nullptr;
+    }), this);
+
+    GtkGesture *tv_click = gtk_gesture_click_new();
+    g_object_set_data(G_OBJECT(tv_click), "lr-entry", entry);
+    g_signal_connect(tv_click, "pressed", G_CALLBACK(+[](GtkGestureClick *g, int, double, double, gpointer pane_ptr) {
+        PaneId pane_id = static_cast<PaneId>(reinterpret_cast<uintptr_t>(pane_ptr));
+        App::instance().focus_pane_by_id(pane_id);
+        if (GtkWidget *ed = static_cast<GtkWidget *>(g_object_get_data(G_OBJECT(g), "lr-entry"))) {
+            gtk_widget_grab_focus(ed);
+        }
+    }), reinterpret_cast<gpointer>(static_cast<uintptr_t>(pid)));
+    gtk_widget_add_controller(tv, GTK_EVENT_CONTROLLER(tv_click));
+
+    active_repl_entry_ = entry;
+    active_repl_scroll_ = sw;
+    scroll_repl_to_bottom();
+    return pane_box;
 }
 
 namespace {
@@ -924,7 +1074,7 @@ void Frame::on_audio_btn_clicked(GtkButton *btn, gpointer user_data) {
 }
 
 void Frame::scroll_repl_to_bottom() {
-    if (!repl_history_buf_ || !repl_history_view_) return;
+    if (!repl_history_buf_) return;
     GtkTextIter end;
     gtk_text_buffer_get_end_iter(repl_history_buf_, &end);
     if (!repl_end_mark_) {
@@ -932,22 +1082,34 @@ void Frame::scroll_repl_to_bottom() {
     } else {
         gtk_text_buffer_move_mark(repl_history_buf_, repl_end_mark_, &end);
     }
-    gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(repl_history_view_), repl_end_mark_, 0.0, TRUE, 0.0, 1.0);
-    if (repl_scroll_) {
-        if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(repl_scroll_))) {
-            double lower = gtk_adjustment_get_lower(vadj);
-            double upper = gtk_adjustment_get_upper(vadj);
-            double page = gtk_adjustment_get_page_size(vadj);
-            if (upper > page && page > 1.0) {
-                gtk_adjustment_set_value(vadj, std::max(lower, upper - page));
+    auto scroll_one = [&](GtkWidget *sw, GtkWidget *tv) {
+        if (tv && GTK_IS_TEXT_VIEW(tv)) {
+            gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(tv), repl_end_mark_, 0.0, TRUE, 0.0, 1.0);
+        }
+        if (sw && GTK_IS_SCROLLED_WINDOW(sw)) {
+            if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw))) {
+                double lower = gtk_adjustment_get_lower(vadj);
+                double upper = gtk_adjustment_get_upper(vadj);
+                double page = gtk_adjustment_get_page_size(vadj);
+                if (upper > page && page > 1.0) {
+                    gtk_adjustment_set_value(vadj, std::max(lower, upper - page));
+                }
             }
         }
+    };
+    scroll_one(repl_scroll_, repl_history_view_);
+    if (active_repl_scroll_ && active_repl_scroll_ != repl_scroll_) {
+        GtkWidget *tv = GTK_IS_SCROLLED_WINDOW(active_repl_scroll_)
+            ? gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(active_repl_scroll_))
+            : nullptr;
+        scroll_one(active_repl_scroll_, tv);
     }
 }
 
 void Frame::scroll_repl_by(double dy) {
-    if (!repl_scroll_) return;
-    GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(repl_scroll_));
+    GtkWidget *sw = active_repl_scroll_widget();
+    if (!sw) return;
+    GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw));
     if (!vadj) return;
     double lower = gtk_adjustment_get_lower(vadj);
     double upper = gtk_adjustment_get_upper(vadj);
@@ -957,22 +1119,84 @@ void Frame::scroll_repl_by(double dy) {
     gtk_adjustment_set_value(vadj, std::clamp(cur + dy, lower, max_val));
 }
 
-void Frame::append_repl_line(const std::string &line) {
-    if (!window_ || !repl_history_buf_) return;
-    bool stick_to_bottom = true;
-    if (repl_scroll_) {
-        if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(repl_scroll_))) {
-            double lower = gtk_adjustment_get_lower(vadj);
-            double max_val = std::max(lower,
-                                      gtk_adjustment_get_upper(vadj) - gtk_adjustment_get_page_size(vadj));
-            stick_to_bottom = gtk_adjustment_get_value(vadj) >= max_val - 8.0;
-        }
-    }
+void Frame::insert_repl_buffer_impl(const char *data, size_t len, bool is_markup) {
+    if (!window_ || !repl_history_buf_ || !data || len == 0) return;
+    auto is_pinned = [](GtkWidget *sw) {
+        if (!sw || !GTK_IS_SCROLLED_WINDOW(sw)) return false;
+        GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw));
+        if (!vadj) return true;
+        double lower = gtk_adjustment_get_lower(vadj);
+        double upper = gtk_adjustment_get_upper(vadj);
+        double page = gtk_adjustment_get_page_size(vadj);
+        double max_val = std::max(lower, upper - page);
+        return (upper <= page + 4.0) || (gtk_adjustment_get_value(vadj) >= max_val - 24.0);
+    };
+    bool pin_drawer = is_pinned(repl_scroll_);
+    bool pin_split = active_repl_scroll_ && active_repl_scroll_ != repl_scroll_ && is_pinned(active_repl_scroll_);
+
     GtkTextIter end;
     gtk_text_buffer_get_end_iter(repl_history_buf_, &end);
+    if (is_markup) {
+        std::string mk(data, len);
+        gtk_text_buffer_insert_markup(repl_history_buf_, &end, mk.c_str(), static_cast<gint>(mk.size()));
+    } else {
+        gtk_text_buffer_insert(repl_history_buf_, &end, data, static_cast<gint>(len));
+    }
+
+    if (pin_drawer || pin_split) {
+        scroll_repl_to_bottom();
+    }
+}
+
+void Frame::append_repl_line(const std::string &line) {
     std::string text = line + "\n";
-    gtk_text_buffer_insert(repl_history_buf_, &end, text.c_str(), static_cast<gint>(text.size()));
-    if (stick_to_bottom) scroll_repl_to_bottom();
+    insert_repl_buffer_impl(text.data(), text.size(), false);
+}
+
+void Frame::append_repl_markup(const std::string &markup) {
+    insert_repl_buffer_impl(markup.data(), markup.size(), true);
+}
+
+void Frame::append_repl_raw(const std::string &text) {
+    insert_repl_buffer_impl(text.data(), text.size(), false);
+}
+
+void Frame::clear_repl_display() {
+    if (!repl_history_buf_) return;
+    gtk_text_buffer_set_text(repl_history_buf_, "", 0);
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(repl_history_buf_, &end);
+    if (repl_end_mark_) {
+        gtk_text_buffer_move_mark(repl_history_buf_, repl_end_mark_, &end);
+    } else {
+        repl_end_mark_ = gtk_text_buffer_create_mark(repl_history_buf_, "lr-repl-end", &end, FALSE);
+    }
+}
+
+void Frame::set_repl_cmd_history(const std::vector<std::string> &hist) {
+    repl_cmd_history_ = hist;
+    repl_history_cursor_ = static_cast<int>(repl_cmd_history_.size());
+    repl_draft_.clear();
+}
+
+void Frame::scroll_corfu_doc(double dy) {
+    if (!corfu_doc_scroll_) return;
+    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(corfu_doc_scroll_))) {
+        double lower = gtk_adjustment_get_lower(vadj);
+        double upper = gtk_adjustment_get_upper(vadj);
+        double page = gtk_adjustment_get_page_size(vadj);
+        double max_val = std::max(lower, upper - page);
+        double next = std::clamp(gtk_adjustment_get_value(vadj) + dy, lower, max_val);
+        gtk_adjustment_set_value(vadj, next);
+    }
+}
+
+double Frame::corfu_doc_scroll_value() const {
+    if (!corfu_doc_scroll_) return 0.0;
+    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(corfu_doc_scroll_))) {
+        return gtk_adjustment_get_value(vadj);
+    }
+    return 0.0;
 }
 
 void Frame::set_fullscreen(bool fs) {
@@ -988,10 +1212,22 @@ struct ToastCleanup {
     GtkWidget *toast = nullptr;
 };
 
+void toast_box_weak_notify(gpointer data, GObject *) {
+    if (auto *tc = static_cast<ToastCleanup *>(data)) tc->box = nullptr;
+}
+
+void toast_weak_notify(gpointer data, GObject *) {
+    if (auto *tc = static_cast<ToastCleanup *>(data)) tc->toast = nullptr;
+}
+
 gboolean dismiss_toast_cb(gpointer user_data) {
     auto *tc = static_cast<ToastCleanup *>(user_data);
-    if (tc->box && tc->toast && GTK_IS_BOX(tc->box) && gtk_widget_get_parent(tc->toast) == tc->box) {
-        gtk_box_remove(GTK_BOX(tc->box), tc->toast);
+    if (tc->box && tc->toast) {
+        g_object_weak_unref(G_OBJECT(tc->box), toast_box_weak_notify, tc);
+        g_object_weak_unref(G_OBJECT(tc->toast), toast_weak_notify, tc);
+        if (gtk_widget_get_parent(tc->toast) == tc->box) {
+            gtk_box_remove(GTK_BOX(tc->box), tc->toast);
+        }
     }
     delete tc;
     return G_SOURCE_REMOVE;
@@ -1011,7 +1247,12 @@ void Frame::push_toast(const std::string &level, const std::string &msg, int tim
 
     gtk_box_append(GTK_BOX(toast_box_), toast);
     int ms = std::max(500, timeout_ms);
-    g_timeout_add(static_cast<guint>(ms), dismiss_toast_cb, new ToastCleanup{toast_box_, toast});
+    auto *cleanup = new ToastCleanup{toast_box_, toast};
+    // Frames can be destroyed before the timeout fires; weak refs keep us from
+    // dereferencing stale GtkWidget pointers in the callback.
+    g_object_weak_ref(G_OBJECT(toast_box_), toast_box_weak_notify, cleanup);
+    g_object_weak_ref(G_OBJECT(toast), toast_weak_notify, cleanup);
+    g_timeout_add(static_cast<guint>(ms), dismiss_toast_cb, cleanup);
 }
 
 void Frame::present_with_token(const std::string &activation_token) {
@@ -1032,9 +1273,10 @@ void Frame::close_window() {
 }
 
 std::string Frame::current_repl_token(int *out_start_pos) const {
-    const char *txt = repl_entry_ ? gtk_editable_get_text(GTK_EDITABLE(repl_entry_)) : "";
+    GtkWidget *ew = active_repl_entry_widget();
+    const char *txt = ew ? gtk_editable_get_text(GTK_EDITABLE(ew)) : "";
     std::string s = txt ? txt : "";
-    int pos = repl_entry_ ? gtk_editable_get_position(GTK_EDITABLE(repl_entry_)) : static_cast<int>(s.size());
+    int pos = ew ? gtk_editable_get_position(GTK_EDITABLE(ew)) : static_cast<int>(s.size());
     pos = std::clamp(pos, 0, static_cast<int>(s.size()));
     int start = pos;
     while (start > 0 && is_sym_char(s[static_cast<size_t>(start - 1)])) {
@@ -1122,6 +1364,7 @@ void Frame::update_corfu_completions() {
     }
     corfu_visible_ = true;
     gtk_widget_set_visible(corfu_popup_, TRUE);
+    update_corfu_doc_popup(0);
     if (corfu_scroll_) {
         if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(corfu_scroll_))) {
             gtk_adjustment_set_value(vadj, 0.0);
@@ -1134,6 +1377,7 @@ void Frame::move_corfu_selection(int delta) {
     if (!corfu_visible_ || corfu_items_.empty()) return;
     int n = static_cast<int>(corfu_items_.size());
     corfu_selected_ = (corfu_selected_ + delta + n) % n;
+    update_corfu_doc_popup(corfu_selected_);
     if (GtkListBoxRow *r = gtk_list_box_get_row_at_index(GTK_LIST_BOX(corfu_list_), corfu_selected_)) {
         gtk_list_box_select_row(GTK_LIST_BOX(corfu_list_), r);
         if (corfu_scroll_) {
@@ -1165,17 +1409,19 @@ void Frame::move_corfu_selection(int delta) {
 
 void Frame::accept_corfu_selection() {
     if (!corfu_visible_ || corfu_selected_ < 0 || corfu_selected_ >= static_cast<int>(corfu_items_.size())) return;
+    GtkWidget *ew = active_repl_entry_widget();
+    if (!ew) return;
     const std::string sym = corfu_items_[static_cast<size_t>(corfu_selected_)].sym;
     int start = 0;
     current_repl_token(&start);
-    const char *txt = gtk_editable_get_text(GTK_EDITABLE(repl_entry_));
+    const char *txt = gtk_editable_get_text(GTK_EDITABLE(ew));
     std::string s = txt ? txt : "";
-    int pos = std::clamp(gtk_editable_get_position(GTK_EDITABLE(repl_entry_)), start, static_cast<int>(s.size()));
+    int pos = std::clamp(gtk_editable_get_position(GTK_EDITABLE(ew)), start, static_cast<int>(s.size()));
 
     std::string next = s.substr(0, static_cast<size_t>(start)) + sym + s.substr(static_cast<size_t>(pos));
     updating_repl_entry_ = true;
-    gtk_editable_set_text(GTK_EDITABLE(repl_entry_), next.c_str());
-    gtk_editable_set_position(GTK_EDITABLE(repl_entry_), start + static_cast<int>(sym.size()));
+    gtk_editable_set_text(GTK_EDITABLE(ew), next.c_str());
+    gtk_editable_set_position(GTK_EDITABLE(ew), start + static_cast<int>(sym.size()));
     updating_repl_entry_ = false;
     hide_corfu();
 }
@@ -1204,10 +1450,17 @@ bool Frame::update_corfu_doc_popup(int idx) {
     gtk_label_set_text(GTK_LABEL(corfu_doc_title_), title.c_str());
     if (!it.doc.empty()) {
         gtk_label_set_text(GTK_LABEL(corfu_doc_body_), it.doc.c_str());
+        if (corfu_doc_scroll_) gtk_widget_set_visible(corfu_doc_scroll_, TRUE);
         gtk_widget_set_visible(corfu_doc_body_, TRUE);
     } else {
         gtk_label_set_text(GTK_LABEL(corfu_doc_body_), "");
+        if (corfu_doc_scroll_) gtk_widget_set_visible(corfu_doc_scroll_, FALSE);
         gtk_widget_set_visible(corfu_doc_body_, FALSE);
+    }
+    if (corfu_doc_scroll_) {
+        if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(corfu_doc_scroll_))) {
+            gtk_adjustment_set_value(vadj, 0.0);
+        }
     }
     gtk_widget_set_visible(corfu_doc_popup_, TRUE);
     gtk_widget_queue_allocate(root_overlay_);
@@ -1228,26 +1481,56 @@ bool Frame::is_corfu_doc_visible() const {
 }
 
 bool Frame::simulate_repl_text(const std::string &text) {
-    if (!repl_entry_) return false;
-    if (!repl_open_) toggle_repl(true);
+    GtkWidget *ew = active_repl_entry_widget();
+    bool has_visible_split = active_repl_entry_ && active_repl_entry_ != repl_entry_ && gtk_widget_get_visible(active_repl_entry_);
+    if (!repl_open_ && !has_visible_split) {
+        toggle_repl(true);
+        ew = active_repl_entry_widget();
+    }
+    if (!ew) return false;
     updating_repl_entry_ = true;
-    gtk_editable_set_text(GTK_EDITABLE(repl_entry_), text.c_str());
-    gtk_editable_set_position(GTK_EDITABLE(repl_entry_), static_cast<int>(text.size()));
+    gtk_editable_set_text(GTK_EDITABLE(ew), text.c_str());
+    gtk_editable_set_position(GTK_EDITABLE(ew), static_cast<int>(text.size()));
     updating_repl_entry_ = false;
+    active_repl_entry_ = ew;
     update_corfu_completions();
     return true;
 }
 
 bool Frame::simulate_repl_eval(const std::string &code) {
-    if (!repl_entry_) return false;
-    if (!repl_open_) toggle_repl(true);
+    GtkWidget *ew = active_repl_entry_widget();
+    bool has_visible_split = active_repl_entry_ && active_repl_entry_ != repl_entry_ && gtk_widget_get_visible(active_repl_entry_);
+    if (!repl_open_ && !has_visible_split) {
+        toggle_repl(true);
+        ew = active_repl_entry_widget();
+    }
+    if (!ew) return false;
     hide_corfu();
     updating_repl_entry_ = true;
-    gtk_editable_set_text(GTK_EDITABLE(repl_entry_), code.c_str());
-    gtk_editable_set_position(GTK_EDITABLE(repl_entry_), static_cast<int>(code.size()));
+    gtk_editable_set_text(GTK_EDITABLE(ew), code.c_str());
+    gtk_editable_set_position(GTK_EDITABLE(ew), static_cast<int>(code.size()));
     updating_repl_entry_ = false;
-    on_repl_activate(GTK_ENTRY(repl_entry_), this);
+    active_repl_entry_ = ew;
+    on_repl_activate(GTK_ENTRY(ew), this);
     return true;
+}
+
+void Frame::clear_repl_history() {
+    clear_repl_display();
+    repl_cmd_history_.clear();
+    repl_history_cursor_ = 0;
+    repl_draft_.clear();
+    updating_repl_entry_ = true;
+    if (repl_entry_) {
+        gtk_editable_set_text(GTK_EDITABLE(repl_entry_), "");
+        gtk_editable_set_position(GTK_EDITABLE(repl_entry_), -1);
+    }
+    if (active_repl_entry_ && active_repl_entry_ != repl_entry_ && GTK_IS_EDITABLE(active_repl_entry_)) {
+        gtk_editable_set_text(GTK_EDITABLE(active_repl_entry_), "");
+        gtk_editable_set_position(GTK_EDITABLE(active_repl_entry_), -1);
+    }
+    updating_repl_entry_ = false;
+    hide_corfu();
 }
 
 std::string Frame::repl_history_text() const {
@@ -1262,8 +1545,9 @@ std::string Frame::repl_history_text() const {
 }
 
 double Frame::repl_scroll_value() const {
-    if (!repl_scroll_) return 0.0;
-    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(repl_scroll_))) {
+    GtkWidget *sw = active_repl_scroll_widget();
+    if (!sw) return 0.0;
+    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw))) {
         return gtk_adjustment_get_value(vadj);
     }
     return 0.0;
@@ -1306,6 +1590,18 @@ void Frame::on_is_active_notify(GObject *obj, GParamSpec * /*pspec*/, gpointer u
     }
 }
 
+void Frame::on_window_size_notify(GObject * /*obj*/, GParamSpec * /*pspec*/, gpointer user_data) {
+    auto *self = static_cast<Frame *>(user_data);
+    if (!self || self->closing_) return;
+    if (self->root_overlay_) {
+        gtk_widget_queue_allocate(self->root_overlay_);
+    }
+    if (self->main_vbox_) {
+        gtk_widget_queue_allocate(self->main_vbox_);
+    }
+    self->panes_.redraw_all();
+}
+
 gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, guint /*keycode*/, GdkModifierType state, gpointer user_data) {
     auto *self = static_cast<Frame *>(user_data);
 
@@ -1325,6 +1621,13 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
     std::string key_str = normalize_key_event(keyval, state);
     if (key_str.empty()) return FALSE;
 
+    // `i` re-enters the REPL input from normal (post-ESC) mode in both drawer and
+    // window presentations.
+    if (self->repl_open_ && key_str == "i" && App::instance().is_capture_mode() &&
+        self->focus_repl_input()) {
+        return TRUE;
+    }
+
     if (!App::instance().is_capture_mode()) {
         if (key_str == "ESC" || key_str == "C-g") {
             if (self->popover_ && self->popover_->is_visible()) {
@@ -1335,8 +1638,9 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
                 self->overlay_->close(true);
                 return TRUE;
             }
-            if (self->repl_open_) {
-                self->toggle_repl(false);
+            // ESC/C-g never close the REPL. The REPL is closed only by its toggle.
+            if (self->corfu_visible_) {
+                self->hide_corfu();
                 return TRUE;
             }
         }
@@ -1358,6 +1662,10 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
         vm.pcall(janet_unwrap_function(binding), 2, argv, &out);
     }
     return TRUE;
+}
+
+void Frame::on_root_motion(GtkEventControllerMotion * /*ctrl*/, double /*x*/, double /*y*/, gpointer /*user_data*/) {
+    // Popovers are anchored to the word (or centered); they never follow the pointer.
 }
 
 void Frame::on_right_click_pressed(GtkGestureClick *gesture, int /*n_press*/, double /*x*/, double /*y*/, gpointer user_data) {
@@ -1398,10 +1706,15 @@ bool Frame::handle_cancel_action() {
         return true;
     }
     if (PaneNode *pane = panes_.find_pane(focused_pane_)) {
-        if (pane->view_widget && LR_IS_DOC_VIEW(pane->view_widget) &&
-            lr_doc_view_magnifier_active(LR_DOC_VIEW(pane->view_widget))) {
-            lr_doc_view_set_magnifier(LR_DOC_VIEW(pane->view_widget), false);
-            did_cancel = true;
+        if (pane->view_widget && LR_IS_DOC_VIEW(pane->view_widget)) {
+            if (lr_doc_view_region_select_active(LR_DOC_VIEW(pane->view_widget))) {
+                lr_doc_view_cancel_region_select(LR_DOC_VIEW(pane->view_widget));
+                did_cancel = true;
+            }
+            if (lr_doc_view_magnifier_active(LR_DOC_VIEW(pane->view_widget))) {
+                lr_doc_view_set_magnifier(LR_DOC_VIEW(pane->view_widget), false);
+                did_cancel = true;
+            }
         }
     }
     auto &vm = JanetVm::instance();
@@ -1456,7 +1769,9 @@ bool Frame::simulate_key_str(const std::string &key_str) {
         return true;
     }
 
-    if (repl_open_ && on_repl_key(nullptr, keyval, 0, state, this) == TRUE) {
+    GtkWidget *re = active_repl_entry_widget();
+    bool repl_active = repl_open_ || (active_repl_entry_ && active_repl_entry_ != repl_entry_ && gtk_widget_get_visible(active_repl_entry_));
+    if (repl_active && re && on_repl_key(nullptr, keyval, 0, state, this) == TRUE) {
         return true;
     }
 
@@ -1529,72 +1844,159 @@ gboolean Frame::on_repl_prompt_scroll(GtkEventControllerScroll *ctrl, double /*d
     return TRUE;
 }
 
-void Frame::on_repl_changed(GtkEditable * /*editable*/, gpointer user_data) {
+void Frame::on_repl_changed(GtkEditable *editable, gpointer user_data) {
     auto *self = static_cast<Frame *>(user_data);
-    if (self->updating_repl_entry_ || !self->repl_open_) return;
+    if (!self || self->updating_repl_entry_) return;
+    GtkWidget *w = GTK_WIDGET(editable);
+    if (!self->repl_open_ && w == self->repl_entry_) return;
+    self->active_repl_entry_ = w;
     self->update_corfu_completions();
 }
 
 void Frame::on_repl_activate(GtkEntry *entry, gpointer user_data) {
     auto *self = static_cast<Frame *>(user_data);
+    if (!self || !entry) return;
+    self->active_repl_entry_ = GTK_WIDGET(entry);
     if (self->corfu_visible_) {
         self->accept_corfu_selection();
         return;
     }
     const char *txt = gtk_editable_get_text(GTK_EDITABLE(entry));
     std::string code = txt ? txt : "";
-    if (code.empty()) return;
+    bool only_ws = std::all_of(code.begin(), code.end(), [](unsigned char c) { return std::isspace(c) != 0; });
+    if (only_ws) return;
 
-    self->repl_cmd_history_.push_back(code);
+    if (self->repl_cmd_history_.empty() || self->repl_cmd_history_.back() != code) {
+        self->repl_cmd_history_.push_back(code);
+    }
+    self->repl_draft_.clear();
     self->repl_history_cursor_ = static_cast<int>(self->repl_cmd_history_.size());
-    self->append_repl_line("> " + code);
+    self->append_repl_raw("> " + code + "\n");
     self->updating_repl_entry_ = true;
     gtk_editable_set_text(GTK_EDITABLE(entry), "");
     self->updating_repl_entry_ = false;
 
+    auto &vm = JanetVm::instance();
+    if (vm.env()) {
+        Janet rec_fn = janet_wrap_nil();
+        if (janet_resolve(vm.env(), janet_csymbol("repl/record-command"), &rec_fn) != JANET_BINDING_NONE &&
+            janet_checktype(rec_fn, JANET_FUNCTION)) {
+            Janet arg = jhelp::make_str(code);
+            vm.pcall(janet_unwrap_function(rec_fn), 1, &arg);
+        }
+        Janet eval_fn = janet_wrap_nil();
+        if (janet_resolve(vm.env(), janet_csymbol("repl/eval-line"), &eval_fn) != JANET_BINDING_NONE &&
+            janet_checktype(eval_fn, JANET_FUNCTION)) {
+            Janet argv[2] = {jhelp::make_id(self->id_), jhelp::make_str(code)};
+            vm.pcall(janet_unwrap_function(eval_fn), 2, argv);
+            return;
+        }
+    }
+
     Janet out = janet_wrap_nil();
     std::string err;
-    if (JanetVm::instance().eval_string(code, "<repl>", &out, &err, /*report=*/false)) {
-        self->append_repl_line("[OK] " + JanetVm::instance().format_value(out));
+    if (vm.eval_string(code, "<repl>", &out, &err, /*report=*/false)) {
+        self->append_repl_line("[OK] " + vm.format_value(out));
     } else {
         self->append_repl_line("[ERR] " + err);
-        App::instance().log_to_janet("error", err);
     }
+}
+
+bool Frame::dispatch_key_str(const std::string &key) {
+    auto &vm = lr::JanetVm::instance();
+    if (!vm.env()) return false;
+    Janet fn = janet_wrap_nil();
+    if (janet_resolve(vm.env(), janet_csymbol("dispatch-key"), &fn) == JANET_BINDING_NONE ||
+        !janet_checktype(fn, JANET_FUNCTION)) return false;
+    Janet args[2] = {jhelp::make_id(id_), jhelp::make_str(key)};
+    Janet out = janet_wrap_nil();
+    return vm.pcall(janet_unwrap_function(fn), 2, args, &out);
+}
+
+void Frame::exit_repl_input(GtkEntry *entry) {
+    // Escape/C-g only dismiss the suggestion. The REPL (drawer or window buffer)
+    // stays open until the user invokes repl/toggle.
+    hide_corfu();
+    App::instance().set_capture_mode(true);
+    if (GtkWidget *sw = active_repl_scroll_widget()) {
+        if (GtkWidget *tv = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(sw))) {
+            gtk_widget_grab_focus(tv);
+        }
+    }
+    (void)entry;
+}
+
+bool Frame::focus_repl_input() {
+    GtkWidget *ew = active_repl_entry_widget();
+    if (!ew || !gtk_widget_get_visible(ew)) return false;
+    App::instance().set_capture_mode(false);
+    gtk_widget_grab_focus(ew);
+    return true;
 }
 
 gboolean Frame::on_repl_key(GtkEventControllerKey * /*ctrl*/, guint keyval, guint /*keycode*/, GdkModifierType state, gpointer user_data) {
     auto *self = static_cast<Frame *>(user_data);
+    if (!self) return FALSE;
+    GtkEntry *entry = GTK_ENTRY(self->active_repl_entry_widget());
+    if (!entry) return FALSE;
+
     bool ctrl = (state & GDK_CONTROL_MASK) != 0;
+    bool alt = (state & GDK_ALT_MASK) != 0;
+    bool shift = (state & GDK_SHIFT_MASK) != 0;
+
+    // While typing in a REPL entry the app is in passthrough mode, so plain SPC is
+    // text. Alt+Space reaches the SPC leader (which-key) without leaving the input.
+    if (alt && !ctrl && keyval == GDK_KEY_space) {
+        self->dispatch_key_str("SPC");
+        return TRUE;
+    }
     if (keyval == GDK_KEY_Escape || (ctrl && (keyval == GDK_KEY_g || keyval == GDK_KEY_G))) {
-        self->toggle_repl(false);
+        self->exit_repl_input(entry);
         return TRUE;
     }
-    if (keyval == GDK_KEY_Page_Up || (!self->corfu_visible_ && ctrl && (keyval == GDK_KEY_u || keyval == GDK_KEY_U))) {
+    if (ctrl && (shift || keyval == GDK_KEY_N) && (keyval == GDK_KEY_N || keyval == GDK_KEY_n)) {
+        if (self->is_corfu_doc_visible()) {
+            self->scroll_corfu_doc(56.0);
+        } else if (self->corfu_visible_) {
+            self->move_corfu_selection(1);
+        } else {
+            self->scroll_repl_by(80.0);
+        }
+        return TRUE;
+    }
+    if (ctrl && (shift || keyval == GDK_KEY_P) && (keyval == GDK_KEY_P || keyval == GDK_KEY_p)) {
+        if (self->is_corfu_doc_visible()) {
+            self->scroll_corfu_doc(-56.0);
+        } else if (self->corfu_visible_) {
+            self->move_corfu_selection(-1);
+        } else {
+            self->scroll_repl_by(-80.0);
+        }
+        return TRUE;
+    }
+    if (ctrl && !alt && (keyval == GDK_KEY_l || keyval == GDK_KEY_L)) {
+        self->clear_repl_display();
+        return TRUE;
+    }
+    if (keyval == GDK_KEY_Page_Up || keyval == GDK_KEY_Page_Down) {
         double step = 80.0;
-        if (self->repl_scroll_) {
-            if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->repl_scroll_))) {
+        if (GtkWidget *sw = self->active_repl_scroll_widget()) {
+            if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw))) {
                 step = std::max(80.0, gtk_adjustment_get_page_size(vadj) * 0.8);
             }
         }
-        self->scroll_repl_by(-step);
+        self->scroll_repl_by(keyval == GDK_KEY_Page_Up ? -step : step);
         return TRUE;
     }
-    if (keyval == GDK_KEY_Page_Down || (!self->corfu_visible_ && ctrl && (keyval == GDK_KEY_d || keyval == GDK_KEY_D))) {
-        double step = 80.0;
-        if (self->repl_scroll_) {
-            if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->repl_scroll_))) {
-                step = std::max(80.0, gtk_adjustment_get_page_size(vadj) * 0.8);
-            }
-        }
-        self->scroll_repl_by(step);
+    if (handle_readline_entry_key(entry, keyval, state, self->repl_kill_ring_, true)) {
         return TRUE;
     }
     if (self->corfu_visible_) {
-        if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_Down || (ctrl && keyval == GDK_KEY_n)) {
+        if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_Down || (ctrl && !shift && keyval == GDK_KEY_n)) {
             self->move_corfu_selection(1);
             return TRUE;
         }
-        if (keyval == GDK_KEY_ISO_Left_Tab || keyval == GDK_KEY_Up || (ctrl && keyval == GDK_KEY_p)) {
+        if (keyval == GDK_KEY_ISO_Left_Tab || keyval == GDK_KEY_Up || (ctrl && !shift && keyval == GDK_KEY_p)) {
             self->move_corfu_selection(-1);
             return TRUE;
         }
@@ -1606,25 +2008,37 @@ gboolean Frame::on_repl_key(GtkEventControllerKey * /*ctrl*/, guint keyval, guin
         self->update_corfu_completions();
         return TRUE;
     }
-    if (keyval == GDK_KEY_Up && !self->repl_cmd_history_.empty()) {
-        if (self->repl_history_cursor_ < 0) self->repl_history_cursor_ = static_cast<int>(self->repl_cmd_history_.size());
+
+    bool hist_prev = !self->corfu_visible_ &&
+        (keyval == GDK_KEY_Up || (alt && !ctrl && (keyval == GDK_KEY_p || keyval == GDK_KEY_P)));
+    bool hist_next = !self->corfu_visible_ &&
+        (keyval == GDK_KEY_Down || (alt && !ctrl && (keyval == GDK_KEY_n || keyval == GDK_KEY_N)));
+
+    if (hist_prev && !self->repl_cmd_history_.empty()) {
+        int n = static_cast<int>(self->repl_cmd_history_.size());
+        if (self->repl_history_cursor_ < 0 || self->repl_history_cursor_ >= n) {
+            const char *cur = gtk_editable_get_text(GTK_EDITABLE(entry));
+            self->repl_draft_ = cur ? cur : "";
+            self->repl_history_cursor_ = n;
+        }
         if (self->repl_history_cursor_ > 0) --self->repl_history_cursor_;
         self->updating_repl_entry_ = true;
-        gtk_editable_set_text(GTK_EDITABLE(self->repl_entry_), self->repl_cmd_history_[static_cast<size_t>(self->repl_history_cursor_)].c_str());
-        gtk_editable_set_position(GTK_EDITABLE(self->repl_entry_), -1);
+        gtk_editable_set_text(GTK_EDITABLE(entry), self->repl_cmd_history_[static_cast<size_t>(self->repl_history_cursor_)].c_str());
+        gtk_editable_set_position(GTK_EDITABLE(entry), -1);
         self->updating_repl_entry_ = false;
         return TRUE;
     }
-    if (keyval == GDK_KEY_Down && !self->repl_cmd_history_.empty()) {
+    if (hist_next && !self->repl_cmd_history_.empty()) {
+        int n = static_cast<int>(self->repl_cmd_history_.size());
         self->updating_repl_entry_ = true;
-        if (self->repl_history_cursor_ + 1 < static_cast<int>(self->repl_cmd_history_.size())) {
+        if (self->repl_history_cursor_ + 1 < n) {
             ++self->repl_history_cursor_;
-            gtk_editable_set_text(GTK_EDITABLE(self->repl_entry_), self->repl_cmd_history_[static_cast<size_t>(self->repl_history_cursor_)].c_str());
+            gtk_editable_set_text(GTK_EDITABLE(entry), self->repl_cmd_history_[static_cast<size_t>(self->repl_history_cursor_)].c_str());
         } else {
-            self->repl_history_cursor_ = static_cast<int>(self->repl_cmd_history_.size());
-            gtk_editable_set_text(GTK_EDITABLE(self->repl_entry_), "");
+            self->repl_history_cursor_ = n;
+            gtk_editable_set_text(GTK_EDITABLE(entry), self->repl_draft_.c_str());
         }
-        gtk_editable_set_position(GTK_EDITABLE(self->repl_entry_), -1);
+        gtk_editable_set_position(GTK_EDITABLE(entry), -1);
         self->updating_repl_entry_ = false;
         return TRUE;
     }

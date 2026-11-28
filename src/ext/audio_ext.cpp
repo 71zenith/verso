@@ -11,7 +11,9 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <string>
+#include <vector>
 
 namespace lr {
 
@@ -177,8 +179,64 @@ public:
         return janet_wrap_table(t);
     }
 
+    bool is_ready() {
+        std::lock_guard lk(mu_);
+        return ensure_engine_locked();
+    }
+
+    bool play_sfx(const std::string &kind) {
+        std::lock_guard lk(mu_);
+        if (!ensure_engine_locked()) return false;
+        if (kind != "tick" && kind != "boot") return false;
+        unload_sfx_locked();
+
+        constexpr ma_uint32 kSampleRate = 48000;
+        constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
+        if (kind == "tick") {
+            const ma_uint64 frames = (kSampleRate * 8) / 1000; // 8ms
+            sfx_pcm_.resize(static_cast<size_t>(frames));
+            for (ma_uint64 i = 0; i < frames; ++i) {
+                float t = static_cast<float>(i) / static_cast<float>(kSampleRate);
+                float atk = std::min(1.0f, static_cast<float>(i) / 12.0f);
+                float env = atk * std::exp(-t * 520.0f);
+                sfx_pcm_[static_cast<size_t>(i)] = 0.06f * env * std::sin(kTwoPi * 2200.0f * t);
+            }
+        } else {
+            const ma_uint64 frames = (kSampleRate * 80) / 1000; // 80ms
+            sfx_pcm_.resize(static_cast<size_t>(frames));
+            for (ma_uint64 i = 0; i < frames; ++i) {
+                float t = static_cast<float>(i) / static_cast<float>(kSampleRate);
+                float atk = std::min(1.0f, static_cast<float>(i) / 240.0f);
+                float env = atk * std::exp(-t * 32.0f);
+                float tone = 0.65f * std::sin(kTwoPi * 440.0f * t) +
+                             0.35f * std::sin(kTwoPi * 880.0f * t);
+                sfx_pcm_[static_cast<size_t>(i)] = 0.05f * env * tone;
+            }
+        }
+
+        ma_audio_buffer_config cfg = ma_audio_buffer_config_init(
+            ma_format_f32, 1, static_cast<ma_uint64>(sfx_pcm_.size()), sfx_pcm_.data(), nullptr);
+        if (ma_audio_buffer_init(&cfg, &sfx_buf_) != MA_SUCCESS) {
+            sfx_pcm_.clear();
+            return false;
+        }
+        if (ma_sound_init_from_data_source(&engine_, &sfx_buf_, MA_SOUND_FLAG_NO_SPATIALIZATION,
+                                           nullptr, &sfx_sound_) != MA_SUCCESS) {
+            ma_audio_buffer_uninit(&sfx_buf_);
+            sfx_pcm_.clear();
+            return false;
+        }
+        sfx_loaded_ = true;
+        if (ma_sound_start(&sfx_sound_) != MA_SUCCESS) {
+            unload_sfx_locked();
+            return false;
+        }
+        return true;
+    }
+
     void shutdown() {
         std::lock_guard lk(mu_);
+        unload_sfx_locked();
         unload_sound_locked();
         if (engine_init_) {
             ma_engine_uninit(&engine_);
@@ -223,6 +281,16 @@ private:
         return true;
     }
 
+    void unload_sfx_locked() {
+        if (sfx_loaded_) {
+            ma_sound_stop(&sfx_sound_);
+            ma_sound_uninit(&sfx_sound_);
+            ma_audio_buffer_uninit(&sfx_buf_);
+            sfx_loaded_ = false;
+        }
+        sfx_pcm_.clear();
+    }
+
     void unload_sound_locked() {
         load_gen_.fetch_add(1, std::memory_order_acq_rel);
         status_.store(PlaybackStatus::Stopped, std::memory_order_release);
@@ -265,9 +333,13 @@ private:
     ma_context context_{};
     ma_engine engine_{};
     ma_sound sound_{};
+    ma_audio_buffer sfx_buf_{};
+    ma_sound sfx_sound_{};
+    std::vector<float> sfx_pcm_;
     bool context_init_ = false;
     bool engine_init_ = false;
     bool sound_loaded_ = false;
+    bool sfx_loaded_ = false;
     std::string path_;
     ma_uint32 sample_rate_ = 0;
     ma_uint64 total_frames_ = 0;
@@ -348,6 +420,22 @@ extern "C" Janet cfun_audio_state(int32_t argc, Janet * /*argv*/) {
     });
 }
 
+extern "C" Janet cfun_audio_play_sfx(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    std::string kind = jhelp::to_std_string(argv[0]);
+    if (kind.empty()) return janet_wrap_boolean(0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        return janet_wrap_boolean(AudioEngine::instance().play_sfx(kind) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_audio_available(int32_t argc, Janet * /*argv*/) {
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([]() -> Janet {
+        return janet_wrap_boolean(AudioEngine::instance().is_ready() ? 1 : 0);
+    });
+}
+
 const JanetReg audio_cfuns[] = {
     {"load", cfun_audio_load, "(audio/load path &opt {:on-end fn})"},
     {"play", cfun_audio_play, "(audio/play)"},
@@ -358,6 +446,7 @@ const JanetReg audio_cfuns[] = {
     {"duration-ms", cfun_audio_duration_ms, "(audio/duration-ms)"},
     {"set-speed", cfun_audio_set_speed, "(audio/set-speed factor)"},
     {"state", cfun_audio_state, "(audio/state)"},
+    {"available?", cfun_audio_available, "(audio/available?)"},
     {nullptr, nullptr, nullptr},
 };
 

@@ -8,7 +8,7 @@
 (var session/restoring false)
 
 (defn session/init-schema []
-  (sys/db-exec
+  (db/exec
     "CREATE TABLE IF NOT EXISTS workspace_sessions (
        name TEXT PRIMARY KEY,
        payload TEXT NOT NULL,
@@ -29,7 +29,7 @@
   (def snap (session/collect-snapshot))
   (when (> (length (snap :frames)) 0)
     (def payload (json/encode snap))
-    (sys/db-exec
+    (db/exec
       "INSERT INTO workspace_sessions(name, payload, updated_at)
        VALUES(?1, ?2, ?3)
        ON CONFLICT(name) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at;"
@@ -69,14 +69,15 @@
       (if (= (get node :pane-id) old-focused) pid nil))
     (let [orient-str (get node :orient "vertical")
           orient (if (= orient-str "horizontal") :horizontal :vertical)
-          pid2 (pane/split pid orient)
-          f1 (when-let [ch1 (get node :first)] (restore-tree pid ch1 old-focused doc-cache))
-          f2 (when-let [ch2 (get node :second)] (restore-tree pid2 ch2 old-focused doc-cache))]
+          pid2 (pane/split pid orient)]
+      (sys/timer 80 (fn [] (pane/balance)))
+      (def f1 (when-let [ch1 (get node :first)] (restore-tree pid ch1 old-focused doc-cache)))
+      (def f2 (when-let [ch2 (get node :second)] (restore-tree pid2 ch2 old-focused doc-cache)))
       (or f1 f2))))
 
 (defcmd session/restore "Restore saved workspace layout & open documents from SQLite" [&opt quiet]
   (session/init-schema)
-  (def rows (sys/db-query "SELECT payload FROM workspace_sessions WHERE name = 'default';"))
+  (def rows (db/query "SELECT payload FROM workspace_sessions WHERE name = 'default';"))
   (if (empty? rows)
     (do
       (unless quiet (ui/notify :info "No saved workspace session found" {:timeout-ms 1500}))

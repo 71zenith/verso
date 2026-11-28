@@ -16,6 +16,7 @@ enum class OverlayMode {
     Search,
     WhichKey,
     Password,
+    Eval,
 };
 
 enum class MarginaliaMode {
@@ -49,6 +50,9 @@ public:
     void set_items(Janet items_val, const std::string &counter_override = {});
     void set_query(const std::string &query);
     void move_selection(int delta);
+    void scroll_list_by(double dy);
+    double list_scroll_value() const;
+    bool accept_eval_completion();
     void activate_selected();
     void cycle_marginalia();
     void set_marginalia_mode(MarginaliaMode mode);
@@ -63,6 +67,7 @@ public:
     int item_count() const { return static_cast<int>(items_.size()); }
 
 private:
+    std::string current_eval_token(int *out_start_byte = nullptr, int *out_cursor_byte = nullptr) const;
     void rebuild_rows();
     void refresh_from_source(const std::string &query);
     void update_counter();
@@ -104,6 +109,10 @@ private:
     std::vector<OverlayItem> items_;
     int selected_idx_ = -1;
     std::string counter_override_;
+    std::vector<std::string> history_;
+    int history_cursor_ = -1;
+    std::string history_draft_;
+    std::string kill_ring_;
 };
 
 } // namespace lr

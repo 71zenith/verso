@@ -4,6 +4,7 @@
 #include "doc/doc_backend.hpp"
 
 #include <gtk/gtk.h>
+#include <janet.h>
 
 G_BEGIN_DECLS
 
@@ -41,5 +42,9 @@ bool lr_doc_view_caret_anchor(LispReadDocView *view, int *out_page, int *out_cha
 void lr_doc_view_set_magnifier(LispReadDocView *view, bool active);
 bool lr_doc_view_magnifier_active(LispReadDocView *view);
 void lr_doc_view_set_pointer(LispReadDocView *view, double x, double y);
+void lr_doc_view_start_region_select(LispReadDocView *view, Janet callback);
+void lr_doc_view_cancel_region_select(LispReadDocView *view);
+bool lr_doc_view_region_select_active(LispReadDocView *view);
+bool lr_doc_view_simulate_region_drag(LispReadDocView *view, double x0, double y0, double x1, double y1);
 
 } // namespace lr

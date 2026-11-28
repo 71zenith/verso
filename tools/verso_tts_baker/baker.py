@@ -32,11 +32,35 @@ VOICE_POOLS: dict[str, dict[str, list[str]]] = {
         "default": ["alba"],
     },
     "kitten": {
-        "female": ["Bella", "Luna", "Rosie", "Kiki"],
-        "male": ["Jasper", "Bruno", "Hugo", "Leo"],
-        "default": ["Bella"],
+        "female": ["Eleanor", "Martha", "Serena", "Iris", "Grace", "Edith"],
+        "male": ["Otis", "Vincent", "Max", "Danny"],
+        "default": ["Eleanor"],
     },
 }
+
+POCKET_CATALOG_VOICES = {
+    "cosette", "marius", "javert", "alba", "jean", "anna", "vera", "fantine",
+    "charles", "paul", "eponine", "azelma", "george", "mary", "jane", "michael",
+    "eve", "bill_boerst", "peter_yearsley", "stuart_bell", "caro_davy",
+    "giovanni", "lola", "juergen", "rafael", "daan", "estelle",
+}
+KITTEN_CATALOG_VOICES = {
+    "Eleanor", "Martha", "Serena", "Iris", "Grace", "Edith",
+    "Otis", "Vincent", "Max", "Danny",
+    "Anna", "Mia", "Lukas", "Paul", "Sofia", "Elena", "Pablo", "Mateo",
+    "Francesca", "Alessandro", "Giorgio", "Davide", "Juliana", "Larissa",
+    "Gustavo", "Caio", "Olga", "Tatiana", "Sergei", "Alexei", "Priya",
+    "Ananya", "Arjun", "Vikram", "Juliette", "Gabriel", "Nicolas",
+}
+
+
+def normalize_voice(engine: str, voice_id: str) -> str:
+    """Return a built-in catalog voice, never a gated voice-cloning ID."""
+    vid = str(voice_id or "").strip()
+    if engine == "kitten":
+        return vid if vid in KITTEN_CATALOG_VOICES else "Eleanor"
+    return vid if vid in POCKET_CATALOG_VOICES else "alba"
+
 
 SPEAKER_COLORS = ["#00afaf", "#5fd7d7", "#ffaf00", "#ff87af", "#af87ff", "#5faf5f", "#87d7ff"]
 DEFAULT_QUOTE_PAIRS = [['"', '"'], ["\u201c", "\u201d"], ["\u300c", "\u300d"], ["\u300e", "\u300f"], ["\u00ab", "\u00bb"]]
@@ -308,7 +332,7 @@ def extract_words(doc: fitz.Document, start_page: int, end_page: int) -> list[di
                 continue
             words.append({"idx": page_idx, "page": pno, "block": int(blk), "line": int(line), "text": text, "bboxes": [bbox]})
             page_idx += 1
-    return words
+    return filter_footer_words(words)
 
 
 @dataclass
@@ -420,32 +444,123 @@ def sanitize_speaker(raw: str, known: dict[str, dict[str, Any]]) -> str | None:
     return s
 
 
-def heuristic_attribute(spans: list[Span]) -> dict[str, dict[str, Any]]:
+SPEAKER_STOPWORDS = {"if", "we", "she", "he", "it", "they", "that", "this", "but", "and", "then", "there", "what", "why", "how", "my", "your"}
+
+FOOTER_RE = re.compile(r"(?:mp4directs|goldenagato|page\s+\d+|\bscanlator\b|\btranslation\b)", re.I)
+NAME_STOPWORDS = {"the", "this", "that", "but", "and", "if", "we", "she", "he", "it", "page",
+                  "first", "phone", "call", "spring", "vacation", "goldenagato", "mp4directs", "ss"}
+
+
+def is_footer_line(text: str) -> bool:
+    t = text.strip()
+    if not t:
+        return True
+    if FOOTER_RE.search(t):
+        return True
+    if re.fullmatch(r"[\d\s\-–—._|]+", t):
+        return True
+    return False
+
+
+def filter_footer_words(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
+    for w in words:
+        key = (int(w.get("page", 1)), int(w.get("block", 0)), int(w.get("line", 0)))
+        grouped.setdefault(key, []).append(w)
+    drop: set[int] = set()
+    for group in grouped.values():
+        line = " ".join(str(w.get("text", "")) for w in group)
+        if is_footer_line(line):
+            drop.update(id(w) for w in group)
+    return [w for w in words if id(w) not in drop]
+
+
+def infer_speaker_names(words: list[dict[str, Any]]) -> list[str]:
+    text = " ".join(str(w.get("text", "")) for w in words[:160])
+    m = re.search(r"\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\s+SS\b", text)
+    first = m.group(2) if m else None
+    full_text = " ".join(str(w.get("text", "")) for w in words)
+    pair_counts: Counter[str] = Counter()
+    for a, b in re.findall(r"\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\b", text):
+        if a.lower() in NAME_STOPWORDS or b.lower() in NAME_STOPWORDS:
+            continue
+        if first and b == first:
+            continue
+        pair_counts[b] += 1
+    standalone: Counter[str] = Counter(
+        w["text"] for w in words
+        if re.fullmatch(r"[A-Z][a-z]+", str(w.get("text", "")))
+        and str(w.get("text", "")).lower() not in NAME_STOPWORDS
+        and (not first or w["text"] != first)
+    )
+    chan_counts: Counter[str] = Counter(
+        m.group(1) for m in re.finditer(r"\b([A-Z][a-z]+)-chan\b", full_text)
+        if (not first or m.group(1) != first)
+    )
+    candidates = set(pair_counts) | {n for n, c in standalone.items() if c > 1} | set(chan_counts)
+    if candidates:
+        second = max(candidates, key=lambda n: standalone.get(n, 0) * 2 + pair_counts.get(n, 0) + chan_counts.get(n, 0) * 3)
+    else:
+        second = "She"
+    return [first or "I", second]
+
+
+def heuristic_attribute(spans: list[Span], speaker_names: list[str] | None = None) -> dict[str, dict[str, Any]]:
     recent: list[str] = []
     discovered: dict[str, dict[str, Any]] = {}
+    named = [str(n).strip() for n in (speaker_names or []) if str(n).strip()]
+    first, second = (named[0], named[1]) if len(named) >= 2 else (None, None)
+    prev: str | None = None
+    next_is_second = True
+
     for idx, sp in enumerate(spans):
         if sp.kind != "dialogue":
             continue
         speaker: str | None = None
-        if idx + 1 < len(spans) and spans[idx + 1].kind == "narration":
-            if m := ATTRIB_AFTER_RE.search(spans[idx + 1].text):
-                speaker = m.group(1) or m.group(2)
-        if not speaker and idx > 0 and spans[idx - 1].kind == "narration":
-            if m := ATTRIB_BEFORE_RE.search(spans[idx - 1].text):
-                speaker = m.group(1)
-        if not speaker and len(recent) >= 2:
-            speaker = recent[-2]
-        elif not speaker and len(recent) == 1:
-            speaker = recent[-1]
+        after = spans[idx + 1].text if idx + 1 < len(spans) and spans[idx + 1].kind == "narration" else ""
+        before = spans[idx - 1].text if idx > 0 and spans[idx - 1].kind == "narration" else ""
+
+        if first and second:
+            # Direct address in the line identifies the *other* speaker.
+            if re.search(rf"\b{re.escape(second)}\b", sp.text, re.I):
+                speaker = first
+            elif re.search(rf"\b{re.escape(first)}\b", sp.text, re.I):
+                speaker = second
+            # Narration before the line is the reliable attribution cue.
+            elif re.search(r"\b(?:she|her)\b", before, re.I):
+                speaker = second
+            elif re.search(r"\b(?:I|my|me)\b", before, re.I):
+                speaker = first
+            else:
+                # Phone-call style dialogue: alternate turns, starting with the other speaker.
+                speaker = second if next_is_second else first
+                next_is_second = not next_is_second
+        else:
+            if after:
+                if m := ATTRIB_AFTER_RE.search(after):
+                    cand = m.group(1) or m.group(2)
+                    if cand and cand.lower() not in SPEAKER_STOPWORDS:
+                        speaker = cand
+            if not speaker and before:
+                if m := ATTRIB_BEFORE_RE.search(before):
+                    cand = m.group(1)
+                    if cand and cand.lower() not in SPEAKER_STOPWORDS:
+                        speaker = cand
+            if not speaker and len(recent) >= 2:
+                speaker = recent[-2]
+            elif not speaker and len(recent) == 1:
+                speaker = recent[-1]
+
         sp.speaker = speaker or "Narrator"
         if sp.speaker != "Narrator":
             discovered.setdefault(sp.speaker, {"name": sp.speaker, "gender": "unknown", "aliases": []})
+            prev = sp.speaker
             if not recent or recent[-1] != sp.speaker:
                 recent = (recent + [sp.speaker])[-4:]
     return discovered
 
 
-def _parse_json_attributions(raw: str) -> list[tuple[int, str, str, str]]:
+def parse_json_attributions(raw: str) -> list[tuple[int, str, str, str]]:
     cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.S).strip()
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.S).strip()
     start, end = cleaned.find("{"), cleaned.rfind("}")
@@ -466,7 +581,7 @@ def _parse_json_attributions(raw: str) -> list[tuple[int, str, str, str]]:
     return out
 
 
-def flm_attribute(
+def llm_attribute(
     spans: list[Span], existing_cast: dict[str, dict[str, Any]],
     endpoint: str, model: str, log_fn: Any, *,
     book_title: str = "", chapter_title: str = "", strict: bool = False,
@@ -481,14 +596,14 @@ def flm_attribute(
         log_fn("warn", "0 dialogue spans detected -- verify quote characters in this book")
         return discovered
 
-    win = 16
+    win = 24
     active_windows = [
         (s, min(len(spans), s + win))
         for s in range(0, len(spans), win)
         if any(x.kind == "dialogue" for x in spans[s : s + win])
     ]
 
-    client = httpx.Client(timeout=120.0)
+    client = httpx.Client(timeout=None)
     use_schema = True
     try:
         loaded_note = ""
@@ -506,35 +621,75 @@ def flm_attribute(
 
         attributed_count, failed_chunks, rejected_names = 0, 0, 0
         system_msg = (
-            "You are a dialogue speaker tagger for Japanese light novels (both Japanese text and English translations).\n"
-            "Rules:\n"
-            "- Return ONLY the speaker's short canonical name (1-2 words, e.g. 'Ayanokouji Kiyotaka', 'Karuizawa Kei', '綾小路清隆').\n"
-            "- NEVER include explanations, parenthetical notes, quotes, or honorifics (-san/-kun/-chan/-sama/さん/くん/ちゃん).\n"
-            "- ONLY use character names present in the Book/Chapter title, Known characters, or the excerpt text. "
-            "NEVER invent or guess surnames from other anime or novels.\n"
-            "- Keep consistent name order matching Known characters (do not swap Family/Given order).\n"
-            "- For first-person speech ('I' / 俺 / 僕 / 私), use the POV protagonist's name from the chapter title or text, not 'Narrator'.\n"
-            "- Use 'Narrator' ONLY for non-spoken scare quotes or titles."
+            "You tag speakers in Japanese light novels and web novels (English translation or Japanese).\n"
+            "Dialogue is inside «», “”, 「」, 『』 or straight quotes; N lines are narration. These books are almost always "
+            "told in FIRST PERSON by a POV protagonist, and most dialogues have NO named tag — they rely on pronouns, "
+            "scene participants, and turn-taking. Apply these rules in STRICT priority order:\n"
+            "1. SPEECH TAGS WIN. Check the narration immediately AFTER each dialogue, then before it, for a speech verb: "
+            "'I said/asked/replied/answered/told him/continued/added', 'she said/asked/replied', 'he said/asked', "
+            "'said Chabashira', 'Chabashira asked', '彼女は言った', '俺は言った', '～とXは言った'. "
+            "A tag with 'I/my/me/私/俺/僕' names the POV protagonist; 'she/her/彼女' names the woman IN THIS SCENE; "
+            "'he/him/彼' names the man IN THIS SCENE; a proper name names that character.\n"
+            "2. PRONOUNS RESOLVE TO THE SCENE, NOT TO THE WHOLE CAST. Build a local scene cast from the excerpt: the "
+            "POV ('I') plus everyone actually mentioned nearby. 'she' is the woman present here, never an arbitrary "
+            "female name from Known characters. In a two-person scene, every 'she'/'he' is the one other participant.\n"
+            "3. DIRECT ADDRESS IS THE ADDRESSEE, NEVER THE SPEAKER. «Kei, are you okay?» is spoken TO Kei. In a "
+            "two-person scene between the POV and Kei, that line is spoken BY the POV. If a line addresses the POV by "
+            "name ('Kiyotaka'), the other participant is speaking.\n"
+            "4. TURN-TAKING: in a two-person exchange, consecutive dialogues normally alternate between the two "
+            "participants. Use alternation to fill gaps with no tag, but an explicit tag always overrides it.\n"
+            "5. FIRST PERSON INSIDE a quote ('I', 'my', 'me') usually means the POV protagonist speaks. A line narrated "
+            "as 'I thought' is an unspoken thought, not speech.\n"
+            "6. A story title like 'X SS – ...' names the POV protagonist X. Preserve exact canonical names already in "
+            "Known characters, including forms like 'X-POV-protagonist'.\n"
+            "7. NEVER assign a character absent from this scene. Do not pull in a character merely because they appear "
+            "in the cast or in another chapter.\n"
+            "8. Strip honorifics (-chan, -kun, -san, -sama, -senpai, ちゃん, くん, さん); they are not part of a name.\n"
+            "9. 'Narrator' is ONLY for non-spoken quotes, titles, signs, or unspoken thoughts. NEVER tag a spoken dialogue as Narrator.\n"
+            "10. Return ONLY canonical names, one per span_id, with no explanations.\n"
+            "Worked examples from this corpus:\n"
+            "  [N] Immediately after receiving the call, I clumsily replied after a short pause. / [D] «…Ya-hoo!» -> POV protagonist.\n"
+            "  [D] «Are you even listening to me?» / [N] She noticed my lack of adequate replies and asked about it. -> the woman in the scene.\n"
+            "  [D] «Maybe you should end it after all, Kei.» -> POV protagonist (Kei is addressed, not speaking).\n"
+            "  [D] «That's right. Won't you fulfill this cute wish from your girlfriend?» / [N] She said impishly... -> the woman in the scene.\n"
+            f"Allowed speaker names for this book (use these exact strings only): {', '.join(['Narrator'] + [k for k in existing_cast if k != 'Narrator'])}."
         )
         title_ctx = f"Book: {book_title or 'unknown'} | Chapter: {chapter_title or 'unknown'}\n" if (book_title or chapter_title) else ""
 
         for w_idx, (start, end) in enumerate(active_windows, 1):
             by_id = {s.span_id: s for s in spans[start:end] if s.kind == "dialogue"}
             target_ids = list(by_id.keys())
-            chunk = spans[max(0, start - 4) : end]
+            chunk = spans[max(0, start - 6) : min(len(spans), end + 2)]
             merged = {**existing_cast, **discovered}
             cast_str = ", ".join(f"{k} ({v.get('gender', 'unknown')})" for k, v in merged.items() if k != "Narrator") or "none yet"
             numbered = "\n".join(f"[{'D' if s.kind == 'dialogue' else 'N'}{s.span_id}] {s.text}" for s in chunk)
-            user_msg = f"{title_ctx}Known characters: {cast_str}\nTarget dialogue span_ids: {target_ids}\n\n{numbered}"
+            pos = {s.span_id: i for i, s in enumerate(spans)}
+            evidence = []
+            for sid in target_ids:
+                idx = pos.get(sid, -1)
+                prev_s = spans[idx - 1] if idx > 0 else None
+                next_s = spans[idx + 1] if 0 <= idx < len(spans) - 1 else None
+                evidence.append(f"TARGET D{sid}: {by_id[sid].text}")
+                if prev_s:
+                    evidence.append(f"  PREV [{'D' if prev_s.kind == 'dialogue' else 'N'}{prev_s.span_id}] {prev_s.text}")
+                if next_s:
+                    evidence.append(f"  NEXT [{'D' if next_s.kind == 'dialogue' else 'N'}{next_s.span_id}] {next_s.text}")
+            user_msg = (
+                f"{title_ctx}Known characters: {cast_str}\n"
+                f"Target dialogue span_ids: {target_ids}\n"
+                "Identify the local scene participants first. Use speech tags in PREV/NEXT narration, then pronoun "
+                "resolution to those participants, then turn-taking. Direct address names the listener.\n\n"
+                f"{numbered}\n\nEVIDENCE FOR TARGETS:\n" + "\n".join(evidence)
+            )
 
             log_fn("flm", f"Chunk {w_idx}/{len(active_windows)} ({len(target_ids)} dialogue spans)...")
             parsed: list[tuple[int, str, str, str]] = []
             last_err, fatal_conn = "", False
             t_req = time.perf_counter()
 
-            for attempt in range(2):
+            for attempt in range(8):
                 payload: dict[str, Any] = {
-                    "model": model, "think": False, "max_tokens": 512,
+                    "model": model, "think": False, "max_tokens": 1024,
                     "temperature": 0.1 if attempt == 0 else 0.25,
                     "messages": [{"role": "system", "content": system_msg}, {"role": "user", "content": user_msg}],
                 }
@@ -553,7 +708,7 @@ def flm_attribute(
                         continue
                     resp.raise_for_status()
                     content = resp.json()["choices"][0]["message"]["content"]
-                    parsed = _parse_json_attributions(content)
+                    parsed = parse_json_attributions(content)
                     if parsed:
                         dt = time.perf_counter() - t_req
                         log_fn("flm", f"Chunk {w_idx}/{len(active_windows)} -> {len(parsed)}/{len(target_ids)} matched in {dt:.1f}s")
@@ -564,30 +719,19 @@ def flm_attribute(
                     break
                 except httpx.ReadTimeout as exc:
                     last_err = f"ReadTimeout: {exc}"
-                    break
+                    log_fn("warn", f"Chunk {w_idx} timed out (attempt {attempt + 1}/8); retrying LLM")
+                    continue
                 except httpx.HTTPStatusError as exc:
                     last_err = f"HTTP {exc.response.status_code}: {exc.response.text[:200].replace(chr(10), ' ')}"
                 except Exception as exc:
                     last_err = f"{type(exc).__name__}: {exc}"
 
             if fatal_conn:
-                if strict:
-                    raise RuntimeError(f"Cannot reach FastFlowLM at {endpoint} ({last_err})")
-                log_fn("warn", f"FastFlowLM unreachable ({last_err}); heuristic fallback for remaining spans")
-                for k, v in heuristic_attribute(spans[start:]).items():
-                    if k not in existing_cast:
-                        discovered.setdefault(k, v)
-                break
+                raise RuntimeError(f"Cannot reach FastFlowLM at {endpoint} ({last_err})")
 
             if not parsed:
                 failed_chunks += 1
-                if strict:
-                    raise RuntimeError(f"FastFlowLM failed on chunk {w_idx}/{len(active_windows)} ({last_err})")
-                log_fn("warn", f"Chunk {w_idx} failed ({last_err}); heuristic fallback")
-                for k, v in heuristic_attribute(spans[start:end]).items():
-                    if k not in existing_cast:
-                        discovered.setdefault(k, v)
-                continue
+                raise RuntimeError(f"FastFlowLM failed on chunk {w_idx}/{len(active_windows)} ({last_err})")
 
             for sid, raw_spk, gender, delivery in parsed:
                 if sid not in by_id:
@@ -614,6 +758,74 @@ def flm_attribute(
     finally:
         client.close()
     return discovered
+
+
+def decision_verify_spans(
+    spans: list[Span], existing_cast: dict[str, dict[str, Any]], discovered: dict[str, dict[str, Any]],
+    endpoint: str, model: str, log_fn: Any,
+) -> int:
+    """Second pass: ask an FLM decision model to confirm each dialogue speaker."""
+    if not model:
+        return 0
+    candidates = sorted({"Narrator"} | {k for k in existing_cast if k != "Narrator"}
+                        | {k for k in discovered if k != "Narrator"})
+    if len(candidates) < 2:
+        return 0
+
+    url = endpoint.rstrip("/") + "/systemone"
+    client = httpx.Client(timeout=None)
+    changed = 0
+    evaluated = 0
+    for i, sp in enumerate(spans):
+        if sp.kind != "dialogue" or sp.speaker != "Narrator":
+            continue
+        evaluated += 1
+        prev_s = spans[i - 1] if i > 0 else None
+        next_s = spans[i + 1] if i + 1 < len(spans) else None
+        state = (
+            f"Dialogue span D{sp.span_id}: {sp.text}\n"
+            f"Previous narration: {prev_s.text if prev_s else '(none)'}\n"
+            f"Next narration: {next_s.text if next_s else '(none)'}\n"
+            f"Current speaker guess: {sp.speaker}"
+        )
+        payload = {
+            "model": model,
+            "state": state,
+            "questions": {
+                "speaker": {
+                    "type": "choice",
+                    "instructions": "Who speaks this dialogue line? Use narration tags before pronouns.",
+                    "criteria": {c: c for c in candidates},
+                }
+            },
+        }
+        try:
+            resp = client.post(
+                url,
+                headers={"Authorization": "Bearer flm", "Content-Type": "application/json"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        except Exception as exc:
+            raise RuntimeError(f"Decision model {model} failed on D{sp.span_id}: {exc}") from exc
+
+        ans = body
+        for key in ("answers", "questions"):
+            group = body.get(key)
+            if isinstance(group, dict) and isinstance(group.get("speaker"), dict):
+                ans = group["speaker"]
+                break
+        choice = ans.get("choice") if isinstance(ans, dict) else None
+        confidence = ans.get("confidence") if isinstance(ans, dict) else None
+        log_fn("flm", f"  D{sp.span_id}: d3 -> {choice} (confidence={confidence})")
+        if isinstance(choice, str) and choice in candidates and choice != sp.speaker:
+            sp.speaker = choice
+            changed += 1
+            discovered.setdefault(choice, {"name": choice, "gender": "unknown", "aliases": []})
+
+    log_fn("flm", f"Decision pass ({model}) corrected {changed}/{evaluated} uncertain dialogue span(s)")
+    return changed
 
 
 def assign_voices(
@@ -644,7 +856,7 @@ def assign_voices(
     return cast
 
 
-def _norm_tok(s: str) -> str:
+def normalize_token(s: str) -> str:
     return NORM_RE.sub("", s.lower())
 
 
@@ -666,7 +878,7 @@ def estimate_word_timings(
     weights: list[float] = []
     for i in range(start_idx, end_idx):
         txt = doc_words[i].get("text", "")
-        w = float(max(1, len(_norm_tok(txt))))
+        w = float(max(1, len(normalize_token(txt))))
         w += 3.5 if txt.endswith((".", "!", "?", "。", "！", "？")) else 1.8 if txt.endswith((",", ";", ":", "、")) else 0.0
         weights.append(w)
     total_w = sum(weights) or 1.0
@@ -687,10 +899,10 @@ def align_native_timestamps(
         return aligned
     cursor = start_idx
     for tok_text, start_ms, end_ms in tts_words:
-        ntok, matched = _norm_tok(tok_text), cursor
+        ntok, matched = normalize_token(tok_text), cursor
         if ntok:
             for j in range(cursor, min(end_idx, cursor + 5)):
-                ndoc = _norm_tok(doc_words[j].get("text", ""))
+                ndoc = normalize_token(doc_words[j].get("text", ""))
                 if ndoc and (ndoc == ntok or ndoc.startswith(ntok) or ntok.startswith(ndoc)):
                     matched, cursor = j, min(end_idx - 1, j + 1)
                     break
@@ -717,6 +929,7 @@ class PocketSynthesizer:
         return f"pocket-tts (variant={self.variant}, {self.sample_rate}Hz, {mode})"
 
     def _voice_state(self, voice_id: str) -> Any:
+        voice_id = normalize_voice("pocket", voice_id)
         if voice_id not in self._voice_cache:
             self._voice_cache[voice_id] = self.model.get_state_for_audio_prompt(voice_id)
         return self._voice_cache[voice_id]
@@ -745,6 +958,7 @@ class KittenSynthesizer:
         return f"kittenml (model={self.model_id}, {self.sample_rate}Hz, sentence-proportional)"
 
     def synthesize(self, text: str, voice_id: str, speed: float, delivery: str) -> tuple[np.ndarray, list[tuple[str, int, int]] | None]:
+        voice_id = normalize_voice("kitten", voice_id)
         prompt = f"[{delivery}] {text}" if (self.is_expressive and delivery in ("whisper", "excited")) else text
         kwargs: dict[str, Any] = {"voice": voice_id}
         if not self.is_expressive:
@@ -754,7 +968,7 @@ class KittenSynthesizer:
         return arr.astype(np.float32).reshape(-1), None
 
 
-def _span_cache_key(engine: str, model_id: str, voice_id: str, speed: float, delivery: str, text: str) -> str:
+def span_cache_key(engine: str, model_id: str, voice_id: str, speed: float, delivery: str, text: str) -> str:
     raw = f"{engine}|{model_id}|{voice_id}|{speed:.3f}|{delivery}|{text}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
@@ -764,11 +978,13 @@ def bake_manifest(
     synth: Any = None, progress_fn: Any = None, log_fn: Any = None,
     dry_run: bool = False, strict_llm: bool = False,
     reuse_spans: bool = False, use_span_cache: bool = True,
+    speaker_names: list[str] | None = None,
+    decision_model: str = "", decision_endpoint: str = "",
 ) -> tuple[dict[str, Any], Any]:
     progress = progress_fn or (lambda f, s: None)
     log = log_fn or (lambda l, m: None)
     doc_hash, chapter_idx = str(manifest["doc_hash"]), int(manifest["chapter_idx"])
-    words: list[dict[str, Any]] = manifest.get("words", [])
+    words: list[dict[str, Any]] = filter_footer_words(manifest.get("words", []))
     cfg: dict[str, Any] = manifest.get("config", {})
 
     engine = str(cfg.get("engine", "pocket")).lower()
@@ -811,20 +1027,29 @@ def bake_manifest(
 
         progress(0.12, f"attributing ({attr_mode})")
         if attr_mode == "llm":
-            discovered = flm_attribute(
+            discovered = llm_attribute(
                 spans, existing_cast, flm_url, flm_model, log,
                 book_title=book_title, chapter_title=chapter_title, strict=strict_llm,
             )
         elif attr_mode == "heuristic":
-            log("info", "Attribution mode: heuristic (LLM skipped)")
-            discovered = heuristic_attribute(spans)
+            inferred = list(speaker_names or cfg.get("speaker_names") or [])
+            if len(inferred) < 2:
+                inferred = infer_speaker_names(words)
+            log("info", f"Attribution mode: heuristic, speakers={inferred[0]}/{inferred[1]} (LLM skipped)")
+            discovered = heuristic_attribute(spans, inferred)
         else:
             log("info", "Attribution mode: narrator-only (single voice)")
             discovered = {}
     else:
         dlg_spans = [s for s in spans if s.kind == "dialogue"]
 
+    if attr_mode == "llm" and decision_model:
+        decision_verify_spans(spans, existing_cast, discovered,
+                              decision_endpoint or flm_url, decision_model, log)
+
     cast = assign_voices(doc_hash, engine, existing_cast, discovered, narrator_voice)
+    for entry in cast.values():
+        entry["voice_id"] = normalize_voice(engine, entry.get("voice_id", ""))
     counts = Counter(s.speaker for s in spans)
     log("info", "Voice cast: " + ", ".join(f"{spk}->{cast.get(spk, cast['Narrator'])['voice_id']} ({cnt})" for spk, cnt in counts.most_common()))
 
@@ -861,7 +1086,7 @@ def bake_manifest(
 
             audio_arr: np.ndarray | None = None
             native_ts: list[tuple[str, int, int]] | None = None
-            ckey = _span_cache_key(engine, model_id, vid, vspeed, sp.delivery, sent_text)
+            ckey = span_cache_key(engine, model_id, vid, vspeed, sp.delivery, sent_text)
             c_flac = span_cache_dir / f"{ckey}.flac"
             c_ts = span_cache_dir / f"{ckey}.ts.json"
 
@@ -927,10 +1152,11 @@ def bake_manifest(
     return result_doc, synth
 
 
-def _run_bake_targets(
+def run_bake_targets(
     file: Path, chapter_spec: str | None, page_spec: str | None, engine: str, model: str, attr: str,
     flm_url: str, flm_model: str, narrator_voice: str, db_path: Path | None, no_db: bool,
     force: bool, dry_run: bool, strict_llm: bool, reuse_spans: bool, no_span_cache: bool,
+    decision_model: str, decision_endpoint: str,
 ) -> None:
     rep = CliReporter()
     doc = fitz.open(file)
@@ -945,6 +1171,8 @@ def _run_bake_targets(
     rep.log("tts", f"engine     : {engine} (model={model or 'default'}, narrator={narrator_voice}, span-cache={'off' if no_span_cache else 'on'})")
     attr_label = "reuse-spans" if reuse_spans else attr
     rep.log("flm", f"attribution: {attr_label}" + (f" (model={flm_model} @ {flm_url})" if attr_label == "llm" else ""))
+    if decision_model and attr_label == "llm":
+        rep.log("flm", f"decision pass: {decision_model} @ {decision_endpoint}")
     rep.log("info", f"output     : {out_dir}" + (" [dry-run]" if dry_run else f" | db: {'disabled' if no_db else resolved_db}"))
 
     if page_spec:
@@ -1000,6 +1228,7 @@ def _run_bake_targets(
                 manifest, out_dir, synth=synth, progress_fn=rep.progress, log_fn=rep.log,
                 dry_run=dry_run, strict_llm=strict_llm,
                 reuse_spans=reuse_spans, use_span_cache=not no_span_cache,
+                decision_model=decision_model, decision_endpoint=decision_endpoint,
             )
         except Exception as exc:
             rep.log("error", str(exc))
@@ -1073,26 +1302,30 @@ def chapters(file: Path) -> None:
 @click.option("--pages", "page_spec", default=None, help="Explicit page range, e.g. '1-10'.")
 @click.option("--engine", type=click.Choice(["pocket", "kitten"]), default="pocket", show_default=True)
 @click.option("--model", default="", help="Optional TTS model variant override.")
-@click.option("--attr", type=click.Choice(["llm", "heuristic", "narrator-only"]), default="llm", show_default=True)
-@click.option("--flm-url", default=DEFAULT_FLM_URL, show_default=True)
-@click.option("--flm-model", default=DEFAULT_FLM_MODEL, show_default=True)
+@click.option("--attribution", "attr", type=click.Choice(["llm", "heuristic", "narrator-only"]), default="llm", show_default=True)
+@click.option("--llm-endpoint", "flm_url", default=DEFAULT_FLM_URL, show_default=True)
+@click.option("--llm-model", "flm_model", default=DEFAULT_FLM_MODEL, show_default=True)
 @click.option("--voice", "narrator_voice", default="alba", show_default=True)
-@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None)
-@click.option("--no-db", is_flag=True)
+@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
+@click.option("--no-database", "no_db", is_flag=True)
 @click.option("--force", is_flag=True, help="Re-bake chapters already present in verso.db.")
 @click.option("--reuse-spans", is_flag=True, help="Reuse saved FLM attribution spans if present.")
 @click.option("--no-span-cache", is_flag=True, help="Disable per-sentence audio caching.")
 @click.option("--dry-run", is_flag=True, help="Run segmentation + FLM attribution only.")
-@click.option("--strict-llm", is_flag=True, help="Abort instead of heuristic fallback on FLM error.")
+@click.option("--strict-llm", is_flag=True, help="Compatibility flag; LLM attribution always aborts on error.")
+@click.option("--decision-model", default="", help="FLM decision model for a second attribution pass (e.g. d3:mini).")
+@click.option("--decision-endpoint", default=DEFAULT_FLM_URL, show_default=True)
 def book(
     file: Path, chapter_spec: str | None, page_spec: str | None, engine: str, model: str, attr: str,
     flm_url: str, flm_model: str, narrator_voice: str, db_path: Path | None, no_db: bool,
     force: bool, reuse_spans: bool, no_span_cache: bool, dry_run: bool, strict_llm: bool,
+    decision_model: str, decision_endpoint: str,
 ) -> None:
     """Bake a PDF or EPUB directly into verso's cache and SQLite DB."""
-    _run_bake_targets(
+    run_bake_targets(
         file, chapter_spec, page_spec, engine, model, attr, flm_url, flm_model, narrator_voice,
         db_path, no_db, force, dry_run, strict_llm, reuse_spans, no_span_cache,
+        decision_model, decision_endpoint,
     )
 
 
@@ -1104,21 +1337,24 @@ def book(
 @click.option("--fresh-audio", is_flag=True, help="Ignore span audio cache and synthesize every line fresh.")
 @click.option("--engine", type=click.Choice(["pocket", "kitten"]), default="pocket", show_default=True)
 @click.option("--model", default="")
-@click.option("--attr", type=click.Choice(["llm", "heuristic", "narrator-only"]), default="llm", show_default=True)
-@click.option("--flm-url", default=DEFAULT_FLM_URL, show_default=True)
-@click.option("--flm-model", default=DEFAULT_FLM_MODEL, show_default=True)
+@click.option("--attribution", "attr", type=click.Choice(["llm", "heuristic", "narrator-only"]), default="llm", show_default=True)
+@click.option("--llm-endpoint", "flm_url", default=DEFAULT_FLM_URL, show_default=True)
+@click.option("--llm-model", "flm_model", default=DEFAULT_FLM_MODEL, show_default=True)
 @click.option("--voice", "narrator_voice", default="alba", show_default=True)
-@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None)
+@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
 @click.option("--strict-llm", is_flag=True)
+@click.option("--decision-model", default="", help="FLM decision model for a second attribution pass.")
+@click.option("--decision-endpoint", default=DEFAULT_FLM_URL, show_default=True)
 def rebake(
     file: Path, chapter_spec: str | None, page_spec: str | None, keep_attribution: bool, fresh_audio: bool,
     engine: str, model: str, attr: str, flm_url: str, flm_model: str, narrator_voice: str,
-    db_path: Path | None, strict_llm: bool,
+    db_path: Path | None, strict_llm: bool, decision_model: str, decision_endpoint: str,
 ) -> None:
     """Force re-bake chapters (optionally keeping existing FLM speaker attribution)."""
-    _run_bake_targets(
+    run_bake_targets(
         file, chapter_spec, page_spec, engine, model, attr, flm_url, flm_model, narrator_voice,
         db_path, False, True, False, strict_llm, keep_attribution, fresh_audio,
+        decision_model, decision_endpoint,
     )
 
 
@@ -1128,7 +1364,7 @@ def rebake(
 @click.option("--engine", type=click.Choice(["pocket", "kitten"]), default="pocket", show_default=True)
 @click.option("--model", default="")
 @click.option("--voice", "narrator_voice", default="alba", show_default=True)
-@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None)
+@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
 def recast(file: Path, chapter_spec: str | None, engine: str, model: str, narrator_voice: str, db_path: Path | None) -> None:
     """Fast surgical voice swap: skip FLM and only re-synthesize changed characters."""
     doc_hash = compute_doc_hash(file)
@@ -1139,22 +1375,22 @@ def recast(file: Path, chapter_spec: str | None, engine: str, model: str, narrat
         sys.exit(1)
     if chapter_spec is None:
         chapter_spec = ",".join(str(r[0]) for r in baked_rows)
-    _run_bake_targets(
+    run_bake_targets(
         file, chapter_spec, None, engine, model, "llm", DEFAULT_FLM_URL, DEFAULT_FLM_MODEL, narrator_voice,
-        db_path, False, True, False, False, True, False,
+        db_path, False, True, False, False, True, False, "", DEFAULT_FLM_URL,
     )
 
 
 @cli.command()
 @click.argument("file", type=click.Path(exists=True, path_type=Path))
-@click.option("--set", "assignments", multiple=True, help="Set voice: 'Speaker=voice_id' (locks automatically).")
-@click.option("--speed", "speeds", multiple=True, help="Set speed: 'Speaker=1.15' (locks automatically).")
-@click.option("--color", "colors", multiple=True, help="Set highlight hex: 'Speaker=#ffaf00'.")
-@click.option("--rename", "renames", multiple=True, help="Rename/merge speaker: 'Old Name=New Name'.")
-@click.option("--lock", "locks", multiple=True, help="Lock a speaker's voice against overwrite.")
-@click.option("--unlock", "unlocks", multiple=True, help="Unlock a speaker's voice.")
+@click.option("--set-voice", "assignments", multiple=True, help="Set voice: 'Speaker=voice_id' (locks automatically).")
+@click.option("--set-speed", "speeds", multiple=True, help="Set speed: 'Speaker=1.15' (locks automatically).")
+@click.option("--set-color", "colors", multiple=True, help="Set highlight hex: 'Speaker=#ffaf00'.")
+@click.option("--rename-speaker", "renames", multiple=True, help="Rename/merge speaker: 'Old Name=New Name'.")
+@click.option("--lock-voice", "locks", multiple=True, help="Lock a speaker's voice against overwrite.")
+@click.option("--unlock-voice", "unlocks", multiple=True, help="Unlock a speaker's voice.")
 @click.option("--clear", is_flag=True, help="Delete all cast entries for this book from verso.db.")
-@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None)
+@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
 def cast(
     file: Path, assignments: tuple[str, ...], speeds: tuple[str, ...], colors: tuple[str, ...],
     renames: tuple[str, ...], locks: tuple[str, ...], unlocks: tuple[str, ...],
@@ -1257,7 +1493,7 @@ def inspect(file: Path, chapter_idx: int, speaker: str | None, dialogue_only: bo
 
 @cli.command()
 @click.argument("file", type=click.Path(exists=True, path_type=Path))
-@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None)
+@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
 def status(file: Path, db_path: Path | None) -> None:
     """Show baked chapters, duration, and cache size for one book."""
     doc_hash = compute_doc_hash(file)
@@ -1281,7 +1517,7 @@ def status(file: Path, db_path: Path | None) -> None:
 
 
 @cli.command()
-@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None)
+@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
 def library(db_path: Path | None) -> None:
     """List all baked books tracked in verso.db."""
     conn = open_db(db_path or default_db_path())
@@ -1313,7 +1549,7 @@ def library(db_path: Path | None) -> None:
 @click.argument("file", type=click.Path(exists=True, path_type=Path))
 @click.option("--chapter", "chapter_idx", type=int, default=0, show_default=True)
 @click.option("--all", "play_all", is_flag=True, help="Play all baked chapters sequentially.")
-@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None)
+@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
 def play(file: Path, chapter_idx: int, play_all: bool, db_path: Path | None) -> None:
     """Play baked chapter(s) directly from the terminal."""
     player = find_audio_player()
@@ -1348,7 +1584,7 @@ def play(file: Path, chapter_idx: int, play_all: bool, db_path: Path | None) -> 
 @click.argument("dest", type=click.Path(path_type=Path))
 @click.option("--chapters", "chapter_spec", default=None, help="Chapter indices to export (default: all baked).")
 @click.option("--merge", is_flag=True, help="Concatenate exported chapters into one single .flac file.")
-@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None)
+@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
 def export(file: Path, dest: Path, chapter_spec: str | None, merge: bool, db_path: Path | None) -> None:
     """Export baked chapters as standalone audiobook .flac files."""
     doc_hash = compute_doc_hash(file)
@@ -1384,7 +1620,7 @@ def export(file: Path, dest: Path, chapter_spec: str | None, merge: bool, db_pat
 
 @cli.command()
 @click.option("--engine", type=click.Choice(["pocket", "kitten"]), default="pocket", show_default=True)
-@click.option("--preview", "voice_id", default=None, help="Synthesize & play a sample with this voice ID or .wav path.")
+@click.option("--preview-voice", "voice_id", default=None, help="Synthesize & play a sample with this voice ID or .wav path.")
 @click.option("--text", default="Hello. This is a quick voice preview for verso.", show_default=True)
 @click.option("--model", default="")
 def voices(engine: str, voice_id: str | None, text: str, model: str) -> None:
@@ -1421,7 +1657,7 @@ def voices(engine: str, voice_id: str | None, text: str, model: str) -> None:
 @click.option("--span-cache-only", is_flag=True, help="Delete only intermediate span_cache/ to save disk space.")
 @click.option("--all", "clear_all", is_flag=True, help="Wipe ALL baked TTS data across all books.")
 @click.option("-y", "--yes", is_flag=True, help="Skip confirmation prompt when using --all.")
-@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None)
+@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
 def clear(
     file: Path | None, chapter_spec: str | None, keep_cast: bool,
     span_cache_only: bool, clear_all: bool, yes: bool, db_path: Path | None,
@@ -1478,9 +1714,9 @@ def clear(
 
 
 @cli.command()
-@click.option("--flm-url", default=DEFAULT_FLM_URL, show_default=True)
-@click.option("--flm-model", default=DEFAULT_FLM_MODEL, show_default=True)
-@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None)
+@click.option("--llm-endpoint", "flm_url", default=DEFAULT_FLM_URL, show_default=True)
+@click.option("--llm-model", "flm_model", default=DEFAULT_FLM_MODEL, show_default=True)
+@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
 def doctor(flm_url: str, flm_model: str, db_path: Path | None) -> None:
     """Check FastFlowLM, TTS engines, SQLite DB, and CLI audio players."""
     rep = CliReporter()

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="icon.png" alt="verso" width="96">
+  <img src="assets/icon.png" alt="verso" width="96">
 </p>
 
 # verso
@@ -8,11 +8,11 @@ verso reads PDF, EPUB and CBZ files. It runs as one background process, so files
 
 ## Showcase
 
-![Reader with the audio player](showcase.png)
+![Reader with the audio player](assets/showcase.png)
 
-![Calibre series grid](showcase2.png)
+![Calibre series grid](assets/showcase2.png)
 
-![Analytics and REPL](showcase3.png)
+![Analytics and REPL](assets/showcase3.png)
 
 ## Features
 

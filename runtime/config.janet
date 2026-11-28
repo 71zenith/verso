@@ -1,4 +1,4 @@
-# runtime/config.janet — Exhaustive v0.1 Options, Base16 :verso-dark Theme, Fonts & init.janet
+# runtime/config.janet — v0.4 Options, Base16 :dark/:light/:sepia Themes, Fonts & init.janet
 
 (import hooks :prefix "")
 (import commands :prefix "")
@@ -7,6 +7,22 @@
 (def config/options @{})
 (def config/values @{})
 (def theme/registry @{})
+(def config/color-keys
+  [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
+   :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F])
+(def config/user-color-overrides @{})
+(var config/default-theme :dark)
+(var config/loading-init false)
+
+(defn theme/canonical-name
+  "Normalize theme aliases (:verso-dark -> :dark, :verso-light/:mono-light -> :light)."
+  [name]
+  (def k (keyword (or name :dark)))
+  (case k
+    :verso-dark :dark
+    :verso-light :light
+    :mono-light :light
+    k))
 
 (defn config/register-opt [name default-val &opt spec]
   (default spec {})
@@ -36,14 +52,26 @@
 
 (defn set-opt [name val]
   (def k (keyword name))
-  (put config/values k val)
+  (def eff-val (if (= k :theme) (theme/canonical-name val) val))
+  (put config/values k eff-val)
+  (when (= k :theme)
+    (when config/loading-init
+      (set config/default-theme eff-val)))
+  (when (find |(= $ k) config/color-keys)
+    (if (string? eff-val)
+      (put config/user-color-overrides k eff-val)
+      (put config/user-color-overrides k nil))
+    (unless config/loading-init
+      (set config/default-theme (theme/canonical-name (get-opt :theme :dark)))))
   (when-let [spec (get config/options k)
              cb (spec :on-change)]
-    (try
-      (cb val)
-      ([err _fib] (ui/notify :error (string "Option " k " handler error: " err)))))
-  (hook/run :on-opt-change k val)
-  val)
+    (when (not config/loading-init)
+      (try
+        (cb eff-val)
+        ([err _fib] (ui/notify :error (string "Option " k " handler error: " err))))))
+  (unless config/loading-init
+    (hook/run :on-opt-change k eff-val))
+  eff-val)
 
 (defn config/list-options []
   (def out @[])
@@ -87,20 +115,31 @@
      (theme/register ,(keyword name) ,spec)))
 
 (defn theme/palette [&opt theme-kw]
-  (def tname (keyword (or theme-kw (get-opt :theme :verso-dark))))
+  (def tname (theme/canonical-name (or theme-kw (get-opt :theme :dark))))
   (def base (merge config/default-base16 (or (get theme/registry tname) {})))
   (def pal @{})
-  (each k [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
-           :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F]
+  (def apply-user? (= tname config/default-theme))
+  (each k config/color-keys
     (def base-v (get base k))
-    (def user-v (get config/values k nil))
-    # Only override default :verso-dark base00..0F with user set-opt if non-nil when using :verso-dark,
-    # or always allow explicit overrides in config/values when set by user!
-    (put pal k (if (and (= tname :verso-dark) (string? user-v)) user-v base-v)))
+    (def user-v (get config/user-color-overrides k nil))
+    # User color overrides redefine whichever mode was configured as the default theme.
+    (put pal k (if (and apply-user? (string? user-v)) user-v base-v)))
   (put pal :recolor (or (get base :recolor) :none))
   pal)
 
 (defn- px [val] (string (math/round val) "px"))
+
+(defn- valid-css-color [col fallback]
+  (def c (if (string? col) col ""))
+  (var ok (and (= (length c) 7) (= (c 0) 35)))
+  (when ok
+    (for i 1 7
+      (def ch (c i))
+      (unless (or (and (>= ch 48) (<= ch 57))
+                  (and (>= ch 97) (<= ch 102))
+                  (and (>= ch 65) (<= ch 70)))
+        (set ok false))))
+  (if ok c fallback))
 
 (defn- css-font-stack [val default-stack generic]
   (def raw (string/trim (string (or val ""))))
@@ -114,25 +153,28 @@
 
 (defn config/build-theme-css [&opt theme-kw]
   (def p (theme/palette theme-kw))
-  (def dark (theme/palette :verso-dark))
+  (def dark (theme/palette :dark))
   (def fs-small (or (get-opt :ui-font-size-small) 11))
   (def fs-row (or (get-opt :ui-font-size-row) 13))
   (def fs-meta-sm (or (get-opt :ui-font-size-meta-small) 11.5))
   (def fs-toast (or (get-opt :ui-font-size-toast) 14))
   (def fs-audio-icon (or (get-opt :ui-audio-icon-size) 18))
+  (def sz-meta (or (get-opt :ui-font-size-meta) 12))
+  (def fs-counter (max 9 (min 13 (math/round (* sz-meta 0.72)))))
 
   # All colors live in :root once; rules reference them with var().
   (def pal-keys [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
                  :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F])
   (def root-props @{})
   (each k pal-keys
-    (put root-props (string "--" k) (get p k)))
-  (put root-props "--audio-bg" (get dark :base01))
+    (put root-props (string "--" k)
+         (valid-css-color (get p k) (get config/default-base16 k))))
+  (put root-props "--audio-bg" (valid-css-color (get dark :base01) (get config/default-base16 :base01)))
   (put root-props "--audio-chip-bg" "#1c1c1c")
   (put root-props "--audio-border" "#444444")
   (put root-props "--audio-fg" "#e6e6e6")
   (put root-props "--audio-muted" "#b0b0b0")
-  (put root-props "--audio-accent" "#5fafff")
+  (put root-props "--audio-accent" "#ffaf00")
   (put root-props "--audio-hover" "#3a3a3a")
   (put root-props "--audio-hover-fg" "#ffffff")
   (put root-props "--audio-min-h" "48px")
@@ -149,13 +191,14 @@
   (put root-props "--fs-meta-sm" (string fs-meta-sm "px"))
   (put root-props "--fs-toast" (string fs-toast "px"))
   (put root-props "--fs-audio-icon" (string fs-audio-icon "px"))
+  (put root-props "--fs-counter" (string fs-counter "px"))
   (def root-order [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
                    :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F
                    :audio-bg :audio-chip-bg :audio-border :audio-fg :audio-muted
                    :audio-accent :audio-hover :audio-hover-fg
                    :audio-min-h :audio-btn-w :audio-btn-h :audio-play-w :audio-speed-h
                    :shadow-popup :shadow-panel :shadow-toast :shadow-audio
-                   :fs-small :fs-row :fs-meta-sm :fs-toast :fs-audio-icon])
+                   :fs-small :fs-row :fs-meta-sm :fs-toast :fs-audio-icon :fs-counter])
   (def root-css
     (string ":root { "
             (string/join
@@ -174,7 +217,6 @@
   (def sc (max 0.7 (min 1.8 (or (get-opt :ui-padding-scale) 1.0))))
   (def sz-title (or (get-opt :ui-font-size-title) 14.5))
   (def sz-body (or (get-opt :ui-font-size-body) 13.5))
-  (def sz-meta (or (get-opt :ui-font-size-meta) 12))
   (def sz-mono (or (get-opt :ui-font-size-mono) 12.5))
   (def sz-log (max 10 (min 36 (or (get-opt :ui-log-font-size) 16))))
   (def bar-h (max 24 (or (get-opt :ui-bar-height) 28)))
@@ -182,7 +224,9 @@
 
   (string
     root-css
-    "* { border-radius: 0px; }\n"
+    "* { border-radius: 0px; outline-width: 0px; outline-style: none; }\n"
+    "entry:focus-within, entry:focus-visible, textview:focus-within, textview:focus-visible, button:focus-visible, row:focus-visible, flowboxchild:focus-visible { outline: none; box-shadow: none; }\n"
+    "entry selection, textview text selection, label selection { background-color: " b2 "; color: " b6 "; }\n"
     "window.lr-window { background-color: " b0 "; color: " b5 "; font-family: " sans "; font-size: " sz-body "px; }\n"
     ".lr-header-wrap { background-color: " b1 "; border-bottom: 1px solid " b2 "; }\n"
     ".lr-topbar { background-color: " b1 "; padding: " (px (* 4 sc)) " " (px (* 12 sc)) "; min-height: " bar-h "px; }\n"
@@ -202,10 +246,12 @@
     ".lr-modeline { background-color: " b1 "; border-top: 1px solid " b2 "; padding: " (px (* 4 sc)) " " (px (* 12 sc)) "; min-height: " (max 24 (- bar-h 2)) "px; }\n"
     ".lr-modeline-label { font-family: " mono "; font-size: " sz-meta "px; color: " b5 "; }\n"
     ".lr-modeline-right { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-repl-drawer { background-color: " b1 "; border-top: 1px solid " b2 "; padding: " (px (* 6 sc)) " " (px (* 10 sc)) "; }\n"
-    ".lr-repl-history { background-color: " b0 "; color: " b5 "; border: 1px solid " b2 "; font-family: " mono "; font-size: " sz-mono "px; padding: " (px (* 6 sc)) " " (px (* 10 sc)) "; }\n"
-    ".lr-repl-history text { background-color: " b0 "; color: " b5 "; }\n"
-    ".lr-repl-prompt-bar { background-color: " b1 "; border: 1px solid " b2 "; padding: " (px (* 4 sc)) " " (px (* 10 sc)) "; }\n"
+    ".lr-repl-drawer, .lr-repl-pane { background-color: " b0 "; padding: " (px (* 14 sc)) " " (px (* 18 sc)) "; }\n"
+    ".lr-repl-pane { border-top: none; }\n"
+    ".lr-repl-drawer scrolledwindow, .lr-repl-drawer viewport, .lr-repl-pane scrolledwindow, .lr-repl-pane viewport { background-color: transparent; }\n"
+    ".lr-repl-history { background-color: transparent; color: " b5 "; border: none; font-family: " mono "; font-size: " sz-mono "px; padding: 0px 0px " (px (* 10 sc)) " 0px; }\n"
+    ".lr-repl-history text { background-color: transparent; color: " b5 "; }\n"
+    ".lr-repl-prompt-bar { background-color: transparent; border: none; padding: " (px (* 10 sc)) " 0px 2px 0px; margin-top: " (px (* 8 sc)) "; }\n"
     ".lr-repl-prompt-label { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b4 "; margin-right: 6px; }\n"
     ".lr-repl-entry { background-color: transparent; color: " b6 "; border: none; box-shadow: none; font-family: " mono "; font-size: " sz-mono "px; min-height: 24px; }\n"
     ".lr-corfu-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 20px var(--shadow-popup); padding: 4px; }\n"
@@ -215,6 +261,7 @@
     ".lr-corfu-sym { font-family: " mono "; font-size: " sz-mono "px; font-weight: 500; color: " b6 "; }\n"
     ".lr-corfu-meta { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
     ".lr-corfu-doc-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 20px var(--shadow-popup); padding: 10px 14px; }\n"
+    ".lr-corfu-doc-popup scrolledwindow, .lr-corfu-doc-popup viewport { background-color: transparent; }\n"
     ".lr-corfu-doc-title { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b6 "; }\n"
     ".lr-corfu-doc-kind { font-family: " sans "; font-size: var(--fs-small); font-weight: 600; color: " b7 "; margin-left: 8px; }\n"
     ".lr-corfu-doc-body { font-family: " sans "; font-size: " sz-meta "px; color: " b5 "; }\n"
@@ -223,22 +270,23 @@
     ".lr-overlay-header { border-bottom: 1px solid " b2 "; padding-bottom: 6px; margin-bottom: 6px; }\n"
     ".lr-overlay-header-compact { border-bottom: none; padding-bottom: 0px; margin-bottom: 0px; }\n"
     ".lr-overlay-prompt { font-family: " sans "; font-size: " sz-title "px; font-weight: 600; color: " b6 "; margin-right: 8px; }\n"
-    ".lr-overlay-entry { background-color: " b0 "; color: " b6 "; border: 1px solid " b2 "; padding: " (px (* 6 sc)) " " (px (* 68 sc)) " " (px (* 6 sc)) " " (px (* 10 sc)) "; font-family: " mono "; font-size: var(--fs-row); }\n"
+    ".lr-overlay-entry { background-color: " b0 "; color: " b6 "; border: 1px solid " b2 "; padding: " (px (* 6 sc)) " " (px (* 54 sc)) " " (px (* 6 sc)) " " (px (* 10 sc)) "; font-family: " mono "; font-size: var(--fs-row); }\n"
     ".lr-overlay-entry-no-counter { padding-right: " (px (* 10 sc)) "; }\n"
     ".lr-overlay-entry placeholder { color: " b4 "; opacity: 0.78; }\n"
-    ".lr-overlay-counter { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; margin-left: 8px; }\n"
+    ".lr-overlay-counter { font-family: " mono "; font-size: var(--fs-counter); color: " b4 "; margin-left: 6px; }\n"
     ".lr-overlay-list row { background-color: " b1 "; padding: " (px (* 5 sc)) " " (px (* 10 sc)) "; margin-bottom: 1px; border-left: 2px solid transparent; }\n"
     ".lr-overlay-list row:hover, .lr-overlay-list row:selected, .lr-overlay-row-active { background-color: " b2 "; border-left: 2px solid " b6 "; }\n"
     ".lr-overlay-group { font-family: " sans "; font-size: var(--fs-small); font-weight: 600; color: " b4 "; letter-spacing: 0.08em; border-bottom: 1px solid " b2 "; padding: 6px 10px 2px 10px; margin-top: 2px; }\n"
     ".lr-overlay-item-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 500; color: " b6 "; }\n"
     ".lr-overlay-item-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-overlay-item-hint { font-family: " mono "; font-size: var(--fs-meta-sm); color: " b4 "; margin-left: 12px; }\n"
+    ".lr-overlay-item-hint { font-family: " mono "; font-size: 10.5px; color: " b4 "; margin-left: 12px; }\n"
     ".lr-wk-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b6 "; }\n"
     ".lr-wk-prefix-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b7 "; }\n"
-    ".lr-wk-group { font-family: " sans "; font-size: " sz-mono "px; font-weight: 600; color: " bB "; }\n"
+    ".lr-wk-group { font-family: " sans "; font-size: " sz-mono "px; font-weight: 600; color: " b9 "; }\n"
     ".lr-wk-desc { font-family: " sans "; font-size: " sz-mono "px; color: " b5 "; }\n"
-    ".lr-popover-card { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 10px 26px var(--shadow-panel); padding: " (px (* 10 sc)) " " (px (* 12 sc)) "; }\n"
-    ".lr-popover-text { font-family: " sans "; font-size: var(--fs-row); line-height: 1.4; color: " b5 "; }\n"
+    ".lr-popover-card { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 10px 26px var(--shadow-panel); padding: " (px (* 14 sc)) " " (px (* 18 sc)) "; }\n"
+    ".lr-popover-card scrolledwindow, .lr-popover-card viewport { background-color: transparent; }\n"
+    ".lr-popover-text { font-family: " sans "; font-size: var(--fs-row); line-height: 1.45; color: " b5 "; }\n"
     ".lr-toast { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 6px 18px var(--shadow-toast); padding: 8px 14px; color: " b5 "; font-family: " sans "; font-size: var(--fs-toast); }\n"
     ".lr-toast-info { border-left: 3px solid " b7 "; }\n"
     ".lr-toast-warn { border-left: 3px solid " b9 "; }\n"
@@ -246,25 +294,25 @@
     ".lr-text-scroll, .lr-text-scroll viewport { background-color: " b0 "; color: " b5 "; }\n"
     ".lr-text-view { background-color: " b0 "; color: " b5 "; font-family: " mono "; font-size: " sz-log "px; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
     ".lr-text-view text { background-color: " b0 "; color: " b5 "; }\n"
-    ".lr-list-view, .lr-grid-view, .lr-sectioned-grid { background-color: " b0 "; color: " b5 "; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
-    ".lr-sectioned-grid { padding-top: " (px (* 28 sc)) "; }\n"
+    ".lr-list-view, .lr-grid-view, .lr-sectioned-grid, .lr-sectioned-list { background-color: " b0 "; color: " b5 "; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
+    ".lr-sectioned-grid, .lr-sectioned-list { padding-top: " (px (* 24 sc)) "; }\n"
     ".lr-series-header { border-bottom: 1px solid " b2 "; padding-bottom: " (px (* 6 sc)) "; margin-top: " (px (* 6 sc)) "; }\n"
     ".lr-series-title { font-family: " sans "; font-size: " (+ sz-title 1.5) "px; font-weight: 700; color: " b6 "; }\n"
     ".lr-series-count { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n"
     ".lr-series-flow { background-color: " b0 "; }\n"
     ".lr-series-flow flowboxchild { padding: 0px; background-color: transparent; }\n"
     ".lr-list-card { background-color: " b1 "; border: 1px solid " b2 "; padding: " (px (* 8 sc)) " " (px (* 10 sc)) "; margin: " (px (* 4 sc)) "; }\n"
-    ".lr-list-view row:selected .lr-list-card, .lr-grid-view child:selected .lr-list-card, .lr-series-flow flowboxchild:selected .lr-list-card { background-color: " b2 "; border-color: " bB "; }\n"
+    ".lr-list-view row:selected .lr-list-card, .lr-grid-view child:selected .lr-list-card, .lr-series-flow flowboxchild:selected .lr-list-card { background-color: " b2 "; border-color: " b9 "; }\n"
     ".lr-list-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 600; color: " b6 "; }\n"
     ".lr-list-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
     ".lr-list-meta { font-family: " mono "; font-size: var(--fs-meta-sm); color: " b4 "; }\n"
-    ".lr-audio-bar { background-color: var(--audio-bg); border: 1px solid var(--audio-border); border-radius: 12px; box-shadow: 0 10px 28px var(--shadow-audio); color: var(--audio-fg); min-height: var(--audio-min-h); padding: " (px (* 6 sc)) " " (px (* 14 sc)) "; }\n"
-    ".lr-audio-btn { background-color: transparent; background-image: none; border: none; border-radius: 6px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-audio-icon); min-width: var(--audio-btn-w); min-height: var(--audio-btn-h); padding: 3px 9px; }\n"
+    ".lr-audio-bar { background-color: var(--audio-bg); border: 1px solid var(--audio-border); border-radius: 0px; box-shadow: 0 10px 28px var(--shadow-audio); color: var(--audio-fg); min-height: var(--audio-min-h); padding: " (px (* 6 sc)) " " (px (* 14 sc)) "; }\n"
+    ".lr-audio-btn { background-color: transparent; background-image: none; border: none; border-radius: 0px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-audio-icon); min-width: var(--audio-btn-w); min-height: var(--audio-btn-h); padding: 3px 9px; }\n"
     ".lr-audio-btn:hover { background-color: var(--audio-hover); color: var(--audio-hover-fg); }\n"
     ".lr-audio-btn.lr-audio-play { color: var(--audio-accent); font-weight: 700; min-width: var(--audio-play-w); }\n"
     ".lr-audio-time { color: var(--audio-muted); font-family: " mono "; font-size: var(--fs-row); }\n"
-    ".lr-audio-speaker { background-color: var(--audio-chip-bg); border: 1px solid var(--audio-border); border-radius: 5px; color: var(--audio-accent); font-family: " sans "; font-size: var(--fs-row); font-weight: 600; padding: 2px 7px; }\n"
-    ".lr-audio-speed { background-color: var(--audio-chip-bg); background-image: none; border: 1px solid var(--audio-border); border-radius: 5px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-row); min-height: var(--audio-speed-h); padding: 2px 9px; }\n"
+    ".lr-audio-speaker { background-color: var(--audio-chip-bg); border: 1px solid var(--audio-border); border-radius: 0px; color: var(--audio-accent); font-family: " sans "; font-size: var(--fs-row); font-weight: 600; padding: 2px 7px; }\n"
+    ".lr-audio-speed { background-color: var(--audio-chip-bg); background-image: none; border: 1px solid var(--audio-border); border-radius: 0px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-row); min-height: var(--audio-speed-h); padding: 2px 9px; }\n"
     ".lr-audio-speed:hover { background-color: var(--audio-hover); color: var(--audio-hover-fg); }\n"
     ".vr-hide-scrollbars scrollbar { min-width: 0px; min-height: 0px; opacity: 0; margin: 0px; padding: 0px; }\n"
     ".vr-hide-scrollbars scrollbar slider { min-width: 0px; min-height: 0px; }\n"))
@@ -290,10 +338,14 @@
         (doc/set-recolor buf-id rec {:bg (pal :base00) :fg (pal :base05) :contrast contrast})))))
 
 (defcmd theme/load "Load and activate named Base16 theme" [&opt theme-kw quiet]
-  (def k (keyword (or theme-kw (get-opt :theme :verso-dark))))
+  (def k (theme/canonical-name (or theme-kw (get-opt :theme :dark))))
   (if (get theme/registry k)
     (do
       (put config/values :theme k)
+      # A theme chosen from the user init file is the configured default: colour
+      # overrides must then target this theme, not whichever one shipped as default.
+      (when config/loading-init
+        (set config/default-theme k))
       (def css (config/build-theme-css k))
       (set config/last-css css)
       (ui/load-css css)
@@ -314,25 +366,26 @@
       nil)))
 
 (defcmd theme/toggle "Toggle between configured :toggle-themes pair" []
-  (def pair (get-opt :toggle-themes [:verso-dark :mono-light]))
-  (def cur (keyword (get-opt :theme :verso-dark)))
+  (def raw-pair (get-opt :toggle-themes [:dark :light]))
+  (def pair (map theme/canonical-name raw-pair))
+  (def cur (theme/canonical-name (get-opt :theme :dark)))
   (def nxt
     (if (empty? pair)
-      (if (= cur :verso-dark) :mono-light :verso-dark)
+      (if (= cur :dark) :light :dark)
       (do
         (var idx nil)
         (for i 0 (length pair)
-          (when (= (keyword (pair i)) cur)
+          (when (= (pair i) cur)
             (set idx i)))
         (if idx
-          (keyword (pair (mod (+ idx 1) (length pair))))
-          (keyword (pair 0))))))
+          (pair (mod (+ idx 1) (length pair)))
+          (pair 0)))))
   (theme/load nxt))
 
 (defcmd theme/rotate "Cycle through all registered themes" []
   (def names (sort (map keyword (keys theme/registry)) |(< (string $0) (string $1))))
   (when (> (length names) 0)
-    (def cur (keyword (get-opt :theme :verso-dark)))
+    (def cur (theme/canonical-name (get-opt :theme :dark)))
     (var idx 0)
     (for i 0 (length names)
       (when (= (names i) cur)
@@ -393,10 +446,10 @@
 
 # ---------- Built-in Themes ----------
 
-(define-theme :verso-dark
+(define-theme :dark
   (merge config/default-base16 {:recolor :dark}))
 
-(define-theme :mono-light
+(define-theme :light
   {:base00 "#F4F4F4"
    :base01 "#EAEAEA"
    :base02 "#D4D4D4"
@@ -434,22 +487,24 @@
    :base0F "#2B6A88"
    :recolor :sepia})
 
-# ---------- All v0.1 Standard Options ----------
+# ---------- All v0.4 Standard Options ----------
 
-(defn- refresh-theme-soon [_] (theme/load (get-opt :theme :verso-dark) true))
+(defn- refresh-theme-soon [_] (theme/load (get-opt :theme :dark) true))
 (defn- sync-view-opts [_]
   (doc/set-view-opts {:zoom-min (get-opt :zoom-min 0.25)
                       :zoom-max (get-opt :zoom-max 5.0)
                       :wheel-zoom-on-cursor (true? (get-opt :wheel-zoom-on-cursor true))
-                      :smooth-scroll (true? (get-opt :smooth-scroll true))}))
+                      :smooth-scroll (true? (get-opt :smooth-scroll true))
+                      :auto-resize-on-window (true? (get-opt :auto-resize-on-window true))}))
 (defn- refresh-epub [_] (config/apply-epub-layout))
 
 # 1. Theme & Base16 Colors
 (eachp [k v] config/default-base16
   (config/register-opt k v {:doc (string "Base16 color slot " k) :on-change refresh-theme-soon}))
-(defopt :theme :verso-dark {:doc "Active theme (:verso-dark, :mono-light, :sepia, or custom)" :on-change (fn [v] (theme/load v true))})
-(defopt :toggle-themes [:verso-dark :mono-light] {:doc "Pair of themes cycled by `theme/toggle` (SPC t T)"})
+(defopt :theme :dark {:doc "Active theme (:dark, :light, :sepia, or custom)" :on-change (fn [v] (theme/load v true))})
+(defopt :toggle-themes [:dark :light] {:doc "Pair of themes cycled by `theme/toggle` (SPC t T)"})
 (defopt :dark-mode-contrast 1.0 {:doc "GPU recolor contrast factor (0.5 to 1.5)" :on-change refresh-theme-soon})
+(defopt :selection-color "" {:doc "Optional hex color for selection/caret highlights (empty uses theme :base09 amber)"})
 
 # 2. Typography & Spacing
 (defopt :ui-font-sans "\"Google Sans\", \"IBM Plex Sans\", sans-serif" {:doc "Sans-serif font stack for UI content" :on-change refresh-theme-soon})
@@ -478,7 +533,7 @@
 (defopt :modeline-format :default {:doc "Modeline layout preset (:default or custom fn)"})
 (defopt :startup-view :welcome {:doc "Initial buffer on bare startup (:welcome, :library, :calibre, or :session)"})
 (defopt :dashboard-username "" {:doc "Override username in *Welcome* dashboard (empty reads $USER)"})
-(defopt :dashboard-accent-color "" {:doc "Optional fixed hex accent color for dashboard username (empty rotates Base16 accents)"})
+(defopt :dashboard-accent-color "" {:doc "Optional fixed hex accent color for welcome dashboard (empty uses theme :base0B)"})
 
 # 4. Scrolling, Zoom & Page Layout
 (defopt :smooth-scroll true {:doc "Enable smooth animated scrolling" :on-change sync-view-opts})
@@ -489,6 +544,12 @@
 (defopt :zoom-min 0.25 {:doc "Minimum zoom scale factor" :on-change sync-view-opts})
 (defopt :zoom-max 5.0 {:doc "Maximum zoom scale factor" :on-change sync-view-opts})
 (defopt :wheel-zoom-on-cursor true {:doc "Anchor Ctrl+wheel zoom on pointer cursor" :on-change sync-view-opts})
+(defopt :auto-resize-on-window true {:doc "Refit or scale active documents when window resizes" :on-change sync-view-opts})
+
+# 4b. REPL & Live Config
+(defopt :repl-welcome-message "REPL ready." {:doc "Greeting line displayed when a REPL session starts (empty disables banner)"})
+(defopt :repl-display :drawer {:doc "REPL presentation mode (:drawer below the modeline, or :window in the current pane)"})
+(defopt :repl-height 260 {:doc "Height in pixels of the REPL drawer" :on-change (fn [v] (when (number? v) (each fid (frame/list) (repl/set-height fid (math/round v)))))})
 
 # 5. EPUB Reflow & Typography
 (defopt :epub-page-width 680 {:doc "Fallback EPUB reflow width (px)" :on-change refresh-epub})
@@ -542,7 +603,7 @@
 (defopt :yomitan-auto-script-route true {:doc "Route Latin vs CJK lookups automatically in Yomitan"})
 (defopt :yomitan-max-results 8 {:doc "Maximum dictionary results displayed in popover"})
 (defopt :ocr-language "eng" {:doc "Tesseract OCR language code"})
-(defopt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["«" "»"]] {:doc "Quote delimiter pairs for dialogue-highlight-mode"})
+(defopt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["「" "」"] ["『" "』"] ["«" "»"] ["‹" "›"]] {:doc "Quote delimiter pairs for dialogue-highlight-mode"})
 (defopt :dialogue-dim-narration false {:doc "Dim non-dialogue narration text in dialogue-highlight-mode"})
 (defopt :analytics-min-dwell-sec 5 {:doc "Minimum page dwell time (sec) counted by analytics"})
 (defopt :analytics-max-dwell-sec 120 {:doc "Maximum capped page dwell time (sec) in analytics"})
@@ -561,7 +622,7 @@
 (defopt :discord-idle-text "On the dashboard" {:doc "Activity status text when no document is open" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-idle-text v))})
 
 # 11. Offline Multi-Voice TTS
-(defopt :tts-baker-cmd "uv run --project tools/verso_tts_baker verso-bake" {:doc "External CLI command used to bake chapter TTS audio & alignment"})
+(defopt :tts-baker-cmd "verso-bake" {:doc "External CLI command for TTS baking (source checkouts can set uv run --project tools/verso_tts_baker verso-bake)"})
 (defopt :tts-audio-dir "" {:doc "Cache directory for baked TTS audio/manifests (empty uses $XDG_CACHE_HOME/verso/tts)"})
 (defopt :tts-db-path "" {:doc "Path to the SQLite DB used by the TTS baker (empty uses the default)"})
 (defopt :tts-engine :pocket {:doc "TTS synthesis engine (:pocket or :kitten)"})
@@ -569,6 +630,8 @@
 (defopt :tts-attribution-mode :llm {:doc "Speaker attribution mode (:llm, :heuristic, or :narrator-only)"})
 (defopt :tts-llm-endpoint "http://127.0.0.1:52625/v1" {:doc "OpenAI-compatible FastFlowLM endpoint for speaker attribution"})
 (defopt :tts-llm-model "" {:doc "FastFlowLM model ID override (blank auto-detects)"})
+(defopt :tts-decision-model "" {:doc "Optional FLM decision model for second-pass attribution (e.g. d3:mini)"})
+(defopt :tts-decision-endpoint "" {:doc "Optional decision endpoint override (empty reuses :tts-llm-endpoint)"})
 (defopt :tts-narrator-voice "alba" {:doc "Default narrator voice ID"})
 (defopt :tts-default-speed 1.0 {:doc "Default TTS playback speed factor (0.5 .. 3.0)"})
 (defopt :tts-pause-dialogue-ms 180 {:doc "Pause duration before/after dialogue turns (ms)"})
@@ -582,7 +645,7 @@
 (defopt :tts-fresh-audio false {:doc "On rebake, ignore cached span audio"})
 (defopt :tts-voice-pools
   @{:pocket @["alba" "fantine" "cosette" "eponine" "azelma" "marius" "javert" "jean"]
-    :kitten @["Bella" "Luna" "Rosie" "Kiki" "Jasper" "Bruno" "Hugo" "Leo"]}
+    :kitten @["Eleanor" "Martha" "Serena" "Iris" "Grace" "Edith" "Otis" "Vincent" "Max" "Danny"]}
   {:doc "Voice IDs offered by the cast editor for each engine"})
 (defopt :tts-speed-cycle @[1.0 1.25 1.5 1.75 2.0 0.75] {:doc "Playback speeds cycled by SPC a + / SPC a -"})
 
@@ -594,14 +657,15 @@
   (string cfg-home "/verso/init.janet"))
 
 (def config/default-init-template
-  ```# ~/.config/verso/init.janet — verso v0.3 configuration (reloaded via config/reload)
+  ```# ~/.config/verso/init.janet — verso v0.4 configuration (reloaded via config/reload)
 # Call `(set-opt :key value)` to customize defaults cleanly.
 
 # ── 1. Theme & Base16 Colors ──────────────────────────────────────────────────
-# (set-opt :theme :verso-dark)                     # :verso-dark | :mono-light | :sepia
-# (set-opt :toggle-themes [:verso-dark :mono-light])
+# (set-opt :theme :dark)                           # :dark | :light | :sepia
+# (set-opt :toggle-themes [:dark :light])
 # (set-opt :dark-mode-contrast 1.0)                 # 0.5 .. 1.5
-# (set-opt :base00 "#121212")                       # Viewport background
+# (set-opt :selection-color "")                     # Optional hex highlight color (empty = theme :base09)
+# (set-opt :base00 "#121212")                       # Viewport background (overrides default :theme)
 # (set-opt :base01 "#1c1c1c")                       # Bars, sidebar, cards, overlays
 # (set-opt :base02 "#2a2a2a")                       # Active rows, progress track, dividers
 # (set-opt :base03 "#3e3e3e")                       # Borders, muted icons, subtle rules
@@ -609,8 +673,8 @@
 # (set-opt :base05 "#e6e6e6")                       # Primary foreground text
 # (set-opt :base06 "#ffffff")                       # Bright emphasis / active titles
 # (set-opt :base07 "#00afaf")                       # Teal accent: active TOC, prefix key, toast
-# (set-opt :base08 "#5fd7d7")                       # Cyan accent: CARET, search count
-# (set-opt :base09 "#ffaf00")                       # Amber accent: VISUAL, warnings
+# (set-opt :base08 "#5fd7d7")                       # Cyan accent: secondary counters
+# (set-opt :base09 "#ffaf00")                       # Amber accent: CARET, VISUAL, warnings
 # (set-opt :base0A "#ff5f87")                       # Red accent: error toasts
 # (set-opt :base0B "#5fafff")                       # Blue accent: progress bar, accents
 # (set-opt :base0C "#cfcfcf")                       # Soft light grey: minor chrome details
@@ -645,7 +709,7 @@
 # (set-opt :modeline-format :default)
 # (set-opt :startup-view :welcome)                  # :welcome | :library | :calibre | :session
 # (set-opt :dashboard-username "")                  # Empty reads $USER from environment
-# (set-opt :dashboard-accent-color "")              # Empty rotates Base16 palette colors
+# (set-opt :dashboard-accent-color "")              # Empty uses theme :base0B (#5fafff)
 
 # ── 4. Scrolling, Zoom & Page Layout ──────────────────────────────────────────
 # (set-opt :smooth-scroll true)
@@ -656,6 +720,12 @@
 # (set-opt :zoom-min 0.25)
 # (set-opt :zoom-max 5.0)
 # (set-opt :wheel-zoom-on-cursor true)
+# (set-opt :auto-resize-on-window true)
+
+# ── 4b. REPL ──────────────────────────────────────────────────────────────────
+# (set-opt :repl-welcome-message "REPL ready.")
+# (set-opt :repl-display :drawer)                  # :drawer | :window (:split is an alias)
+# (set-opt :repl-height 260)
 
 # ── 5. EPUB Layout ────────────────────────────────────────────────────────────
 # (set-opt :epub-page-width 680)
@@ -702,7 +772,7 @@
 # (set-opt :yomitan-auto-script-route true)
 # (set-opt :yomitan-max-results 8)
 # (set-opt :ocr-language "eng")
-# (set-opt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["«" "»"]])
+# (set-opt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["「" "」"] ["『" "』"] ["«" "»"] ["‹" "›"]])
 # (set-opt :dialogue-dim-narration false)
 # (set-opt :analytics-min-dwell-sec 5)
 # (set-opt :analytics-max-dwell-sec 120)
@@ -721,7 +791,7 @@
 # (set-opt :discord-idle-text "On the dashboard")
 
 # ── 11. Offline Multi-Voice TTS ───────────────────────────────────────────────
-# (set-opt :tts-baker-cmd "uv run --project tools/verso_tts_baker verso-bake")
+# (set-opt :tts-baker-cmd "verso-bake")
 # (set-opt :tts-audio-dir "")                      # Empty uses $XDG_CACHE_HOME/verso/tts
 # (set-opt :tts-db-path "")                        # Empty uses the default SQLite DB
 # (set-opt :tts-engine :pocket)                    # :pocket | :kitten
@@ -729,6 +799,8 @@
 # (set-opt :tts-attribution-mode :llm)             # :llm | :heuristic | :narrator-only
 # (set-opt :tts-llm-endpoint "http://127.0.0.1:52625/v1")
 # (set-opt :tts-llm-model "")
+# (set-opt :tts-decision-model "")                 # Optional FLM decision model (e.g. "d3:mini")
+# (set-opt :tts-decision-endpoint "")              # Optional decision endpoint (empty uses :tts-llm-endpoint)
 # (set-opt :tts-narrator-voice "alba")
 # (set-opt :tts-default-speed 1.0)                 # 0.5 .. 3.0
 # (set-opt :tts-pause-dialogue-ms 180)
@@ -740,7 +812,7 @@
 # (set-opt :tts-force false)
 # (set-opt :tts-keep-attribution false)
 # (set-opt :tts-fresh-audio false)
-# (set-opt :tts-voice-pools @{:pocket @["alba" "fantine"] :kitten @["Bella" "Luna"]})
+# (set-opt :tts-voice-pools @{:pocket @["alba" "fantine"] :kitten @["Eleanor" "Serena"]})
 # (set-opt :tts-speed-cycle @[1.0 1.25 1.5 1.75 2.0 0.75])
 ```)
 
@@ -764,17 +836,33 @@
       (spit path body))
     true))
 
+(defn config/eval-user-init [path]
+  (table/clear config/user-color-overrides)
+  (set config/default-theme :dark)
+  (set config/loading-init true)
+  (defer (set config/loading-init false)
+    (dofile path)))
+
 (defcmd config/reload "Reload user ~/.config/verso/init.janet" []
   (def p (config/user-init-path))
   (if (= :file ((or (os/stat p) {}) :mode))
     (try
       (do
-        (dofile p)
-        (theme/load (get-opt :theme :verso-dark) true)
+        (config/eval-user-init p)
+        (theme/load (get-opt :theme :dark) true)
         (sync-view-opts nil)
+        (overlay/set-width (max 480 (or (get-opt :overlay-width) 620)))
+        (overlay/set-marginalia-style (keyword (or (get-opt :marginalia-style) :compact)))
+        (each fid (frame/list)
+          (repl/set-height fid (max 140 (math/round (or (get-opt :repl-height) 260)))))
         (config/apply-epub-layout)
         (hook/run :on-header-refresh)
         (ui/notify :info "Reloaded init.janet"))
       ([err _fib]
        (ui/notify :error (string "init.janet error: " err))))
     (ui/notify :info (string "No config file at " p))))
+
+(hook/add :on-doc-resize :epub-auto-reflow
+  (fn [bid _w _h _old-w]
+    (config/apply-epub-layout bid))
+  {:priority 50})

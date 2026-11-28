@@ -86,7 +86,6 @@ extern "C" Janet cfun_crypto_sha256_file(int32_t argc, Janet *argv) {
 const JanetReg crypto_cfuns[] = {
     {"xxhash", cfun_crypto_xxhash, "(crypto/xxhash bytes)\nCompute 64-bit XXH3 hash as 16-char lowercase hex string."},
     {"sha256", cfun_crypto_sha256, "(crypto/sha256 bytes)\nCompute SHA-256 digest as 64-char lowercase hex string."},
-    {"sha256-file", cfun_crypto_sha256_file, "(crypto/sha256-file path)\nCompute SHA-256 digest of file contents."},
     {nullptr, nullptr, nullptr},
 };
 

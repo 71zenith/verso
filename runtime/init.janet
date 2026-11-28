@@ -25,6 +25,7 @@
 
 # Initialize unified *Log* buffer and SQLite WAL schemas
 (log/init)
+(repl/init-schema)
 (storage/init-schema)
 (session/init-schema)
 (analytics/init-schema)
@@ -84,18 +85,11 @@
             (apply-frame-chrome-opts fid)
             (ui/refresh-chrome fid)
             fid)
-          (if (= sview :calibre)
-            (let [cb-bid (calibre/ensure-buffer)]
-              (calibre/refresh)
-              (def fid (frame/new {:title "verso" :buf cb-bid}))
-              (apply-frame-chrome-opts fid)
-              (ui/refresh-chrome fid)
-              fid)
-            (let [wb (welcome/ensure-buffer)]
+          (let [wb (welcome/ensure-buffer)]
               (def fid (frame/new {:title "verso" :buf wb}))
               (apply-frame-chrome-opts fid)
               (ui/refresh-chrome fid)
-              fid)))))))
+              fid))))))
 
 (hook/add :on-daemon-start :session-auto-restore
   (fn []
@@ -106,8 +100,9 @@
           (ui/refresh-chrome fid)))))
   {:priority 25})
 
-(hook/add :on-daemon-start :yomitan-auto-download
+(hook/add :on-daemon-start :yomitan-preload-and-auto
   (fn []
+    (yomitan/preload-async)
     (sys/timer 800
       (fn []
         (yomitan/ensure-default-dicts false))))
@@ -117,34 +112,39 @@
 (var user-init-reload-timer nil)
 
 (defn- init-user-config []
-  (config/ensure-default-init)
-  (def user-init (config/user-init-path))
-  (when (= :file ((or (os/stat user-init) {}) :mode))
-    (try
-      (dofile user-init)
-      ([err _fib]
-       (ui/notify :error (string "init.janet error: " err))))
-    (try
-      (fs/watch user-init
-        (fn [_p ev]
-          (when (or (= ev :changed) (= ev :created) (= ev :renamed))
-            (when user-init-reload-timer
-              (sys/timer-cancel user-init-reload-timer)
-              (set user-init-reload-timer nil))
-            (set user-init-reload-timer
-              (sys/timer 180
-                (fn []
-                  (set user-init-reload-timer nil)
-                  (config/reload)))))))
-      ([_err _f] nil)))
+  (def cli (or (try (sys/cli-opts) ([_ _] nil)) @{}))
+  (def custom-init (string/trim (string (or (get cli :init-file) ""))))
+  (do
+    (def using-custom? (not (empty? custom-init)))
+    (def user-init (if using-custom? custom-init (config/user-init-path)))
+    (when (not using-custom?)
+      (config/ensure-default-init))
+    (when (= :file ((or (os/stat user-init) {}) :mode))
+      # Abort startup on syntax/eval errors in user config instead of launching a broken zombie process.
+      (config/eval-user-init user-init)
+      (do
+        (try
+          (fs/watch user-init
+            (fn [_p ev]
+              (when (or (= ev :changed) (= ev :created) (= ev :renamed))
+                (when user-init-reload-timer
+                  (sys/timer-cancel user-init-reload-timer)
+                  (set user-init-reload-timer nil))
+                (set user-init-reload-timer
+                  (sys/timer 180
+                    (fn []
+                      (set user-init-reload-timer nil)
+                      (config/reload)))))))
+          ([_err _f] nil)))))
   (doc/set-view-opts {:zoom-min (get-opt :zoom-min 0.25)
                       :zoom-max (get-opt :zoom-max 5.0)
                       :wheel-zoom-on-cursor (true? (get-opt :wheel-zoom-on-cursor true))
-                      :smooth-scroll (true? (get-opt :smooth-scroll true))})
+                      :smooth-scroll (true? (get-opt :smooth-scroll true))
+                      :auto-resize-on-window (true? (get-opt :auto-resize-on-window true))})
   (overlay/set-marginalia-style (keyword (or (get-opt :marginalia-style) :compact)))
   (overlay/set-width (max 480 (or (get-opt :overlay-width) 620)))
   (set modes/which-key-delay-ms (or (get-opt :which-key-delay-ms) 280))
   (magnifier/sync-opts)
-  (theme/load (get-opt :theme :verso-dark) true))
+  (theme/load (get-opt :theme :dark) true))
 
 (init-user-config)

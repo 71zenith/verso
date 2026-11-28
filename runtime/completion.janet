@@ -18,7 +18,7 @@
 
 (defn completion/init-schema []
   (unless completion/schema-ready
-    (sys/db-exec
+    (db/exec
       "CREATE TABLE IF NOT EXISTS completion_history (
          scope TEXT NOT NULL,
          item_key TEXT NOT NULL,
@@ -31,7 +31,7 @@
 (defn completion/record-usage [scope item-key]
   (when (and scope item-key (not (empty? (string item-key))))
     (completion/init-schema)
-    (sys/db-exec
+    (db/exec
       "INSERT INTO completion_history(scope, item_key, use_count, last_used)
        VALUES(?1, ?2, 1, ?3)
        ON CONFLICT(scope, item_key) DO UPDATE SET
@@ -43,7 +43,7 @@
   (completion/init-schema)
   (def now (os/time))
   (def rows
-    (sys/db-query
+    (db/query
       "SELECT item_key, use_count, last_used FROM completion_history WHERE scope = ?1;"
       @[(string scope)]))
   (def fmap @{})
@@ -102,7 +102,7 @@
 # ---------- Theme Picker with Live Preview (Consult-Style + Frecency) ----------
 
 (defcmd theme/select "Choose theme with live Consult preview" []
-  (def orig-theme (keyword (get-opt :theme :verso-dark)))
+  (def orig-theme (theme/canonical-name (get-opt :theme :dark)))
   (def items
     (map (fn [k]
            (def t (get theme/registry k))
@@ -291,7 +291,7 @@
 (defn- apply-search-highlights [buf-id hits active-idx]
   (def pal (theme/palette))
   (def active-col (string (get pal :base09 "#ffaf00") "58"))
-  (def other-col (string (get pal :base08 "#5fd7d7") "30"))
+  (def other-col (string (get pal :base0D "#5faf5f") "34"))
   (def show-all (true? (get-opt :search-highlight-all true)))
   (def ops @[])
   (for i 0 (length hits)
@@ -404,7 +404,7 @@
                       (do
                         (put completion/search-state bid nil)
                         (overlay/draw-page-layer bid :search @[])
-                        (overlay/set-items @[] "[0 / 0]")
+                        (overlay/set-items @[] "[0/0]")
                         (hook/run :on-header-refresh))
                       (let [delay-ms (max 0 (or (get-opt :search-debounce-ms) 200))
                             opts @{:case-mode (keyword (get-opt :search-case-mode :smart))
@@ -423,8 +423,8 @@
                                          (def grouped (completion/group-search-hits toc hits))
                                          (overlay/set-items grouped
                                            (if (> (length hits) 0)
-                                             (string "[1 / " (length hits) "]")
-                                             "[0 / 0]")))
+                                             (string "[1/" (length hits) "]")
+                                             "[0/0]")))
                                        (if (> (length hits) 0)
                                          (apply-search-highlights bid hits 0)
                                          (overlay/draw-page-layer bid :search @[]))

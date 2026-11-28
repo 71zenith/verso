@@ -91,12 +91,12 @@ void test_fuzzy_orderless_json_crypto_zip() {
 
     // fuzzy/filter
     CHECK(vm.eval_string(
-        "(let [res (fuzzy/filter \"dt\" @[\"doc/goto-top\" \"doc/toggle-dark\" \"pane/split\"])] "
+        "(let [res (fuzzy/filter \"dt\" @[\"doc/goto-top\" \"doc/recolor-dark\" \"pane/split\"])] "
         "  (assert (> (length res) 0)) "
         "  (assert (> (length ((res 0) :indices)) 0)) "
         "  ((res 0) :item))",
         "<fuzzy-test>", &out, &err));
-    CHECK(lr::jhelp::to_std_string(out) == "doc/toggle-dark" ||
+    CHECK(lr::jhelp::to_std_string(out) == "doc/recolor-dark" ||
           lr::jhelp::to_std_string(out) == "doc/goto-top");
 
     // orderless/filter out-of-order + !negation
@@ -154,12 +154,12 @@ void test_sqlite_wal_fts5(const std::filesystem::path &tmp_dir) {
     std::string err;
     CHECK(vm.eval_string(
         "(do "
-        "  (def jm (((sys/db-query \"PRAGMA journal_mode;\") 0) :journal_mode)) "
+        "  (def jm (((db/query \"PRAGMA journal_mode;\") 0) :journal_mode)) "
         "  (assert (= (string/ascii-lower jm) \"wal\")) "
-        "  (sys/db-exec \"CREATE VIRTUAL TABLE IF NOT EXISTS books_fts USING fts5(title, body);\") "
-        "  (sys/db-exec \"INSERT INTO books_fts(title, body) VALUES(?1, ?2);\" "
+        "  (db/exec \"CREATE VIRTUAL TABLE IF NOT EXISTS books_fts USING fts5(title, body);\") "
+        "  (db/exec \"INSERT INTO books_fts(title, body) VALUES(?1, ?2);\" "
         "               @[\"SICP\" \"Structure and Interpretation of Computer Programs\"]) "
-        "  (def hits (sys/db-query \"SELECT title FROM books_fts WHERE books_fts MATCH ?1;\" @[\"Interpretation\"])) "
+        "  (def hits (db/query \"SELECT title FROM books_fts WHERE books_fts MATCH ?1;\" @[\"Interpretation\"])) "
         "  (assert (= (length hits) 1)) "
         "  (assert (= ((hits 0) :title) \"SICP\")) "
         "  true)",
@@ -407,34 +407,6 @@ void test_ocr_calibre_and_portal_spec() {
         "<ocr-verify>", &out, &err));
     CHECK(janet_truthy(out));
 
-    // 3. Calibre metadata.db ingestion + case-insensitive directory lookup + series_index
-    std::string cal_dir = std::string(VERSO_FIXTURES_DIR) + "/Calibre_Mock";
-    CHECK(vm.eval_string(
-        "(var cal-res nil) "
-        "(calibre/load-library \"" + cal_dir + "\" (fn [books err] (set cal-res [books err]))) "
-        "true",
-        "<cal-load>", &out, &err));
-    pump_until([&]() {
-        Janet v = janet_wrap_nil();
-        vm.eval_string("cal-res", "<cal-chk>", &v, &err);
-        return !janet_checktype(v, JANET_NIL);
-    });
-    CHECK(vm.eval_string(
-        "(do "
-        "  (def [books cerr] cal-res) "
-        "  (assert (nil? cerr)) "
-        "  (assert (= (length books) 1)) "
-        "  (def b (books 0)) "
-        "  (assert (= (b :title) \"Mock Calibre SICP\")) "
-        "  (assert (= (b :author) \"Gerald Abelson\")) "
-        "  (assert (= (b :series) \"MIT Classics\")) "
-        "  (assert (= (b :series-index) 1)) "
-        "  (assert (= (b :format) \"pdf\")) "
-        "  (assert (not (empty? (b :thumb-path)))) "
-        "  true)",
-        "<cal-verify>", &out, &err));
-    CHECK(janet_truthy(out));
-
     std::cout << "[PASS] Portal OpenFile spec, Tesseract ocr/image-file, Calibre metadata.db ingestion\n";
 }
 
@@ -569,15 +541,15 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (each sec [\":base00\" \":ui-font-sans\" \":ui-font-mono\" \":dashboard-username\" \":scroll-step\" "
         "             \":epub-font-path\" \":comic-disable-recolor\" \":search-wrap\" \":session-auto-restore\" \":yomitan-dict-dir\"] "
         "    (assert (string/find sec itxt))) "
-        "  # 2. Verify Base16 :verso-dark default, Sans+Mono+0px CSS & theme/toggle\n"
-        "  (assert (= (get-opt :theme) :verso-dark)) "
-        "  (def css (config/build-theme-css :verso-dark)) "
+        "  # 2. Verify Base16 :dark default, Sans+Mono+0px CSS & theme/toggle\n"
+        "  (assert (= (get-opt :theme) :dark)) "
+        "  (def css (config/build-theme-css :dark)) "
         "  (assert (string/find \"Google Sans\" css)) "
         "  (assert (string/find \"Helix Mono\" css)) "
         "  (assert (string/find \"border-radius: 0px\" css)) "
         "  (assert (string/find \"#00afaf\" css)) "
-        "  (assert (= (theme/toggle) :mono-light)) "
-        "  (assert (= (theme/toggle) :verso-dark)) "
+        "  (assert (= (theme/toggle) :light)) "
+        "  (assert (= (theme/toggle) :dark)) "
         "  # 3. Verify EPUB @font-face CSS generation\n"
         "  (set-opt :epub-font-path \"/tmp/CustomFont.ttf\") "
         "  (def ecss (config/build-epub-css)) "
@@ -669,7 +641,6 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (not (nil? (string/find \"colorized error line\" ltxt)))) "
         "  (def lbid (log/buffer-id)) "
         "  (assert (mode/active? lbid :log-mode)) "
-        "  (assert (nil? (get (curenv) 'log/zoom-in))) "
         "  (assert (nil? (get (get-in modes/registry [:log-mode :keymap]) \"+\"))) "
         "  (set-opt :ui-log-font-size 18) (assert (= (get-opt :ui-log-font-size) 18)) "
         "  (set-opt :ui-log-font-size 16) "
@@ -699,8 +670,6 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (nil? (string/find \"Match [\" (log/get-text)))) "
         "  (completion/clear-search-quiet sdoc) "
         "  (assert (nil? (completion/search-status-for-buf sdoc))) "
-        "  # 13. Verify paged mode removed, magnifier & Calibre series grid plugin APIs\n"
-        "  (assert (nil? (get (curenv) 'doc/set-mode))) "
         "  (assert (nil? (get commands/registry \"doc/toggle-paged\"))) "
         "  (assert (= (get-opt :calibre-library-path) \"~/docs/books/kindle\")) "
         "  (assert (cfunction? doc/set-magnifier)) "
@@ -720,6 +689,20 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (= ((grouped 2) :title) \"Two #2\")) "
         "  (assert (= ((grouped 3) :section) \"Standalone\")) "
         "  (assert (= ((grouped 3) :title) \"Solo\")) "
+        "  # 14. v0.4 log/repl refinements and theme aliases\n"
+        "  (var cal-res nil) "
+        "  (calibre/load-library \"" + std::string(VERSO_FIXTURES_DIR) + "/Calibre_Mock\" (fn [books err] (set cal-res [books err]))) "
+        "  (assert (nil? (cal-res 1))) "
+        "  (assert (= (length (cal-res 0)) 1)) "
+        "  (def cb ((cal-res 0) 0)) "
+        "  (assert (= (cb :title) \"Mock Calibre SICP\")) "
+        "  (assert (= (cb :series) \"MIT Classics\")) "
+        "  (assert (= (cb :format) \"pdf\")) "
+        "  (assert (not (empty? (cb :thumb-path)))) "
+        "  (assert (= (theme/canonical-name :verso-dark) :dark)) "
+        "  (assert (= (theme/canonical-name :mono-light) :light)) "
+        "  (assert (nil? (get (get-in modes/registry [:log-mode :keymap]) \"c\"))) "
+        "  (assert (= (get-opt :repl-welcome-message) \"REPL ready.\")) "
         "  true)",
         "<verso-runtime-test>", &out, &err));
     if (!janet_truthy(out)) {
@@ -1037,7 +1020,7 @@ void test_audio_proc_and_tts() {
         "  (assert (= (get-opt :tts-narrator-voice) \"alba\"))\n"
         "  (assert (= (get-opt :tts-default-speed) 1.0))\n"
         "  (tts/init-schema)\n"
-        "  (def tbls (map |($ :name) (sys/db-query \"SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tts_%';\")))\n"
+        "  (def tbls (map |($ :name) (db/query \"SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tts_%';\")))\n"
         "  (assert (not (nil? (find |(= $ \"tts_cast\") tbls))))\n"
         "  (assert (not (nil? (find |(= $ \"tts_chapters\") tbls))))\n"
         "  (assert (not (nil? (find |(= $ \"tts_words\") tbls))))\n"
@@ -1061,6 +1044,7 @@ void test_audio_proc_and_tts() {
 } // namespace
 
 int main() {
+    setenv("VERSO_TEST_MODE", "1", 1);
     auto tmp_dir = std::filesystem::temp_directory_path() / "verso-unit-tests";
     std::filesystem::remove_all(tmp_dir);
     std::filesystem::create_directories(tmp_dir / "cfg");

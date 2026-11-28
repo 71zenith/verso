@@ -21,6 +21,7 @@ mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$SHOT_DIR"
 
 export VERSO_DB_PATH="$DB"
 export VERSO_RUNTIME_DIR="$ROOT_DIR/runtime"
+export VERSO_TEST_MODE=1
 export VERSO_NO_AUTO_DOWNLOAD=1
 export USER="reader"
 
@@ -127,7 +128,8 @@ fi
 verso_eval "(upscope
   (var audit-cal-done false)
   (set-opt :calibre-library-path \"$CAL_OPT\")
-  (calibre/open (fn [_ok] (set audit-cal-done true)))
+  (library/open)
+  (set audit-cal-done true)
   true)" >/dev/null
 for _ in $(seq 1 60); do
     if [[ "$(verso_eval "audit-cal-done")" == "true" ]]; then

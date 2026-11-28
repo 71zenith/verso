@@ -10,8 +10,10 @@
 #include "ui/theme_css.hpp"
 
 #include <curl/curl.h>
+#include <glib-unix.h>
 
 #include <algorithm>
+#include <csignal>
 #include <cstdio>
 
 namespace lr {
@@ -23,6 +25,9 @@ App &App::instance() {
 
 void App::init_css() {
     if (css_provider_) return;
+    if (GtkSettings *settings = gtk_settings_get_default()) {
+        g_object_set(settings, "gtk-cursor-blink", FALSE, nullptr);
+    }
     css_provider_ = gtk_css_provider_new();
     gtk_css_provider_load_from_string(css_provider_, kDefaultThemeCss);
     if (GdkDisplay *disp = gdk_display_get_default()) {
@@ -38,6 +43,27 @@ void App::load_css(const std::string &css) {
     if (css_provider_) {
         gtk_css_provider_load_from_string(css_provider_, css.c_str());
     }
+}
+
+bool App::run_startup_scripts(std::string &err_out) {
+    auto &vm = JanetVm::instance();
+    for (const auto &lf : launch_opts_.load_files) {
+        std::filesystem::path p(lf);
+        if (!std::filesystem::exists(p)) {
+            err_out = "load file not found: " + lf;
+            return false;
+        }
+        if (!vm.eval_file(p, nullptr, &err_out)) {
+            return false;
+        }
+    }
+    if (!launch_opts_.eval_expr.empty()) {
+        Janet out = janet_wrap_nil();
+        if (!vm.eval_string(launch_opts_.eval_expr, "<cli-eval>", &out, &err_out, /*report=*/false)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void App::call_hook_safe(const char *hook_name, const std::vector<Janet> &args) {
@@ -59,17 +85,57 @@ void App::on_app_activate(GtkApplication *gtk_app, gpointer user_data) {
     if (self->held_) return;
     g_application_hold(G_APPLICATION(gtk_app));
     self->held_ = true;
+    self->quitting_ = false;
     self->daemon_running_ = true;
+
+    self->sigint_id_ = g_unix_signal_add(
+        SIGINT,
+        [](gpointer ud) -> gboolean {
+            auto *app = static_cast<App *>(ud);
+            app->sigint_id_ = 0;
+            app->quit();
+            return G_SOURCE_REMOVE;
+        },
+        self);
+    self->sigterm_id_ = g_unix_signal_add(
+        SIGTERM,
+        [](gpointer ud) -> gboolean {
+            auto *app = static_cast<App *>(ud);
+            app->sigterm_id_ = 0;
+            app->quit();
+            return G_SOURCE_REMOVE;
+        },
+        self);
 
     self->init_css();
     Database::instance().open();
 
     auto &vm = JanetVm::instance();
     if (!vm.init()) {
+        self->exit_code_ = 1;
         self->quit();
         return;
     }
     register_janet_bindings(vm.env());
+
+    if (self->runtime_dir_.empty() || !std::filesystem::exists(self->runtime_dir_ / "init.janet")) {
+        std::fprintf(stderr, "verso: fatal: runtime/init.janet not found in '%s'\n",
+                     self->runtime_dir_.c_str());
+        self->exit_code_ = 1;
+        self->quit();
+        return;
+    }
+
+    std::string rt_err;
+    if (!vm.load_runtime(self->runtime_dir_, &rt_err)) {
+        std::fprintf(stderr,
+                     "verso: fatal Janet error during startup:\n%s\n"
+                     "(Use -q / --no-init-file to start without user config)\n",
+                     rt_err.c_str());
+        self->exit_code_ = 2; // distinct from transient failures so systemd will not restart forever
+        self->quit();
+        return;
+    }
 
     vm.set_error_sink([self](const std::string &err) {
         self->log_to_janet("error", err);
@@ -79,33 +145,52 @@ void App::on_app_activate(GtkApplication *gtk_app, gpointer user_data) {
         }
     });
 
-    std::string rt_err;
-    if (!self->runtime_dir_.empty() && std::filesystem::exists(self->runtime_dir_ / "init.janet")) {
-        if (!vm.load_runtime(self->runtime_dir_, &rt_err)) {
-            std::fprintf(stderr, "verso: failed loading runtime (%s): %s\n",
-                         self->runtime_dir_.c_str(), rt_err.c_str());
+    {
+        std::string ipc_err;
+        if (!self->ipc_.start(self->sock_path_, ipc_err)) {
+            std::fprintf(stderr, "verso: IPC error: %s\n", ipc_err.c_str());
+            self->exit_code_ = 1;
+            self->quit();
+            return;
         }
     }
 
-    std::string ipc_err;
-    if (!self->ipc_.start(self->sock_path_, ipc_err)) {
-        std::fprintf(stderr, "verso: IPC error: %s\n", ipc_err.c_str());
+    self->call_hook_safe("on-daemon-start", {});
+
+    std::string script_err;
+    if (!self->run_startup_scripts(script_err)) {
+        std::fprintf(stderr, "verso: startup script error: %s\n", script_err.c_str());
+        self->exit_code_ = 1;
         self->quit();
         return;
     }
 
-    self->call_hook_safe("on-daemon-start", {});
 }
 
-int App::run_daemon(const std::filesystem::path &sock_path, const std::filesystem::path &runtime_dir) {
+int App::run_gtk_lifecycle(const std::filesystem::path &sock_path,
+                           const std::filesystem::path &runtime_dir,
+                           const AppLaunchOpts &opts) {
     sock_path_ = sock_path;
     runtime_dir_ = runtime_dir;
+    launch_opts_ = opts;
+    exit_code_ = 0;
+    quitting_ = false;
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
-    gtk_app_ = gtk_application_new("org.verso.Daemon", G_APPLICATION_NON_UNIQUE);
+    const char *app_id = "org.verso.Daemon";
+    gtk_app_ = gtk_application_new(app_id, G_APPLICATION_NON_UNIQUE);
     g_signal_connect(gtk_app_, "activate", G_CALLBACK(on_app_activate), this);
 
     int status = g_application_run(G_APPLICATION(gtk_app_), 0, nullptr);
+
+    if (sigint_id_ != 0) {
+        g_source_remove(sigint_id_);
+        sigint_id_ = 0;
+    }
+    if (sigterm_id_ != 0) {
+        g_source_remove(sigterm_id_);
+        sigterm_id_ = 0;
+    }
 
     timers_.clear();
     watches_.clear();
@@ -137,11 +222,21 @@ int App::run_daemon(const std::filesystem::path &sock_path, const std::filesyste
         gtk_app_ = nullptr;
     }
     daemon_running_ = false;
-    return status;
+    return exit_code_ != 0 ? exit_code_ : status;
+}
+
+int App::run_daemon(const std::filesystem::path &sock_path,
+                    const std::filesystem::path &runtime_dir,
+                    const AppLaunchOpts &opts) {
+    return run_gtk_lifecycle(sock_path, runtime_dir, opts);
 }
 
 void App::quit() {
-    call_hook_safe("on-daemon-quit", {});
+    if (quitting_) return;
+    quitting_ = true;
+    if (JanetVm::instance().env()) {
+        call_hook_safe("on-daemon-quit", {});
+    }
     if (gtk_app_) {
         std::vector<FrameId> fids;
         fids.reserve(frames_.size());
@@ -293,6 +388,8 @@ PaneId App::split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id) {
         return 0;
     }
     f->set_focused_pane(new_pid);
+    FrameId fid = f->id();
+    WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return new_pid;
 }
 
@@ -305,6 +402,8 @@ bool App::close_pane(PaneId pane_id) {
     if (f->focused_pane() == pane_id && fallback != 0) {
         f->set_focused_pane(fallback);
     }
+    FrameId fid = f->id();
+    WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return true;
 }
 
@@ -314,12 +413,48 @@ bool App::close_other_panes(PaneId pane_id) {
     if (!f->panes().close_others(pane_id)) return false;
     sync_frame_panes(f->id());
     f->set_focused_pane(pane_id);
+    FrameId fid = f->id();
+    WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return true;
 }
 
 void App::balance_panes(FrameId fid) {
     if (Frame *f = get_frame(fid)) {
         f->panes().balance();
+        redraw_frame_panes(fid);
+    }
+}
+
+bool App::resize_pane_dir(PaneId pane_id, const std::string &dir, int delta_px) {
+    Frame *f = nullptr;
+    if (!find_pane(pane_id, &f) || !f) return false;
+    if (!f->panes().resize_pane(pane_id, dir, delta_px)) return false;
+    FrameId fid = f->id();
+    WorkerPool::post_main([this, fid]() {
+        redraw_frame_panes(fid);
+        call_hook_safe("on-header-refresh", {});
+    });
+    return true;
+}
+
+bool App::set_pane_ratio(PaneId pane_id, double ratio) {
+    Frame *f = nullptr;
+    if (!find_pane(pane_id, &f) || !f) return false;
+    if (!f->panes().set_split_ratio(pane_id, ratio)) return false;
+    FrameId fid = f->id();
+    WorkerPool::post_main([this, fid]() {
+        redraw_frame_panes(fid);
+        call_hook_safe("on-header-refresh", {});
+    });
+    return true;
+}
+
+void App::redraw_frame_panes(FrameId fid) {
+    Frame *f = get_frame(fid);
+    if (!f) return;
+    f->panes().redraw_all();
+    if (f->root_overlay()) {
+        gtk_widget_queue_allocate(GTK_WIDGET(f->root_overlay()));
     }
 }
 
@@ -349,6 +484,7 @@ bool App::undo_pane_layout(FrameId fid) {
     if (!f->panes().undo(focus)) return false;
     sync_frame_panes(fid);
     if (focus != 0) f->set_focused_pane(focus);
+    WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return true;
 }
 
@@ -359,12 +495,14 @@ bool App::redo_pane_layout(FrameId fid) {
     if (!f->panes().redo(focus)) return false;
     sync_frame_panes(fid);
     if (focus != 0) f->set_focused_pane(focus);
+    WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return true;
 }
 
 bool App::set_pane_buf(PaneId pane_id, BufId buf_id) {
     Frame *f = nullptr;
-    if (!find_pane(pane_id, &f) || !f || !get_buffer(buf_id)) return false;
+    auto buf = get_buffer(buf_id);
+    if (!find_pane(pane_id, &f) || !f || !buf) return false;
     f->panes().set_pane_buffer(pane_id, buf_id);
     call_hook_safe("on-buf-switch", {jhelp::make_id(buf_id)});
     return true;

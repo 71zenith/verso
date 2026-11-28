@@ -4,6 +4,7 @@
 (import commands :prefix "")
 (import modes :prefix "")
 (import config :prefix "")
+(import repl :prefix "")
 (import storage :prefix "")
 (import session :prefix "")
 (import log :prefix "")
@@ -268,7 +269,7 @@
 (defcmd doc/fit-content "Trim horizontal margins & fit text column" []
   (when-let [bid (cur-buf)] (doc/fit bid :fit-content) (ui/refresh-chrome)))
 
-(defcmd doc/toggle-dark "Toggle GPU dark-mode recoloring" []
+(defcmd doc/recolor-dark "Toggle GPU dark-mode recoloring" []
   (when-let [bid (cur-buf)
              _is-doc (= (buf/type bid) :document)]
     (def info (doc/info bid))
@@ -276,13 +277,17 @@
       (ui/notify :info "Recolor disabled for CBZ comics" {:timeout-ms 1200})
       (do
         (mode/disable bid :sepia-mode)
-        (if (mode/toggle bid :dark-mode)
-          (let [pal (theme/palette)
-                contrast (or (get-opt :dark-mode-contrast) 1.0)]
-            (doc/set-recolor bid :dark {:bg (pal :base00) :fg (pal :base05) :contrast contrast}))
-          (doc/set-recolor bid :none))))))
+        (if (= (get info :recolor) :dark)
+          (do
+            (mode/disable bid :dark-mode)
+            (doc/set-recolor bid :none))
+          (do
+            (mode/enable bid :dark-mode)
+            (let [pal (theme/palette)
+                  contrast (or (get-opt :dark-mode-contrast) 1.0)]
+              (doc/set-recolor bid :dark {:bg (pal :base00) :fg (pal :base05) :contrast contrast}))))))))
 
-(defcmd doc/toggle-sepia "Toggle GPU sepia-mode recoloring" []
+(defcmd doc/recolor-sepia "Toggle GPU sepia-mode recoloring" []
   (when-let [bid (cur-buf)
              _is-doc (= (buf/type bid) :document)]
     (def info (doc/info bid))
@@ -290,19 +295,34 @@
       (ui/notify :info "Recolor disabled for CBZ comics" {:timeout-ms 1200})
       (do
         (mode/disable bid :dark-mode)
-        (if (mode/toggle bid :sepia-mode)
-          (let [pal (theme/palette :sepia)
-                contrast (or (get-opt :dark-mode-contrast) 1.0)]
-            (doc/set-recolor bid :sepia {:bg (pal :base00) :fg (pal :base05) :contrast contrast}))
-          (doc/set-recolor bid :none))))))
+        (if (= (get info :recolor) :sepia)
+          (do
+            (mode/disable bid :sepia-mode)
+            (doc/set-recolor bid :none))
+          (do
+            (mode/enable bid :sepia-mode)
+            (let [pal (theme/palette :sepia)
+                  contrast (or (get-opt :dark-mode-contrast) 1.0)]
+              (doc/set-recolor bid :sepia {:bg (pal :base00) :fg (pal :base05) :contrast contrast}))))))))
 
 # ---------- Window / Frame / Pane Commands (SPC w) ----------
 
+(def- c-pane-balance pane/balance)
+(def- c-pane-undo pane/undo)
+(def- c-pane-redo pane/redo)
+(def- c-pane-resize pane/resize)
+
 (defcmd pane/split-horizontal "Split active pane top/bottom" []
-  (when-let [pid (cur-pid)] (pane/split pid :horizontal) (ui/refresh-chrome)))
+  (when-let [pid (cur-pid)]
+    (pane/split pid :horizontal)
+    (sys/timer 80 (fn [] (pane/balance)))
+    (ui/refresh-chrome)))
 
 (defcmd pane/split-vertical "Split active pane side-by-side" []
-  (when-let [pid (cur-pid)] (pane/split pid :vertical) (ui/refresh-chrome)))
+  (when-let [pid (cur-pid)]
+    (pane/split pid :vertical)
+    (sys/timer 80 (fn [] (pane/balance)))
+    (ui/refresh-chrome)))
 
 (defcmd pane/close-current "Close active pane" []
   (when-let [pid (cur-pid)] (pane/close pid) (ui/refresh-chrome)))
@@ -310,8 +330,10 @@
 (defcmd pane/maximize "Maximize active pane (close all other splits)" []
   (when-let [pid (cur-pid)] (pane/close-others pid) (ui/refresh-chrome)))
 
-(defcmd pane/balance-layout "Balance split ratios evenly" []
-  (pane/balance) (ui/refresh-chrome))
+(defcmd pane/balance "Balance split ratios evenly" [&opt fid]
+  (def ok (if fid (c-pane-balance fid) (c-pane-balance)))
+  (ui/refresh-chrome)
+  ok)
 
 (defcmd pane/focus-left "Focus pane to the left" [] (pane/focus-dir :left) (ui/refresh-chrome))
 (defcmd pane/focus-down "Focus pane below" [] (pane/focus-dir :down) (ui/refresh-chrome))
@@ -323,11 +345,35 @@
 (defcmd pane/swap-up "Swap active pane up" [] (pane/swap-dir :up) (ui/refresh-chrome))
 (defcmd pane/swap-right "Swap active pane right" [] (pane/swap-dir :right) (ui/refresh-chrome))
 
-(defcmd pane/layout-undo "Undo window split layout change" []
-  (if (pane/undo) (ui/refresh-chrome) (ui/notify :info "No layout undo state")))
+(defcmd pane/undo "Undo window split layout change" [&opt fid]
+  (def ok (if fid (c-pane-undo fid) (c-pane-undo)))
+  (if ok (ui/refresh-chrome) (ui/notify :info "No layout undo state"))
+  ok)
 
-(defcmd pane/layout-redo "Redo window split layout change" []
-  (if (pane/redo) (ui/refresh-chrome) (ui/notify :info "No layout redo state")))
+(defcmd pane/redo "Redo window split layout change" [&opt fid]
+  (def ok (if fid (c-pane-redo fid) (c-pane-redo)))
+  (if ok (ui/refresh-chrome) (ui/notify :info "No layout redo state"))
+  ok)
+
+(defcmd pane/resize-wider "Widen active split pane" []
+  (when-let [pid (cur-pid)]
+    (when (c-pane-resize pid :wider 40)
+      (ui/refresh-chrome))))
+
+(defcmd pane/resize-narrower "Narrow active split pane" []
+  (when-let [pid (cur-pid)]
+    (when (c-pane-resize pid :narrower 40)
+      (ui/refresh-chrome))))
+
+(defcmd pane/resize-taller "Increase height of active split pane" []
+  (when-let [pid (cur-pid)]
+    (when (c-pane-resize pid :taller 40)
+      (ui/refresh-chrome))))
+
+(defcmd pane/resize-shorter "Decrease height of active split pane" []
+  (when-let [pid (cur-pid)]
+    (when (c-pane-resize pid :shorter 40)
+      (ui/refresh-chrome))))
 
 (defcmd frame/new-window "Open a new OS window frame" []
   (def wb (welcome/ensure-buffer))
@@ -337,28 +383,35 @@
 
 # ---------- Buffer, Portal & UI Commands ----------
 
-(defcmd buf/kill-current "Destroy active buffer (falls back to prev or *Library*)" []
+(defn- switchable-buffers []
+  (filter (fn [bid]
+            (not= (buf/title bid) "scratch"))
+          (buf/list)))
+
+(defcmd buf/kill "Destroy active buffer (falls back to prev or *Library*)" []
   (when-let [bid (cur-buf)]
     (buf/destroy bid)
     (ui/refresh-chrome)))
 
-(defcmd buf/next "Cycle forward across user buffers" []
+(defcmd buf/next "Cycle forward across open buffers" []
   (def pid (cur-pid))
   (def cur (cur-buf))
-  (def bl (filter |(not (buf/internal? $)) (buf/list)))
+  (def bl (switchable-buffers))
   (when (and pid (> (length bl) 0))
     (var idx 0)
     (for i 0 (length bl) (when (= (bl i) cur) (set idx (+ i 1))))
-    (pane/set-buf pid (bl (mod idx (length bl))))))
+    (pane/set-buf pid (bl (mod idx (length bl))))
+    (ui/refresh-chrome)))
 
-(defcmd buf/prev "Cycle backward across user buffers" []
+(defcmd buf/prev "Cycle backward across open buffers" []
   (def pid (cur-pid))
   (def cur (cur-buf))
-  (def bl (filter |(not (buf/internal? $)) (buf/list)))
+  (def bl (switchable-buffers))
   (when (and pid (> (length bl) 0))
-    (var idx 0)
+    (var idx (- (length bl) 1))
     (for i 0 (length bl) (when (= (bl i) cur) (set idx (- i 1))))
-    (pane/set-buf pid (bl (mod (+ idx (length bl)) (length bl))))))
+    (pane/set-buf pid (bl (mod (+ idx (length bl)) (length bl))))
+    (ui/refresh-chrome)))
 
 (defcmd file/open-portal "Open document via native GDBus portal or in-app browser fallback" []
   (portal/open-file
@@ -377,27 +430,28 @@
         (file/open-browser)))))
 
 (defcmd ui/toggle-toc "Toggle left TOC sidebar" [] (ui/toggle-toc-sidebar))
-(defcmd ui/toggle-repl-cmd "Toggle live Janet REPL drawer" []
-  (when-let [fid (cur-fid)] (ui/toggle-repl fid)))
-(defcmd ui/toggle-modeline-cmd "Toggle bottom modeline visibility" []
+(defcmd ui/toggle-repl-drawer "Toggle live Janet REPL" []
+  (when-let [fid (cur-fid)]
+    (repl/toggle fid)))
+(defcmd ui/toggle-statusline "Toggle bottom modeline visibility" []
   (when-let [fid (cur-fid)
              bid (cur-buf)
              _reader (= (buf/type bid) :document)]
     (ui/toggle-modeline fid)))
-(defcmd ui/toggle-topbar-cmd "Toggle top headerbar visibility" []
+(defcmd ui/toggle-headerline "Toggle top headerbar visibility" []
   (when-let [fid (cur-fid)
              bid (cur-buf)
              _reader (= (buf/type bid) :document)]
     (ui/toggle-topbar fid)))
 
-(defcmd ui/toggle-header-progress-mode "Toggle header progress bar between :book and :chapter" []
+(defcmd ui/toggle-progress "Toggle header progress bar between :book and :chapter" []
   (def cur (keyword (get-opt :header-progress-mode :book)))
   (def nxt (if (= cur :book) :chapter :book))
   (set-opt :header-progress-mode nxt)
   (ui/refresh-chrome)
   (ui/notify :info (string "Progress bar: " (string nxt)) {:timeout-ms 1200}))
 
-(defcmd bookmark/add-prompt "Add bookmark at current page" []
+(defcmd bookmark/add "Add bookmark at current page" []
   (when-let [bid (cur-buf)
              _is-doc (= (buf/type bid) :document)
              info (doc/info bid)]
@@ -413,13 +467,19 @@
                     (ui/notify :info (string "Saved bookmark p." (info :page))))})))
 
 (defcmd help/describe-key "Describe next key sequence" [] (modes/start-describe-key))
-(defcmd app/quit "Shut down verso daemon cleanly" [] (daemon/quit))
 
 # ---------- Two-Stage CARET -> VISUAL Navigation & Explicit Yank ----------
 
+(defn- resolve-selection-hex []
+  (def pal (theme/palette))
+  (def raw (string/trim (or (get-opt :selection-color) "")))
+  (if (and (= (length raw) 7) (= (raw 0) 35))
+    raw
+    (get pal :base09 "#ffaf00")))
+
 (defn- draw-caret [bid]
   (if-let [st (get caret/state bid)]
-    (let [pal (theme/palette)
+    (let [col (resolve-selection-hex)
           info (doc/stext-char bid (st :page) (st :cursor))
           cb (get info :char-bbox)
           x0 (if cb (cb 0) 40.0)
@@ -429,14 +489,14 @@
           h (max 10.0 (- y1 y0))
           w (max 2.0 (- x1 x0))]
       (overlay/draw-page-layer bid :caret
-        @[[:rect (st :page) x0 y0 w h (string (pal :base08) "38")]
-          [:rect (st :page) x0 y0 2.0 h (pal :base08)]]))
+        @[[:rect (st :page) x0 y0 w h (string col "34")]
+          [:rect (st :page) x0 y0 2.0 h col]]))
     (overlay/draw-page-layer bid :caret @[])))
 
 (defn- draw-visual-selection [bid]
   (when-let [st (get caret/state bid)]
-    (def pal (theme/palette))
-    (def sel-col (string (pal :base0B) "44"))
+    (def col (resolve-selection-hex))
+    (def sel-col (string col "3c"))
     (def s (min (st :anchor) (st :cursor)))
     (def e (+ 1 (max (st :anchor) (st :cursor))))
     (def res (doc/stext-range bid (st :page) s e))
@@ -574,7 +634,7 @@
     true
     (ui/notify :info "No active selection to yank" {:timeout-ms 1200})))
 
-(defcmd vim/toggle-caret-visual "Stage 1: V enters CARET mode; second V promotes CARET->VISUAL; third exits" []
+(defcmd vim/toggle-caret "Stage 1: V enters CARET mode; second V promotes CARET->VISUAL; third exits" []
   (when-let [bid (cur-buf)]
     (cond
       (not= (buf/type bid) :document)
@@ -611,7 +671,8 @@
     (put hint/state bid nil)
     (when (= (buf/type bid) :document)
       (overlay/draw-page-layer bid :hints @[])
-      (doc/set-magnifier bid false))
+      (doc/set-magnifier bid false)
+      (doc/cancel-region-select bid))
     (completion/clear-search-quiet bid)
     (mode/disable bid :hint-mode)
     (mode/disable bid :magnifier-mode)
@@ -627,7 +688,7 @@
              "b" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b -1))))
              "0" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b false)))
              "$" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b true)))
-             "v" "vim/toggle-caret-visual"
+             "v" "vim/toggle-caret"
              "ESC" "vim/exit-modes"
              "C-g" "vim/exit-modes"}
    :modeline "CARET"})
@@ -668,20 +729,22 @@
   labels)
 
 (defn- render-hint-layer [bid st]
+  (def pal (theme/palette))
   (def pfx (or (get st :prefix) ""))
   (def ops @[])
+  (def box-col (string (get pal :base09 "#ffaf00") "24"))
   (each entry (st :ordered)
     (def lbl (entry :label))
     (when (string/has-prefix? pfx lbl)
       (def pg (entry :page))
       (def l (entry :link))
       (def b (l :bbox))
-      (def bg (if (empty? pfx) "#00afaf" "#5fafff"))
-      (array/push ops [:rect pg (b 0) (b 1) (max 10 (- (b 2) (b 0))) (max 10 (- (b 3) (b 1))) "#5fafff24"])
-      (array/push ops [:label pg (b 0) (max 0.0 (- (b 1) 14.0)) lbl "#121212" 10.5 bg "#ffffff"])))
+      (def bg (if (empty? pfx) (get pal :base09 "#ffaf00") (get pal :base07 "#00afaf")))
+      (array/push ops [:rect pg (b 0) (b 1) (max 10 (- (b 2) (b 0))) (max 10 (- (b 3) (b 1))) box-col])
+      (array/push ops [:label pg (b 0) (max 0.0 (- (b 1) 14.0)) lbl (get pal :base00 "#121212") 10.5 bg (get pal :base06 "#ffffff")])))
   (overlay/draw-page-layer bid :hints ops))
 
-(defcmd hint/start "Show keyboard hint labels on visible links" []
+(defcmd hint/activate "Show keyboard hint labels on visible links" []
   (prompt :done
     (def bid (cur-buf))
     (def info (when (and bid (= (buf/type bid) :document)) (doc/info bid)))
@@ -784,11 +847,14 @@
           (set word (get (doc/stext-range bid (st :page) ws we) :text))))
 
       (get selection/mouse-state bid)
-      (let [ms (get selection/mouse-state bid)]
+      (let [ms (get selection/mouse-state bid)
+            rng (get ms :range)
+            ch (when (and rng (> (length rng) 0)) (doc/stext-char bid (or (ms :page) p) (rng 0)))]
         (set pg (or (ms :page) p))
         (set word (ms :text))
-        (when (and yomitan/last-hover (= (yomitan/last-hover :buf-id) bid))
-          (set bbox (yomitan/last-hover :bbox))))
+        (set bbox (or (when ch (get ch :char-bbox))
+                      (when (and yomitan/last-hover (= (yomitan/last-hover :buf-id) bid))
+                        (yomitan/last-hover :bbox)))))
 
       (and yomitan/last-hover (= (yomitan/last-hover :buf-id) bid))
       (do
@@ -872,16 +938,16 @@
     "s" "doc/fit-width"
     "W" "doc/fit-width"
     "a" "doc/fit-best"
-    "f" "hint/start"
-    "F" "hint/start"
-    ";" "hint/start"
+    "f" "hint/activate"
+    "F" "hint/activate"
+    ";" "hint/activate"
     "H" "doc/fit-height"
     "c" "doc/fit-content"
     "z" @{"r" "doc/zoom-reset" :_label "+zoom"}
-    "r" "doc/reload-current"
-    "C-r" "doc/toggle-dark"
+    "r" "doc/reload-active"
+    "C-r" "doc/recolor-dark"
     "m" "magnifier/toggle"
-    "v" "vim/toggle-caret-visual"
+    "v" "vim/toggle-caret"
     "y" "doc/yank-selection"
     "/" "completion/open-search"
     "n" "completion/search-next"
@@ -923,6 +989,7 @@
 # ---------- Global & Overhauled Doom SPC Leader Keytree ----------
 
 (bind-global "M-x" "mx")
+(bind-global "M-:" "eval/expression")
 (bind-global "C-=" "doc/zoom-in")
 (bind-global "C--" "doc/zoom-out")
 (bind-global "C-0" "doc/zoom-reset")
@@ -932,6 +999,18 @@
 (bind-global "C-j" "pane/focus-down")
 (bind-global "C-k" "pane/focus-up")
 (bind-global "C-l" "pane/focus-right")
+(bind-global "M-RIGHT" "pane/resize-wider")
+(bind-global "M-LEFT" "pane/resize-narrower")
+(bind-global "M-UP" "pane/resize-taller")
+(bind-global "M-DOWN" "pane/resize-shorter")
+(defcmd popover/scroll-down "Scroll definition popup down" []
+  (ui/popover-scroll 72))
+
+(defcmd popover/scroll-up "Scroll definition popup up" []
+  (ui/popover-scroll -72))
+
+(bind-global "C-n" "popover/scroll-down")
+(bind-global "C-p" "popover/scroll-up")
 (bind-global "C-w"
   @{"v" "pane/split-vertical"
     "s" "pane/split-horizontal"
@@ -943,12 +1022,16 @@
     "J" "pane/swap-down"
     "K" "pane/swap-up"
     "L" "pane/swap-right"
+    ">" "pane/resize-wider"
+    "<" "pane/resize-narrower"
+    "+" "pane/resize-taller"
+    "-" "pane/resize-shorter"
     "c" "pane/close-current"
     "q" "pane/close-current"
     "o" "pane/maximize"
-    "=" "pane/balance-layout"
-    "u" "pane/layout-undo"
-    "U" "pane/layout-redo"
+    "=" "pane/balance"
+    "u" "pane/undo"
+    "U" "pane/redo"
     "n" "frame/new-window"
     :_label "+window"})
 
@@ -957,17 +1040,17 @@
     "," "completion/open-unified-switcher"
     "<" "completion/open-all-buffers"
     "/" "completion/open-search"
+    ":" "eval/expression"
     "f" @{"f" "file/open-portal"
           "o" "file/open-browser"
           "l" "library/open"
-          "c" "calibre/open"
           "r" "completion/open-recents"
           "R" "config/reload"
-          "e" "doc/reload-current"
+          "e" "doc/reload-active"
           :_label "+file"}
     "b" @{"b" "completion/open-buffers"
           "a" "completion/open-all-buffers"
-          "k" "buf/kill-current"
+          "k" "buf/kill"
           "n" "buf/next"
           "p" "buf/prev"
           "w" "welcome/open"
@@ -985,28 +1068,32 @@
           "c" "pane/close-current"
           "q" "pane/close-current"
           "o" "pane/maximize"
-          "=" "pane/balance-layout"
-          "u" "pane/layout-undo"
-          "U" "pane/layout-redo"
-          "C-r" "pane/layout-redo"
+          "=" "pane/balance"
+          ">" "pane/resize-wider"
+          "<" "pane/resize-narrower"
+          "+" "pane/resize-taller"
+          "-" "pane/resize-shorter"
+          "u" "pane/undo"
+          "U" "pane/redo"
+          "C-r" "pane/redo"
           "n" "frame/new-window"
           :_label "+window"}
     "t" @{"t" "ui/toggle-toc"
           "j" "completion/open-toc-jump"
-          "d" "doc/toggle-dark"
-          "s" "doc/toggle-sepia"
+          "d" "doc/recolor-dark"
+          "s" "doc/recolor-sepia"
           "T" "theme/toggle"
           "c" "theme/select"
-          "P" "ui/toggle-header-progress-mode"
-          "q" "doc/toggle-dialogue-highlight"
+          "P" "ui/toggle-progress"
+          "q" "dialogue/toggle"
           "m" "magnifier/toggle"
           "D" "discord/toggle"
           "z" "ui/toggle-zen"
-          "r" "ui/toggle-repl-cmd"
+          "r" "ui/toggle-repl-drawer"
           :_label "+toggle"}
     "s" @{"s" "completion/open-search"
           "b" "completion/open-bookmarks"
-          "m" "bookmark/add-prompt"
+          "m" "bookmark/add"
           "y" "completion/open-yanks"
           "p" "footnote/peek-at-point"
           "c" "completion/clear-search"
@@ -1016,21 +1103,26 @@
           "D" "yomitan/download-prompt"
           "u" "yomitan/download-defaults"
           "o" "ocr/run-page"
+          "r" "ocr/run-region"
           "O" "ocr/run-document"
           :_label "+dict"}
+    "r" @{"s" "repl/toggle-window"
+          "m" "repl/toggle-mode"
+          "e" "eval/expression"
+          :_label "+repl"}
     "h" @{"l" "log/open"
           "a" "analytics/open"
           "k" "help/describe-key"
           "b" "help/bindings"
           :_label "+help"}
-    "a" @{"p" "tts/play-pause"
+    "a" @{"p" "tts/toggle-play"
           "s" "tts/stop"
           "b" "tts/bake-chapter"
           "B" "tts/bake-book"
           "c" "tts/cast-editor"
           "j" "tts/chapter-picker"
-          "h" "tts/skip-back"
-          "l" "tts/skip-forward"
+          "h" "tts/seek-back"
+          "l" "tts/seek-forward"
           "+" "tts/speed-up"
           "-" "tts/speed-down"
           "v" "tts/toggle-bar"
@@ -1044,10 +1136,9 @@
           "d" "tts/doctor"
           "x" "tts/clear"
           :_label "+audio"}
-    "q" @{"q" "app/quit"
-          "s" "session/save"
-          "r" "session/restore"
-          :_label "+quit"}
+     "Q" @{"s" "session/save"
+           "r" "session/restore"
+           :_label "+session"}
     :_label "+leader"})
 
 (put modes/global-map "SPC" doom-leader-map)
@@ -1060,23 +1151,22 @@
 (commands/set-key-hint "file/open-portal" "SPC f f")
 (commands/set-key-hint "file/open-browser" "SPC f o")
 (commands/set-key-hint "library/open" "SPC f l")
-(commands/set-key-hint "calibre/open" "SPC f c")
 (commands/set-key-hint "completion/open-recents" "SPC f r")
 (commands/set-key-hint "config/reload" "SPC f R")
-(commands/set-key-hint "doc/reload-current" "SPC f e")
+(commands/set-key-hint "doc/reload-active" "SPC f e")
 (commands/set-key-hint "completion/open-buffers" "SPC b b")
-(commands/set-key-hint "buf/kill-current" "SPC b k")
+(commands/set-key-hint "buf/kill" "SPC b k")
 (commands/set-key-hint "welcome/open" "SPC b w")
 (commands/set-key-hint "frame/new-window" "SPC w n")
 (commands/set-key-hint "ui/toggle-toc" "SPC t t")
 (commands/set-key-hint "completion/open-toc-jump" "SPC t j")
 (commands/set-key-hint "theme/toggle" "SPC t T")
-(commands/set-key-hint "doc/toggle-dialogue-highlight" "SPC t q")
+(commands/set-key-hint "dialogue/toggle" "SPC t q")
 (commands/set-key-hint "magnifier/toggle" "m | SPC t m")
 (commands/set-key-hint "discord/toggle" "SPC t D")
 (commands/set-key-hint "ui/toggle-zen" "SPC t z | F11")
-(commands/set-key-hint "ui/toggle-repl-cmd" "SPC t r")
-(commands/set-key-hint "bookmark/add-prompt" "SPC s m")
+(commands/set-key-hint "ui/toggle-repl-drawer" "SPC t r")
+(commands/set-key-hint "bookmark/add" "SPC s m")
 (commands/set-key-hint "footnote/peek-at-point" "SPC s p")
 (commands/set-key-hint "completion/clear-search" "SPC s c")
 (commands/set-key-hint "doc/next-page" "J | PGDN")
@@ -1088,20 +1178,28 @@
 (commands/set-key-hint "yomitan/download-defaults" "SPC d u")
 (commands/set-key-hint "doc/fit-width" "s | W")
 (commands/set-key-hint "doc/fit-best" "a")
-(commands/set-key-hint "hint/start" "f | ;")
+(commands/set-key-hint "hint/activate" "f | ;")
 (commands/set-key-hint "ocr/run-page" "SPC d o")
+(commands/set-key-hint "ocr/run-region" "SPC d r")
 (commands/set-key-hint "log/open" "SPC h l")
 (commands/set-key-hint "analytics/open" "SPC h a")
+(commands/set-key-hint "pane/resize-wider" "SPC w > | M-RIGHT")
+(commands/set-key-hint "pane/resize-narrower" "SPC w < | M-LEFT")
+(commands/set-key-hint "pane/resize-taller" "SPC w + | M-UP")
+(commands/set-key-hint "pane/resize-shorter" "SPC w - | M-DOWN")
+(commands/set-key-hint "eval/expression" "M-: | SPC :")
+(commands/set-key-hint "repl/toggle-window" "SPC r s")
+(commands/set-key-hint "repl/toggle-mode" "SPC r m")
 (commands/set-key-hint "help/describe-key" "SPC h k")
 (commands/set-key-hint "help/bindings" "SPC h b")
-(commands/set-key-hint "tts/play-pause" "SPC a p")
+(commands/set-key-hint "tts/toggle-play" "SPC a p")
 (commands/set-key-hint "tts/stop" "SPC a s")
 (commands/set-key-hint "tts/bake-chapter" "SPC a b")
 (commands/set-key-hint "tts/bake-book" "SPC a B")
 (commands/set-key-hint "tts/cast-editor" "SPC a c")
 (commands/set-key-hint "tts/chapter-picker" "SPC a j")
-(commands/set-key-hint "tts/skip-back" "SPC a h")
-(commands/set-key-hint "tts/skip-forward" "SPC a l")
+(commands/set-key-hint "tts/seek-back" "SPC a h")
+(commands/set-key-hint "tts/seek-forward" "SPC a l")
 (commands/set-key-hint "tts/speed-up" "SPC a +")
 (commands/set-key-hint "tts/speed-down" "SPC a -")
 (commands/set-key-hint "tts/toggle-bar" "SPC a v")
@@ -1116,5 +1214,4 @@
 (commands/set-key-hint "tts/clear" "SPC a x")
 (commands/set-key-hint "session/save" "SPC q s")
 (commands/set-key-hint "session/restore" "SPC q r")
-(commands/set-key-hint "app/quit" "SPC q q")
 (commands/set-key-hint "yank" "y | C-c")

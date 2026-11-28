@@ -7,6 +7,38 @@
 
 (var yomitan/last-hover nil)
 (var yomitan/auto-running false)
+(var yomitan/schema-initialized false)
+(var yomitan/internal-has-meta nil)
+(def yomitan/lookup-cache @{})
+
+(defn yomitan/preload-async
+  "Warm Yomitan SQLite tables and index paths at startup with db/query."
+  [&opt callback]
+  (def started (os/clock))
+  (var dicts 0)
+  (var terms 0)
+  (try
+    (do
+      (if (> (or (get (first (db/query
+                             "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='yomitan_dicts';")) :n 0)) 0)
+      (set dicts (or (get (first (db/query "SELECT COUNT(*) AS n FROM yomitan_dicts;")) :n 0) 0)))
+    (if (> (or (get (first (db/query
+                             "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='yomitan_terms';")) :n 0)) 0)
+      (do
+        (set terms (or (get (first (db/query "SELECT COUNT(*) AS n FROM yomitan_terms;")) :n 0) 0))
+        # Touch indexed lookup paths so the first real search is fast.
+        (db/query "SELECT COUNT(*) AS n FROM yomitan_terms WHERE LOWER(expression) = '__verso_warmup__';")
+        (when (> (or (get (first (db/query
+                                   "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND name='idx_yt_read_lo';")) :n 0)) 0)
+            (db/query "SELECT COUNT(*) AS n FROM yomitan_terms WHERE LOWER(reading) = '__verso_warmup__';")))))
+      ([_ _] nil))
+  (def result @{:dicts dicts :terms terms :elapsed-ms (math/round (* 1000 (- (os/clock) started)))})
+  (when callback (callback result))
+  result)
+
+(defn yomitan/invalidate-cache []
+  (table/clear yomitan/lookup-cache)
+  (set yomitan/internal-has-meta nil))
 
 (hook/add :on-word-hover :yomitan-track-hover
   (fn [buf-id word bbox]
@@ -14,45 +46,48 @@
   {:priority 75})
 
 (defn yomitan/init-schema []
-  (sys/db-exec
-    "CREATE TABLE IF NOT EXISTS yomitan_dicts (
-       id INTEGER PRIMARY KEY AUTOINCREMENT,
-       title TEXT UNIQUE NOT NULL,
-       revision TEXT DEFAULT '',
-       format INTEGER DEFAULT 3,
-       imported_at INTEGER NOT NULL
-     );")
-  (sys/db-exec
-    "CREATE TABLE IF NOT EXISTS yomitan_terms (
-       id INTEGER PRIMARY KEY AUTOINCREMENT,
-       dict_id INTEGER NOT NULL,
-       expression TEXT NOT NULL,
-       reading TEXT DEFAULT '',
-       tags TEXT DEFAULT '',
-       rules TEXT DEFAULT '',
-       score INTEGER DEFAULT 0,
-       glossary TEXT NOT NULL
-     );")
-  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_yt_expr ON yomitan_terms(expression);")
-  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_yt_expr_lo ON yomitan_terms(LOWER(expression));")
-  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_yt_read ON yomitan_terms(reading);")
-  (sys/db-exec
-    "CREATE TABLE IF NOT EXISTS yomitan_meta (
-       id INTEGER PRIMARY KEY AUTOINCREMENT,
-       dict_id INTEGER NOT NULL,
-       expression TEXT NOT NULL,
-       mode TEXT NOT NULL,
-       data TEXT NOT NULL
-     );")
-  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_ym_expr ON yomitan_meta(expression);")
-  (sys/db-exec
-    "CREATE TABLE IF NOT EXISTS yomitan_auto_state (
-       dict_id TEXT PRIMARY KEY,
-       url TEXT NOT NULL,
-       zip_path TEXT DEFAULT '',
-       title TEXT DEFAULT '',
-       installed_at INTEGER NOT NULL
-     );"))
+  (unless yomitan/schema-initialized
+    (db/exec
+      "CREATE TABLE IF NOT EXISTS yomitan_dicts (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         title TEXT UNIQUE NOT NULL,
+         revision TEXT DEFAULT '',
+         format INTEGER DEFAULT 3,
+         imported_at INTEGER NOT NULL
+       );")
+    (db/exec
+      "CREATE TABLE IF NOT EXISTS yomitan_terms (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         dict_id INTEGER NOT NULL,
+         expression TEXT NOT NULL,
+         reading TEXT DEFAULT '',
+         tags TEXT DEFAULT '',
+         rules TEXT DEFAULT '',
+         score INTEGER DEFAULT 0,
+         glossary TEXT NOT NULL
+       );")
+    (db/exec "CREATE INDEX IF NOT EXISTS idx_yt_expr ON yomitan_terms(expression);")
+    (db/exec "CREATE INDEX IF NOT EXISTS idx_yt_expr_lo ON yomitan_terms(LOWER(expression));")
+    (db/exec "CREATE INDEX IF NOT EXISTS idx_yt_read ON yomitan_terms(reading);")
+    (db/exec "CREATE INDEX IF NOT EXISTS idx_yt_read_lo ON yomitan_terms(LOWER(reading));")
+    (db/exec
+      "CREATE TABLE IF NOT EXISTS yomitan_meta (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         dict_id INTEGER NOT NULL,
+         expression TEXT NOT NULL,
+         mode TEXT NOT NULL,
+         data TEXT NOT NULL
+       );")
+    (db/exec "CREATE INDEX IF NOT EXISTS idx_ym_expr ON yomitan_meta(expression);")
+    (db/exec
+      "CREATE TABLE IF NOT EXISTS yomitan_auto_state (
+         dict_id TEXT PRIMARY KEY,
+         url TEXT NOT NULL,
+         zip_path TEXT DEFAULT '',
+         title TEXT DEFAULT '',
+         installed_at INTEGER NOT NULL
+       );")
+    (set yomitan/schema-initialized true)))
 
 (defn- pango-escape [s]
   (->> (string (or s ""))
@@ -95,21 +130,21 @@
   (def rev (string (or (get idx-meta :revision) "")))
   (def fmt (or (get idx-meta :format) 3))
 
-  (sys/db-exec "BEGIN TRANSACTION;")
+  (db/exec "BEGIN TRANSACTION;")
   (var dict-id nil)
   (var term-count 0)
   (var meta-count 0)
   (try
     (do
-      (sys/db-exec
+      (db/exec
         "INSERT INTO yomitan_dicts(title, revision, format, imported_at)
          VALUES(?1, ?2, ?3, ?4)
          ON CONFLICT(title) DO UPDATE SET revision=excluded.revision, format=excluded.format, imported_at=excluded.imported_at;"
         @[title rev fmt (os/time)])
-      (def drow (sys/db-query "SELECT id FROM yomitan_dicts WHERE title = ?1;" @[title]))
+      (def drow (db/query "SELECT id FROM yomitan_dicts WHERE title = ?1;" @[title]))
       (set dict-id (get (drow 0) :id))
-      (sys/db-exec "DELETE FROM yomitan_terms WHERE dict_id = ?1;" @[dict-id])
-      (sys/db-exec "DELETE FROM yomitan_meta WHERE dict_id = ?1;" @[dict-id])
+      (db/exec "DELETE FROM yomitan_terms WHERE dict_id = ?1;" @[dict-id])
+      (db/exec "DELETE FROM yomitan_meta WHERE dict_id = ?1;" @[dict-id])
 
       (each e entries
         (def nm (e :name))
@@ -125,7 +160,7 @@
                   (def rules (string (or (row 3) "")))
                   (def sc (if (number? (row 4)) (row 4) 0))
                   (def gl (extract-glossary-text (row 5)))
-                  (sys/db-exec
+                  (db/exec
                     "INSERT INTO yomitan_terms(dict_id, expression, reading, tags, rules, score, glossary)
                      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);"
                     @[dict-id expr rd tags rules sc gl])
@@ -139,17 +174,17 @@
                   (def expr (string (row 0)))
                   (def mode (string (row 1)))
                   (def payload (json/encode (row 2)))
-                  (sys/db-exec
+                  (db/exec
                     "INSERT INTO yomitan_meta(dict_id, expression, mode, data)
                      VALUES(?1, ?2, ?3, ?4);"
                     @[dict-id expr mode payload])
                   (+= meta-count 1)))))))
-      (sys/db-exec "COMMIT;")
+      (db/exec "COMMIT;")
       (ui/notify :info (string/format "Imported Yomitan '%s': %d terms, %d meta" title term-count meta-count)
                  {:timeout-ms 2500})
       @{:title title :terms term-count :meta meta-count})
     ([err _fib]
-     (try (sys/db-exec "ROLLBACK;") ([_ _] nil))
+     (try (db/exec "ROLLBACK;") ([_ _] nil))
      (ui/notify :error (string "Yomitan import failed: " err))
      (error err))))
 
@@ -178,22 +213,24 @@
                   (fn [imp err]
                     (if err
                       (ui/notify :error (string "Yomitan import error: " err))
-                      (ui/notify :info (string/format "Imported '%s': %d terms"
-                                                      (get imp :title fname) (get imp :terms 0))
-                                 {:timeout-ms 2500}))
+                      (do
+                        (yomitan/invalidate-cache)
+                        (ui/notify :info (string/format "Imported '%s': %d terms"
+                                                        (get imp :title fname) (get imp :terms 0))
+                                   {:timeout-ms 2500})))
                     (when on-done (on-done imp err)))))
      :on-error (fn [err]
                  (ui/notify :error (string "Yomitan download failed: " err))
                  (when on-done (on-done nil err)))}))
 
 (defn- dict-installed? [dict-id]
-  (def rows (sys/db-query "SELECT title FROM yomitan_auto_state WHERE dict_id = ?1;" @[dict-id]))
+  (def rows (db/query "SELECT title FROM yomitan_auto_state WHERE dict_id = ?1;" @[dict-id]))
   (if (empty? rows)
     false
     (let [t (or (get (rows 0) :title) "")
           drows (if (empty? t)
-                  (sys/db-query "SELECT COUNT(*) AS c FROM yomitan_terms;" @[])
-                  (sys/db-query "SELECT id FROM yomitan_dicts WHERE title = ?1;" @[t]))]
+                  (db/query "SELECT COUNT(*) AS c FROM yomitan_terms;" @[])
+                  (db/query "SELECT id FROM yomitan_dicts WHERE title = ?1;" @[t]))]
       (if (empty? t)
         (> (get (drows 0) :c 0) 0)
         (> (length drows) 0)))))
@@ -233,10 +270,11 @@
                       zpath (string dir "/" fnm)]
                   (ensure-dir-p dir)
                   (defn finish-entry [imp err]
+                    (yomitan/invalidate-cache)
                     (if err
                       (ui/notify :warn (string "Yomitan " nm ": " err) {:timeout-ms 3000})
                       (let [ttl (string (or (when imp (get imp :title)) nm))]
-                        (sys/db-exec
+                        (db/exec
                           "INSERT INTO yomitan_auto_state(dict_id, url, zip_path, title, installed_at)
                            VALUES(?1, ?2, ?3, ?4, ?5)
                            ON CONFLICT(dict_id) DO UPDATE SET
@@ -385,51 +423,139 @@
               (add-c (string/slice stem 0 (- slen 1)))))))))
   cands)
 
+(defn- yomitan/has-meta? []
+  (when (nil? yomitan/internal-has-meta)
+    (def r (db/query "SELECT 1 FROM yomitan_meta LIMIT 1;"))
+    (set yomitan/internal-has-meta (> (length r) 0)))
+  yomitan/internal-has-meta)
+
+(defn- format-glossary-block [raw-gloss pal]
+  (def lines (string/split "\n" (string/trim (or raw-gloss ""))))
+  (def clean (filter |(not (empty? (string/trim $))) lines))
+  (cond
+    (empty? clean) ""
+    (= (length clean) 1)
+    (string "<span foreground=\"" (pal :base05) "\">" (pango-escape (clean 0)) "</span>")
+    true
+    (string/join
+      (seq [i :range [0 (length clean)]]
+        (string "<span foreground=\"" (pal :base04) "\">" (+ i 1) ".</span> "
+                "<span foreground=\"" (pal :base05) "\">" (pango-escape (string/trim (clean i))) "</span>"))
+      "\n")))
+
+(defn- render-yomitan-popover [buf-id bbox page results max-res pal]
+  (def info (doc/info buf-id))
+  (def p (or page (when info (info :page)) 1))
+  (def blocks @[])
+  (def dim (fn [s] (string "<span foreground=\"" (pal :base04) "\">" (pango-escape s) "</span>")))
+  (each r (array/slice results 0 (min max-res (length results)))
+    (def rd (if (empty? (or (r :reading) ""))
+              ""
+              (string "  <span foreground=\"" (pal :base07) "\">[" (pango-escape (r :reading)) "]</span>")))
+    (def tg (if (empty? (or (r :tags) ""))
+              ""
+              (string "  <span foreground=\"" (pal :base09) "\" size=\"smaller\">" (pango-escape (r :tags)) "</span>")))
+    (def dict-s (if (empty? (or (r :dict_title) ""))
+                  ""
+                  (string "  <span foreground=\"" (pal :base04) "\" size=\"smaller\">· " (pango-escape (r :dict_title)) "</span>")))
+    (def hdr (string "<span foreground=\"" (pal :base06) "\" size=\"large\"><b>" (pango-escape (r :expression)) "</b></span>" rd tg dict-s))
+    (var meta-line "")
+    (when (> (length (or (r :meta) @[])) 0)
+      (def ms (map |(string ($ :mode) ": " ($ :data)) (r :meta)))
+      (set meta-line (string "\n" (dim (string/join ms "  ·  ")))))
+    (def gloss (format-glossary-block (r :glossary) pal))
+    (array/push blocks (string hdr meta-line (if (empty? gloss) "" (string "\n" gloss)))))
+  # Point lookups anchor to the word bbox; normal lookups are centered and never
+  # chase the pointer.
+  (ui/popover-show buf-id (or bbox [60 90 140 110])
+    {:page p :text (string/join blocks "\n\n") :markup true :center (nil? bbox) :follow-mouse false
+     :max-w (get-opt :overlay-width 620)}))
+
 (defn yomitan/lookup
-  "Look up `word` in imported SQLite Yomitan dictionaries with auto script routing & Base16 popover."
+  "Look up `word` in imported SQLite Yomitan dictionaries with batched indexed SQL & Base16 popover."
   [word &opt buf-id bbox page]
   (yomitan/init-schema)
-  (def cands (yomitan/candidate-forms word))
+  (def raw-w (string/trim (or word "")))
   (def max-res (max 1 (or (get-opt :yomitan-max-results) 8)))
+  (def cache-key (string (string/ascii-lower raw-w) "|" max-res))
+  (def cached (get yomitan/lookup-cache cache-key))
   (def pal (theme/palette))
-  (def results @[])
-  (def seen-ids @{})
 
-  (each c cands
-    (when (< (length results) max-res)
-      (def lo (string/ascii-lower c))
-      (def rows
-        (sys/db-query
-          "SELECT t.id, t.expression, t.reading, t.tags, t.score, t.glossary, d.title AS dict_title
-           FROM yomitan_terms t
-           JOIN yomitan_dicts d ON d.id = t.dict_id
-           WHERE LOWER(t.expression) = ?1 OR LOWER(t.reading) = ?1
-           ORDER BY t.score DESC
-           LIMIT ?2;"
-          @[lo max-res]))
-      (each r rows
-        (when (and (< (length results) max-res) (not (get seen-ids (r :id))))
-          (put seen-ids (r :id) true)
-          (def meta
-            (sys/db-query "SELECT mode, data FROM yomitan_meta WHERE expression = ?1;" @[(r :expression)]))
-          (array/push results (merge r {:meta meta}))))))
+  (def results
+    (if cached
+      cached
+      (let [cands (yomitan/candidate-forms raw-w)
+            lo-cands @[]
+            lo-rank @{}]
+        (each c cands
+          (def lo (string/ascii-lower c))
+          (unless (or (empty? lo) (has-key? lo-rank lo))
+            (put lo-rank lo (length lo-cands))
+            (array/push lo-cands lo)))
+        (if (empty? lo-cands)
+          @[]
+          (let [n (length lo-cands)
+                ph (string/join (seq [i :range [1 (+ n 1)]] (string "?" i)) ",")
+                jp? (yomitan/japanese-script? raw-w)
+                fetch-lim (* max-res 4)
+                sql (if jp?
+                      (string
+                        "SELECT id, expression, reading, tags, score, glossary, dict_title FROM ("
+                        "  SELECT t.id, t.expression, t.reading, t.tags, t.score, t.glossary, d.title AS dict_title, 0 AS prio"
+                        "  FROM yomitan_terms t JOIN yomitan_dicts d ON d.id = t.dict_id"
+                        "  WHERE LOWER(t.expression) IN (" ph ")"
+                        "  UNION ALL"
+                        "  SELECT t.id, t.expression, t.reading, t.tags, t.score, t.glossary, d.title AS dict_title, 1 AS prio"
+                        "  FROM yomitan_terms t JOIN yomitan_dicts d ON d.id = t.dict_id"
+                        "  WHERE LOWER(t.reading) IN (" ph ")"
+                        ") ORDER BY prio ASC, score DESC LIMIT ?" (+ n 1) ";")
+                      (string
+                        "SELECT t.id, t.expression, t.reading, t.tags, t.score, t.glossary, d.title AS dict_title"
+                        " FROM yomitan_terms t JOIN yomitan_dicts d ON d.id = t.dict_id"
+                        " WHERE LOWER(t.expression) IN (" ph ")"
+                        " ORDER BY t.score DESC LIMIT ?" (+ n 1) ";"))
+                params @[;lo-cands fetch-lim]
+                raw-rows (db/query sql params)]
+            # Rank candidate matches so exact/canonical forms come before stem fallbacks
+            (sort raw-rows
+                  (fn [a b]
+                    (def ra (or (get lo-rank (string/ascii-lower (or (a :expression) "")))
+                                (get lo-rank (string/ascii-lower (or (a :reading) "")))
+                                999))
+                    (def rb (or (get lo-rank (string/ascii-lower (or (b :expression) "")))
+                                (get lo-rank (string/ascii-lower (or (b :reading) "")))
+                                999))
+                    (if (not= ra rb)
+                      (< ra rb)
+                      (> (or (a :score) 0) (or (b :score) 0)))))
+            (def picked @[])
+            (def seen-ids @{})
+            (def expr-set @{})
+            (each r raw-rows
+              (when (and (< (length picked) max-res) (not (get seen-ids (r :id))))
+                (put seen-ids (r :id) true)
+                (when-let [ex (r :expression)]
+                  (put expr-set ex true))
+                (array/push picked r)))
+            (def meta-by-expr @{})
+            (when (and (> (length picked) 0) (yomitan/has-meta?))
+              (def exprs (keys expr-set))
+              (when (> (length exprs) 0)
+                (def mph (string/join (seq [i :range [1 (+ (length exprs) 1)]] (string "?" i)) ","))
+                (def mrows (db/query (string "SELECT expression, mode, data FROM yomitan_meta WHERE expression IN (" mph ");") exprs))
+                (each m mrows
+                  (def ex (m :expression))
+                  (unless (get meta-by-expr ex)
+                    (put meta-by-expr ex @[]))
+                  (array/push (get meta-by-expr ex) @{:mode (m :mode) :data (m :data)}))))
+            (def out (map (fn [r] (merge r @{:meta (or (get meta-by-expr (r :expression)) @[])})) picked))
+            (when (> (length yomitan/lookup-cache) 512)
+              (table/clear yomitan/lookup-cache))
+            (put yomitan/lookup-cache cache-key out)
+            out)))))
 
   (when (and (> (length results) 0) buf-id)
-    (def info (doc/info buf-id))
-    (def p (or page (when info (info :page)) 1))
-    (def lines @[])
-    (each r (array/slice results 0 (min max-res (length results)))
-      (def rd (if (empty? (or (r :reading) "")) "" (string "  <span foreground=\"" (pal :base07) "\">[" (pango-escape (r :reading)) "]</span>")))
-      (def tg (if (empty? (or (r :tags) "")) "" (string "  <span foreground=\"" (pal :base04) "\">" (pango-escape (r :tags)) "</span>")))
-      (def dname (string "<span foreground=\"" (pal :base04) "\">(" (pango-escape (r :dict_title)) ")</span>"))
-      (def hdr (string "<span size=\"large\" foreground=\"" (pal :base06) "\"><b>" (pango-escape (r :expression)) "</b></span>" rd tg " " dname))
-      (var meta-line "")
-      (when (> (length (r :meta)) 0)
-        (def ms (map |(string ($ :mode) ": " ($ :data)) (r :meta)))
-        (set meta-line (string "\n<span foreground=\"" (pal :base04) "\">" (pango-escape (string/join ms " · ")) "</span>")))
-      (array/push lines (string hdr meta-line "\n<span foreground=\"" (pal :base05) "\">" (pango-escape (r :glossary)) "</span>")))
-    (ui/popover-show buf-id (or bbox [60 90 140 110])
-      {:page p :text (string/join lines "\n\n") :markup true :max-w 460}))
+    (render-yomitan-popover buf-id bbox page results max-res pal))
   results)
 
 (defcmd yomitan/import-file "Import a Yomitan .zip dictionary via portal picker" []
@@ -447,8 +573,10 @@
               (fn [imp err]
                 (if err
                   (ui/notify :error (string "Yomitan import failed: " err))
-                  (ui/notify :info (string/format "Imported '%s': %d terms"
-                                                  (get imp :title p) (get imp :terms 0))))))))
+                  (do
+                    (yomitan/invalidate-cache)
+                    (ui/notify :info (string/format "Imported '%s': %d terms"
+                                                    (get imp :title p) (get imp :terms 0)))))))))
 
         (= paths :fallback)
         (when-let [browser (or commands/file-browser (dyn :verso/file-browser))]

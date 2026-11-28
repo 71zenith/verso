@@ -101,7 +101,7 @@
    :on-enable (fn [buf-id] (dialogue/refresh buf-id))
    :on-disable (fn [buf-id] (overlay/draw-page-layer buf-id :dialogue @[]))})
 
-(defcmd doc/toggle-dialogue-highlight "Toggle dialogue quotation highlighting minor mode" []
+(defcmd dialogue/toggle "Toggle dialogue quotation highlighting minor mode" []
   (when-let [fid (frame/current)
              pid (frame/active-pane fid)
              bid (pane/get-buf pid)]

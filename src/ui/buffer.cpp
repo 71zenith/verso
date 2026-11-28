@@ -177,8 +177,8 @@ std::vector<PageLayerOp> parse_page_layer_ops(Janet arr_or_tuple) {
             op.font_size = num_at(op_items, op_len, 6, 11.0f);
             op.bg_color = op_len >= 8 ? parse_color_or(op_items[7], {0.094f, 0.094f, 0.094f, 0.96f})
                                       : RgbaColor{0.094f, 0.094f, 0.094f, 0.96f};
-            op.border_color = op_len >= 9 ? parse_color_or(op_items[8], {0.3725f, 0.6863f, 1.0f, 1.0f})
-                                          : RgbaColor{0.3725f, 0.6863f, 1.0f, 1.0f};
+            op.border_color = op_len >= 9 ? parse_color_or(op_items[8], {1.0f, 0.6863f, 0.0f, 1.0f})
+                                          : RgbaColor{1.0f, 0.6863f, 0.0f, 1.0f};
             op.has_bg = true;
         } else {
             continue;

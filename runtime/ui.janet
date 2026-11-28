@@ -17,6 +17,18 @@
        (string/replace-all ">" "&gt;")
        (string/replace-all "\"" "&quot;")))
 
+(defn- valid-markup-color [col fallback]
+  (def c (if (string? col) col ""))
+  (var ok (and (= (length c) 7) (= (c 0) 35)))
+  (when ok
+    (for i 1 7
+      (def ch (c i))
+      (unless (or (and (>= ch 48) (<= ch 57))
+                  (and (>= ch 97) (<= ch 102))
+                  (and (>= ch 65) (<= ch 70)))
+        (set ok false))))
+  (if ok c fallback))
+
 (defn ui/find-active-chapter
   "Return {:idx :title :start :end} for `page` within `toc`, or nil if empty."
   [toc page pages]
@@ -51,6 +63,7 @@
     (when (nil? bid) (return :done nil))
 
     (def pal (theme/palette))
+    (def c (fn [k] (valid-markup-color (get pal k) (get config/default-base16 k "#9a9a9a"))))
     (def btype (buf/type bid))
     (def btitle (or (buf/title bid) "verso"))
     (def modes-list (mode/list bid))
@@ -80,26 +93,30 @@
     (def minor-badges @[])
     (when (get ui/zen-state fid)
       (array/push minor-badges "ZEN"))
+    (def recolor-kw (get (or (doc/info bid) @{}) :recolor))
+    (when (or (= recolor-kw :dark) (= recolor-kw :sepia))
+      (array/push minor-badges (if (= recolor-kw :dark) "DARK" "SEPIA")))
     (each m modes-list
       (unless (or (= m :visual-mode) (= m :caret-mode) (= m :hint-mode)
-                  (= m :library-mode) (= m :calibre-mode) (= m :pdf-mode) (= m :epub-mode) (= m :comic-mode)
+                  (= m :dark-mode) (= m :sepia-mode)
+                  (= m :library-mode) (= m :pdf-mode) (= m :epub-mode) (= m :comic-mode)
                   (= m :log-mode))
         (when-let [spec (get modes/registry m)
                    lbl (spec :modeline)]
           (array/push minor-badges lbl))))
 
-    (def sep (string "<span foreground=\"" (pal :base03) "\"> · </span>"))
+    (def sep (string "<span foreground=\"" (c :base03) "\"> · </span>"))
     (def state-col
       (cond
-        (= vim-state "CARET") (pal :base08)
-        (= vim-state "VISUAL") (pal :base09)
-        (= vim-state "HINT") (pal :base0E)
-        true (pal :base05)))
+        (= vim-state "CARET") (c :base08)
+        (= vim-state "VISUAL") (c :base09)
+        (= vim-state "HINT") (c :base0E)
+        true (c :base05)))
     (def vim-mk (string "<span foreground=\"" state-col "\" weight=\"bold\">" (pango-escape vim-state) "</span>"))
     (def minor-mk
       (if (empty? minor-badges)
         ""
-        (string sep "<span foreground=\"" (pal :base04) "\">" (pango-escape (string/join minor-badges " ")) "</span>")))
+        (string sep "<span foreground=\"" (c :base04) "\">" (pango-escape (string/join minor-badges " ")) "</span>")))
 
     (var segs nil)
     (def hfmt (get-opt :headerline-format :default))
@@ -110,10 +127,10 @@
             (ui/set-headerline fid btitle "Locked")
             (ui/set-progress fid 0.0)
             (ui/set-progress-ticks fid @[])
-            (def major-mk (string "<span foreground=\"" (pal :base0A) "\" weight=\"bold\">locked</span>"))
+            (def major-mk (string "<span foreground=\"" (c :base0A) "\" weight=\"bold\">locked</span>"))
             (set segs @{:left (string major-mk sep vim-mk minor-mk)
                         :center ""
-                        :right (string "<span foreground=\"" (pal :base0A) "\">Locked</span>")
+                        :right (string "<span foreground=\"" (c :base0A) "\">Locked</span>")
                         :markup true}))
           (let [p (info :page)
                 pages (max 1 (info :pages))
@@ -144,13 +161,13 @@
                 right-spans @[]]
             (when (and sstat (> (get sstat :total 0) 0))
               (array/push right-spans
-                          (string "<span foreground=\"" (pal :base08) "\" weight=\"bold\">"
+                          (string "<span foreground=\"" (c :base08) "\" weight=\"bold\">"
                                   (pango-escape (string (max 1 (get sstat :current 1)) "/" (get sstat :total 0)))
                                   "</span>")))
             (when (not (empty? eta))
-              (array/push right-spans (string "<span foreground=\"" (pal :base04) "\">" (pango-escape eta) "</span>")))
-            (array/push right-spans (string "<span foreground=\"" (pal :base04) "\">" (pango-escape zoom-part) "</span>"))
-            (array/push right-spans (string "<span foreground=\"" (pal :base05) "\">" (pango-escape page-part) "</span>"))
+              (array/push right-spans (string "<span foreground=\"" (c :base04) "\">" (pango-escape eta) "</span>")))
+            (array/push right-spans (string "<span foreground=\"" (c :base04) "\">" (pango-escape zoom-part) "</span>"))
+            (array/push right-spans (string "<span foreground=\"" (c :base05) "\">" (pango-escape page-part) "</span>"))
 
             (if (function? hfmt)
               (let [res (hfmt {:frame-id fid :buf-id bid :title title :chapter chap-title :page p :pages pages})]
@@ -164,7 +181,7 @@
             (when (get ui/sidebar-state fid false)
               (ui/set-sidebar fid :toc toc (if chap (chap :idx) -1)))
 
-            (def major-mk (string "<span foreground=\"" (pal :base04) "\" weight=\"bold\">" (pango-escape major) "</span>"))
+            (def major-mk (string "<span foreground=\"" (c :base04) "\" weight=\"bold\">" (pango-escape major) "</span>"))
             (set segs
                  @{:left (string major-mk sep vim-mk minor-mk)
                    :center ""
@@ -174,18 +191,19 @@
           (ui/set-headerline fid btitle "")
           (ui/set-progress fid 0.0)
           (ui/set-progress-ticks fid @[])
-          (def major-mk (string "<span foreground=\"" (pal :base04) "\" weight=\"bold\">doc</span>"))
+          (def major-mk (string "<span foreground=\"" (c :base04) "\" weight=\"bold\">doc</span>"))
           (set segs @{:left (string major-mk sep vim-mk minor-mk) :center "" :right "" :markup true})))
       (let [major (cond
                     (= btitle "*Welcome*") "welcome"
                     (= btitle "*Analytics*") "analytics"
                     (= btitle "*Calibre*") "calibre"
-                    (= btitle "*Log*") "log"
+                    (or (= btitle "*Logs*") (= btitle "*Log*")) "log"
+                    (= btype :repl) "repl"
                     (or (= btype :grid) (= btype :list)) "library"
                     (= btype :canvas) "canvas"
                     true "text")
-            major-mk (string "<span foreground=\"" (pal :base04) "\" weight=\"bold\">" (pango-escape major) "</span>")
-            right-mk (string "<span foreground=\"" (pal :base04) "\">" (pango-escape btitle) "</span>")]
+            major-mk (string "<span foreground=\"" (c :base04) "\" weight=\"bold\">" (pango-escape major) "</span>")
+            right-mk (string "<span foreground=\"" (c :base04) "\">" (pango-escape btitle) "</span>")]
         (if (function? hfmt)
           (let [res (hfmt {:frame-id fid :buf-id bid :title btitle :chapter ""})]
             (if (or (table? res) (struct? res))
@@ -285,12 +303,34 @@
   {:priority 70})
 
 (hook/add :on-page-turn :ui-chrome (fn [_buf-id _page] (ui/refresh-chrome)) {:priority 90})
+
+# View resize refit: the native view only reports its allocation; policy lives here.
+(hook/add :on-doc-resize :ui-view-refit
+  (fn [bid w _h old-w]
+    (when (and (> old-w 32) (true? (get-opt :auto-resize-on-window true)))
+      (def info (or (doc/info bid) @{}))
+      (def page (max 1 (or (get info :page) 1)))
+      (def frac (max 0 (min 0.99
+                  (/ (or (get info :y-offset) 0)
+                     (max 1 (get (or (doc/page-size bid page) @{}) :h 1))))))
+      # Preserve the user's zoom and position proportionally; re-fitting to a
+      # config default here would discard manual zoom/scroll on every resize.
+      (doc/set-zoom bid (max 0.25 (min 5.0
+                        (* (or (get info :zoom) 1) (/ w old-w)))))
+      (doc/goto bid page)
+      (doc/scroll bid 0 (* frac (get (or (doc/page-size bid page) @{}) :h 1))
+                  {:smooth false})
+      (ui/refresh-chrome)))
+  {:priority 60})
 (hook/add :on-buf-switch :ui-chrome
   (fn [buf-id]
     (when-let [fid (frame/current)]
       (when-let [t (buf/title buf-id)]
         (frame/set-title fid t))
-      (ui/refresh-chrome fid)))
+      (ui/refresh-chrome fid))
+    # A definition popup belongs to the document that produced it; leaving that
+    # buffer must not leave a stale card floating over the next one.
+    (ui/popover-hide))
   {:priority 90})
 (hook/add :on-doc-open :ui-chrome (fn [_buf-id _path] (ui/refresh-chrome)) {:priority 90})
 (hook/add :on-mode-change :ui-chrome (fn [_buf-id _m _on] (ui/refresh-chrome)) {:priority 90})

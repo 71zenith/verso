@@ -11,12 +11,12 @@
 (defn- safe-exec [sql &opt params]
   (try
     (if params
-      (sys/db-exec sql params)
-      (sys/db-exec sql))
+      (db/exec sql params)
+      (db/exec sql))
     ([_ _] nil)))
 
 (defn storage/init-schema []
-  (sys/db-exec
+  (db/exec
     "CREATE TABLE IF NOT EXISTS documents (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        hash TEXT UNIQUE NOT NULL,
@@ -24,7 +24,7 @@
        title TEXT,
        updated_at INTEGER NOT NULL
      );")
-  (sys/db-exec
+  (db/exec
     "CREATE TABLE IF NOT EXISTS sessions (
        doc_hash TEXT PRIMARY KEY,
        page INTEGER NOT NULL DEFAULT 1,
@@ -34,7 +34,7 @@
        recolor TEXT NOT NULL DEFAULT 'none',
        updated_at INTEGER NOT NULL
      );")
-  (sys/db-exec
+  (db/exec
     "CREATE TABLE IF NOT EXISTS bookmarks (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        doc_hash TEXT NOT NULL,
@@ -43,7 +43,7 @@
        note TEXT DEFAULT '',
        created_at INTEGER NOT NULL
      );")
-  (sys/db-exec
+  (db/exec
     "CREATE TABLE IF NOT EXISTS quickmarks (
        doc_hash TEXT NOT NULL,
        mark TEXT NOT NULL,
@@ -51,7 +51,7 @@
        y_offset REAL NOT NULL DEFAULT 0.0,
        PRIMARY KEY (doc_hash, mark)
      );")
-  (sys/db-exec
+  (db/exec
     "CREATE TABLE IF NOT EXISTS yank_history (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        doc_hash TEXT,
@@ -59,7 +59,7 @@
        text TEXT NOT NULL,
        created_at INTEGER NOT NULL
      );")
-  (sys/db-exec
+  (db/exec
     "CREATE TABLE IF NOT EXISTS library_books (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        path TEXT UNIQUE NOT NULL,
@@ -74,7 +74,7 @@
   (safe-exec "ALTER TABLE library_books ADD COLUMN series TEXT DEFAULT '';")
   (safe-exec "ALTER TABLE library_books ADD COLUMN total_pages INTEGER DEFAULT 0;")
   (safe-exec "ALTER TABLE library_books ADD COLUMN added_at INTEGER DEFAULT 0;")
-  (sys/db-exec
+  (db/exec
     "CREATE VIRTUAL TABLE IF NOT EXISTS library_fts USING fts5(title, author, tags, path);"))
 
 (defn storage/doc-hash [buf-id]
@@ -88,7 +88,7 @@
 (defn storage/upsert-library-book [path title &opt author series tags thumb-path total-pages]
   (when (and path (not (empty? path)))
     (def now (os/time))
-    (sys/db-exec
+    (db/exec
       "INSERT INTO library_books(path, title, author, series, tags, thumb_path, total_pages, added_at)
        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
        ON CONFLICT(path) DO UPDATE SET
@@ -99,8 +99,8 @@
          thumb_path=CASE WHEN excluded.thumb_path != '' THEN excluded.thumb_path ELSE library_books.thumb_path END,
          total_pages=CASE WHEN excluded.total_pages > 0 THEN excluded.total_pages ELSE library_books.total_pages END;"
       @[path (or title path) (or author "") (or series "") (or tags "") (or thumb-path "") (or total-pages 0) now])
-    (sys/db-exec "DELETE FROM library_fts WHERE path = ?1;" @[path])
-    (sys/db-exec
+    (db/exec "DELETE FROM library_fts WHERE path = ?1;" @[path])
+    (db/exec
       "INSERT INTO library_fts(title, author, tags, path) VALUES(?1, ?2, ?3, ?4);"
       @[(or title path) (or author "") (or tags "") path])))
 
@@ -109,12 +109,12 @@
              h (storage/doc-hash buf-id)]
     (unless (info :needs-password)
       (def now (os/time))
-      (sys/db-exec
+      (db/exec
         "INSERT INTO documents(hash, path, title, updated_at)
          VALUES(?1, ?2, ?3, ?4)
          ON CONFLICT(hash) DO UPDATE SET path=excluded.path, title=excluded.title, updated_at=excluded.updated_at;"
         @[h (info :path) (or (info :title) (info :path)) now])
-      (sys/db-exec
+      (db/exec
         "INSERT INTO sessions(doc_hash, page, y_offset, zoom, scroll_mode, recolor, updated_at)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(doc_hash) DO UPDATE SET
@@ -126,7 +126,7 @@
 
 (defn storage/restore-session [buf-id]
   (if-let [h (storage/doc-hash buf-id)]
-    (let [rows (sys/db-query
+    (let [rows (db/query
                  "SELECT page, y_offset, zoom, scroll_mode, recolor FROM sessions WHERE doc_hash = ?1;"
                  @[h])]
       (if (> (length rows) 0)
@@ -144,7 +144,7 @@
     false))
 
 (defn storage/list-recent-docs [&opt limit]
-  (sys/db-query
+  (db/query
     "SELECT d.hash, d.path, d.title, d.updated_at,
             COALESCE(s.page, 1) AS page,
             COALESCE(lb.total_pages, 0) AS total_pages
@@ -158,18 +158,18 @@
 (defn storage/add-bookmark [buf-id title &opt note]
   (when-let [info (doc/info buf-id)
              h (storage/doc-hash buf-id)]
-    (sys/db-exec
+    (db/exec
       "INSERT INTO bookmarks(doc_hash, page, title, note, created_at) VALUES(?1, ?2, ?3, ?4, ?5);"
       @[h (info :page) title (or note "") (os/time)])
     (info :page)))
 
 (defn storage/list-bookmarks [buf-id]
   (if-let [h (storage/doc-hash buf-id)]
-    (sys/db-query "SELECT id, page, title, note FROM bookmarks WHERE doc_hash = ?1 ORDER BY page ASC, id DESC;" @[h])
+    (db/query "SELECT id, page, title, note FROM bookmarks WHERE doc_hash = ?1 ORDER BY page ASC, id DESC;" @[h])
     @[]))
 
 (defn storage/list-all-bookmarks [&opt limit]
-  (sys/db-query
+  (db/query
     "SELECT b.id, b.doc_hash, b.page, b.title, b.note, d.path, COALESCE(d.title, d.path) AS doc_title
      FROM bookmarks b
      LEFT JOIN documents d ON d.hash = b.doc_hash
@@ -180,27 +180,27 @@
 (defn storage/set-quickmark [buf-id mark-char]
   (when-let [info (doc/info buf-id)
              h (storage/doc-hash buf-id)]
-    (sys/db-exec
+    (db/exec
       "INSERT INTO quickmarks(doc_hash, mark, page, y_offset) VALUES(?1, ?2, ?3, ?4)
        ON CONFLICT(doc_hash, mark) DO UPDATE SET page=excluded.page, y_offset=excluded.y_offset;"
       @[h mark-char (info :page) (info :y-offset)])))
 
 (defn storage/get-quickmark [buf-id mark-char]
   (when-let [h (storage/doc-hash buf-id)]
-    (def rows (sys/db-query "SELECT page, y_offset FROM quickmarks WHERE doc_hash = ?1 AND mark = ?2;" @[h mark-char]))
+    (def rows (db/query "SELECT page, y_offset FROM quickmarks WHERE doc_hash = ?1 AND mark = ?2;" @[h mark-char]))
     (when (> (length rows) 0) (rows 0))))
 
 (defn storage/record-yank [buf-id page text]
   (when (and text (not (empty? text)))
     (def h (if buf-id (or (storage/doc-hash buf-id) "") ""))
-    (sys/db-exec
+    (db/exec
       "INSERT INTO yank_history(doc_hash, page, text, created_at) VALUES(?1, ?2, ?3, ?4);"
       @[h (or page 0) text (os/time)])))
 
 (def storage/add-yank storage/record-yank)
 
 (defn storage/list-yanks []
-  (sys/db-query "SELECT id, doc_hash, page, text, created_at FROM yank_history ORDER BY id DESC LIMIT 100;"))
+  (db/query "SELECT id, doc_hash, page, text, created_at FROM yank_history ORDER BY id DESC LIMIT 100;"))
 
 (defn storage/reload-buffer [buf-id &opt cb]
   (when (and buf-id (find |(= $ buf-id) (buf/list)) (= (buf/type buf-id) :document))
@@ -213,7 +213,7 @@
           (ui/notify :warn (string "Reload skipped: " (or err "invalid file")) {:timeout-ms 1800}))
         (when cb (cb ok err))))))
 
-(defcmd doc/reload-current "Reload active document asynchronously from disk" []
+(defcmd doc/reload-active "Reload active document asynchronously from disk" []
   (when-let [fid (frame/current)
              pid (frame/active-pane fid)
              bid (pane/get-buf pid)]

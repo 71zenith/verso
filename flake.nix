@@ -41,7 +41,7 @@
       ];
       ttsBaker = pkgs.python312.pkgs.buildPythonApplication {
         pname = "verso-tts-baker";
-        version = "0.1.0";
+        version = "0.2.0";
         src = ./tools/verso_tts_baker;
         format = "pyproject";
         nativeBuildInputs = [ pkgs.python312.pkgs.hatchling ];
@@ -52,7 +52,7 @@
       };
       versoPkg = pkgs.stdenv.mkDerivation {
         pname = "verso";
-        version = "0.3.0";
+        version = "0.4.0";
         src = self;
 
         nativeBuildInputs = nativeDeps;
@@ -63,7 +63,7 @@
         ];
 
         postFixup = ''
-          install -Dm644 ${./icon.png} $out/share/icons/hicolor/500x500/apps/verso.png
+          install -Dm644 ${./assets/icon.png} $out/share/icons/hicolor/500x500/apps/verso.png
           install -Dm755 ${ttsBaker}/bin/verso-bake $out/bin/verso-bake
           wrapProgram $out/bin/verso \
             --set-default TESSDATA_PREFIX "${pkgs.tesseract}/share/tessdata" \

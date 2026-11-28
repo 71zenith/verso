@@ -9,7 +9,7 @@
 (var analytics/active-session nil)
 
 (defn analytics/init-schema []
-  (sys/db-exec
+  (db/exec
     "CREATE TABLE IF NOT EXISTS page_events (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        doc_hash TEXT NOT NULL,
@@ -18,9 +18,9 @@
        duration_sec INTEGER NOT NULL,
        day_key TEXT NOT NULL
      );")
-  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_pe_day ON page_events(day_key);")
-  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_pe_doc ON page_events(doc_hash);")
-  (sys/db-exec
+  (db/exec "CREATE INDEX IF NOT EXISTS idx_pe_day ON page_events(day_key);")
+  (db/exec "CREATE INDEX IF NOT EXISTS idx_pe_doc ON page_events(doc_hash);")
+  (db/exec
     "CREATE TABLE IF NOT EXISTS book_stats (
        doc_hash TEXT PRIMARY KEY,
        title TEXT DEFAULT '',
@@ -53,11 +53,11 @@
   (when (and dur doc-hash (not (empty? doc-hash)))
     (def ts (or ts-start (- (os/time) dur)))
     (def day (analytics/day-key ts))
-    (sys/db-exec
+    (db/exec
       "INSERT INTO page_events(doc_hash, page, ts_start, duration_sec, day_key)
        VALUES(?1, ?2, ?3, ?4, ?5);"
       @[doc-hash (or page 1) ts dur day])
-    (sys/db-exec
+    (db/exec
       "INSERT INTO book_stats(doc_hash, title, total_pages, total_sec, filtered_pages, last_page, last_read_ts)
        VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6)
        ON CONFLICT(doc_hash) DO UPDATE SET
@@ -73,13 +73,22 @@
 (defn analytics/avg-sec-per-page [doc-hash]
   (def fallback (/ 60.0 (max 0.1 (or (get-opt :default-pages-per-min) 1.0))))
   (if (and doc-hash (not (empty? doc-hash)))
-    (let [rows (sys/db-query
+    (let [rows (db/query
                  "SELECT total_sec, filtered_pages FROM book_stats WHERE doc_hash = ?1;"
                  @[doc-hash])]
       (if (and (> (length rows) 0) (> (get (rows 0) :filtered_pages 0) 0))
         (/ (get (rows 0) :total_sec) (get (rows 0) :filtered_pages))
         fallback))
     fallback))
+
+(defn analytics/global-sec-per-page []
+  (def rows (db/query "SELECT COALESCE(SUM(total_sec), 0) AS s, COALESCE(SUM(filtered_pages), 0) AS p FROM book_stats;"))
+  (def r (if (> (length rows) 0) (rows 0) @{}))
+  (def total-sec (get r :s 0))
+  (def pages (get r :p 0))
+  (if (> pages 0)
+    (/ total-sec pages)
+    (/ 60.0 (max 0.1 (or (get-opt :default-pages-per-min) 1.0)))))
 
 (defn analytics/format-eta [total-sec]
   (cond
@@ -94,7 +103,15 @@
   (if (or (nil? total-pages) (<= total-pages 0) (<= total-pages cur-page))
     ""
     (let [rem-pages (- total-pages cur-page)
-          spp (analytics/avg-sec-per-page doc-hash)]
+          spp
+          (if (and doc-hash (not (empty? doc-hash)))
+            (let [rows (db/query
+                          "SELECT total_sec, filtered_pages FROM book_stats WHERE doc_hash = ?1;"
+                          @[doc-hash])]
+              (if (and (> (length rows) 0) (>= (get (rows 0) :filtered_pages 0) 3))
+                (/ (get (rows 0) :total_sec 0) (get (rows 0) :filtered_pages 1))
+                (analytics/global-sec-per-page)))
+            (analytics/global-sec-per-page))]
       (analytics/format-eta (* rem-pages spp)))))
 
 (defn analytics/flush-active []
@@ -117,7 +134,7 @@
              :ts-start (os/time)}))))
 
 (defn- streak-days []
-  (def rows (sys/db-query "SELECT DISTINCT day_key FROM page_events ORDER BY day_key DESC;"))
+  (def rows (db/query "SELECT DISTINCT day_key FROM page_events ORDER BY day_key DESC;"))
   (if (empty? rows)
     0
     (do
@@ -145,7 +162,7 @@
     (def pad 30)
     (def ops @[[:clear (pal :base00)]])
 
-    (def tot-row (let [r (sys/db-query "SELECT COALESCE(SUM(total_sec), 0) AS s, COALESCE(SUM(filtered_pages), 0) AS p, COUNT(*) AS b FROM book_stats;")]
+    (def tot-row (let [r (db/query "SELECT COALESCE(SUM(total_sec), 0) AS s, COALESCE(SUM(filtered_pages), 0) AS p, COUNT(*) AS b FROM book_stats;")]
                    (if (> (length r) 0) (r 0) @{:s 0 :p 0 :b 0})))
     (def tot-sec (get tot-row :s 0))
     (def tot-hrs (string/format "%.1fh" (/ tot-sec 3600.0)))
@@ -169,7 +186,7 @@
       (array/push ops [:text (+ x 14) (+ card-y 12) lbl {:color (pal :base04) :size 11 :font mono}])
       (array/push ops [:text (+ x 14) (+ card-y 34) val {:color col :size 19 :font mono :bold true}]))
 
-    (def day-rows (sys/db-query "SELECT day_key, SUM(duration_sec) AS sec FROM page_events GROUP BY day_key;"))
+    (def day-rows (db/query "SELECT day_key, SUM(duration_sec) AS sec FROM page_events GROUP BY day_key;"))
     (def day-map @{})
     (each r day-rows (put day-map (r :day_key) (r :sec)))
 
@@ -204,7 +221,7 @@
     (def tx (if tod-inline tod-x pad))
     (def ty (if tod-inline cal-y (+ cal-top (* 7 (+ cell gap)) 28)))
     (array/push ops [:text tx ty "TIME OF DAY (WEEKDAY x HOUR)" {:color (pal :base04) :size 11.5 :font mono :bold true}])
-    (def all-events (sys/db-query "SELECT ts_start, duration_sec FROM page_events ORDER BY id DESC LIMIT 4000;"))
+    (def all-events (db/query "SELECT ts_start, duration_sec FROM page_events ORDER BY id DESC LIMIT 4000;"))
     (def grid @{})
     (each ev all-events
       (def d (os/date (ev :ts_start) true))

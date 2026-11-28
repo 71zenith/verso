@@ -2,6 +2,7 @@
 #include "doc/doc_view.hpp"
 #include "ui/app.hpp"
 #include "ui/canvas_view.hpp"
+#include "ui/frame.hpp"
 #include "ui/list_view.hpp"
 
 #include <algorithm>
@@ -112,6 +113,12 @@ void PaneTree::attach_view_to_leaf(PaneNode *leaf, BufId buf_id) {
         gtk_widget_add_controller(tv, GTK_EVENT_CONTROLLER(click));
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), tv);
         leaf->view_widget = scrolled;
+        break;
+    }
+    case BufType::Repl: {
+        if (Frame *f = App::instance().get_frame(leaf->frame_id)) {
+            leaf->view_widget = f->create_repl_pane_widget(leaf->pane_id, buf_id);
+        }
         break;
     }
     }
@@ -392,7 +399,116 @@ void PaneTree::balance() {
             int pos = (n->orientation == GTK_ORIENTATION_HORIZONTAL) ? (w / 2) : (h / 2);
             if (pos > 20) {
                 gtk_paned_set_position(GTK_PANED(n->paned), pos);
+                gtk_widget_queue_resize(n->paned);
             }
+        }
+        self(self, n->first.get());
+        self(self, n->second.get());
+    };
+    rec(rec, root_.get());
+    redraw_all();
+}
+
+namespace {
+
+struct SplitAncestor {
+    PaneNode *split = nullptr;
+    bool in_first = true;
+};
+
+bool collect_ancestors(PaneNode *node, PaneId target, std::vector<SplitAncestor> &out) {
+    if (!node) return false;
+    if (node->is_leaf) {
+        return node->pane_id == target;
+    }
+    if (collect_ancestors(node->first.get(), target, out)) {
+        out.push_back({node, true});
+        return true;
+    }
+    if (collect_ancestors(node->second.get(), target, out)) {
+        out.push_back({node, false});
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool PaneTree::resize_pane(PaneId pane_id, const std::string &dir, int delta_px) {
+    std::vector<SplitAncestor> chain;
+    if (!collect_ancestors(root_.get(), pane_id, chain) || chain.empty()) {
+        return false;
+    }
+    bool horiz = (dir == "wider" || dir == "narrower" || dir == "left" || dir == "right");
+    bool vert = (dir == "taller" || dir == "shorter" || dir == "up" || dir == "down");
+    if (!horiz && !vert) return false;
+    GtkOrientation want = horiz ? GTK_ORIENTATION_HORIZONTAL : GTK_ORIENTATION_VERTICAL;
+
+    for (const auto &anc : chain) {
+        PaneNode *sp = anc.split;
+        if (!sp || !sp->paned || sp->orientation != want) continue;
+
+        int total = horiz ? gtk_widget_get_width(sp->paned) : gtk_widget_get_height(sp->paned);
+        if (total <= 160) total = 800;
+        int cur_pos = gtk_paned_get_position(GTK_PANED(sp->paned));
+        int step = std::max(16, delta_px);
+        int signed_delta = 0;
+        if (dir == "left" || dir == "up") {
+            signed_delta = -step;
+        } else if (dir == "right" || dir == "down") {
+            signed_delta = step;
+        } else if (dir == "wider" || dir == "taller") {
+            signed_delta = anc.in_first ? step : -step;
+        } else {
+            signed_delta = anc.in_first ? -step : step;
+        }
+
+        int max_pos = std::max(80, total - 80);
+        int next_pos = std::clamp(cur_pos + signed_delta, 80, max_pos);
+        if (next_pos == cur_pos) return false;
+        push_undo();
+        gtk_paned_set_position(GTK_PANED(sp->paned), next_pos);
+        gtk_widget_queue_resize(sp->paned);
+        return true;
+    }
+    return false;
+}
+
+bool PaneTree::set_split_ratio(PaneId pane_id, double ratio) {
+    std::vector<SplitAncestor> chain;
+    if (!collect_ancestors(root_.get(), pane_id, chain) || chain.empty()) {
+        return false;
+    }
+    PaneNode *sp = chain.front().split;
+    if (!sp || !sp->paned) return false;
+    int total = (sp->orientation == GTK_ORIENTATION_HORIZONTAL)
+                    ? gtk_widget_get_width(sp->paned)
+                    : gtk_widget_get_height(sp->paned);
+    if (total <= 160) total = 800;
+    double r = std::clamp(ratio, 0.1, 0.9);
+    int next_pos = std::clamp(static_cast<int>(std::llround(r * total)), 80, std::max(80, total - 80));
+    push_undo();
+    gtk_paned_set_position(GTK_PANED(sp->paned), next_pos);
+    gtk_widget_queue_resize(sp->paned);
+    return true;
+}
+
+void PaneTree::redraw_all() {
+    auto rec = [&](auto &self, PaneNode *n) -> void {
+        if (!n) return;
+        if (n->is_leaf) {
+            if (n->view_widget) {
+                if (LR_IS_DOC_VIEW(n->view_widget)) {
+                    lr_doc_view_invalidate(LR_DOC_VIEW(n->view_widget));
+                } else if (LR_IS_CANVAS_VIEW(n->view_widget)) {
+                    lr_canvas_view_invalidate(LR_CANVAS_VIEW(n->view_widget));
+                } else if (LR_IS_LIST_VIEW(n->view_widget)) {
+                    gtk_widget_queue_resize(n->view_widget);
+                } else {
+                    gtk_widget_queue_draw(n->view_widget);
+                }
+            }
+            return;
         }
         self(self, n->first.get());
         self(self, n->second.get());

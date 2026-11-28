@@ -19,6 +19,7 @@ enum class BufType {
     List,
     Grid,
     Text,
+    Repl,
 };
 
 enum class DocRecolorMode {
@@ -35,7 +36,7 @@ struct PageLayerOp {
     float line_width = 1.0f;
     RgbaColor color{};
     RgbaColor bg_color{0.094f, 0.094f, 0.094f, 0.96f};
-    RgbaColor border_color{0.3725f, 0.6863f, 1.0f, 1.0f};
+    RgbaColor border_color{1.0f, 0.6863f, 0.0f, 1.0f};
     bool has_bg = true;
     std::string text;
     float font_size = 11.0f;

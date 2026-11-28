@@ -1,12 +1,20 @@
 #include "ui/overlay.hpp"
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
+#include "ui/readline_keys.hpp"
 
 #include <algorithm>
+#include <cctype>
 
 namespace lr {
 
 namespace {
+
+bool is_eval_sym_char(char c) {
+    unsigned char u = static_cast<unsigned char>(c);
+    return std::isalnum(u) || c == ':' || c == '-' || c == '_' || c == '/' || c == '*' ||
+           c == '?' || c == '!' || c == '+' || c == '<' || c == '>' || c == '=';
+}
 
 OverlayItem parse_overlay_item(Janet v) {
     OverlayItem item;
@@ -115,14 +123,30 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
     if (mode_str == "search") mode_ = OverlayMode::Search;
     else if (mode_str == "which-key") mode_ = OverlayMode::WhichKey;
     else if (mode_str == "password") mode_ = OverlayMode::Password;
+    else if (mode_str == "eval") mode_ = OverlayMode::Eval;
     else mode_ = OverlayMode::Picker;
 
     std::string preset = jhelp::opt_string_field(opts, "preset").value_or(
-        mode_ == OverlayMode::Search ? "wide" : "compact");
-    int panel_w = (preset == "wide") ? std::max(760, default_width_ + 120) : std::max(600, default_width_);
+        (mode_ == OverlayMode::Search || mode_ == OverlayMode::Eval) ? "wide" : "compact");
+    int panel_w = (preset == "wide" || mode_ == OverlayMode::Eval)
+        ? std::max(760, default_width_ + 120)
+        : std::max(600, default_width_);
     if (auto w = jhelp::opt_number_field(opts, "width")) {
         panel_w = std::clamp(static_cast<int>(*w), 460, 1280);
     }
+
+    history_.clear();
+    Janet hist_val = jhelp::opt_field(opts, "history");
+    const Janet *hist_arr = nullptr;
+    int32_t hist_len = 0;
+    if (janet_indexed_view(hist_val, &hist_arr, &hist_len)) {
+        for (int32_t i = 0; i < hist_len; ++i) {
+            std::string h = jhelp::to_std_string(hist_arr[i]);
+            if (!h.empty()) history_.push_back(std::move(h));
+        }
+    }
+    history_cursor_ = static_cast<int>(history_.size());
+    history_draft_.clear();
 
     std::string prompt = jhelp::opt_string_field(opts, "prompt").value_or("");
     const bool show_side_prompt = (mode_ == OverlayMode::WhichKey && !prompt.empty());
@@ -252,6 +276,9 @@ void OverlayPanel::close(bool invoke_callback) {
     on_select_.reset();
     items_.clear();
     selected_idx_ = -1;
+    history_.clear();
+    history_cursor_ = -1;
+    history_draft_.clear();
 
     if (invoke_callback) {
         if (JanetFunction *fn = cb.as_function()) {
@@ -309,16 +336,41 @@ void OverlayPanel::set_items(Janet items_val, const std::string &counter_overrid
         if (!gtk_widget_has_focus(entry_)) {
             gtk_widget_grab_focus(entry_);
         }
-        gtk_editable_set_position(GTK_EDITABLE(entry_), -1);
-        gtk_editable_select_region(GTK_EDITABLE(entry_), -1, -1);
+        if (mode_ != OverlayMode::Eval) {
+            gtk_editable_set_position(GTK_EDITABLE(entry_), -1);
+            gtk_editable_select_region(GTK_EDITABLE(entry_), -1, -1);
+        }
     }
+}
+
+std::string OverlayPanel::current_eval_token(int *out_start_byte, int *out_cursor_byte) const {
+    std::string s = current_query();
+    int char_pos = entry_ ? gtk_editable_get_position(GTK_EDITABLE(entry_)) : 0;
+    size_t pos = detail::utf8_char_to_byte(s, char_pos);
+    size_t start = pos;
+    while (start > 0 && is_eval_sym_char(s[start - 1])) {
+        --start;
+    }
+    if (out_start_byte) *out_start_byte = static_cast<int>(start);
+    if (out_cursor_byte) *out_cursor_byte = static_cast<int>(pos);
+    return s.substr(start, pos - start);
 }
 
 void OverlayPanel::refresh_from_source(const std::string &query) {
     Janet src = items_source_.get();
     if (janet_checktype(src, JANET_FUNCTION)) {
+        std::string arg_str = query;
+        if (mode_ == OverlayMode::Eval) {
+            arg_str = current_eval_token();
+            if (arg_str.empty()) {
+                items_.clear();
+                selected_idx_ = -1;
+                rebuild_rows();
+                return;
+            }
+        }
         Janet out = janet_wrap_nil();
-        Janet arg = jhelp::make_str(query);
+        Janet arg = jhelp::make_str(arg_str);
         if (JanetVm::instance().pcall(janet_unwrap_function(src), 1, &arg, &out)) {
             set_items(out, counter_override_);
         }
@@ -351,9 +403,9 @@ void OverlayPanel::update_counter() {
         }
     }
     if (total_sel == 0) {
-        gtk_label_set_text(GTK_LABEL(counter_lbl_), "[0 / 0]");
+        gtk_label_set_text(GTK_LABEL(counter_lbl_), "[0/0]");
     } else {
-        std::string s = "[" + std::to_string(std::max(1, cur_sel)) + " / " + std::to_string(total_sel) + "]";
+        std::string s = "[" + std::to_string(std::max(1, cur_sel)) + "/" + std::to_string(total_sel) + "]";
         gtk_label_set_text(GTK_LABEL(counter_lbl_), s.c_str());
     }
 }
@@ -519,11 +571,62 @@ void OverlayPanel::move_selection(int delta) {
     fire_highlight();
 }
 
+void OverlayPanel::scroll_list_by(double dy) {
+    if (!scroll_ || !gtk_widget_get_visible(scroll_)) return;
+    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_))) {
+        double lower = gtk_adjustment_get_lower(vadj);
+        double upper = gtk_adjustment_get_upper(vadj);
+        double page = gtk_adjustment_get_page_size(vadj);
+        double max_val = std::max(lower, upper - page);
+        double next = std::clamp(gtk_adjustment_get_value(vadj) + dy, lower, max_val);
+        gtk_adjustment_set_value(vadj, next);
+    }
+}
+
+double OverlayPanel::list_scroll_value() const {
+    if (!scroll_) return 0.0;
+    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_))) {
+        return gtk_adjustment_get_value(vadj);
+    }
+    return 0.0;
+}
+
+bool OverlayPanel::accept_eval_completion() {
+    if (mode_ != OverlayMode::Eval || !entry_ ||
+        selected_idx_ < 0 || selected_idx_ >= static_cast<int>(items_.size())) {
+        return false;
+    }
+    const auto &it = items_[static_cast<size_t>(selected_idx_)];
+    if (it.group_header) return false;
+    const std::string sym = !it.id.empty() ? it.id : it.title;
+    if (sym.empty()) return false;
+
+    std::string s = current_query();
+    int start_b = 0, cur_b = 0;
+    current_eval_token(&start_b, &cur_b);
+    std::string next = s.substr(0, static_cast<size_t>(start_b)) + sym + s.substr(static_cast<size_t>(cur_b));
+    int new_char_pos = detail::utf8_byte_to_char(next, static_cast<size_t>(start_b) + sym.size());
+
+    updating_text_ = true;
+    gtk_editable_set_text(GTK_EDITABLE(entry_), next.c_str());
+    gtk_editable_set_position(GTK_EDITABLE(entry_), new_char_pos);
+    gtk_editable_select_region(GTK_EDITABLE(entry_), new_char_pos, new_char_pos);
+    updating_text_ = false;
+
+    items_.clear();
+    selected_idx_ = -1;
+    rebuild_rows();
+    return true;
+}
+
 void OverlayPanel::activate_selected() {
     if (mode_ == OverlayMode::None) return;
     Janet payload = janet_wrap_nil();
-    if (selected_idx_ >= 0 && selected_idx_ < static_cast<int>(items_.size()) &&
-        !items_[static_cast<size_t>(selected_idx_)].group_header) {
+    if (mode_ == OverlayMode::Eval || mode_ == OverlayMode::Password || is_text_prompt_) {
+        const char *txt = gtk_editable_get_text(GTK_EDITABLE(entry_));
+        payload = jhelp::make_str(txt ? txt : "");
+    } else if (selected_idx_ >= 0 && selected_idx_ < static_cast<int>(items_.size()) &&
+               !items_[static_cast<size_t>(selected_idx_)].group_header) {
         payload = items_[static_cast<size_t>(selected_idx_)].raw.get();
     } else {
         const char *txt = gtk_editable_get_text(GTK_EDITABLE(entry_));
@@ -531,7 +634,8 @@ void OverlayPanel::activate_selected() {
     }
     JanetRoot payload_root(payload);
     JanetRoot cb = on_select_;
-    bool close_after = (mode_ == OverlayMode::Picker || mode_ == OverlayMode::Password || mode_ == OverlayMode::Search);
+    bool close_after = (mode_ == OverlayMode::Picker || mode_ == OverlayMode::Password ||
+                        mode_ == OverlayMode::Search || mode_ == OverlayMode::Eval);
     if (close_after) {
         close(false);
     }
@@ -579,6 +683,7 @@ bool OverlayPanel::handle_key(guint keyval, GdkModifierType state) {
 
     bool ctrl_held = (state & GDK_CONTROL_MASK) != 0;
     bool alt_held = (state & GDK_ALT_MASK) != 0;
+    bool shift_held = (state & GDK_SHIFT_MASK) != 0;
     if (keyval == GDK_KEY_Escape || (ctrl_held && (keyval == GDK_KEY_g || keyval == GDK_KEY_G))) {
         close(true);
         return true;
@@ -587,21 +692,73 @@ bool OverlayPanel::handle_key(guint keyval, GdkModifierType state) {
         cycle_marginalia();
         return true;
     }
+    if (ctrl_held && (shift_held || keyval == GDK_KEY_N) && (keyval == GDK_KEY_N || keyval == GDK_KEY_n)) {
+        scroll_list_by(64.0);
+        return true;
+    }
+    if (ctrl_held && (shift_held || keyval == GDK_KEY_P) && (keyval == GDK_KEY_P || keyval == GDK_KEY_p)) {
+        scroll_list_by(-64.0);
+        return true;
+    }
     if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
         activate_selected();
         return true;
     }
-    if (keyval == GDK_KEY_Down || keyval == GDK_KEY_Tab ||
-        (ctrl_held && (keyval == GDK_KEY_n || keyval == GDK_KEY_j || keyval == GDK_KEY_N || keyval == GDK_KEY_J))) {
+    if (mode_ == OverlayMode::Eval) {
+        if (keyval == GDK_KEY_Tab) {
+            if (!items_.empty()) {
+                accept_eval_completion();
+            } else {
+                refresh_from_source(current_query());
+            }
+            return true;
+        }
+        bool hist_prev = (alt_held && !ctrl_held && (keyval == GDK_KEY_p || keyval == GDK_KEY_P)) ||
+                         (keyval == GDK_KEY_Up && items_.empty());
+        bool hist_next = (alt_held && !ctrl_held && (keyval == GDK_KEY_n || keyval == GDK_KEY_N)) ||
+                         (keyval == GDK_KEY_Down && items_.empty());
+        if (hist_prev && !history_.empty()) {
+            int n = static_cast<int>(history_.size());
+            if (history_cursor_ < 0 || history_cursor_ >= n) {
+                history_draft_ = current_query();
+                history_cursor_ = n;
+            }
+            if (history_cursor_ > 0) --history_cursor_;
+            updating_text_ = true;
+            gtk_editable_set_text(GTK_EDITABLE(entry_), history_[static_cast<size_t>(history_cursor_)].c_str());
+            gtk_editable_set_position(GTK_EDITABLE(entry_), -1);
+            updating_text_ = false;
+            return true;
+        }
+        if (hist_next && !history_.empty()) {
+            int n = static_cast<int>(history_.size());
+            updating_text_ = true;
+            if (history_cursor_ + 1 < n) {
+                ++history_cursor_;
+                gtk_editable_set_text(GTK_EDITABLE(entry_), history_[static_cast<size_t>(history_cursor_)].c_str());
+            } else {
+                history_cursor_ = n;
+                gtk_editable_set_text(GTK_EDITABLE(entry_), history_draft_.c_str());
+            }
+            gtk_editable_set_position(GTK_EDITABLE(entry_), -1);
+            updating_text_ = false;
+            return true;
+        }
+    }
+    if (entry_ && handle_readline_entry_key(GTK_ENTRY(entry_), keyval, state, kill_ring_, mode_ != OverlayMode::Password)) {
+        return true;
+    }
+    if (keyval == GDK_KEY_Down || (mode_ != OverlayMode::Eval && keyval == GDK_KEY_Tab) ||
+        (ctrl_held && !shift_held && (keyval == GDK_KEY_n || keyval == GDK_KEY_N))) {
         move_selection(1);
         return true;
     }
     if (keyval == GDK_KEY_Up || keyval == GDK_KEY_ISO_Left_Tab ||
-        (ctrl_held && (keyval == GDK_KEY_p || keyval == GDK_KEY_k || keyval == GDK_KEY_P || keyval == GDK_KEY_K))) {
+        (ctrl_held && !shift_held && (keyval == GDK_KEY_p || keyval == GDK_KEY_P))) {
         move_selection(-1);
         return true;
     }
-    if (keyval == GDK_KEY_Page_Down || (ctrl_held && (keyval == GDK_KEY_v || keyval == GDK_KEY_V))) {
+    if (keyval == GDK_KEY_Page_Down) {
         move_selection(8);
         return true;
     }

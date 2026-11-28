@@ -6,6 +6,28 @@ namespace lr {
 inline constexpr const char *kDefaultThemeCss = R"CSS(
 * {
   border-radius: 0px;
+  outline-width: 0px;
+  outline-style: none;
+}
+
+entry:focus,
+entry:focus-within,
+entry:focus-visible,
+textview:focus,
+textview:focus-within,
+textview:focus-visible,
+button:focus-visible,
+row:focus-visible,
+flowboxchild:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+entry selection,
+textview text selection,
+label selection {
+  background-color: #2c2c2c;
+  color: #ffffff;
 }
 
 window.lr-window {
@@ -122,29 +144,29 @@ window.lr-window {
 }
 
 .lr-repl-drawer {
-  background-color: #181818;
-  border-top: 1px solid #2c2c2c;
-  padding: 6px 10px;
+  background-color: #121212;
+  padding: 14px 18px;
 }
 
 .lr-repl-history {
-  background-color: #141414;
-  border: 1px solid #2c2c2c;
+  background-color: transparent;
+  border: none;
   color: #e6e6e6;
   font-family: "Helix Mono", "IBM Plex Mono", monospace;
   font-size: 12.5px;
-  padding: 6px 8px;
+  padding: 0px 0px 10px 0px;
 }
 
 .lr-repl-history text {
-  background-color: #141414;
+  background-color: transparent;
   color: #e6e6e6;
 }
 
 .lr-repl-prompt-bar {
-  background-color: #1c1c1c;
-  border: 1px solid #2c2c2c;
-  padding: 3px 8px;
+  background-color: transparent;
+  border: none;
+  padding: 10px 0px 2px 0px;
+  margin-top: 8px;
 }
 
 .lr-repl-prompt-label {
@@ -152,7 +174,7 @@ window.lr-window {
   font-family: "Helix Mono", "IBM Plex Mono", monospace;
   font-size: 12.5px;
   font-weight: 700;
-  margin-right: 4px;
+  margin-right: 6px;
 }
 
 .lr-repl-entry {
@@ -270,7 +292,7 @@ window.lr-window {
 .lr-overlay-counter {
   color: #9a9a9a;
   font-family: "Helix Mono", "IBM Plex Mono", monospace;
-  font-size: 11px;
+  font-size: 9.5px;
 }
 
 .lr-overlay-panel scrolledwindow,
@@ -341,7 +363,7 @@ window.lr-window {
 }
 
 .lr-wk-group {
-  color: #5fafff;
+  color: #e0a030;
   font-family: "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 12.5px;
   font-weight: 600;
@@ -460,7 +482,7 @@ window.lr-window {
 .lr-grid-view child:selected .lr-list-card,
 .lr-series-flow flowboxchild:selected .lr-list-card {
   background-color: #282828;
-  border-color: #5fafff;
+  border-color: #ffaf00;
 }
 
 .lr-list-title {
@@ -486,7 +508,7 @@ window.lr-window {
 .lr-audio-bar {
   background-color: #1c1c1c;
   border: 1px solid #444444;
-  border-radius: 12px;
+  border-radius: 0px;
   box-shadow: 0 10px 28px rgba(0,0,0,0.6);
   color: #e6e6e6;
   min-height: 48px;
@@ -497,7 +519,7 @@ window.lr-window {
   background-color: transparent;
   background-image: none;
   border: none;
-  border-radius: 6px;
+  border-radius: 0px;
   box-shadow: none;
   color: #e6e6e6;
   font-family: "Helix Mono", "IBM Plex Mono", monospace;
@@ -527,7 +549,7 @@ window.lr-window {
 .lr-audio-speaker {
   background-color: #1c1c1c;
   border: 1px solid #444444;
-  border-radius: 5px;
+  border-radius: 0px;
   color: #5fafff;
   font-family: "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 13px;
@@ -539,7 +561,7 @@ window.lr-window {
   background-color: #1c1c1c;
   background-image: none;
   border: 1px solid #444444;
-  border-radius: 5px;
+  border-radius: 0px;
   box-shadow: none;
   color: #e6e6e6;
   font-family: "Helix Mono", "IBM Plex Mono", monospace;

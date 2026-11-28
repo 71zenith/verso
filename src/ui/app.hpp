@@ -32,30 +32,47 @@ struct WatchEntry {
     JanetRoot callback;
 };
 
+struct AppLaunchOpts {
+    bool debug_init = false;
+    std::filesystem::path init_file;
+    std::string eval_expr;
+    std::vector<std::string> load_files;
+    std::vector<std::string> files;
+};
+
 class App {
 public:
     static App &instance();
 
-    int run_daemon(const std::filesystem::path &sock_path, const std::filesystem::path &runtime_dir);
+    int run_daemon(const std::filesystem::path &sock_path,
+                   const std::filesystem::path &runtime_dir,
+                   const AppLaunchOpts &opts = {});
     void quit();
 
     WorkerPool &worker_pool() { return pool_; }
     bool is_daemon_running() const { return daemon_running_; }
+    const AppLaunchOpts &cli_opts() const { return launch_opts_; }
 
     // Input & Theme & Scrollbars
     bool is_capture_mode() const { return capture_mode_; }
     void set_capture_mode(bool capture);
     void load_css(const std::string &css);
-    void set_view_opts(double zoom_min, double zoom_max, bool wheel_zoom_on_cursor, bool smooth_scroll = true) {
+    void set_view_opts(double zoom_min,
+                       double zoom_max,
+                       bool wheel_zoom_on_cursor,
+                       bool smooth_scroll = true,
+                       bool auto_resize = true) {
         zoom_min_ = std::clamp(zoom_min, 0.05, 1.0);
         zoom_max_ = std::clamp(zoom_max, 1.0, 16.0);
         wheel_zoom_on_cursor_ = wheel_zoom_on_cursor;
         smooth_scroll_ = smooth_scroll;
+        auto_resize_ = auto_resize;
     }
     double zoom_min() const { return zoom_min_; }
     double zoom_max() const { return zoom_max_; }
     bool wheel_zoom_on_cursor() const { return wheel_zoom_on_cursor_; }
     bool smooth_scroll() const { return smooth_scroll_; }
+    bool auto_resize() const { return auto_resize_; }
     void set_magnifier_opts(double radius, double zoom, const RgbaColor *border_color, float border_width) {
         mag_radius_ = std::clamp(radius, 48.0, 320.0);
         mag_zoom_ = std::clamp(zoom, 1.25, 6.0);
@@ -83,6 +100,9 @@ public:
     bool close_pane(PaneId pane_id);
     bool close_other_panes(PaneId pane_id);
     void balance_panes(FrameId fid);
+    bool resize_pane_dir(PaneId pane_id, const std::string &dir, int delta_px);
+    bool set_pane_ratio(PaneId pane_id, double ratio);
+    void redraw_frame_panes(FrameId fid);
     bool focus_pane_dir(FrameId fid, const std::string &dir);
     bool swap_pane_dir(FrameId fid, const std::string &dir);
     bool undo_pane_layout(FrameId fid);
@@ -127,6 +147,10 @@ private:
     App() = default;
     ~App() = default;
 
+    int run_gtk_lifecycle(const std::filesystem::path &sock_path,
+                          const std::filesystem::path &runtime_dir,
+                          const AppLaunchOpts &opts);
+    bool run_startup_scripts(std::string &err_out);
     static void on_app_activate(GtkApplication *gtk_app, gpointer user_data);
     void init_css();
     void call_hook_safe(const char *hook_name, const std::vector<Janet> &args);
@@ -135,16 +159,22 @@ private:
     IpcServer ipc_;
     std::filesystem::path sock_path_;
     std::filesystem::path runtime_dir_;
+    AppLaunchOpts launch_opts_;
+    int exit_code_ = 0;
+    guint sigint_id_ = 0;
+    guint sigterm_id_ = 0;
 
     GtkApplication *gtk_app_ = nullptr;
     GtkCssProvider *css_provider_ = nullptr;
     bool daemon_running_ = false;
     bool held_ = false;
+    bool quitting_ = false;
     bool capture_mode_ = true;
     double zoom_min_ = 0.25;
     double zoom_max_ = 5.0;
     bool wheel_zoom_on_cursor_ = true;
     bool smooth_scroll_ = true;
+    bool auto_resize_ = true;
     double mag_radius_ = 120.0;
     double mag_zoom_ = 2.5;
     RgbaColor mag_border_color_{0.3725f, 0.6863f, 1.0f, 0.95f};

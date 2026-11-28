@@ -43,6 +43,12 @@
   (def info (doc/info buf-id))
   (def src-page (or anchor-page (get link :src-page) (when info (info :page)) 1))
   (def bbox (or anchor-bbox (get link :bbox) [40 60 120 80]))
+  (def pal (theme/palette))
+  (defn pango-esc [s]
+    (->> (string (or s ""))
+         (string/replace-all "&" "&amp;")
+         (string/replace-all "<" "&lt;")
+         (string/replace-all ">" "&gt;")))
   (if (or (nil? dest-page) (<= dest-page 0))
     (ui/notify :info (string "Link: " (or (link :uri) (link :target) "")) {:timeout-ms 2000})
     (if (and info (not (info :reflowable)))
@@ -50,8 +56,8 @@
             dy (or (get link :dest-y) 0.0)
             rx0 (max 0.0 (- dx 28.0))
             ry0 (if (> dy 0.0) (max 0.0 (- dy 16.0)) 36.0)
-            rx1 (+ rx0 440.0)
-            ry1 (+ ry0 190.0)]
+            rx1 (+ rx0 520.0)
+            ry1 (+ ry0 220.0)]
         (doc/render-region buf-id dest-page [rx0 ry0 rx1 ry1] 1.8
           (fn [tex-id meta-or-err]
             (cleanup-last-tex)
@@ -61,20 +67,30 @@
                 (ui/popover-show buf-id bbox
                   {:page src-page
                    :tex-id tex-id
-                   :text (string/format "Page %d · dbl-click to jump" dest-page)
-                   :max-w 440}))
-              (let [sr (doc/stext-range buf-id dest-page 0 360)
+                   :markup true
+                   :text (string "<span foreground=\"" (pal :base06) "\"><b>Page " dest-page "</b></span>  "
+                                 "<span foreground=\"" (pal :base04) "\">· double-click to jump</span>")
+                   :max-w 620}))
+              (let [sr (doc/stext-range buf-id dest-page 0 460)
                     txt (string/trim (or (get sr :text) ""))]
                 (ui/popover-show buf-id bbox
                   {:page src-page
-                   :text (if (empty? txt) (string "Page " dest-page " · dbl-click to jump (" meta-or-err ")") txt)
-                   :max-w 420}))))))
-      (let [sr (doc/stext-range buf-id dest-page 0 400)
+                   :markup true
+                   :text (string "<span foreground=\"" (pal :base06) "\"><b>Page " dest-page "</b></span>  "
+                                 "<span foreground=\"" (pal :base04) "\">· double-click to jump</span>\n\n"
+                                 "<span foreground=\"" (pal :base05) "\">"
+                                 (pango-esc (if (empty? txt) (string "(" meta-or-err ")") txt))
+                                 "</span>")
+                   :max-w 620}))))))
+      (let [sr (doc/stext-range buf-id dest-page 0 520)
             txt (string/trim (or (get sr :text) ""))]
         (ui/popover-show buf-id bbox
           {:page src-page
-           :text (if (empty? txt) (string "Page " dest-page " · dbl-click to jump") txt)
-           :max-w 420})))))
+           :markup true
+           :text (string "<span foreground=\"" (pal :base06) "\"><b>Page " dest-page "</b></span>  "
+                         "<span foreground=\"" (pal :base04) "\">· double-click to jump</span>\n\n"
+                         "<span foreground=\"" (pal :base05) "\">" (pango-esc txt) "</span>")
+           :max-w 620})))))
 
 (defn footnote/find-link-at [buf-id page &opt bbox]
   (def links (doc/links buf-id page))

@@ -38,7 +38,10 @@ bool Database::open(const std::filesystem::path &path) {
         "PRAGMA journal_mode=WAL;"
         "PRAGMA synchronous=NORMAL;"
         "PRAGMA foreign_keys=ON;"
-        "PRAGMA busy_timeout=5000;";
+        "PRAGMA busy_timeout=5000;"
+        "PRAGMA cache_size=-32768;"
+        "PRAGMA mmap_size=268435456;"
+        "PRAGMA temp_store=MEMORY;";
     if (sqlite3_exec(db_, pragmas, nullptr, nullptr, &errmsg) != SQLITE_OK) {
         if (errmsg) sqlite3_free(errmsg);
     }

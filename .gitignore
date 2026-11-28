@@ -23,3 +23,8 @@ __pycache__/
 !third_party/
 !third_party/janet/
 !third_party/janet/*
+
+# Local Python virtualenvs (never commit)
+.venv/
+**/.venv/
+tools/verso_tts_baker/.venv/

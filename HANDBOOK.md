@@ -4,7 +4,7 @@
 > engine code. This handbook documents the language idioms, runtime modules, native subsystems,
 > configuration surfaces, and test suites that make up the application.
 >
-> **Scope:** verso 0.3 (`CMakeLists.txt`).
+> **Scope:** verso 0.4 (`CMakeLists.txt`).
 >
 > **Maintenance rule:** This document is the canonical technical reference for verso. Whenever
 > commands, options, APIs, or architecture change, update the matching section here directly.
@@ -73,7 +73,7 @@ verso is a document reader for PDF, EPUB and CBZ files. Two design choices shape
 | Layer | What it owns | You touch it? |
 |---|---|---|
 | Native core (`src/`) | pixels, surfaces, worker threads, sockets, storage driver | no |
-| Scripting bridge (`bindings.cpp` + `src/ext/`) | flat namespace of builtins (`doc/goto`, `ui/notify`, `sys/db-query`, `discord/*`) | you call these |
+| Scripting bridge (`bindings.cpp` + `src/ext/`) | flat namespace of builtins (`doc/goto`, `ui/notify`, `db/query`, `discord/*`) | you call these |
 | Runtime (`runtime/*.janet`) | commands, hooks, keymaps, pickers, themes, options, plugins | you write these |
 
 ### Startup sequence (why order matters)
@@ -131,19 +131,25 @@ modules only requires restarting the daemon (or `SPC f R` / `config/reload` to r
 
 ```
 Usage: verso [OPTIONS] [FILES...]
-  --daemon            Run background verso daemon
-  --socket <path>     Unix domain socket path
-  --no-spawn          Do not auto-spawn daemon when socket unreachable
-  -e <expr>           Evaluate Janet expression in daemon
-  --version           Print version and exit
-  -h, --help          Show help
+  --daemon                Start the IPC daemon detached in the background
+  --restart               Stop the running daemon and start a fresh one
+  --stop, --kill-daemon   Stop the running daemon gracefully
+  --status                Check the daemon on --socket
+  --init-file <path>      Load an alternate init.janet
+  --debug-init            Verbose Janet init diagnostics
+  -l, --load <file>       Load a Janet script at startup
+  -e <expr>               Evaluate Janet expression through the daemon
+  --socket <path>         Unix domain socket path
+  --no-spawn              Fail instead of spawning when the socket is unreachable
+  --version               Print version and exit
+  -h, --help              Show help
 ```
 
 Useful while developing:
 
 ```sh
 verso -e '(ui/notify :info "hello from CLI")'
-verso -e '(frame/screenshot "/tmp/shot.png")'
+VERSO_TEST_MODE=1 verso -e '(frame/screenshot "/tmp/shot.png")'
 verso -e '(each bid (buf/list) (print bid " " (buf/title bid)))'
 verso -e '(hook/list :on-doc-open)'
 ```
@@ -187,12 +193,12 @@ saving changes triggers `config/reload` automatically.
 | `session.janet` | Workspace snapshot and restore (frames, panes, open documents) |
 | `analytics.janet` | Page dwell tracking, reading ETA estimation, canvas statistics dashboard |
 | `dialogue.janet` | Dialogue quote-span detection and highlighting mode |
-| `repl.janet` | Symbol completion & documentation extraction for the live REPL |
+| `repl.janet` | Symbol completion, command history, print primitives, drawer/window REPL presentation, M-x eval bridge |
 | `log.janet` | Unified colorized `*Log*` buffer (`:log-mode`); font size from `:ui-log-font-size` |
 | `welcome.janet` | Minimal centered `*Welcome*` canvas dashboard with env username and rotating Base16 accents |
 | `library.janet` | `*Library*` grid/list catalog browser, thumbnail cache, Calibre import merge |
-| `plugins/footnote.janet` | Link click/double-click handling, cursor tracking, theme-aware peek popovers |
-| `plugins/yomitan.janet` | Auto-download EN+JP dictionaries, zip import, script routing, deinflection lookup popover |
+| `plugins/footnote.janet` | Link click/double-click handling, peek popovers (anchored to the word, hidden on buffer switch) |
+| `plugins/yomitan.janet` | Auto-download EN+JP dictionaries, startup DB warm-up, zip import, script routing, deinflection lookup popover |
 | `plugins/ocr.janet` | Page/region/document OCR command wrappers |
 | `plugins/magnifier.janet` | Circular magnifier lens mode (`m` / `SPC t m`), lens zoom/radius adjustments |
 | `plugins/calibre.janet` | Series-divided Calibre grid (`*Calibre*`, `SPC f c`), `#series_index` card formatting |
@@ -206,7 +212,7 @@ saving changes triggers `config/reload` automatically.
 | `src/janet/` | `vm.*`, `bindings.*`, `helpers.hpp` | VM lifecycle, core & extension cfuns, Janet↔C++ bindings |
 | `src/core/` | `types.hpp`, `database.*`, `jobs.*`, `ipc.*`, `worker_pool.*` | Typed IDs, SQLite WAL engine, job registry, socket IPC, thread pool |
 | `src/doc/` | `doc_backend.hpp`, `mupdf_doc.*`, `cbz_doc.*`, `doc_view.*` | Document backends, GPU recoloring, hit-testing, viewport easing, selection |
-| `src/ui/` | `app.*`, `frame.*`, `pane.*`, `buffer.*`, `overlay.*`, `popover.*`, `canvas_view.*`, `list_view.*`, `theme_css.hpp` | Frame window tree, mini audio bar, key/mouse dispatch, Corfu & hover popups, CSS |
+| `src/ui/` | `app.*`, `frame.*`, `pane.*`, `buffer.*`, `overlay.*`, `popover.*`, `canvas_view.*`, `list_view.*`, `readline_keys.hpp`, `theme_css.hpp` | Frame window tree, mini audio bar, key/mouse dispatch, readline primitives, Corfu & hover popups, CSS |
 | `src/ext/` | `http_ext.*`, `json_ext.*`, `fs_watch_ext.*`, `fuzzy_ext.*`, `img_ext.*`, `zip_ext.*`, `crypto_ext.*`, `portal_ext.*`, `ocr_ext.*`, `calibre_ext.*`, `discord_ext.*`, `audio_ext.*`, `proc_ext.*` | Asynchronous/extension builtins, miniaudio engine, line subprocess runner & IPC clients |
 | `third_party/` | `janet/`, `miniaudio/` | Vendored Janet 1.43.1 amalgamation & miniaudio 0.11.21 (`FLAC`/`WAV`/`MP3`) |
 | `src/main.cpp` | — | CLI parsing, runtime resolution, client/daemon fork handoff |
@@ -506,7 +512,8 @@ App-defined macros (not core): `defcmd`, `defopt`, `define-theme`, `defmode`.
 Non-core namespaces you will call but that are **not** Janet standard library: `sys/`, `doc/`,
 `buf/`, `pane/`, `frame/`, `overlay/`, `canvas/`, `text/`, `list/`, `input/`, `ui/`, `json/`,
 `orderless/`, `http/`, `fs/`, `crypto/`, `zip/`, `yomitan/`, `portal/`, `ocr/`, `calibre/`,
-`img/`, `daemon/`, `sim/`. See [§6](#6-the-c-engine-interface-core-cfuns) and
+`img/`, `daemon/`, `db/`. Test-only `sim/*` and `frame/screenshot` are registered only when
+`VERSO_TEST_MODE=1`. See [§6](#6-the-c-engine-interface-core-cfuns) and
 [§7](#7-the-c-engine-interface-extension-modules).
 
 #### 4.8.9 Beginner gotcha cheat-sheet
@@ -572,7 +579,7 @@ The largest module. Contains:
 
 - continuous document navigation/scroll/zoom/fit commands (`doc/next-page`, `doc/zoom-in`, `doc/fit-width`, …),
   including `J`/`K` next/prev page, `s` = fit-width, `a` = fit-best, `+`/`-` zoom, `0` reset, `m` magnifier toggle;
-- pane/frame/buffer commands (`pane/split-*`, `buf/kill-current`, `file/open-portal`, …) plus late-bound `commands/open-path` and `commands/file-browser`;
+- pane/frame/buffer commands (`pane/split-*`, `buf/kill`, `file/open-portal`, …) plus late-bound `commands/open-path` and `commands/file-browser`;
 - CARET → VISUAL two-stage selection (`v`) anchored at the active search hit or visible viewport content (`doc/caret-anchor`) with explicit yank (mouse selection never auto-yanks);
 - jump list (`C-o`/`C-i`);
 - hint-jump mode (`f`, `F`, `;`) with Nyxt-style labels positioned above links;
@@ -607,16 +614,20 @@ dwell analytics; see [§12](#12-persistence-sqlite-schemas).
 
 ### `dialogue.janet`, `repl.janet`, `log.janet`, `welcome.janet`, `library.janet`
 
-Focused UI and helper modules: quote highlighting, symbol-only REPL completion + hover doc metadata,
-colorized Pango-markup `*Log*` with `:log-mode` zoom (`+`/`-`/`0`/`c`), minimal centered canvas
-dashboard (username from env with non-repeating rotating Base16 accent colors), and `*Library*` grid.
+Focused UI and helper modules: quote highlighting; REPL command history, print primitives
+(`repl/print`, `println`, `printf`, `pp`, `ok`, `info`, `warn`, `err`, `hr`, `table`, `color`),
+`describe/functions` and `eval/expression`; big colorized `*Logs*` buffer with `:log-mode` vim keys
+(`j/k/h/l`, `d/u`, `J/K`, `gg/G`, `/`, `n/N`, `y` — no `c` binding); minimal centered canvas dashboard
+(username from env with non-repeating rotating Base16 accent colors); `*Library*` grid.
 
 ### `plugins/`
 
 - `footnote.janet`: on single-click on a link → show theme-aware preview popover; double-click → follow;
   right-click → cancel.
-- `yomitan.janet`: auto-download EN+JP dictionaries on daemon start, import zips into SQLite,
-  Unicode-script routing + deinflection, themed popover results.
+- `yomitan.janet`: startup DB warm-up + auto-download EN+JP dictionaries, import zips into SQLite
+  (invalidating lookup caches on completion), Unicode-script routing + deinflection, themed popover
+  results. Result popovers are centered for normal lookups and anchored to the word for point lookups;
+  they never follow the mouse and are hidden when the buffer changes.
 - `ocr.janet`: command wrappers around `ocr/*` cfuns.
 - `magnifier.janet`: circular magnifying lens mode (`m` / `SPC t m`, `:magnifier-mode`) wrapping
   `doc/set-magnifier` and `doc/set-magnifier-opts` with configurable lens zoom, radius, and border.
@@ -667,7 +678,7 @@ there is nothing to link or import. Names are `<prefix>/<name>` because `binding
 | `(frame/is-fullscreen frame-id)` | bool | |
 | `(frame/chrome-state frame-id)` | table or nil | `:topbar :modeline :sidebar :repl :fullscreen :audio-bar` (bool) and `:audio-bar-height` (`int`). |
 | `(frame/serialize frame-id)` | table or nil | `:frame-id :width :height :focused-pane :tree` — see [§8](#8-data-shapes-cheat-sheet). |
-| `(frame/screenshot frame-id path)` / `(frame/screenshot path)` | bool | Saves a PNG of the frame; used by tests/simulations. |
+| `(frame/screenshot frame-id path)` / `(frame/screenshot path)` | bool | **Test-only** (`VERSO_TEST_MODE=1`); saves a PNG of the frame. |
 
 ### 6.2 `pane/*` — splits
 
@@ -699,7 +710,7 @@ there is nothing to link or import. Names are `<prefix>/<name>` because `binding
 
 ### 6.4 `text/*` — text buffers
 
-`(text/set-content buf-id str)`, `(text/append buf-id str)`,
+`(text/set-content buf-id str)`,
 `(text/append-markup buf-id pango-markup)` → bool (also scrolls attached views to end);
 `(text/get-content buf-id)` → string (raw UTF-8 bytes) or nil.
 
@@ -723,7 +734,6 @@ buffer, else the first attached pane.
 | `(doc/magnifier-active? buf-id)` | bool; returns active state on focused/first document view. |
 | `(doc/set-magnifier-opts {:radius :zoom :border-color :border-width})` | true; updates lens geometry/border and redraws document panes. |
 | `(doc/set-recolor buf-id :none|:dark|:sepia &opt {:bg hex :fg hex :contrast f})` | nil. |
-| `(doc/set-epub-css buf-id css &opt opts callback)` | async; callback `(ok, err)`; opts `:width :height :em :use-doc-css`. |
 | `(doc/set-epub-layout buf-id opts &opt callback)` | async; opts `:width :height :font-size :ignore-publisher-css :css`; callback `(ok, err)`. |
 | `(doc/render-region buf-id page [x0 y0 x1 y1] scale callback)` | async; callback `(tex-id, {:w :h})` or `(nil, err)`; applies active buffer recolor theme. Free texture with `img/free`. |
 | `(doc/extract-cover src out-png &opt target-h callback)` | async; callback `(ok, out-path)`. |
@@ -779,7 +789,7 @@ Invalid ops are silently skipped; passing a non-indexed value clears the canvas.
 | `(list/set-items buf-id items-array)` | Each item table: `:id :section :title :sub :meta :thumb-path :progress`. Original Janet value is retained and passed to callbacks. |
 | `(list/set-layout buf-id :list|:grid|:sectioned-grid &opt {:cols 4 :thumb-h 200})` | `:list`, flat `:grid`, or header-grouped `:sectioned-grid`. |
 | `(list/on-activate buf-id callback)` / `(list/on-select buf-id callback)` | Callback receives the raw item value. |
-| `(list/move-selection buf-id delta)` / `(list/move-selection-2d buf-id dx dy)` | nil. |
+| `(list/move-selection buf-id delta)` / `(list/move-selection buf-id dx dy)` | nil. |
 | `(list/activate-selected buf-id)` | nil. |
 
 ### 6.8 `overlay/*` — minibuffer / picker panel
@@ -845,34 +855,42 @@ Real example (`vim.janet`, hint labels):
 | `(ui/set-sidebar frame-id :toc|:search|:none &opt data active-idx)` | data rows `{:title :page :meta :children}`, `active-idx` is **0-based** |
 | `(ui/set-sidebar-width frame-id px)` | nil |
 | `(ui/toggle-topbar frame-id &opt show)` / `(ui/toggle-repl frame-id &opt show)` | bool |
-| `(ui/repl-print frame-id str)` | nil |
 | `(ui/notify :info|:warn|:error msg &opt {:timeout-ms 3000})` | toast |
 | `(ui/load-css css-string)` | global application stylesheet provider |
-| `(ui/popover-show buf-id [x0 y0 x1 y1] {:page :text :tex-id :max-w :markup})` | anchor bbox is **document-space** |
-| `(ui/popover-hide)` | nil |
+| `(ui/popover-show buf-id [x0 y0 x1 y1] {:page :text :tex-id :max-w :markup :center})` | anchor bbox is **document-space**; `:center true` centers the card for lookups with no word at point |
+| `(ui/popover-hide)` | nil; also fires on `:on-buf-switch` so stale cards never linger |
 | `(ui/set-audio-bar frame-id opts)` | show/hide & update docked mini player bar (`:visible :playing :pos-ms :duration-ms :speed :speaker :speaker-color :title`) |
 | `(ui/on-audio-bar-action frame-id callback)` | callback `(action value)` for `:play-pause`, `:stop`, `:seek-ms`, `:skip-back`, `:skip-fwd`, `:prev-chapter`, `:cycle-speed` |
 
+### 6.3b `buf/current` and `buf/info`
+
+`(buf/current)` returns the active pane's buffer id (nil without a frame). `(buf/info buf-id)` returns
+`{:id :title :type :internal :path}` — one call instead of composing `buf/type`, `buf/title` and
+`doc/info`.
+
 ### 6.10 `input/*` — input mode & clipboard
 
-- `(input/set-mode :capture|:passthrough)` — anything other than `:passthrough` enables capture.
-- `(input/get-mode)` → `:capture` or `:passthrough`.
+- `(input/mode &opt :capture|:passthrough)` — with no argument returns `:capture` or `:passthrough`; passing a keyword sets it.
 - `(input/clipboard-set text)` — nil.
 - `(input/clipboard-get &opt callback)` — async form: callback gets one string (empty on error);
   without callback it spins the main loop briefly and returns the string.
+
+### 6.11a `db/*` — SQLite
+
+`(db/exec sql &opt params)` and `(db/query sql &opt params)` are the SQLite primitives previously
+under `sys/*`.
 
 ### 6.11 `sys/*` — SQLite, jobs, timers
 
 | Call | Returns / notes |
 |---|---|
-| `(sys/db-exec sql &opt params)` | `{:changes :last-id}`; panics on SQL error. Params are an array/tuple; `?1`, `?2` placeholders. |
-| `(sys/db-query sql &opt params)` | array of rows keyed by **column name as keyword**; BLOB → buffer, NULL → nil. |
+| `(db/exec sql &opt params)` | `{:changes :last-id}`; panics on SQL error. Params are an array/tuple; `?1`, `?2` placeholders. |
+| `(db/query sql &opt params)` | array of rows keyed by **column name as keyword**; BLOB → buffer, NULL → nil. |
 | `(sys/job-spawn name task-fn &opt on-progress on-done)` | `JobId`. Task runs on main thread; if it takes args it receives `(progress-fn done-fn)`. Hooks `:on-job-done` / `:on-job-error` fire. |
-| `(sys/job-list)` | array of `{:id :name :progress :status}` (+ `:error`); statuses `:running :done :error`. |
 | `(sys/timer ms callback)` | `TimerId`; one-shot, callback takes no args, fires on main thread. |
 | `(sys/timer-cancel timer-id)` | bool. |
 
-### 6.12 `daemon/*` and `sim/*`
+### 6.12 `daemon/*` and `sim/*` (test-only)
 
 - `(daemon/quit)` → true; `(daemon/set-activation-token token)` → nil.
 - `(sim/key frame-id key-str)` or `(sim/key key-str)` → bool; injects a key into dispatch.
@@ -962,7 +980,6 @@ Used by `storage.janet` (auto-reload) and `init.janet` (user config hot-reload).
 ### 7.7 `crypto/*`
 
 `(crypto/xxhash bytes)` → 16-hex-char XXH3; `(crypto/sha256 bytes)` → 64-hex-char SHA-256;
-`(crypto/sha256-file path)` → 64-hex-char digest of a file. All synchronous.
 
 `storage.janet` uses `crypto/xxhash` of the document path as the document hash key.
 
@@ -991,7 +1008,7 @@ Used by `storage.janet` (auto-reload) and `init.janet` (user config hot-reload).
 - `(ocr/document buf-id &opt lang callback)` → `JobId`; writes pages into the `ocr_pages_fts`
   FTS5 table and calls back with the **number** of pages OCR'd. Repeated runs append (no delete).
 
-### 7.10 `calibre/load-library`
+### 7.10 `calibre/load-library` (Janet)
 
 `(calibre/load-library dir callback)` → true (expands leading `~/` and resolves segments
 case-insensitively on disk so `"~/docs/books/kindle"` matches `Kindle`); callback
@@ -1112,8 +1129,7 @@ Runs external CLI processes on `WorkerPool` (`src/ext/proc_ext.cpp`) so `sys/job
 |---|---|
 | `overlay/state` | `{:open :mode :query :placeholder :prompt-visible :counter-visible :selected-idx :selected-title :count}` |
 | `ui/set-sidebar` row | `{:title|:snippet :page :meta :children [...]}` (flattened recursively) |
-| `sys/job-list` row | `{:id :name :progress :status [:error]}` |
-| `sys/db-query` row | keyword column names; nil/number/string/buffer values |
+| `db/query` row | keyword column names; nil/number/string/buffer values |
 | Picker item | `{:id :title :sub :hint :marginalia :group-header ...}` plus any custom keys you want back in `:on-select` |
 | `frame/chrome-state` | `{:topbar :modeline :sidebar :repl :fullscreen}` |
 
@@ -1193,6 +1209,8 @@ visibility, or search state updates in `ui/refresh-chrome`.
 `defcmd` (in `commands.janet`) expands to a `defn` in the caller's scope plus
 `(commands/register "name" "desc" function)`. That registration is what makes it appear in `M-x`
 and in `help/bindings`. **Every command you want discoverable must be a `defcmd`.**
+
+Command names follow `<domain>/<verb>` (for example `doc/recolor-dark`, `tts/toggle-play`, `pane/undo`, `session/save`).
 
 ### Modes
 
@@ -1292,9 +1310,11 @@ in-entry `:placeholder` text only on password (`"Enter Password"`) and free-text
 (hiding `[Enter / Esc]` and empty counters), and right-aligned `[n / m]` counters only on
 selection pickers and live search.
 
-The live REPL popup shows a compact **symbol-only** candidate list paired with a hover-triggered
-documentation popup beside it. Pressing `ESC` (or `C-g`) once closes both the completion popup and
-REPL drawer and restores focus to the active pane.
+The live REPL popup shows a compact **symbol-only** candidate list paired with a hover-triggered,
+scrollable documentation popup. `C-n`/`C-p` scroll an open definition popover (global keymap →
+`ui/popover-scroll`) and the completion list when no doc popup is shown; `C-S-n`/`C-S-p` also work in
+the REPL entry. `ESC` (or `C-g`) dismisses only the suggestion — it never closes the REPL. The REPL is
+closed with `repl/toggle` (or `q` in the window-buffer mode). See `:repl-display` below.
 
 ### Which-key, short labels, and the "less text" pass
 
@@ -1332,23 +1352,27 @@ Groups:
 1. **Theme/colors**: `:theme`, `:toggle-themes`, `:dark-mode-contrast`, `:base00`…`:base0F`
 2. **Typography/spacing**: `:ui-font-sans`, `:ui-font-mono`, `:ui-font-size-*`, `:ui-log-font-size` (`16`), `:ui-padding-scale`, `:ui-bar-height`, `:sidebar-width`, `:overlay-width`
 3. **Chrome/Dashboard**: `:show-headerline`, `:show-modeline`, `:header-progress-mode`, `:header-progress-ticks`, `:headerline-format`, `:modeline-format`, `:startup-view`, `:dashboard-username` (`""` auto-resolves `$USER`/`$LOGNAME`/`$USERNAME`), `:dashboard-accent-color` (`""` rotates Base16 palette accents per visit)
-4. **Scroll/zoom/layout**: `:smooth-scroll`, `:scroll-step`, `:move-screen-ratio`, `:default-fit-mode`, `:zoom-step`, `:zoom-min`, `:zoom-max`, `:wheel-zoom-on-cursor`
+4. **Scroll/zoom/layout**: `:smooth-scroll`, `:scroll-step`, `:move-screen-ratio`, `:default-fit-mode`, `:zoom-step`, `:zoom-min`, `:zoom-max`, `:wheel-zoom-on-cursor`, `:auto-resize-on-window`
 5. **EPUB**: `:epub-page-width/height`, `:epub-font-size/family/path`, `:epub-line-height`, `:epub-margin-x/y`, `:epub-text-align`, `:epub-ignore-publisher-css`, `:epub-custom-css`
 6. **CBZ**: `:comic-disable-recolor`, `:comic-default-fit-mode`
 7. **Search/completion**: `:search-case-mode`, `:search-regex`, `:search-wrap`, `:search-debounce-ms`, `:search-highlight-all`, `:marginalia-style`, `:which-key-delay-ms`
 8. **Sessions/reload/zen**: `:session-auto-restore`, `:session-save-debounce-ms`, `:auto-reload`, `:auto-reload-debounce-ms`, `:zen-fullscreen`
 9. **Plugins**: `:calibre-library-path` (`"~/docs/books/kindle"`), `:yomitan-dict-dir`, `:yomitan-auto-download`, `:yomitan-default-dicts`, `:yomitan-auto-script-route`, `:yomitan-max-results`, `:ocr-language`, `:dialogue-quote-pairs`, `:dialogue-dim-narration`, `:analytics-min-dwell-sec`, `:analytics-max-dwell-sec`, `:default-pages-per-min`, `:magnifier-radius`, `:magnifier-zoom`, `:magnifier-border-width`, `:magnifier-border-color`
 10. **Discord RPC**: `:discord-rpc-enabled`, `:discord-client-id`, `:discord-show-title`, `:discord-show-chapter`, `:discord-show-page`, `:discord-idle-text`
-11. **Offline Multi-Voice TTS**: `:tts-baker-cmd` (`"uv run --project tools/verso_tts_baker verso-bake"`), `:tts-audio-dir` (`""` -> `$XDG_CACHE_HOME/verso/tts`), `:tts-engine` (`:pocket` | `:kitten`), `:tts-model`, `:tts-attribution-mode` (`:llm` | `:heuristic` | `:narrator-only`), `:tts-llm-endpoint`, `:tts-llm-model`, `:tts-narrator-voice` (`"alba"`), `:tts-default-speed` (`1.0`), `:tts-pause-dialogue-ms` (`180`), `:tts-pause-paragraph-ms` (`350`)
+11. **REPL**: `:repl-display` (`:drawer` below the modeline | `:window` in the current pane; `:split` is an alias), `:repl-height`, `:repl-welcome-message` ("REPL ready.")
+12. **Offline Multi-Voice TTS**: `:tts-baker-cmd` (`"verso-bake"`; source checkouts can set the uv command), `:tts-audio-dir` (`""` -> `$XDG_CACHE_HOME/verso/tts`), `:tts-engine` (`:pocket` | `:kitten`), `:tts-model`, `:tts-attribution-mode` (`:llm` | `:heuristic` | `:narrator-only`), `:tts-llm-endpoint`, `:tts-llm-model`, `:tts-narrator-voice` (`"alba"`), `:tts-default-speed` (`1.0`), `:tts-pause-dialogue-ms` (`180`), `:tts-pause-paragraph-ms` (`350`)
 
 ### Themes and stylesheet generation
 
 `:theme` styles **both** document rendering (`:recolor` `:dark`, `:sepia`, or `:none`) **and** UI
 chrome/overlays/popovers via `(theme/palette theme-kw)` in `config/build-theme-css`. Built-in themes
-are `:verso-dark` (`:dark`), `:mono-light` (`:none`), and `:sepia` (`:sepia`), cycled by `theme/toggle`
-(`SPC t T`). Inline footnote link peeks (`doc/render-region`) apply the buffer's active `:recolor`
+are `:dark` (`:dark`), `:light` (`:none`), and `:sepia` (`:sepia`), cycled by `theme/toggle`
+(`SPC t T`). The old names `:verso-dark`, `:verso-light` and `:mono-light` remain accepted aliases
+and normalize via `(theme/canonical-name ...)`. User `:baseXX` overrides always apply to the theme
+selected as the configured default, including when that default is set through `(theme/load :light)` in
+`init.janet`. Inline footnote link peeks (`doc/render-region`) apply the buffer's active `:recolor`
 matrix so peek previews match `:dark`, `:sepia`, or light rendering faithfully. `.lr-audio-bar` always
-uses `(theme/palette :verso-dark)` (`#262626` / `base02`) so the collapsible mini audio bar stays dark
+uses `(theme/palette :dark)` (`#262626` / `base02`) so the collapsible mini audio bar stays dark
 regardless of active reading theme. Define more variants with `(define-theme :name (merge config/default-base16 {:recolor :sepia}))`.
 
 `theme/palette` merges the default Base16 map, the registered theme, and user-set color overrides
@@ -1407,7 +1431,7 @@ Database path: `$VERSO_DB_PATH`, else `$XDG_DATA_HOME/verso/verso.db`, else
 | `tts_chapters(doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine, updated_at)` | `tts` | baked chapter audio index |
 | `tts_words(doc_hash, chapter_idx, seq, start_ms, end_ms, page, word_idx, speaker, bboxes_json)` | `tts` | word-level timestamps & bboxes (`idx_tts_words_time`, `idx_tts_words_page`) |
 
-Use `sys/db-query` / `sys/db-exec` directly for anything custom. Always use `?1`-style parameters,
+Use `db/query` / `db/exec` directly for anything custom. Always use `?1`-style parameters,
 never string interpolation, and wrap optional schema migrations in `try`.
 
 ---
@@ -1429,6 +1453,10 @@ Client payloads:
 Janet-side handlers live in `init.janet`. If the socket is unreachable, the client forks a daemon
 (unless `--no-spawn`) and waits ~3 s. The systemd user unit runs `verso --daemon` as a `Type=simple`
 service tied to `graphical-session.target`. Desktop activation passes file URIs as positional args.
+A Janet startup/config error exits with status 2, which the unit lists in
+`RestartPreventExitStatus` so a broken `init.janet` cannot cause a restart loop. Control flags
+(`--status`, `--stop`, `--daemon`, `--restart`) are handled before the normal client path
+decision; `--no-spawn` cannot be combined with the two flags that must spawn a daemon.
 
 Useful probes:
 
@@ -1451,7 +1479,8 @@ verso --no-spawn -e '(daemon/quit)'
 |---|---|
 | `ctest --test-dir build --output-on-failure` | `verso-tests` native + Janet core integration tests |
 | `build/verso-tests` | standalone binary for core unit tests |
-| `bash tests/test_ipc_e2e.sh` | full daemon lifecycle, IPC, keybindings, password PDFs, auto-reload, sessions |
+| `bash tests/test_ipc_e2e.sh` | full daemon lifecycle, IPC, keybindings, password PDFs, auto-reload, sessions, REPL/window/split regressions |
+| `bash tests/test_user_library.sh` | opt-in: real `~/docs/books/Kindle` Calibre merge and a real CBZ from `~/dl`; skips when absent |
 | `python3 tests/test_portal_dbus.py` | 3-tier isolated D-Bus portal file chooser tests (desktop, impl backend, fallback) |
 | `bash tests/test_visual_audit.sh` | headless capture of 4 focused screenshots (password prompt, M-x prompt, circular magnifier, Calibre series grid) |
 | `python3 tests/generate_fixtures.py` | regenerates `build/test_fixtures` (needs `mutool`) |
@@ -1473,7 +1502,7 @@ type-ahead never clobbers the query.
 
 ### Simulation and visual auditing
 
-`sim/*` cfuns plus `frame/screenshot` drive UI states directly from Janet for automated functional and
+`sim/*` cfuns plus `frame/screenshot` are registered only with `VERSO_TEST_MODE=1` and drive UI states directly from Janet for automated functional and
 visual verification:
 
 ```janet
@@ -1553,11 +1582,12 @@ Key invariants maintained across the v0.3 codebase:
   `init-caret` anchors `v` on the active search hit or `(doc/caret-anchor bid)` inside the visible
   viewport rather than jumping to page index `0`.
 - **REPL & Corfu completions:** Corfu lists display symbol names cleanly without inline doc bloat,
-  revealing full documentation in a side hover popup (`.lr-corfu-doc-popup`). A single `ESC`/`C-g`
-  closes both popups and drawer and restores focus to the active pane.
-- **Colorized `*Log*`:** `log.janet` emits Pango-marked timestamped lines via
-  `text/append-markup`; font size comes from `:ui-log-font-size` (default `16`) in config, and `:log-mode`
-  only binds `c` (clear).
+  revealing full documentation in a scrollable side hover popup (`.lr-corfu-doc-popup`). `ESC`/`C-g`
+  dismisses the suggestion only; `repl/toggle` closes the REPL. `:repl-display :window` opens the REPL
+  as a normal buffer in the current pane (no auto-split — split manually first if desired).
+- **Colorized `*Logs*`:** `log.janet` emits Pango-marked timestamped lines via
+  `text/append-markup`; font size comes from `:ui-log-font-size` (default `16`), `:log-mode` provides
+  vim-style scrolling/search/yank keys, and there is no `c` clear binding.
 - **3-tier file picker:** `portal/open-file` tries `org.freedesktop.portal.Desktop`, then discovered
   `org.freedesktop.impl.portal.desktop.*` backends (3 s timeout), then invokes `:fallback` so
   `commands/file-browser` opens the in-app navigator cleanly.
@@ -1652,12 +1682,31 @@ translucency, redraw on `:on-canvas-resize` and `:on-theme-change`.
 
 ```sh
 verso --no-spawn -e '(my/command)'
-verso --no-spawn -e '(sim/key (frame/current) "SPC")'
-verso --no-spawn -e '(frame/screenshot "/tmp/check.png")'
+VERSO_TEST_MODE=1 verso --no-spawn -e '(sim/key (frame/current) "SPC")'
+VERSO_TEST_MODE=1 verso --no-spawn -e '(frame/screenshot "/tmp/check.png")'
 ctest --test-dir build --output-on-failure
 ```
 
 ---
+
+## 16a. Orchestration owned by Janet (native core stays minimal)
+
+Recent v0.4 work deliberately moved policy out of C++ into Janet using existing primitives:
+
+- **Post-split normalization:** `(pane/split …)` is followed by `(sys/timer 80 (fn [] (pane/balance)))` in
+  `vim.janet` and `session.janet`, so both sides of a new split settle at 50/50 (calling `pane/balance`
+  immediately can race GTK allocation).
+- **Definition popover scrolling:** global `C-n`/`C-p` bindings call `(ui/popover-scroll 72/-72)`;
+  the old C++ key-controller branch was removed. The REPL entry keeps its own readline/Corfu bindings
+  (`src/ui/readline_keys.hpp`).
+- **Popover width:** callers pass `:max-w (get-opt :overlay-width)` instead of hardcoded pixel widths.
+- **Window title:** `ui.janet` calls `(ui/set-headerline …)` on `:on-buf-switch`/`:on-doc-open`;
+  `Frame::set_headerline` only applies the string to GTK.
+- **Buffer close fallback:** `buf/on-last-closed` in `library.janet` chooses `*Library*` when the last
+  non-internal buffer is destroyed. Pane-close fallback remains structural (sibling pane) in C++.
+- **No process monitor:** there is no `proc/stats` or per-buffer monitor buffer; `proc/*` is only
+  `spawn-lines` and `kill`.
+- **Sharp UI:** every `border-radius` in generated and static CSS is `0px`, including the mini audio bar.
 
 ## 17. Quick reference and gotchas
 
@@ -1665,8 +1714,9 @@ ctest --test-dir build --output-on-failure
 
 | Prefix | Provider | What it is |
 |---|---|---|
-| `frame/`, `pane/`, `buf/`, `text/`, `doc/`, `canvas/`, `list/`, `overlay/`, `ui/`, `input/`, `sys/`, `daemon/`, `sim/` | `src/janet/bindings.cpp` | Native core cfuns |
-| `http/`, `json/`, `fs/`, `fuzzy/`, `orderless/`, `img/`, `zip/`, `yomitan/`, `crypto/`, `portal/`, `ocr/`, `calibre/`, `discord/` | `src/ext/*.cpp` | Extension cfuns |
+| `frame/`, `pane/`, `buf/`, `text/`, `doc/`, `canvas/`, `list/`, `overlay/`, `ui/`, `input/`, `sys/`, `db/`, `daemon/` | `src/janet/bindings.cpp` | Native core cfuns (`sim/*` and `frame/screenshot` only with `VERSO_TEST_MODE=1`) |
+| `http/`, `json/`, `fs/`, `fuzzy/`, `orderless/`, `img/`, `zip/`, `yomitan/`, `crypto/`, `portal/`, `ocr/`, `discord/` | `src/ext/*.cpp` | Extension cfuns |
+| Calibre ingestion | `runtime/plugins/calibre.janet` | Pure Janet: `calibre/load-library` uses `ATTACH DATABASE` + `db/query` |
 | `hook/`, `commands/`, `modes/`, `config/`, `theme/`, `completion/`, `storage/`, `session/`, `analytics/`, `log/`, `welcome/`, `library/`, `vim/`-helpers, `footnote/`, `ocr/*`, `yomitan/*`, `discord/*` | `runtime/*.janet` | Janet runtime |
 | core (`string/*`, `array/*`, `table/*`, `math/*`, `os/*`, `buffer/*`, `sort`, `map`, `filter`, `find`, `get`, `put`, …) | Janet core env | Language standard library |
 

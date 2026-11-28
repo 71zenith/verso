@@ -33,6 +33,7 @@ private:
     std::filesystem::path sock_path_;
     int listen_fd_ = -1;
     guint source_id_ = 0;
+    bool owns_socket_ = false;
 };
 
 class IpcClient {
@@ -41,7 +42,17 @@ public:
                           const std::filesystem::path &self_exe,
                           bool allow_spawn,
                           const std::string &eval_expr,
-                          const std::vector<std::string> &files);
+                          const std::vector<std::string> &files,
+                          const std::vector<std::string> &daemon_args = {},
+                          const std::vector<std::string> &load_files = {});
+    static int restart_daemon(const std::filesystem::path &sock_path,
+                              const std::filesystem::path &self_exe,
+                              const std::vector<std::string> &daemon_args = {});
+    static int start_daemon_bg(const std::filesystem::path &sock_path,
+                               const std::filesystem::path &self_exe,
+                               const std::vector<std::string> &daemon_args = {});
+    static int stop_daemon(const std::filesystem::path &sock_path);
+    static int check_status(const std::filesystem::path &sock_path);
 };
 
 } // namespace lr

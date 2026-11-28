@@ -6,10 +6,122 @@
 (import config :prefix "")
 (import completion :prefix "")
 
-(var calibre/buf-id nil)
-(var calibre/raw-books @[])
-(var calibre/items @[])
-(var calibre/layout :sectioned-grid)
+
+# ---------- metadata.db ingestion (Janet orchestration, SQLite primitives) ----------
+
+(defn- calibre/expand-dir [raw]
+  (def p (string/trim (string (or raw ""))))
+  (if (empty? p)
+    ""
+    (if (string/has-prefix? "~/" p)
+      (string (or (os/getenv "HOME") "") (string/slice p 1))
+      p)))
+
+(defn- calibre/resolve-dir [raw]
+  (def p (calibre/expand-dir raw))
+  (if (= :directory (get (or (os/stat p) {}) :mode))
+    p
+    (do
+      (var cur (if (string/has-prefix? "/" p) "/" (os/getenv "PWD" ".")))
+      (each seg (filter |(not (or (empty? $) (= $ ".") (= $ "/"))) (string/split "/" p))
+        (def exact (string (string/trimr cur "/") "/" seg))
+        (if (= :directory (get (or (os/stat exact) {}) :mode))
+          (set cur exact)
+          (each entry (os/dir cur)
+            (def cand (string (string/trimr cur "/") "/" entry))
+            (when (and (= (string/ascii-lower entry) (string/ascii-lower seg))
+                       (= :directory (get (or (os/stat cand) {}) :mode)))
+              (set cur cand)))))
+      cur)))
+
+(defn- calibre/format-priority [fmt]
+  (case (string/ascii-lower (string fmt))
+    "epub" 3
+    "pdf" 2
+    "cbz" 1
+    0))
+
+(defn- calibre/book-path [dir rel name fmt]
+  (def base (string (string/trimr dir "/") "/" (string/trimr (string rel) "/") "/"))
+  (def lower (string base name "." (string/ascii-lower (string fmt))))
+  (def upper (string base name "." (string fmt)))
+  (cond
+    (= :file (get (or (os/stat lower) {}) :mode)) lower
+    (= :file (get (or (os/stat upper) {}) :mode)) upper
+    true lower))
+
+(defn- calibre/ingest [dbpath dir callback]
+  (db/exec "ATTACH DATABASE ?1 AS calibre" @[dbpath])
+  (defer (try (db/exec "DETACH DATABASE calibre") ([_ _] nil))
+    (do
+      (def has-series?
+        (try
+          (not (nil? (find |(= (string/ascii-lower (string (get $ :name ""))) "series_index")
+                             (db/query "PRAGMA calibre.table_info(books);"))))
+          ([_ _] true)))
+      (def rows
+        (db/query
+          (string
+            "SELECT b.id, b.title, b.path, b.has_cover, "
+            (if has-series? "COALESCE(b.series_index, 1.0)" "1.0") ", "
+            "COALESCE((SELECT GROUP_CONCAT(a.name, ', ') FROM calibre.books_authors_link bal "
+            "JOIN calibre.authors a ON a.id = bal.author WHERE bal.book = b.id), '') AS author, "
+            "COALESCE((SELECT s.name FROM calibre.books_series_link bsl JOIN calibre.series s "
+            "ON s.id = bsl.series WHERE bsl.book = b.id LIMIT 1), '') AS series, "
+            "(SELECT bsl.series FROM calibre.books_series_link bsl WHERE bsl.book = b.id LIMIT 1) AS series_id, "
+            "COALESCE((SELECT GROUP_CONCAT(t.name, ', ') FROM calibre.books_tags_link btl "
+            "JOIN calibre.tags t ON t.id = btl.tag WHERE btl.book = b.id), '') AS tags, "
+            "d.format, d.name "
+            "FROM calibre.books b JOIN calibre.data d ON d.book = b.id "
+            "WHERE UPPER(d.format) IN ('EPUB','PDF','CBZ') "
+            "ORDER BY b.last_modified DESC, b.id DESC;")))
+      (def seen @{})
+      (def books @[])
+      (each r rows
+        (def cid (math/round (or (get r :id) 0)))
+        (def fmt (string/ascii-lower (string (or (get r :format) ""))))
+        (def prio (calibre/format-priority fmt))
+        (def path (calibre/book-path dir (get r :path "") (string (or (get r :name) "")) (get r :format "")))
+        (def cover (string (string/trimr dir "/") "/" (string/trimr (string (get r :path "")) "/") "/cover.jpg"))
+        (def thumb (if (and (pos? (or (get r :has_cover) 0))
+                            (= :file (get (or (os/stat cover) {}) :mode))) cover ""))
+        (if-let [idx (get seen cid)]
+          (when (> prio (get (books idx) :_prio 0))
+            (put (books idx) :path path)
+            (put (books idx) :format fmt)
+            (put (books idx) :thumb-path thumb)
+            (put (books idx) :_prio prio))
+          (do
+            (put seen cid (length books))
+            (array/push books
+              @{:id path
+                :calibre-id cid
+                :title (string (or (get r :title) ""))
+                :author (string (or (get r :author) ""))
+                :series (string (or (get r :series) ""))
+                :series-index (when (and (get r :series_id) (not (empty? (string (get r :series)))))
+                                (or (get r :series_index) 0.0))
+                :format fmt
+                :tags (string (or (get r :tags) ""))
+                :path path
+                :thumb-path thumb
+                :_prio prio}))))
+      (each b books (put b :_prio nil))
+      (when callback (callback books nil))
+      true)))
+
+(defn calibre/load-library [dir callback]
+  "Read a Calibre metadata.db with db/query (ATTACH) and pass book records to callback."
+  (def resolved (calibre/resolve-dir dir))
+  (def dbpath (string (string/trimr resolved "/") "/metadata.db"))
+  (if (not= :file (get (or (os/stat dbpath) {}) :mode))
+    (do (when callback (callback @[] (string "Calibre metadata.db not found at " dbpath))) false)
+    (try
+      (calibre/ingest dbpath resolved callback)
+      ([err fib]
+        (try (db/exec "DETACH DATABASE calibre") ([_ _] nil))
+        (when callback (callback @[] (string err)))
+        false))))
 
 (defn calibre/format-series-index
   "Format numeric series index without trailing .0 (preserving fractional indices like 3.5)."
@@ -80,94 +192,3 @@
           :thumb-path (or (get b :thumb-path) (get b :thumb_path) "")
           :progress 0.0})))
   out)
-
-(defcmd calibre/refresh "Reload Calibre catalog and group into series grid sections" [&opt on-done]
-  (def cdir (string/trim (or (get-opt :calibre-library-path) "")))
-  (if (empty? cdir)
-    (do
-      (set calibre/raw-books @[])
-      (set calibre/items @[])
-      (when calibre/buf-id (list/set-items calibre/buf-id calibre/items))
-      (ui/notify :warn "Calibre library path not configured" {:timeout-ms 2000})
-      (when on-done (on-done false)))
-    (calibre/load-library cdir
-      (fn [books err]
-        (if err
-          (do
-            (ui/notify :warn (string "Calibre: " err) {:timeout-ms 2500})
-            (when on-done (on-done false)))
-          (do
-            (set calibre/raw-books books)
-            (set calibre/items (calibre/group-by-series books))
-            (when calibre/buf-id
-              (list/set-items calibre/buf-id calibre/items))
-            (hook/run :on-header-refresh)
-            (when on-done (on-done true))))))))
-
-(defcmd calibre/filter "Filter *Calibre* books with Orderless" []
-  (def fid (frame/current))
-  (def pid (when fid (frame/active-pane fid)))
-  (def picker-items
-    (map (fn [it]
-           @{:id (it :path)
-             :path (it :path)
-             :title (it :title)
-             :sub (string (it :series) (if (empty? (or (it :sub) "")) "" (string " · " (it :sub))))
-             :marginalia (it :series)})
-         calibre/items))
-  (overlay/open
-    {:mode :picker
-     :preset :wide
-     :items (fn [q]
-              (completion/rank-items "calibre" q picker-items 180))
-     :on-select (fn [item]
-                  (when (and (or (table? item) (struct? item)) (item :path))
-                    (completion/record-usage "calibre" (item :path))
-                    (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/open)]
-                      (open-fn (item :path) pid))))}))
-
-(defmode :calibre-mode
-  {:keymap @{"h" (fn [_cnt _] (when calibre/buf-id (list/move-selection-2d calibre/buf-id -1 0)))
-             "l" (fn [_cnt _] (when calibre/buf-id (list/move-selection-2d calibre/buf-id 1 0)))
-             "j" (fn [_cnt _] (when calibre/buf-id (list/move-selection-2d calibre/buf-id 0 1)))
-             "k" (fn [_cnt _] (when calibre/buf-id (list/move-selection-2d calibre/buf-id 0 -1)))
-             "LEFT" (fn [_cnt _] (when calibre/buf-id (list/move-selection-2d calibre/buf-id -1 0)))
-             "RIGHT" (fn [_cnt _] (when calibre/buf-id (list/move-selection-2d calibre/buf-id 1 0)))
-             "DOWN" (fn [_cnt _] (when calibre/buf-id (list/move-selection-2d calibre/buf-id 0 1)))
-             "UP" (fn [_cnt _] (when calibre/buf-id (list/move-selection-2d calibre/buf-id 0 -1)))
-             "RET" (fn [_cnt _] (when calibre/buf-id (list/activate-selected calibre/buf-id)))
-             "/" "calibre/filter"
-             "v" "calibre/toggle-view"
-             "g" @{"r" "calibre/refresh"
-                   :_label "+calibre"}}
-   :modeline "CALIBRE"})
-
-(defcmd calibre/toggle-view "Toggle *Calibre* between series-grouped grid and list layout" []
-  (set calibre/layout (if (= calibre/layout :sectioned-grid) :sectioned-list :sectioned-grid))
-  (when calibre/buf-id
-    (list/set-layout calibre/buf-id calibre/layout {:cols 5 :thumb-h 196})
-    (ui/notify :info (string "Calibre layout: " (string calibre/layout)) {:timeout-ms 1200})))
-
-(defn calibre/ensure-buffer []
-  (def alive? (and calibre/buf-id (find |(= $ calibre/buf-id) (buf/list))))
-  (unless alive?
-    (set calibre/buf-id (buf/create :grid {:title "*Calibre*" :internal true}))
-    (list/set-layout calibre/buf-id calibre/layout {:cols 5 :thumb-h 196})
-    (list/on-activate calibre/buf-id
-      (fn [item]
-        (when (and (or (table? item) (struct? item)) (item :path))
-          (completion/record-usage "calibre" (item :path))
-          (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/open)
-                fid (frame/current)
-                pid (when fid (frame/active-pane fid))]
-            (open-fn (item :path) pid)))))
-    (mode/enable calibre/buf-id :calibre-mode))
-  calibre/buf-id)
-
-(defcmd calibre/open "Open *Calibre* series-grouped library grid" [&opt on-done]
-  (def bid (calibre/ensure-buffer))
-  (when-let [fid (frame/current)
-             pid (frame/active-pane fid)]
-    (pane/set-buf pid bid))
-  (calibre/refresh on-done)
-  bid)

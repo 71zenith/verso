@@ -14,7 +14,7 @@
 (defn- cur-buf [] (when-let [pid (cur-pid)] (pane/get-buf pid)))
 
 (def tts/default-quote-pairs
-  @[["\"" "\""] ["\u201c" "\u201d"] ["\u300c" "\u300d"] ["\u300e" "\u300f"]])
+  @[["\"" "\""] ["\u201c" "\u201d"] ["\u300c" "\u300d"] ["\u300e" "\u300f"] ["\u00ab" "\u00bb"] ["\u2039" "\u203a"]])
 
 (def tts/voice-pools
   @{:pocket @["alba" "fantine" "cosette" "eponine" "azelma" "marius" "javert" "jean"]
@@ -52,7 +52,7 @@
 # ---------- Schema & Path Helpers ----------
 
 (defn tts/init-schema []
-  (sys/db-exec
+  (db/exec
     "CREATE TABLE IF NOT EXISTS tts_cast (
        doc_hash     TEXT NOT NULL,
        speaker      TEXT NOT NULL,
@@ -63,7 +63,7 @@
        locked       INTEGER DEFAULT 0,
        PRIMARY KEY (doc_hash, speaker)
      );")
-  (sys/db-exec
+  (db/exec
     "CREATE TABLE IF NOT EXISTS tts_chapters (
        doc_hash    TEXT NOT NULL,
        chapter_idx INTEGER NOT NULL,
@@ -76,7 +76,7 @@
        updated_at  INTEGER,
        PRIMARY KEY (doc_hash, chapter_idx)
      );")
-  (sys/db-exec
+  (db/exec
     "CREATE TABLE IF NOT EXISTS tts_words (
        doc_hash    TEXT NOT NULL,
        chapter_idx INTEGER NOT NULL,
@@ -89,8 +89,8 @@
        bboxes_json TEXT NOT NULL,
        PRIMARY KEY (doc_hash, chapter_idx, seq)
      );")
-  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_tts_words_time ON tts_words(doc_hash, chapter_idx, start_ms);")
-  (sys/db-exec "CREATE INDEX IF NOT EXISTS idx_tts_words_page ON tts_words(doc_hash, page, word_idx);"))
+  (db/exec "CREATE INDEX IF NOT EXISTS idx_tts_words_time ON tts_words(doc_hash, chapter_idx, start_ms);")
+  (db/exec "CREATE INDEX IF NOT EXISTS idx_tts_words_page ON tts_words(doc_hash, page, word_idx);"))
 
 (defn- expand-home [p]
   (def s (string/trim (or p "")))
@@ -120,7 +120,7 @@
       (unless (os/stat cur)
         (try (os/mkdir cur) ([_ _] nil))))))
 
-(defn tts/parse-cmd
+(defn- tts/parse-cmd
   "Split shell-style command string into argv array supporting single/double quotes."
   [cmd-str]
   (def s (string/trim (or cmd-str "")))
@@ -232,7 +232,7 @@
 
 (defn tts/load-cast [doc-hash]
   (def rows
-    (sys/db-query
+    (db/query
       "SELECT speaker, aliases_json, voice_id, speed, color_hex, locked
        FROM tts_cast WHERE doc_hash = ?1 ORDER BY speaker ASC;"
       @[doc-hash]))
@@ -259,12 +259,12 @@
   (def cast-list (or (get aligned-doc :cast) @[]))
   (def words-list (or (get aligned-doc :words) @[]))
 
-  (sys/db-exec "BEGIN TRANSACTION;")
+  (db/exec "BEGIN TRANSACTION;")
   (try
     (do
       (each c cast-list
         (def aliases-json (json/encode (or (get c :aliases) @[])))
-        (sys/db-exec
+        (db/exec
           "INSERT INTO tts_cast (doc_hash, speaker, aliases_json, voice_id, speed, color_hex, locked)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
            ON CONFLICT(doc_hash, speaker) DO UPDATE SET
@@ -279,18 +279,18 @@
             (or (get c :speed) 1.0)
             (valid-hex6 (get c :color_hex))
             (if (true? (get c :locked)) 1 0)]))
-      (sys/db-exec
+      (db/exec
         "INSERT OR REPLACE INTO tts_chapters
            (doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);"
         @[doc-hash chapter-idx (or title (string "Chapter " (+ chapter-idx 1)))
           start-page end-page audio-path dur-ms engine now])
-      (sys/db-exec
+      (db/exec
         "DELETE FROM tts_words WHERE doc_hash = ?1 AND chapter_idx = ?2;"
         @[doc-hash chapter-idx])
       (for wseq 0 (length words-list)
         (def w (words-list wseq))
-        (sys/db-exec
+        (db/exec
           "INSERT INTO tts_words
              (doc_hash, chapter_idx, seq, start_ms, end_ms, page, word_idx, speaker, bboxes_json)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);"
@@ -301,15 +301,15 @@
             (math/round (or (get w :word_idx) 0))
             (or (get w :speaker) "Narrator")
             (json/encode (or (get w :bboxes) @[]))]))
-      (sys/db-exec "COMMIT;"))
+      (db/exec "COMMIT;"))
     ([err fib]
-     (try (sys/db-exec "ROLLBACK;") ([_ _] nil))
+     (try (db/exec "ROLLBACK;") ([_ _] nil))
      (propagate err fib)))
   aligned-doc)
 
 (defn- query-chapter-words [doc-hash chapter-idx]
   (def rows
-    (sys/db-query
+    (db/query
       "SELECT seq, start_ms, end_ms, page, word_idx, speaker, bboxes_json
        FROM tts_words WHERE doc_hash = ?1 AND chapter_idx = ?2 ORDER BY seq ASC;"
       @[doc-hash chapter-idx]))
@@ -481,7 +481,7 @@
     (let [pg (or (get (or (doc/info bid) @{}) :page) 1)
           sp (or (get ch-row :start_page) pg)]
       (when (> pg sp)
-        (def pr (sys/db-query
+        (def pr (db/query
                   "SELECT start_ms FROM tts_words
                    WHERE doc_hash = ?1 AND chapter_idx = ?2 AND page >= ?3
                    ORDER BY page ASC, word_idx ASC LIMIT 1;"
@@ -501,14 +501,14 @@
         (when matched-idx (break)))
       (or
         (if matched-idx
-          (let [rows (sys/db-query
+          (let [rows (db/query
                        "SELECT start_ms FROM tts_words
                         WHERE doc_hash = ?1 AND page = ?2 AND word_idx >= ?3
                         ORDER BY word_idx ASC LIMIT 1;"
                        @[dh target-page matched-idx])]
             (when (> (length rows) 0)
               ((rows 0) :start_ms)))
-          (let [rows (sys/db-query
+          (let [rows (db/query
                        "SELECT start_ms, bboxes_json FROM tts_words
                         WHERE doc_hash = ?1 AND chapter_idx = ?2 AND page = ?3
                         ORDER BY word_idx ASC;"
@@ -544,7 +544,7 @@
 
 (defn- find-next-baked-chapter [doc-hash cur-idx]
   (def rows
-    (sys/db-query
+    (db/query
       "SELECT doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine
        FROM tts_chapters WHERE doc_hash = ?1 AND chapter_idx > ?2 ORDER BY chapter_idx ASC LIMIT 1;"
       @[doc-hash cur-idx]))
@@ -552,7 +552,7 @@
 
 (defn- find-prev-baked-chapter [doc-hash cur-idx]
   (def rows
-    (sys/db-query
+    (db/query
       "SELECT doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine
        FROM tts_chapters WHERE doc_hash = ?1 AND chapter_idx < ?2 ORDER BY chapter_idx DESC LIMIT 1;"
       @[doc-hash cur-idx]))
@@ -617,7 +617,7 @@
 
 (defn- find-chapter-in-db-for-page [dh page]
   (def exact
-    (sys/db-query
+    (db/query
       "SELECT doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine
        FROM tts_chapters
        WHERE doc_hash = ?1 AND ((start_page <= ?2 AND end_page >= ?2) OR (start_page IS NULL AND end_page IS NULL))
@@ -625,14 +625,14 @@
       @[dh page]))
   (if (> (length exact) 0)
     (exact 0)
-    (let [preceding (sys/db-query
+    (let [preceding (db/query
                       "SELECT doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine
                        FROM tts_chapters WHERE doc_hash = ?1 AND start_page <= ?2
                        ORDER BY start_page DESC LIMIT 1;"
                       @[dh page])]
       (when (> (length preceding) 0) (preceding 0)))))
 
-(defcmd tts/play-pause "Play or pause TTS read-along for current chapter / caret word" []
+(defcmd tts/toggle-play "Play or pause TTS read-along for current chapter / caret word" []
   (def bid (cur-buf))
   (if (or (nil? bid) (not= (buf/type bid) :document))
     (cond
@@ -696,8 +696,8 @@
     (put tts/state :last-seq -1)
     (tts/sync-highlight true)))
 
-(defcmd tts/skip-back "Seek TTS playback backward 10 seconds" [] (seek-relative -10000))
-(defcmd tts/skip-forward "Seek TTS playback forward 10 seconds" [] (seek-relative 10000))
+(defcmd tts/seek-back "Seek TTS playback backward 10 seconds" [] (seek-relative -10000))
+(defcmd tts/seek-forward "Seek TTS playback forward 10 seconds" [] (seek-relative 10000))
 
 (defn- set-tts-speed [factor]
   (def clamped (max 0.5 (min 3.0 factor)))
@@ -774,9 +774,15 @@
       (def out-dir (string (tts/audio-dir) "/" dh))
       (mkdir-p out-dir)
       (def manifest-path (string out-dir "/ch_" cidx ".manifest.json"))
+      (def book-title
+        (if-let [bid (cur-buf)]
+          (string (or (get (or (doc/info bid) @{}) :title) ""))
+          ""))
       (def manifest
         @{:doc_hash dh
           :chapter_idx cidx
+          :book_title book-title
+          :chapter_title (string (or (chap :title) ""))
           :words all-words
           :cast (tts/load-cast dh)
           :config @{:engine (string (or (get-opt :tts-engine) :pocket))
@@ -794,7 +800,7 @@
                     :dry_run (true? (get-opt :tts-dry-run false))}})
       (spit manifest-path (json/encode manifest))
       (def cmd-argv (tts/parse-cmd (or (get-opt :tts-baker-cmd)
-                                       "uv run --project tools/verso_tts_baker verso-bake")))
+                                       "verso-bake")))
       (def argv (array/concat @[] cmd-argv @["--manifest" manifest-path "--output-dir" out-dir]))
       (var done-emitted false)
       (var err-emitted false)
@@ -869,7 +875,7 @@
       (if (tts/state :bake-proc-id)
         (ui/notify :warn "A TTS bake job is already running" {:timeout-ms 1800})
         (let [dh (storage/doc-hash bid)
-              baked-rows (sys/db-query "SELECT chapter_idx FROM tts_chapters WHERE doc_hash = ?1;" @[dh])
+              baked-rows (db/query "SELECT chapter_idx FROM tts_chapters WHERE doc_hash = ?1;" @[dh])
               baked-set @{}]
           (each r baked-rows
             (put baked-set (math/round (r :chapter_idx)) true))
@@ -921,7 +927,7 @@
                   (def chosen (string/trim (if (string? sel) sel (or (get sel :id) (get sel :title) ""))))
                   (when (not (empty? chosen))
                     (completion/record-usage "tts-voice" chosen)
-                    (sys/db-exec
+                    (db/exec
                       "INSERT INTO tts_cast (doc_hash, speaker, voice_id, color_hex, locked)
                        VALUES (?1, ?2, ?3, ?4, 1)
                        ON CONFLICT(doc_hash, speaker) DO UPDATE SET voice_id = excluded.voice_id, locked = 1;"
@@ -963,7 +969,7 @@
                         (when-let [n (scan-number v)]
                           (do
                             (def s (max 0.5 (min 3.0 n)))
-                            (sys/db-exec "UPDATE tts_cast SET speed = ?, locked = 1 WHERE doc_hash = ? AND speaker = ?" @[s dh speaker])
+                            (db/exec "UPDATE tts_cast SET speed = ?, locked = 1 WHERE doc_hash = ? AND speaker = ?" @[s dh speaker])
                             (ui/notify :info (string speaker " speed: " s "x") {:timeout-ms 1600})))
                         ([_ _] (ui/notify :warn "Invalid speed" {:timeout-ms 1200})))))
 
@@ -971,7 +977,7 @@
                     (tts/cast-prompt (string "Hex color for " speaker) (fn [v]
                       (if-let [col (valid-hex6 v nil)]
                         (do
-                          (sys/db-exec "UPDATE tts_cast SET color_hex = ?, locked = 1 WHERE doc_hash = ? AND speaker = ?" @[col dh speaker])
+                          (db/exec "UPDATE tts_cast SET color_hex = ?, locked = 1 WHERE doc_hash = ? AND speaker = ?" @[col dh speaker])
                           (ui/notify :info (string speaker " color: " col) {:timeout-ms 1600}))
                         (ui/notify :warn "Expected #RRGGBB" {:timeout-ms 1200}))))
 
@@ -979,13 +985,13 @@
                     (tts/cast-prompt (string "Rename " speaker " to") (fn [v]
                       (try
                         (do
-                          (sys/db-exec "UPDATE tts_cast SET speaker = ? WHERE doc_hash = ? AND speaker = ?" @[v dh speaker])
+                          (db/exec "UPDATE tts_cast SET speaker = ? WHERE doc_hash = ? AND speaker = ?" @[v dh speaker])
                           (ui/notify :info (string speaker " -> " v) {:timeout-ms 1600}))
                         ([_ _] (ui/notify :warn "Rename failed (name already exists?)" {:timeout-ms 1500}))))))
 
                     (= act "unlock")
                     (do
-                      (sys/db-exec "UPDATE tts_cast SET locked = 0 WHERE doc_hash = ? AND speaker = ?" @[dh speaker])
+                      (db/exec "UPDATE tts_cast SET locked = 0 WHERE doc_hash = ? AND speaker = ?" @[dh speaker])
                       (ui/notify :info (string speaker " unlocked") {:timeout-ms 1400})))}))
 
 (defcmd tts/cast-editor "Inspect and edit character voice assignments (SPC a c)" []
@@ -1019,7 +1025,7 @@
     (if (not= (buf/type bid) :document)
       (ui/notify :info "Open a document first" {:timeout-ms 1400})
       (let [dh (storage/doc-hash bid)
-            rows (sys/db-query
+            rows (db/query
                    "SELECT doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine
                     FROM tts_chapters WHERE doc_hash = ?1 ORDER BY chapter_idx ASC;"
                    @[dh])]
@@ -1054,20 +1060,30 @@
     (get (or (doc/info bid) @{}) :path)))
 
 (defn- tts/baker-base-argv []
-  (tts/parse-cmd (or (get-opt :tts-baker-cmd) "uv run --project tools/verso_tts_baker verso-bake")))
+  (tts/parse-cmd (or (get-opt :tts-baker-cmd) "verso-bake")))
 
 (defn- tts/baker-db-flags []
   (def db (string/trim (or (get-opt :tts-db-path) "")))
-  (if (empty? db) @[] @["--db" db]))
+  (if (empty? db) @[] @["--database" db]))
+
+(defn- tts/push-opt [argv flag key &opt fallback]
+  (def raw (get-opt key))
+  (def val (if (string? raw) (string/trim raw) (string (or raw ""))))
+  (cond
+    (not (empty? val)) (array/push argv flag val)
+    fallback (array/push argv flag fallback)))
 
 (defn- tts/baker-bake-flags []
-  (def argv
-    @["--engine" (string (or (get-opt :tts-engine) :pocket))
-      "--model" (or (get-opt :tts-model) "")
-      "--voice" (or (get-opt :tts-narrator-voice) "alba")
-      "--attr" (string (or (get-opt :tts-attribution-mode) :llm))
-      "--flm-url" (or (get-opt :tts-llm-endpoint) "http://127.0.0.1:52625/v1")
-      "--flm-model" (or (get-opt :tts-llm-model) "")])
+  (def argv @[])
+  (tts/push-opt argv "--engine" :tts-engine "pocket")
+  (tts/push-opt argv "--model" :tts-model)
+  (tts/push-opt argv "--voice" :tts-narrator-voice "alba")
+  (tts/push-opt argv "--attribution" :tts-attribution-mode "llm")
+  (tts/push-opt argv "--llm-endpoint" :tts-llm-endpoint "http://127.0.0.1:52625/v1")
+  (tts/push-opt argv "--llm-model" :tts-llm-model)
+  (tts/push-opt argv "--decision-model" :tts-decision-model)
+  (when-let [ep (string/trim (or (get-opt :tts-decision-endpoint) ""))]
+    (unless (empty? ep) (array/push argv "--decision-endpoint" ep)))
   (when (true? (get-opt :tts-strict-llm false)) (array/push argv "--strict-llm"))
   (array/concat argv (tts/baker-db-flags))
   argv)
@@ -1079,7 +1095,11 @@
     (if chap (math/round (chap :idx)) 0)))
 
 (defn- tts/run-baker-sub [status-label args &opt on-done]
-  (if (tts/state :bake-proc-id)
+  (if (some |(empty? (string $)) args)
+    (do
+      (ui/notify :error "TTS baker: empty argument; check the baker command and options" {:timeout-ms 2500})
+      nil)
+    (if (tts/state :bake-proc-id)
     (ui/notify :warn "A TTS baker job is already running" {:timeout-ms 1800})
     (do
       (ui/notify :info status-label {:timeout-ms 1600})
@@ -1099,7 +1119,7 @@
                         (ui/notify :error (string "TTS baker failed (exit " exit-code ")") {:timeout-ms 3500}))
                       (when on-done (on-done exit-code)))}))
       (put tts/state :bake-proc-id pid)
-      pid)))
+      pid))))
 
 (defcmd tts/rebake "Force rebake the current chapter with the baker CLI" []
   (when-let [path (tts/doc-file-path)]
@@ -1111,11 +1131,10 @@
 
 (defcmd tts/recast "Fast voice swap for baked chapters" []
   (when-let [path (tts/doc-file-path)]
-    (def argv
-      @["recast" path "--chapters" (string (or (tts/current-chapter-idx) 0))
-        "--engine" (string (or (get-opt :tts-engine) :pocket))
-        "--model" (or (get-opt :tts-model) "")
-        "--voice" (or (get-opt :tts-narrator-voice) "alba")])
+    (def argv @["recast" path "--chapters" (string (or (tts/current-chapter-idx) 0))])
+    (tts/push-opt argv "--engine" :tts-engine "pocket")
+    (tts/push-opt argv "--model" :tts-model)
+    (tts/push-opt argv "--voice" :tts-narrator-voice "alba")
     (array/concat argv (tts/baker-db-flags))
     (tts/run-baker-sub "Recasting voices..." argv)))
 
@@ -1150,9 +1169,9 @@
      :on-select (fn [sel]
                   (def vid (string/trim (if (string? sel) sel (or (get sel :id) ""))))
                   (when (not (empty? vid))
-                    (def argv
-                      @["voices" "--engine" (string (or (get-opt :tts-engine) :pocket))
-                        "--preview" vid "--model" (or (get-opt :tts-model) "")])
+                    (def argv @["voices" "--preview-voice" vid])
+                    (tts/push-opt argv "--engine" :tts-engine "pocket")
+                    (tts/push-opt argv "--model" :tts-model)
                     (tts/run-baker-sub (string "Previewing voice " vid "...") argv)))}))
 
 (defcmd tts/status "Show baked chapter status in *Log*" []
@@ -1167,10 +1186,9 @@
   (tts/run-baker-sub "Listing TTS library..." argv))
 
 (defcmd tts/doctor "Check FastFlowLM and baker configuration" []
-  (def argv
-    @["doctor"
-      "--flm-url" (or (get-opt :tts-llm-endpoint) "http://127.0.0.1:52625/v1")
-      "--flm-model" (or (get-opt :tts-llm-model) "")])
+  (def argv @["doctor"])
+  (tts/push-opt argv "--llm-endpoint" :tts-llm-endpoint "http://127.0.0.1:52625/v1")
+  (tts/push-opt argv "--llm-model" :tts-llm-model)
   (array/concat argv (tts/baker-db-flags))
   (tts/run-baker-sub "Running TTS doctor..." argv))
 
@@ -1192,10 +1210,10 @@
 
 (defn- handle-bar-action [act val]
   (cond
-    (= act :play-pause) (tts/play-pause)
+    (= act :play-pause) (tts/toggle-play)
     (= act :stop) (tts/stop)
-    (= act :skip-back) (tts/skip-back)
-    (= act :skip-fwd) (tts/skip-forward)
+    (= act :skip-back) (tts/seek-back)
+    (= act :skip-fwd) (tts/seek-forward)
     (= act :prev-chapter) (tts/prev-chapter)
     (= act :cycle-speed) (tts/cycle-speed)
     (= act :seek-ms)

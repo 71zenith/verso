@@ -21,7 +21,7 @@
             (if (and (string? v) (not (empty? v))) v (or (pal :base0B) "#5fafff"))))
   (doc/set-magnifier-opts {:radius r :zoom z :border-color bc :border-width bw}))
 
-(defcmd magnifier/off "Turn off circular magnifier lens" []
+(defcmd magnifier/disable "Turn off circular magnifier lens" []
   (when-let [bid (active-doc-buf)]
     (doc/set-magnifier bid false)
     (mode/disable bid :magnifier-mode)))
@@ -48,13 +48,13 @@
   (set-opt :magnifier-zoom nxt)
   (magnifier/sync-opts))
 
-(defcmd magnifier/larger "Increase magnifier lens radius" []
+(defcmd magnifier/radius-up "Increase magnifier lens radius" []
   (def cur (or (get-opt :magnifier-radius) 120))
   (def nxt (min 280 (+ cur 20)))
   (set-opt :magnifier-radius nxt)
   (magnifier/sync-opts))
 
-(defcmd magnifier/smaller "Decrease magnifier lens radius" []
+(defcmd magnifier/radius-down "Decrease magnifier lens radius" []
   (def cur (or (get-opt :magnifier-radius) 120))
   (def nxt (max 60 (- cur 20)))
   (set-opt :magnifier-radius nxt)
@@ -65,11 +65,11 @@
              "=" "magnifier/zoom-in"
              "-" "magnifier/zoom-out"
              "_" "magnifier/zoom-out"
-             "]" "magnifier/larger"
-             "[" "magnifier/smaller"
-             "m" "magnifier/off"
-             "ESC" "magnifier/off"
-             "C-g" "magnifier/off"}
+             "]" "magnifier/radius-up"
+             "[" "magnifier/radius-down"
+             "m" "magnifier/disable"
+             "ESC" "magnifier/disable"
+             "C-g" "magnifier/disable"}
    :modeline "MAG"})
 
 (hook/add :on-opt-change :magnifier-opts
