@@ -6,18 +6,24 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
 #include <poll.h>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+extern char **environ;
 
 namespace lr {
 
@@ -27,7 +33,32 @@ struct ProcState {
     uint64_t id = 0;
     std::atomic<pid_t> pid{-1};
     std::atomic<bool> killed{false};
+    std::atomic<bool> force_kill{false}; // escalate SIGTERM -> SIGKILL at shutdown
+    std::atomic<bool> reaped{false};     // set by the background reader after waitpid()
 };
+
+// Resolve PATH in the parent so the child only needs async-signal-safe calls.
+std::string resolve_exec_path(const std::string &program) {
+    if (program.find('/') != std::string::npos) return program;
+    const char *path_env = std::getenv("PATH");
+    if (!path_env) return program;
+    std::string path = path_env;
+    size_t start = 0;
+    while (start <= path.size()) {
+        size_t end = path.find(':', start);
+        std::string dir = path.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (dir.empty()) dir = ".";
+        std::string candidate = (!dir.empty() && dir.back() == '/') ? dir + program : dir + "/" + program;
+        struct stat st{};
+        if (access(candidate.c_str(), X_OK) == 0 && stat(candidate.c_str(), &st) == 0 &&
+            S_ISREG(st.st_mode)) {
+            return candidate;
+        }
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return program; // execve() in the child will fail, as execvp() would
+}
 
 class ProcManager {
 public:
@@ -51,6 +82,13 @@ public:
         App::instance().worker_pool().post_background(
             [this, st, argv_strs = std::move(argv_strs), cwd = std::move(cwd),
              on_line_id, on_done_id]() mutable {
+                // Do all allocation/PATH resolution before fork(); the child is signal-safe only.
+                std::vector<char *> cargv;
+                cargv.reserve(argv_strs.size() + 1);
+                for (auto &s : argv_strs) cargv.push_back(s.data());
+                cargv.push_back(nullptr);
+                std::string exec_path = resolve_exec_path(argv_strs[0]);
+
                 int out_pipe[2] = {-1, -1};
                 int err_pipe[2] = {-1, -1};
                 if (pipe2(out_pipe, O_CLOEXEC) != 0 || pipe2(err_pipe, O_CLOEXEC) != 0) {
@@ -59,7 +97,7 @@ public:
                     if (err_pipe[0] >= 0) close(err_pipe[0]);
                     if (err_pipe[1] >= 0) close(err_pipe[1]);
                     erase_proc(st->id);
-                    finish_callbacks(on_line_id, on_done_id, -1, "proc/spawn-lines: pipe2 failed");
+                    finish_callbacks(on_line_id, on_done_id, -1, "proc/lines/spawn: pipe2 failed");
                     return;
                 }
 
@@ -70,7 +108,7 @@ public:
                     close(err_pipe[0]);
                     close(err_pipe[1]);
                     erase_proc(st->id);
-                    finish_callbacks(on_line_id, on_done_id, -1, "proc/spawn-lines: fork failed");
+                    finish_callbacks(on_line_id, on_done_id, -1, "proc/lines/spawn: fork failed");
                     return;
                 }
 
@@ -87,17 +125,11 @@ public:
                         dup2(devnull, STDIN_FILENO);
                         close(devnull);
                     }
-                    if (!cwd.empty()) {
-                        if (chdir(cwd.c_str()) != 0) {
-                            _exit(127);
-                        }
+                    if (!cwd.empty() && chdir(cwd.c_str()) != 0) {
+                        _exit(127);
                     }
 
-                    std::vector<char *> cargv;
-                    cargv.reserve(argv_strs.size() + 1);
-                    for (auto &s : argv_strs) cargv.push_back(s.data());
-                    cargv.push_back(nullptr);
-                    execvp(cargv[0], cargv.data());
+                    execve(exec_path.c_str(), cargv.data(), environ);
                     _exit(127);
                 }
 
@@ -131,6 +163,10 @@ public:
                 };
 
                 while (out_open || err_open) {
+                    // shutdown() escalates to SIGKILL if SIGTERM did not stop the child.
+                    if (st->force_kill.load(std::memory_order_acquire)) {
+                        kill(child, SIGKILL);
+                    }
                     struct pollfd pfds[2];
                     int nfds = 0;
                     int out_idx = -1, err_idx = -1;
@@ -204,6 +240,7 @@ public:
                 int status = 0;
                 while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
                 }
+                st->reaped.store(true, std::memory_order_release);
                 int exit_code = -1;
                 if (WIFEXITED(status)) {
                     exit_code = WEXITSTATUS(status);
@@ -246,6 +283,34 @@ public:
             pid_t p = st->pid.load(std::memory_order_acquire);
             if (p > 0) kill(p, SIGTERM);
         }
+
+        // Wait for all children to be reaped before pool_.shutdown(); escalate after grace.
+        using clock = std::chrono::steady_clock;
+        auto deadline = clock::now() + std::chrono::milliseconds(1000);
+        bool escalated = false;
+        while (true) {
+            bool all_reaped = true;
+            for (const auto &st : active) {
+                if (!st->reaped.load(std::memory_order_acquire)) {
+                    all_reaped = false;
+                    break;
+                }
+            }
+            if (all_reaped) break;
+            auto now = clock::now();
+            if (!escalated && now >= deadline) {
+                escalated = true;
+                for (const auto &st : active) {
+                    st->force_kill.store(true, std::memory_order_release);
+                    pid_t p = st->pid.load(std::memory_order_acquire);
+                    if (p > 0) kill(p, SIGKILL);
+                }
+                deadline = now + std::chrono::milliseconds(1000);
+            } else if (escalated && now >= deadline) {
+                break; // best effort: do not block shutdown forever
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
     }
 
 private:
@@ -281,7 +346,7 @@ extern "C" Janet cfun_proc_spawn_lines(int32_t argc, Janet *argv) {
     const Janet *items = nullptr;
     int32_t len = 0;
     if (!janet_indexed_view(argv[0], &items, &len) || len <= 0) {
-        janet_panic("proc/spawn-lines: argv must be a non-empty array or tuple");
+        janet_panic("proc/lines/spawn: argv must be a non-empty array or tuple");
     }
     Janet opts = argc >= 2 ? argv[1] : janet_wrap_nil();
     return jhelp::safe_cfun([&]() -> Janet {
@@ -289,7 +354,7 @@ extern "C" Janet cfun_proc_spawn_lines(int32_t argc, Janet *argv) {
         cmd_argv.reserve(static_cast<size_t>(len));
         for (int32_t i = 0; i < len; ++i) {
             std::string s = jhelp::to_std_string(items[i]);
-            if (s.empty()) throw std::runtime_error("proc/spawn-lines: empty argv element");
+            if (s.empty()) throw std::runtime_error("proc/lines/spawn: empty argv element");
             cmd_argv.push_back(std::move(s));
         }
 
@@ -317,8 +382,8 @@ extern "C" Janet cfun_proc_kill(int32_t argc, Janet *argv) {
 }
 
 const JanetReg proc_cfuns[] = {
-    {"spawn-lines", cfun_proc_spawn_lines, "(proc/spawn-lines argv &opt {:on-line fn :on-done fn :cwd str})"},
-    {"kill", cfun_proc_kill, "(proc/kill proc-id)"},
+    {"lines/spawn", cfun_proc_spawn_lines, "(proc/lines/spawn argv &opt {:on-line fn :on-done fn :cwd str})"},
+    {"process/kill", cfun_proc_kill, "(proc/process/kill proc-id)"},
     {nullptr, nullptr, nullptr},
 };
 

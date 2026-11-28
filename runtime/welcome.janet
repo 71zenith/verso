@@ -53,8 +53,8 @@
 
 (defn welcome/draw [&opt bid]
   (def target (or bid welcome/buf-id))
-  (when (and target (= (buf/type target) :canvas))
-    (def sz (canvas/size target))
+  (when (and target (= (buf/state/type target) :canvas))
+    (def sz (canvas/view/size target))
     (def cw (max 700 (get sz :w 1280)))
     (def ch (max 420 (get sz :h 760)))
     (def pal (theme/palette))
@@ -66,7 +66,7 @@
         (not (empty? custom-accent)) custom-accent
         (string? welcome/current-accent) welcome/current-accent
         true (welcome/pick-next-accent)))
-    (def sans (clean-font-name (get-opt :ui-font-sans) "Google Sans, IBM Plex Sans, sans-serif"))
+    (def sans (clean-font-name (get-opt :ui-font-sans) "Inter, IBM Plex Sans, sans-serif"))
     (def mono (clean-font-name (get-opt :ui-font-mono) "Helix Mono, IBM Plex Mono, monospace"))
 
     (def cx (* cw 0.5))
@@ -80,22 +80,21 @@
       @[[:clear (pal :base00)]
         [:text cx cy greeting-markup
          {:size 60 :font sans :bold true :markup true :align :center :color (pal :base05)}]])
-    (canvas/draw target ops)))
+    (canvas/render/draw target ops)))
 
 (defn welcome/ensure-buffer []
-  (def alive? (and welcome/buf-id (find |(= $ welcome/buf-id) (buf/list))))
+  (def alive? (and welcome/buf-id (find |(= $ welcome/buf-id) (buf/lifecycle/list))))
   (unless alive?
-    (set welcome/buf-id (buf/create :canvas {:title "*Welcome*" :internal true}))
-    (welcome/pick-next-accent))
+    (set welcome/buf-id (buf/lifecycle/create :canvas {:title "*Welcome*" :internal true})))
   (welcome/draw welcome/buf-id)
   welcome/buf-id)
 
 (defcmd welcome/open "Open minimal *Welcome* dashboard" []
   (def bid (welcome/ensure-buffer))
   (welcome/pick-next-accent)
-  (when-let [fid (frame/current)
-             pid (frame/active-pane fid)]
-    (pane/set-buf pid bid))
+  (when-let [fid (frame/window/current)
+             pid (frame/focus/pane fid)]
+    (pane/buffer/set pid bid))
   (welcome/draw bid)
   bid)
 

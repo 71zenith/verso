@@ -1,11 +1,12 @@
 [Desktop Entry]
+Type=Application
+Version=1.0
 Name=verso
 GenericName=Document Reader
 Comment=Read PDF, EPUB and CBZ documents
 Icon=verso
 Exec=verso %U
 Terminal=false
-Type=Application
 Categories=Office;Viewer;Graphics;
 MimeType=application/pdf;application/epub+zip;application/vnd.comicbook+zip;
 StartupNotify=true

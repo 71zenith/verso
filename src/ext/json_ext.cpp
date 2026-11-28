@@ -62,7 +62,7 @@ Janet yyjson_to_janet(yyjson_val *val) {
 
 yyjson_mut_val *janet_to_yyjson(yyjson_mut_doc *doc, Janet v, int depth = 0) {
     if (depth > 128) {
-        throw std::runtime_error("json/encode: maximum nesting depth exceeded");
+        throw std::runtime_error("json/value/encode: maximum nesting depth exceeded");
     }
     switch (janet_type(v)) {
     case JANET_NIL:
@@ -135,7 +135,7 @@ extern "C" Janet cfun_json_decode(int32_t argc, Janet *argv) {
             static_cast<size_t>(bv.len),
             0, nullptr, &err);
         if (!doc) {
-            throw std::runtime_error(std::string("json/decode error: ") + (err.msg ? err.msg : "invalid JSON"));
+            throw std::runtime_error(std::string("json/value/decode error: ") + (err.msg ? err.msg : "invalid JSON"));
         }
         Janet out = yyjson_to_janet(yyjson_doc_get_root(doc));
         yyjson_doc_free(doc);
@@ -148,7 +148,7 @@ extern "C" Janet cfun_json_encode(int32_t argc, Janet *argv) {
     bool pretty = argc >= 2 && janet_truthy(argv[1]) != 0;
     return jhelp::safe_cfun([&]() -> Janet {
         yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
-        if (!doc) throw std::runtime_error("json/encode: failed allocating yyjson doc");
+        if (!doc) throw std::runtime_error("json/value/encode: failed allocating yyjson doc");
         try {
             yyjson_mut_val *root = janet_to_yyjson(doc, argv[0]);
             yyjson_mut_doc_set_root(doc, root);
@@ -160,7 +160,7 @@ extern "C" Janet cfun_json_encode(int32_t argc, Janet *argv) {
         size_t len = 0;
         char *json = yyjson_mut_write(doc, flags, &len);
         yyjson_mut_doc_free(doc);
-        if (!json) throw std::runtime_error("json/encode: serialization failed");
+        if (!json) throw std::runtime_error("json/value/encode: serialization failed");
         Janet out = janet_stringv(reinterpret_cast<const uint8_t *>(json), static_cast<int32_t>(len));
         std::free(json);
         return out;
@@ -168,8 +168,8 @@ extern "C" Janet cfun_json_encode(int32_t argc, Janet *argv) {
 }
 
 const JanetReg json_cfuns[] = {
-    {"decode", cfun_json_decode, "(json/decode str)\nDecode JSON string into Janet values (object keys become keywords)."},
-    {"encode", cfun_json_encode, "(json/encode val &opt pretty)\nEncode Janet value into a JSON string."},
+    {"value/decode", cfun_json_decode, "(json/value/decode str)\nDecode JSON string into Janet values (object keys become keywords)."},
+    {"value/encode", cfun_json_encode, "(json/value/encode val &opt pretty)\nEncode Janet value into a JSON string."},
     {nullptr, nullptr, nullptr},
 };
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(verso VERSION 0.4.0 LANGUAGES C CXX)
+project(verso VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(GNUInstallDirs)
 
+# Dependencies
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.16)
 pkg_check_modules(MUPDF REQUIRED IMPORTED_TARGET mupdf)
@@ -24,6 +25,7 @@ pkg_check_modules(TESSERACT REQUIRED IMPORTED_TARGET tesseract)
 pkg_check_modules(LEPTONICA REQUIRED IMPORTED_TARGET lept)
 pkg_check_modules(PULSEAUDIO REQUIRED IMPORTED_TARGET libpulse)
 
+# Vendored language runtime and audio backend
 add_library(janet STATIC
   third_party/janet/janet.c
 )
@@ -42,6 +44,7 @@ target_include_directories(miniaudio PUBLIC
 target_compile_options(miniaudio PRIVATE -w -O2)
 target_link_libraries(miniaudio PUBLIC m dl pthread)
 
+# Native core: Janet VM, document backends, views and extension builtins
 add_library(verso_core STATIC
   src/core/worker_pool.cpp
   src/core/database.cpp
@@ -60,13 +63,16 @@ add_library(verso_core STATIC
   src/ui/canvas_view.cpp
   src/ui/list_view.cpp
   src/ui/app.cpp
-  src/ext/http_ext.cpp
+  src/ext/http_impersonate_ext.cpp
+  src/ext/http_batch_ext.cpp
   src/ext/json_ext.cpp
   src/ext/fs_watch_ext.cpp
   src/ext/fuzzy_ext.cpp
   src/ext/img_ext.cpp
   src/ext/zip_ext.cpp
+  src/ext/zip_write_ext.cpp
   src/ext/crypto_ext.cpp
+  src/ext/hash_ext.cpp
   src/ext/portal_ext.cpp
   src/ext/ocr_ext.cpp
   src/ext/discord_ext.cpp
@@ -110,11 +116,13 @@ target_link_libraries(verso_core PUBLIC
   PkgConfig::PULSEAUDIO
 )
 
+# CLI entry point
 add_executable(verso
   src/main.cpp
 )
 target_link_libraries(verso PRIVATE verso_core)
 
+# User systemd unit
 configure_file(
   ${CMAKE_CURRENT_SOURCE_DIR}/packaging/verso.service.in
   ${CMAKE_CURRENT_BINARY_DIR}/verso.service
@@ -126,6 +134,7 @@ install(DIRECTORY runtime/ DESTINATION ${CMAKE_INSTALL_DATADIR}/verso/runtime)
 install(FILES packaging/verso.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/verso.service DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/user)
 
+# Tests
 enable_testing()
 add_executable(verso-tests
   tests/test_core.cpp

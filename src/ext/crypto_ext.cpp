@@ -36,19 +36,6 @@ extern "C" Janet cfun_crypto_xxhash(int32_t argc, Janet *argv) {
     });
 }
 
-extern "C" Janet cfun_crypto_sha256(int32_t argc, Janet *argv) {
-    janet_fixarity(argc, 1);
-    JanetByteView bv = janet_getbytes(argv, 0);
-    return jhelp::safe_cfun([&]() -> Janet {
-        std::array<uint8_t, EVP_MAX_MD_SIZE> digest{};
-        unsigned int dlen = 0;
-        if (EVP_Digest(bv.bytes, static_cast<size_t>(bv.len), digest.data(), &dlen, EVP_sha256(), nullptr) != 1) {
-            throw std::runtime_error("crypto/sha256: EVP_Digest failed");
-        }
-        return jhelp::make_str(to_hex(digest.data(), dlen));
-    });
-}
-
 extern "C" Janet cfun_crypto_sha256_file(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
     const char *path_c = janet_getcstring(argv, 0);
@@ -84,8 +71,7 @@ extern "C" Janet cfun_crypto_sha256_file(int32_t argc, Janet *argv) {
 }
 
 const JanetReg crypto_cfuns[] = {
-    {"xxhash", cfun_crypto_xxhash, "(crypto/xxhash bytes)\nCompute 64-bit XXH3 hash as 16-char lowercase hex string."},
-    {"sha256", cfun_crypto_sha256, "(crypto/sha256 bytes)\nCompute SHA-256 digest as 64-char lowercase hex string."},
+    {"hash/xxhash", cfun_crypto_xxhash, "(crypto/hash/xxhash bytes)\nCompute 64-bit XXH3 hash as 16-char lowercase hex string."},
     {nullptr, nullptr, nullptr},
 };
 

@@ -1,4 +1,4 @@
-# runtime/dialogue.janet — Quoted Dialogue Highlighting & Optional Narration Dimming
+# runtime/plugins/dialogue.janet — Quoted Dialogue Highlighting & Optional Narration Dimming
 
 (import hooks :prefix "")
 (import commands :prefix "")
@@ -6,15 +6,15 @@
 (import config :prefix "")
 
 (defn- extract-page-codepoints [buf-id page]
-  (def r0 (doc/stext-range buf-id page 0 -1))
+  (def r0 (doc/stext/range buf-id page 0 -1))
   (def total (or (get r0 :total) 0))
   (def chars (array/new-filled total ""))
   (when (> total 0)
     (var i 0)
     (while (< i total)
-      (def info (doc/stext-char buf-id page i))
+      (def info (doc/stext/char buf-id page i))
       (def le (min total (max (+ i 1) (or (get info :line-end) (+ i 1)))))
-      (def lr (doc/stext-range buf-id page i le))
+      (def lr (doc/stext/range buf-id page i le))
       (def txt (or (get lr :text) ""))
       (var b 0)
       (def blen (length txt))
@@ -68,48 +68,49 @@
     (var cursor 0)
     (each [s e] spans
       (when (> s cursor)
-        (def nr (doc/stext-range buf-id page cursor s))
+        (def nr (doc/stext/range buf-id page cursor s))
         (each q (get nr :quads @[])
           (array/push ops [:rect page (q 0) (q 1) (max 1 (- (q 2) (q 0))) (max 1 (- (q 3) (q 1))) "#0C0C0C64"])))
       (set cursor (+ e 1)))
     (when (< cursor (length chars))
-      (def nr (doc/stext-range buf-id page cursor (length chars)))
+      (def nr (doc/stext/range buf-id page cursor (length chars)))
       (each q (get nr :quads @[])
         (array/push ops [:rect page (q 0) (q 1) (max 1 (- (q 2) (q 0))) (max 1 (- (q 3) (q 1))) "#0C0C0C64"]))))
 
   # Sharp Base16 dialogue highlight rects
   (def pal (theme/palette))
-  (def hl-col (string (get pal :base09 "#ffaf00") "34"))
+  (def raw-hl (or (get pal :base09 "#ffaf00") "#ffaf00"))
+  (def hl-col (if (= 7 (length raw-hl)) (string raw-hl "34") raw-hl))
   (each [s e] spans
-    (def dr (doc/stext-range buf-id page s (+ e 1)))
+    (def dr (doc/stext/range buf-id page s (+ e 1)))
     (each q (get dr :quads @[])
       (array/push ops [:rect page (q 0) (q 1) (max 1 (- (q 2) (q 0))) (max 1 (- (q 3) (q 1))) hl-col])))
 
-  (overlay/draw-page-layer buf-id :dialogue ops)
+  (overlay/layer/draw buf-id :dialogue ops)
   (length spans))
 
 (defn dialogue/refresh [&opt buf-id page]
-  (when-let [bid (or buf-id (when-let [fid (frame/current) pid (frame/active-pane fid)] (pane/get-buf pid)))]
-    (when (and (= (buf/type bid) :document)
+  (when-let [bid (or buf-id (when-let [fid (frame/window/current) pid (frame/focus/pane fid)] (pane/buffer/get pid)))]
+    (when (and (= (buf/state/type bid) :document)
                (mode/active? bid :dialogue-highlight-mode))
-      (when-let [info (doc/info bid)]
+      (when-let [info (doc/state/info bid)]
         (dialogue/highlight-page bid (or page (info :page)))))))
 
 (defmode :dialogue-highlight-mode
   {:keymap @{}
    :modeline "DLG"
    :on-enable (fn [buf-id] (dialogue/refresh buf-id))
-   :on-disable (fn [buf-id] (overlay/draw-page-layer buf-id :dialogue @[]))})
+   :on-disable (fn [buf-id] (overlay/layer/draw buf-id :dialogue @[]))})
 
 (defcmd dialogue/toggle "Toggle dialogue quotation highlighting minor mode" []
-  (when-let [fid (frame/current)
-             pid (frame/active-pane fid)
-             bid (pane/get-buf pid)]
-    (if (= (buf/type bid) :document)
+  (when-let [fid (frame/window/current)
+             pid (frame/focus/pane fid)
+             bid (pane/buffer/get pid)]
+    (if (= (buf/state/type bid) :document)
       (let [on (mode/toggle bid :dialogue-highlight-mode)]
         (hook/run :on-header-refresh)
-        (ui/notify :info (if on "Dialogue highlight ON" "Dialogue highlight OFF") {:timeout-ms 1500}))
-      (ui/notify :warn "Dialogue highlight works only in document buffers"))))
+        (ui/notification/send :info (if on "Dialogue highlight ON" "Dialogue highlight OFF") {:timeout-ms 1500}))
+      (ui/notification/send :warn "Dialogue highlight works only in document buffers"))))
 
 (hook/add :on-page-turn :dialogue-page
   (fn [buf-id page]

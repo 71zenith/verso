@@ -313,7 +313,7 @@ def main():
         # Tier 1: org.freedesktop.portal.Desktop
         sample_pdf = (FIXTURES / "sample.pdf").resolve()
         mock_proc = start_mock(mock_exe, "desktop", "org.freedesktop.portal.Desktop", sample_pdf.as_uri(), env)
-        ctl(verso_sock, "(upscope (var p-res nil) (portal/open-file {:title \"T1\"} (fn [p] (set p-res p))) true)", env)
+        ctl(verso_sock, "(upscope (var p-res nil) (portal/file/open {:title \"T1\"} (fn [p] (set p-res p))) true)", env)
         got = wait_val(verso_sock, "p-res", lambda s: s != "nil", env)
         assert str(sample_pdf) in got, f"Tier 1 failed: {got}"
         mock_proc.terminate()
@@ -329,9 +329,9 @@ def main():
         mock_proc = start_mock(
             mock_exe, "impl", "org.freedesktop.impl.portal.desktop.dfiles", sample_cbz.as_uri(), env
         )
-        backends = ctl(verso_sock, "(portal/discover-impl-backends)", env)
+        backends = ctl(verso_sock, "(portal/backend/discover)", env)
         assert "org.freedesktop.impl.portal.desktop.dfiles" in backends, f"Discovery missed dfiles: {backends}"
-        ctl(verso_sock, "(upscope (var p2-res nil) (portal/open-file {:title \"T2\"} (fn [p] (set p2-res p))) true)", env)
+        ctl(verso_sock, "(upscope (var p2-res nil) (portal/file/open {:title \"T2\"} (fn [p] (set p2-res p))) true)", env)
         got2 = wait_val(verso_sock, "p2-res", lambda s: s != "nil", env)
         assert str(sample_cbz) in got2, f"Tier 2 failed: {got2}"
         mock_proc.terminate()
@@ -341,14 +341,17 @@ def main():
 
         time.sleep(0.1)
 
-        # Tier 3: Neither Desktop nor impl portal running -> :fallback -> in-app file/open-browser
-        ctl(verso_sock, "(do (overlay/close) (commands/run \"file/open-portal\") true)", env)
-        st = wait_val(verso_sock, "(overlay/state)", lambda s: ":open true" in s, env)
+        # Tier 3: Neither Desktop nor impl portal running -> :fallback -> in-app picker.
+        # file/open-portal is the only command; file/open-browser is its internal helper.
+        assert ctl(verso_sock, "(if (get commands/registry \"file/open-browser\") 1 0)", env) == "0"
+        assert ctl(verso_sock, "(if (get commands/registry \"file/open-portal\") 1 0)", env) == "1"
+        ctl(verso_sock, "(do (overlay/session/close) (commands/run \"file/open-portal\") true)", env)
+        st = wait_val(verso_sock, "(overlay/state/get)", lambda s: ":open true" in s, env)
         assert ":mode :picker" in st, f"Tier 3 did not open picker overlay: {st}"
-        ctl(verso_sock, "(overlay/close)", env)
-        print("[PASS] Portal Tier 3: Zero portals available -> graceful in-app file/open-browser fallback")
+        ctl(verso_sock, "(overlay/session/close)", env)
+        print("[PASS] Portal Tier 3: Zero portals available -> file/open-portal command falls back to internal file/open-browser picker")
 
-        ctl(verso_sock, "(daemon/quit)", env)
+        ctl(verso_sock, "(ipc/daemon/quit)", env)
         daemon_proc.wait(timeout=5)
         daemon_proc = None
         print("ALL PORTAL D-BUS FALLBACK TESTS PASSED")

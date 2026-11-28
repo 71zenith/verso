@@ -17,12 +17,10 @@ struct PaneNode {
     FrameId frame_id = 0;
     BufId buf_id = 0;
 
-    // Leaf widgets
     GtkWidget *leaf_box = nullptr;
     GtkWidget *view_widget = nullptr;
     BufType view_type = BufType::Text;
 
-    // Split widgets
     GtkWidget *paned = nullptr;
     GtkOrientation orientation = GTK_ORIENTATION_HORIZONTAL;
     std::unique_ptr<PaneNode> first;

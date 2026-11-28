@@ -36,21 +36,17 @@ struct DocViewImpl {
     double total_height = 0.0;
     double max_page_width = 0.0;
 
-    // Left-button text selection drag
     bool dragging = false;
     int drag_page = 1;
     int drag_anchor_idx = -1;
     int drag_cur_idx = -1;
 
-    // Middle-button pan drag
     bool panning = false;
     double pan_start_sx = 0.0;
     double pan_start_sy = 0.0;
 
-    // Pinch zoom
     double pinch_start_zoom = 1.0;
 
-    // Hover & circular magnifier state
     double hover_x = 0.0;
     double hover_y = 0.0;
     guint hover_timer_id = 0;
@@ -60,12 +56,7 @@ struct DocViewImpl {
     double pointer_x = 0.0;
     double pointer_y = 0.0;
 
-    // Responsive fit / window-resize state
-    int last_alloc_w = 0;
-    int last_alloc_h = 0;
-    guint epub_resize_timer_id = 0;
 
-    // Interactive rubber-band region selection (e.g. OCR region)
     bool region_select_active = false;
     bool region_dragging = false;
     double region_start_x = 0.0;
@@ -90,6 +81,27 @@ namespace {
 
 constexpr double kPageGap = 14.0;
 constexpr double kPadY = 18.0;
+
+// Reject non-finite input: std::clamp preserves NaN, which poisons render/scroll math.
+double finite_clamp(double v, double lo, double hi) {
+    if (!std::isfinite(v)) return lo;
+    return std::clamp(v, lo, hi);
+}
+
+int bounded_bucket(double v, int lo, int hi) {
+    if (!std::isfinite(v)) return lo;
+    if (v <= lo) return lo;
+    if (v >= hi) return hi;
+    return std::clamp(static_cast<int>(std::round(v)), lo, hi);
+}
+
+int bounded_dim(double size, double zoom) {
+    if (!std::isfinite(size) || !std::isfinite(zoom) || size <= 0.0 || zoom <= 0.0) return 1;
+    double v = std::ceil(size * zoom);
+    double cap = 16777216.0; // keeps (dim + kTileSize) well inside int range
+    if (v > cap) return static_cast<int>(cap);
+    return std::max(1, static_cast<int>(v));
+}
 
 void call_janet_cmd(const char *cmd_name) {
     auto &vm = JanetVm::instance();
@@ -123,6 +135,7 @@ double snap_phys(double v, double scale) {
 
 void rebuild_layout_if_needed(DocViewImpl *impl, const BufferModel *buf) {
     if (!buf || !buf->doc) return;
+    if (!std::isfinite(impl->zoom) || impl->zoom <= 0.0) impl->zoom = 1.0;
     uint64_t gen = buf->doc->layout_gen();
     if (impl->cached_layout_gen == gen &&
         std::abs(impl->cached_zoom - impl->zoom) < 1e-6) {
@@ -161,10 +174,10 @@ void clamp_scroll(DocViewImpl *impl, const BufferModel *buf) {
     double max_y = std::max(0.0, impl->total_height - static_cast<double>(vh));
     double max_x = std::max(0.0, impl->max_page_width + 32.0 - static_cast<double>(vw));
 
-    impl->scroll_y = std::clamp(impl->scroll_y, 0.0, max_y);
-    impl->target_y = std::clamp(impl->target_y, 0.0, max_y);
-    impl->scroll_x = std::clamp(impl->scroll_x, 0.0, max_x);
-    impl->target_x = std::clamp(impl->target_x, 0.0, max_x);
+    impl->scroll_y = finite_clamp(impl->scroll_y, 0.0, max_y);
+    impl->target_y = finite_clamp(impl->target_y, 0.0, max_y);
+    impl->scroll_x = finite_clamp(impl->scroll_x, 0.0, max_x);
+    impl->target_x = finite_clamp(impl->target_x, 0.0, max_x);
 }
 
 void update_current_page_from_scroll(DocViewImpl *impl, const BufferModel *buf) {
@@ -261,7 +274,7 @@ void apply_selection_range(DocViewImpl *impl, BufferModel *buf, int page, int s,
         op.y = q.y0;
         op.w = std::max(1.0f, q.x1 - q.x0);
         op.h = std::max(1.0f, q.y1 - q.y0);
-        op.color = {0.88f, 0.72f, 0.36f, 0.28f};
+        op.color = App::instance().selection_color();
         ops.push_back(op);
     }
     buf->page_layers["selection"] = std::move(ops);
@@ -499,11 +512,11 @@ void draw_single_page(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot
     RectF r = buf->doc->page_rect(page_1b);
     double s_scale = surface_scale(GTK_WIDGET(impl->widget));
     double phys_zoom = impl->zoom * s_scale;
-    int scale_bucket = std::clamp(static_cast<int>(std::round(phys_zoom * 100.0)), 10, 1600);
+    int scale_bucket = bounded_bucket(phys_zoom * 100.0, 10, 1600);
     float zoom_f = static_cast<float>(scale_bucket) / 100.0f;
 
-    int full_phys_w = std::max(1, static_cast<int>(std::ceil((r.x1 - r.x0) * zoom_f)));
-    int full_phys_h = std::max(1, static_cast<int>(std::ceil((r.y1 - r.y0) * zoom_f)));
+    int full_phys_w = bounded_dim(r.x1 - r.x0, zoom_f);
+    int full_phys_h = bounded_dim(r.y1 - r.y0, zoom_f);
 
     double disp_w = snap_phys(static_cast<double>(full_phys_w) / s_scale, s_scale);
     double disp_h = snap_phys(static_cast<double>(full_phys_h) / s_scale, s_scale);
@@ -641,10 +654,10 @@ void draw_magnifier(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot, 
     gtk_snapshot_append_color(snapshot, &lens_bg, &lens_bounds);
 
     double s_scale = surface_scale(GTK_WIDGET(impl->widget));
-    int base_bucket = std::clamp(static_cast<int>(std::round(impl->zoom * s_scale * 100.0)), 10, 1600);
+    int base_bucket = bounded_bucket(impl->zoom * s_scale * 100.0, 10, 1600);
     float base_zoom_f = static_cast<float>(base_bucket) / 100.0f;
 
-    int mag_bucket = std::clamp(static_cast<int>(std::round(impl->zoom * M * s_scale * 100.0)), 10, 1600);
+    int mag_bucket = bounded_bucket(impl->zoom * M * s_scale * 100.0, 10, 1600);
     float mag_zoom_f = static_cast<float>(mag_bucket) / 100.0f;
 
     double clip_x0 = cx - R - 2.0;
@@ -662,8 +675,8 @@ void draw_magnifier(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot, 
         page_screen_origin(impl, buf, p, ox, oy);
         RectF r = buf->doc->page_rect(p);
 
-        int base_phys_w = std::max(1, static_cast<int>(std::ceil((r.x1 - r.x0) * base_zoom_f)));
-        int base_phys_h = std::max(1, static_cast<int>(std::ceil((r.y1 - r.y0) * base_zoom_f)));
+        int base_phys_w = bounded_dim(r.x1 - r.x0, base_zoom_f);
+        int base_phys_h = bounded_dim(r.y1 - r.y0, base_zoom_f);
         double disp_w = snap_phys(static_cast<double>(base_phys_w) / s_scale, s_scale);
         double disp_h = snap_phys(static_cast<double>(base_phys_h) / s_scale, s_scale);
 
@@ -688,16 +701,15 @@ void draw_magnifier(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot, 
 
         bool use_recolor = push_doc_recolor(snapshot, buf);
 
-        // Pass 1: instant base-resolution tiles scaled into the lens while high-DPI tiles render
+        // Base-resolution tiles first while high-DPI tiles render.
         draw_magnified_tiles_pass(
             buf, snapshot, p, base_bucket, base_phys_w, base_phys_h,
             mag_ox, mag_oy, mag_disp_w, mag_disp_h,
             clip_x0, clip_y0, clip_x1, clip_y1, redraw_cb);
 
-        // Pass 2: crisp high-DPI magnified tiles
         if (mag_bucket != base_bucket) {
-            int mag_phys_w = std::max(1, static_cast<int>(std::ceil((r.x1 - r.x0) * mag_zoom_f)));
-            int mag_phys_h = std::max(1, static_cast<int>(std::ceil((r.y1 - r.y0) * mag_zoom_f)));
+            int mag_phys_w = bounded_dim(r.x1 - r.x0, mag_zoom_f);
+            int mag_phys_h = bounded_dim(r.y1 - r.y0, mag_zoom_f);
             draw_magnified_tiles_pass(
                 buf, snapshot, p, mag_bucket, mag_phys_w, mag_phys_h,
                 mag_ox, mag_oy, mag_disp_w, mag_disp_h,
@@ -708,7 +720,6 @@ void draw_magnifier(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot, 
             gtk_snapshot_pop(snapshot);
         }
 
-        // Magnified page outline and annotation/highlight layers
         GskRoundedRect border_rr;
         gsk_rounded_rect_init_from_rect(&border_rr, &page_bounds, 0.0f);
         float pbwidths[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -728,6 +739,7 @@ void draw_magnifier(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot, 
 
     gtk_snapshot_pop(snapshot);
 
+    // Lens ring styling is Janet-owned (doc/magnifier/opts-set); C++ only renders it.
     RgbaColor bc = App::instance().mag_border_color();
     float bw = App::instance().mag_border_width();
     float bwidths[4] = {bw, bw, bw, bw};
@@ -828,8 +840,7 @@ void handle_click_internal(DocViewImpl *impl, int button, int n_press, double x,
         return;
     }
     if (button != 1 || !buf || !buf->doc) return;
-    // While an OCR region drag is armed, button 1 belongs to the gesture: never run
-    // link hit-testing or text-selection clicks that could navigate away mid-drag.
+    // While region-select is armed, button 1 belongs to the gesture — skip link/word clicks.
     if (impl->region_select_active) return;
 
     int page = 1;
@@ -884,22 +895,19 @@ bool finish_region_selection(DocViewImpl *impl, double x0, double y0, double x1,
     double ry0 = std::min(y0, y1);
     double rx1 = std::max(x0, x1);
     double ry1 = std::max(y0, y1);
-    // A click / micro-drag is not a region. Keep the selection mode armed and the
-    // callback intact so the user can simply drag again instead of re-running the command.
-    if (!buf || !buf->doc || (rx1 - rx0) < 6.0 || (ry1 - ry0) < 6.0) {
+    // Keep the mode armed on micro-drags so the user can retry without re-running the command.
+    double min_drag = App::instance().ocr_min_drag();
+    bool finite_drag = std::isfinite(rx0) && std::isfinite(ry0) &&
+                       std::isfinite(rx1) && std::isfinite(ry1);
+    if (!buf || !buf->doc || !finite_drag ||
+        (rx1 - rx0) < min_drag || (ry1 - ry0) < min_drag) {
         impl->region_dragging = false;
         impl->region_start_x = impl->region_start_y = impl->region_cur_x = impl->region_cur_y = 0.0;
         gtk_widget_queue_draw(GTK_WIDGET(impl->widget));
         return false;
     }
 
-    JanetRoot cb = std::move(impl->region_cb);
-    impl->region_select_active = false;
-    impl->region_dragging = false;
-    impl->region_start_x = impl->region_start_y = impl->region_cur_x = impl->region_cur_y = 0.0;
-    gtk_widget_set_cursor(GTK_WIDGET(impl->widget), nullptr);
-    gtk_widget_queue_draw(GTK_WIDGET(impl->widget));
-
+    // Validate the rect before consuming the callback so a degenerate drag can be retried.
     int page = 1;
     float dummy_x = 0.0f, dummy_y = 0.0f;
     double cx = 0.5 * (rx0 + rx1);
@@ -912,13 +920,39 @@ bool finish_region_selection(DocViewImpl *impl, double x0, double y0, double x1,
 
     double ox = 0.0, oy = 0.0;
     page_screen_origin(impl, buf.get(), page, ox, oy);
+    if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(impl->zoom) ||
+        impl->zoom <= 0.0) {
+        impl->region_dragging = false;
+        gtk_widget_queue_draw(GTK_WIDGET(impl->widget));
+        return false;
+    }
     double z = std::max(0.05, impl->zoom);
     RectF pr = buf->doc->page_rect(page);
-    float dx0 = std::clamp(static_cast<float>((rx0 - ox) / z), pr.x0, pr.x1);
-    float dy0 = std::clamp(static_cast<float>((ry0 - oy) / z), pr.y0, pr.y1);
-    float dx1 = std::clamp(static_cast<float>((rx1 - ox) / z), pr.x0, pr.x1);
-    float dy1 = std::clamp(static_cast<float>((ry1 - oy) / z), pr.y0, pr.y1);
-    if (dx1 <= dx0 || dy1 <= dy0) return false;
+    bool finite_page = std::isfinite(pr.x0) && std::isfinite(pr.y0) &&
+                       std::isfinite(pr.x1) && std::isfinite(pr.y1);
+    if (!finite_page) {
+        impl->region_dragging = false;
+        gtk_widget_queue_draw(GTK_WIDGET(impl->widget));
+        return false;
+    }
+    float dx0 = finite_clamp((rx0 - ox) / z, pr.x0, pr.x1);
+    float dy0 = finite_clamp((ry0 - oy) / z, pr.y0, pr.y1);
+    float dx1 = finite_clamp((rx1 - ox) / z, pr.x0, pr.x1);
+    float dy1 = finite_clamp((ry1 - oy) / z, pr.y0, pr.y1);
+    if (dx1 <= dx0 || dy1 <= dy0) {
+        // Still armed: the caller can retry with a larger drag.
+        impl->region_dragging = false;
+        impl->region_start_x = impl->region_start_y = impl->region_cur_x = impl->region_cur_y = 0.0;
+        gtk_widget_queue_draw(GTK_WIDGET(impl->widget));
+        return false;
+    }
+
+    JanetRoot cb = std::move(impl->region_cb);
+    impl->region_select_active = false;
+    impl->region_dragging = false;
+    impl->region_start_x = impl->region_start_y = impl->region_cur_x = impl->region_cur_y = 0.0;
+    gtk_widget_set_cursor(GTK_WIDGET(impl->widget), nullptr);
+    gtk_widget_queue_draw(GTK_WIDGET(impl->widget));
 
     if (JanetFunction *fn = cb.as_function()) {
         Janet bbox_arr[4] = {
@@ -1177,7 +1211,9 @@ void on_motion_event(GtkEventControllerMotion * /*ctrl*/, double x, double y, gp
         g_source_remove(impl->hover_timer_id);
         impl->hover_timer_id = 0;
     }
-    impl->hover_timer_id = g_timeout_add(250, hover_timeout_cb, impl);
+    // GLib requires a positive interval; the delay itself is a Janet value.
+    impl->hover_timer_id = g_timeout_add(
+        static_cast<guint>(std::max(1, App::instance().hover_delay_ms())), hover_timeout_cb, impl);
 }
 
 void on_motion_leave(GtkEventControllerMotion * /*ctrl*/, gpointer user_data) {
@@ -1228,12 +1264,14 @@ static void lr_doc_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
             graphene_rect_t rbox = GRAPHENE_RECT_INIT(
                 static_cast<float>(rx0), static_cast<float>(ry0),
                 static_cast<float>(rw), static_cast<float>(rh));
-            GdkRGBA rfill{1.0f, 0.6863f, 0.0f, 0.14f};
+            lr::RgbaColor fc = lr::App::instance().ocr_fill_color();
+            lr::RgbaColor bc = lr::App::instance().ocr_border_color();
+            GdkRGBA rfill{fc.r, fc.g, fc.b, fc.a};
             gtk_snapshot_append_color(snapshot, &rfill, &rbox);
             GskRoundedRect rr;
             gsk_rounded_rect_init_from_rect(&rr, &rbox, 0.0f);
             float bw[4] = {2.0f, 2.0f, 2.0f, 2.0f};
-            GdkRGBA bcol{1.0f, 0.6863f, 0.0f, 0.95f};
+            GdkRGBA bcol{bc.r, bc.g, bc.b, bc.a};
             GdkRGBA bcols[4] = {bcol, bcol, bcol, bcol};
             gtk_snapshot_append_border(snapshot, &rr, bw, bcols);
         }
@@ -1244,86 +1282,15 @@ static void lr_doc_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
     }
 }
 
-static gboolean epub_resize_timeout_cb(gpointer user_data) {
-    auto *impl = static_cast<lr::DocViewImpl *>(user_data);
-    impl->epub_resize_timer_id = 0;
-    if (!impl->widget || !GTK_IS_WIDGET(impl->widget)) return G_SOURCE_REMOVE;
-    int w = gtk_widget_get_width(GTK_WIDGET(impl->widget));
-    int h = gtk_widget_get_height(GTK_WIDGET(impl->widget));
-    auto &vm = lr::JanetVm::instance();
-    Janet fn = janet_wrap_nil();
-    if (vm.env() && janet_resolve(vm.env(), janet_csymbol("hook/run"), &fn) != JANET_BINDING_NONE &&
-        janet_checktype(fn, JANET_FUNCTION)) {
-        Janet argv[4] = {
-            janet_ckeywordv("on-doc-resize"),
-            lr::jhelp::make_id(impl->buf_id),
-            janet_wrap_number(w),
-            janet_wrap_number(h),
-        };
-        vm.pcall(janet_unwrap_function(fn), 4, argv);
-    }
-    return G_SOURCE_REMOVE;
-}
-
-static gboolean idle_refresh_chrome_cb(gpointer /*user_data*/) {
-    auto &vm = lr::JanetVm::instance();
-    Janet fn = janet_wrap_nil();
-    if (vm.env() && janet_resolve(vm.env(), janet_csymbol("hook/run"), &fn) != JANET_BINDING_NONE &&
-        janet_checktype(fn, JANET_FUNCTION)) {
-        Janet argv[1] = {janet_ckeywordv("on-header-refresh")};
-        vm.pcall(janet_unwrap_function(fn), 1, argv);
-    }
-    return G_SOURCE_REMOVE;
-}
-
-namespace lr {
-static void apply_fit_for_size(DocViewImpl *impl, BufferModel *buf, FitMode mode, int vw, int vh);
-} // namespace lr
-
 static void lr_doc_view_size_allocate(GtkWidget *widget, int width, int height, int baseline) {
     GTK_WIDGET_CLASS(lr_doc_view_parent_class)->size_allocate(widget, width, height, baseline);
     auto *self = LR_DOC_VIEW(widget);
     auto *impl = self->impl;
     if (!impl) return;
     if (auto buf = lr::get_buf(impl); buf && buf->doc) {
-        if (width >= 32 && height >= 32 && (width != impl->last_alloc_w || height != impl->last_alloc_h)) {
-            int old_w = impl->last_alloc_w;
-            int old_h = impl->last_alloc_h;
-            impl->last_alloc_w = width;
-            impl->last_alloc_h = height;
-
-            // Refit policy lives in Janet; the view only reports the allocation and
-            // keeps its own layout consistent.
-            lr::rebuild_layout_if_needed(impl, buf.get());
-            lr::clamp_scroll(impl, buf.get());
-            if (lr::App::instance().auto_resize()) {
-                if (buf->doc->is_reflowable() && old_w >= 32 && std::abs(width - old_w) >= 24) {
-                    if (impl->epub_resize_timer_id != 0) {
-                        g_source_remove(impl->epub_resize_timer_id);
-                    }
-                    impl->epub_resize_timer_id = g_timeout_add(220, epub_resize_timeout_cb, impl);
-                }
-                auto &vm = lr::JanetVm::instance();
-                Janet hook_fn = janet_wrap_nil();
-                if (vm.env() && janet_resolve(vm.env(), janet_csymbol("hook/run"), &hook_fn) != JANET_BINDING_NONE &&
-                    janet_checktype(hook_fn, JANET_FUNCTION)) {
-                    Janet hook_args[5] = {
-                        janet_ckeywordv("on-doc-resize"),
-                        lr::jhelp::make_id(impl->buf_id),
-                        janet_wrap_number(static_cast<double>(width)),
-                        janet_wrap_number(static_cast<double>(height)),
-                        janet_wrap_number(static_cast<double>(old_w)),
-                    };
-                    vm.pcall(janet_unwrap_function(hook_fn), 5, hook_args);
-                }
-                (void)old_h;
-            }
-            gtk_widget_queue_draw(widget);
-            g_idle_add(idle_refresh_chrome_cb, nullptr);
-        } else {
-            lr::rebuild_layout_if_needed(impl, buf.get());
-            lr::clamp_scroll(impl, buf.get());
-        }
+        lr::rebuild_layout_if_needed(impl, buf.get());
+        lr::clamp_scroll(impl, buf.get());
+        gtk_widget_queue_draw(widget);
     }
 }
 
@@ -1337,10 +1304,6 @@ static void lr_doc_view_finalize(GObject *obj) {
         if (self->impl->hover_timer_id != 0) {
             g_source_remove(self->impl->hover_timer_id);
             self->impl->hover_timer_id = 0;
-        }
-        if (self->impl->epub_resize_timer_id != 0) {
-            g_source_remove(self->impl->epub_resize_timer_id);
-            self->impl->epub_resize_timer_id = 0;
         }
         delete self->impl;
         self->impl = nullptr;
@@ -1410,7 +1373,7 @@ GtkWidget *lr_doc_view_new(BufId buf_id, PaneId pane_id) {
     view->impl->pane_id = pane_id;
     if (auto buf = App::instance().get_buffer(buf_id)) {
         view->impl->current_page = std::max(1, buf->default_page);
-        view->impl->zoom = std::clamp(buf->default_zoom, 0.25, 5.0);
+        view->impl->zoom = finite_clamp(buf->default_zoom, 0.25, 5.0);
         rebuild_layout_if_needed(view->impl, buf.get());
         if (buf->doc && !view->impl->page_y_offsets.empty()) {
             int idx = std::clamp(view->impl->current_page - 1, 0,
@@ -1443,7 +1406,7 @@ void lr_doc_view_goto(LispReadDocView *view, int page_1b, double y_offset_ratio)
     if (!impl->page_y_offsets.empty()) {
         RectF r = buf->doc->page_rect(p);
         double ph = (r.y1 - r.y0) * impl->zoom;
-        double py = impl->page_y_offsets[static_cast<size_t>(p - 1)] + std::clamp(y_offset_ratio, 0.0, 1.0) * ph;
+        double py = impl->page_y_offsets[static_cast<size_t>(p - 1)] + finite_clamp(y_offset_ratio, 0.0, 1.0) * ph;
         impl->scroll_y = impl->target_y = py;
     }
 
@@ -1519,7 +1482,7 @@ void lr_doc_view_set_zoom_anchored(LispReadDocView *view, double zoom, double an
     auto buf = get_buf(impl);
     if (!buf || !buf->doc || buf->doc->page_count() <= 0) return;
 
-    double new_zoom = std::clamp(zoom, App::instance().zoom_min(), App::instance().zoom_max());
+    double new_zoom = finite_clamp(zoom, App::instance().zoom_min(), App::instance().zoom_max());
     double old_zoom = impl->zoom;
     if (std::abs(new_zoom - old_zoom) < 1e-4) return;
 
@@ -1577,7 +1540,7 @@ static void apply_fit_for_size(DocViewImpl *impl, BufferModel *buf, FitMode mode
         int cur_idx = std::clamp(impl->current_page - 1, 0, static_cast<int>(impl->page_y_offsets.size()) - 1);
         double old_page_top = impl->page_y_offsets[static_cast<size_t>(cur_idx)];
         double old_page_h = std::max(1.0, ph * impl->zoom);
-        page_frac = std::clamp((impl->scroll_y - old_page_top) / old_page_h, 0.0, 0.99);
+        page_frac = finite_clamp((impl->scroll_y - old_page_top) / old_page_h, 0.0, 0.99);
     }
 
     double zmin = App::instance().zoom_min();
@@ -1590,25 +1553,25 @@ static void apply_fit_for_size(DocViewImpl *impl, BufferModel *buf, FitMode mode
         target_zoom = 1.0;
         break;
     case FitMode::FitWidth:
-        target_zoom = std::clamp((vw - 24.0) / pw, zmin, zmax);
+        target_zoom = finite_clamp((vw - 24.0) / pw, zmin, zmax);
         break;
     case FitMode::FitHeight:
-        target_zoom = std::clamp((vh - 24.0) / ph, zmin, zmax);
+        target_zoom = finite_clamp((vh - 24.0) / ph, zmin, zmax);
         break;
     case FitMode::BestFit:
-        target_zoom = std::clamp(std::min((vw - 24.0) / pw, (vh - 24.0) / ph), zmin, zmax);
+        target_zoom = finite_clamp(std::min((vw - 24.0) / pw, (vh - 24.0) / ph), zmin, zmax);
         break;
     case FitMode::FitContent: {
         RectF cb = buf->doc->page_content_bbox(impl->current_page);
         double cw = std::max(20.0, static_cast<double>(cb.x1 - cb.x0));
-        target_zoom = std::clamp((vw - 24.0) / cw, zmin, zmax);
+        target_zoom = finite_clamp((vw - 24.0) / cw, zmin, zmax);
         double left_pad = std::max(0.0, static_cast<double>(cb.x0 - pr.x0) * target_zoom);
         target_scroll_x = std::max(0.0, left_pad + 16.0 - 12.0);
         break;
     }
     }
 
-    impl->zoom = std::clamp(target_zoom, zmin, zmax);
+    impl->zoom = finite_clamp(target_zoom, zmin, zmax);
     buf->default_zoom = impl->zoom;
     stop_scroll_motion(impl);
     rebuild_layout_if_needed(impl, buf);

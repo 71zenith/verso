@@ -8,8 +8,7 @@ Type=forking
 ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/verso --daemon
 Restart=on-failure
 RestartSec=2
-# Exit code 2 means a permanent Janet/runtime configuration error; retrying forever
-# would only produce a crash loop. The user must fix their init.janet first.
+# Exit 2 means a permanent init.janet/runtime error; do not restart into a crash loop.
 RestartPreventExitStatus=2
 
 [Install]

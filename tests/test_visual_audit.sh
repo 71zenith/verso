@@ -41,7 +41,7 @@ wait_daemon_ready() {
 cleanup() {
     set +e
     if [[ -n "${DAEMON_PID}" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
-        "$BIN" --no-spawn --socket "$SOCK" -e "(daemon/quit)" >/dev/null 2>&1 || true
+        "$BIN" --no-spawn --socket "$SOCK" -e "(ipc/daemon/quit)" >/dev/null 2>&1 || true
         for _ in $(seq 1 30); do
             kill -0 "$DAEMON_PID" 2>/dev/null || break
             sleep 0.05
@@ -62,9 +62,9 @@ shot() {
     local name="$1"
     sleep 0.18
     local ok
-    ok=$(verso_eval "(frame/screenshot (frame/current) \"$SHOT_DIR/$name\")")
+    ok=$(verso_eval "(test/frame/screenshot (frame/window/current) \"$SHOT_DIR/$name\")")
     if [[ "$ok" != "true" ]]; then
-        echo "FAIL: frame/screenshot returned $ok for $name" >&2
+        echo "FAIL: test/frame/screenshot returned $ok for $name" >&2
         exit 1
     fi
     test -s "$SHOT_DIR/$name"
@@ -80,7 +80,7 @@ wait_daemon_ready
 verso_eval "(do
   (ipc/open-default)
   (verso/open-path \"$FIXTURES/encrypted.pdf\")
-  (def st (overlay/state))
+  (def st (overlay/state/get))
   (assert (st :open))
   (assert (= (st :mode) :password))
   (assert (= (st :placeholder) \"Enter Password\"))
@@ -88,37 +88,37 @@ verso_eval "(do
   (assert (not (st :counter-visible)))
   true)" >/dev/null
 shot "01_password_prompt.png"
-verso_eval "(overlay/close)" >/dev/null
+verso_eval "(overlay/session/close)" >/dev/null
 
-# 02. Clean M-x selection overlay: no side label, no placeholder, right-aligned [1 / N] counter
+# 02. Clean command-prompt selection overlay: no side label, no placeholder, right-aligned [1 / N] counter
 verso_eval "(do
   (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
-  (pane/set-buf (pane/current) bid)
-  (doc/goto bid 1)
-  (doc/fit bid :fit-width)
-  (mx)
-  (def st (overlay/state))
+  (pane/buffer/set (pane/focus/current) bid)
+  (doc/navigation/goto bid 1)
+  (doc/view/fit bid :fit-width)
+  (command-prompt)
+  (def st (overlay/state/get))
   (assert (st :open))
   (assert (= (st :placeholder) \"\"))
   (assert (not (st :prompt-visible)))
   (assert (st :counter-visible))
   true)" >/dev/null
-shot "02_mx_clean_prompt.png"
-verso_eval "(overlay/close)" >/dev/null
+shot "02_command_prompt_clean.png"
+verso_eval "(overlay/session/close)" >/dev/null
 
 # 03. Circular magnifier over document page
 verso_eval "(do
-  (def fid (frame/current))
-  (def bid (pane/get-buf (pane/current)))
-  (doc/goto bid 1)
-  (doc/fit bid :fit-width)
-  (sim/pointer bid 360 165)
+  (def fid (frame/window/current))
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (doc/navigation/goto bid 1)
+  (doc/view/fit bid :fit-width)
+  (test/input/pointer bid 360 165)
   (dispatch-key fid \"m\")
-  (assert (doc/magnifier-active? bid))
+  (assert (doc/magnifier/active? bid))
   true)" >/dev/null
 sleep 0.25
 shot "03_magnifier_circle.png"
-verso_eval "(dispatch-key (frame/current) \"ESC\")" >/dev/null
+verso_eval "(dispatch-key (frame/window/current) \"ESC\")" >/dev/null
 
 # 04. Calibre series-grouped grid (real ~/docs/books/kindle if present, else fixture)
 CAL_OPT="~/docs/books/kindle"

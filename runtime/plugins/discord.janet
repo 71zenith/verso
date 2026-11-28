@@ -24,20 +24,20 @@
   [&opt buf-id]
   (def bid
     (or buf-id
-        (when-let [fid (frame/current)
-                   pid (frame/active-pane fid)]
-          (pane/get-buf pid))))
-  (def info (when (and bid (= (buf/type bid) :document)) (doc/info bid)))
+        (when-let [fid (frame/window/current)
+                   pid (frame/focus/pane fid)]
+          (pane/buffer/get pid))))
+  (def info (when (and bid (= (buf/state/type bid) :document)) (doc/state/info bid)))
   (if (and info (not (info :needs-password)))
     (let [raw-title (or (info :title) "")
-          title (if (empty? raw-title) (or (buf/title bid) "Untitled") raw-title)
+          title (if (empty? raw-title) (or (buf/state/title bid) "Untitled") raw-title)
           show-title? (true? (get-opt :discord-show-title true))
           show-chap? (true? (get-opt :discord-show-chapter true))
           show-page? (true? (get-opt :discord-show-page true))
           details (if show-title? (string "Reading " title) "Reading in verso")
           pages (max 1 (get info :pages 1))
           page (max 1 (min pages (get info :page 1)))
-          chap (when show-chap? (ui/find-active-chapter (doc/toc bid) page pages))
+          chap (when show-chap? (ui/find-active-chapter (doc/content/toc bid) page pages))
           parts @[]]
       (when (and chap (not (empty? (or (chap :title) ""))))
         (array/push parts (chap :title)))
@@ -55,9 +55,9 @@
 
 (defn discord/sync-now [&opt force]
   (if (not (true? (get-opt :discord-rpc-enabled false)))
-    (when (or discord/connected? ((discord/status) :connected))
-      (try (discord/clear-activity) ([_ _] nil))
-      (try (discord/disconnect) ([_ _] nil))
+    (when (or discord/connected? ((discord/session/status) :connected))
+      (try (discord/activity/clear) ([_ _] nil))
+      (try (discord/session/disconnect) ([_ _] nil))
       (set discord/connected? false)
       (set discord/last-activity-key nil)
       nil)
@@ -66,7 +66,7 @@
         (do
           (log-rpc :warn "Discord RPC enabled but :discord-client-id is empty")
           nil)
-        (let [st (try (discord/status) ([_ _] {:connected false}))]
+        (let [st (try (discord/session/status) ([_ _] {:connected false}))]
           (if (true? (st :connected))
             (do
               (set discord/connected? true)
@@ -74,7 +74,7 @@
               (def akey (string (act :details) "|" (act :state)))
               (when (or force (not= akey discord/last-activity-key))
                 (set discord/last-activity-key akey)
-                (discord/set-activity act
+                (discord/activity/set act
                   (fn [ok err]
                     (if ok
                       (log-rpc :rpc (string "Updated activity: " (act :details) " — " (act :state)))
@@ -88,7 +88,7 @@
                          (or force (>= (- now discord/last-connect-attempt) discord/reconnect-backoff-sec)))
                 (set discord/connecting? true)
                 (set discord/last-connect-attempt now)
-                (discord/connect cid nil
+                (discord/session/connect cid nil
                   (fn [ok err]
                     (set discord/connecting? false)
                     (if ok
@@ -103,10 +103,10 @@
 
 (defn discord/schedule-sync [&opt delay-ms force]
   (when discord/timer
-    (try (sys/timer-cancel discord/timer) ([_ _] nil))
+    (try (sys/timer/cancel discord/timer) ([_ _] nil))
     (set discord/timer nil))
   (set discord/timer
-       (sys/timer (max 10 (or delay-ms 1500))
+       (sys/timer/set (max 10 (or delay-ms 1500))
          (fn []
            (set discord/timer nil)
            (discord/sync-now force)))))
@@ -116,25 +116,25 @@
   (set-opt :discord-rpc-enabled nxt)
   (if nxt
     (if (empty? (string/trim (string (or (get-opt :discord-client-id) ""))))
-      (ui/notify :warn "Discord RPC enabled; set :discord-client-id to connect")
+      (ui/notification/send :warn "Discord RPC enabled; set :discord-client-id to connect")
       (do
         (set discord/last-connect-attempt 0)
         (discord/sync-now true)
-        (ui/notify :info "Discord RPC enabled" {:timeout-ms 1200})))
+        (ui/notification/send :info "Discord RPC enabled" {:timeout-ms 1200})))
     (do
       (discord/sync-now true)
-      (ui/notify :info "Discord RPC disabled" {:timeout-ms 1200})))
+      (ui/notification/send :info "Discord RPC disabled" {:timeout-ms 1200})))
   nxt)
 
 (defcmd discord/show-status "Show Discord Rich Presence connection status" []
-  (def st (try (discord/status) ([_ _] {:connected false})))
+  (def st (try (discord/session/status) ([_ _] {:connected false})))
   (def enabled? (true? (get-opt :discord-rpc-enabled false)))
   (def msg
     (cond
       (not enabled?) "Discord RPC: disabled"
       (true? (st :connected)) "Discord RPC: connected"
       true "Discord RPC: enabled (waiting for Discord IPC socket)"))
-  (ui/notify :info msg {:timeout-ms 1800})
+  (ui/notification/send :info msg {:timeout-ms 1800})
   st)
 
 (hook/add :on-daemon-start :discord-start
@@ -169,8 +169,8 @@
 (hook/add :on-daemon-quit :discord-quit
   (fn []
     (when discord/timer
-      (try (sys/timer-cancel discord/timer) ([_ _] nil))
+      (try (sys/timer/cancel discord/timer) ([_ _] nil))
       (set discord/timer nil))
-    (try (discord/clear-activity) ([_ _] nil))
-    (try (discord/disconnect) ([_ _] nil))
+    (try (discord/activity/clear) ([_ _] nil))
+    (try (discord/session/disconnect) ([_ _] nil))
     (set discord/connected? false)))

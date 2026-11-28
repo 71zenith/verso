@@ -13,7 +13,6 @@
 
 namespace lr {
 
-// Default base implementations on IDocBackend
 void IDocBackend::search_async(const std::string & /*query*/,
                                const SearchOptions & /*opts*/,
                                WorkerPool &pool,
@@ -62,6 +61,15 @@ bool is_cbz_path(const std::string &path) {
     return ascii_lower(std::filesystem::path(path).extension().string()) == ".cbz";
 }
 
+// Never feed a non-finite or out-of-range value into a float -> int conversion.
+int bounded_dim(double size, double zoom) {
+    if (!std::isfinite(size) || !std::isfinite(zoom) || size <= 0.0 || zoom <= 0.0) return 1;
+    double v = std::ceil(size * zoom);
+    double cap = 16777216.0;
+    if (v > cap) return static_cast<int>(cap);
+    return std::max(1, static_cast<int>(v));
+}
+
 bool is_supported_comic_image(const std::string &name) {
     if (name.empty() || name.back() == '/') return false;
     if (name.find("__MACOSX/") != std::string::npos || name.rfind("__MACOSX/", 0) == 0) return false;
@@ -84,21 +92,38 @@ void on_probe_size_prepared(GdkPixbufLoader * /*loader*/, gint width, gint heigh
     ps->got_size = true;
 }
 
-bool read_zip_entry_bytes(zip_t *za, uint64_t index, std::vector<uint8_t> &out) {
+bool read_zip_entry_bytes(zip_t *za, uint64_t index, std::vector<uint8_t> &out, std::string *err_out = nullptr) {
     zip_file_t *zf = zip_fopen_index(za, index, 0);
-    if (!zf) return false;
+    if (!zf) {
+        if (err_out) *err_out = "cannot open CBZ image entry";
+        return false;
+    }
     out.clear();
     uint8_t buf[65536];
     zip_int64_t n = 0;
+    bool read_error = false;
     while ((n = zip_fread(zf, buf, sizeof(buf))) > 0) {
         out.insert(out.end(), buf, buf + n);
         if (out.size() > 64 * 1024 * 1024) {
-            zip_fclose(zf);
-            return false;
+            read_error = true;
+            if (err_out) *err_out = "CBZ image entry exceeds size limit";
+            break;
         }
     }
-    zip_fclose(zf);
-    return !out.empty();
+    // libzip signals read/CRC errors via negative returns and zip_error, not ferror.
+    const char *detail = zip_file_strerror(zf);
+    zip_error_t *ferr = zip_file_get_error(zf);
+    if (n < 0 || zip_error_code_zip(ferr) != ZIP_ER_OK ||
+        zip_error_code_system(ferr) != 0) {
+        read_error = true;
+    }
+    std::string failure = (detail && *detail) ? detail : "CBZ image read failed";
+    if (zip_fclose(zf) != 0) {
+        read_error = true;
+        failure = "failed closing CBZ image entry";
+    }
+    if (read_error && err_out && err_out->empty()) *err_out = failure;
+    return !read_error && !out.empty();
 }
 
 bool probe_image_dimensions(zip_t *za, uint64_t index, int &out_w, int &out_h) {
@@ -297,9 +322,13 @@ bool CbzBackend::render_page_rgba_sync(int page_1b,
     zip_t *za = zip_open(src_path.c_str(), ZIP_RDONLY, &zerr);
     if (!za) return false;
     std::vector<uint8_t> raw;
-    bool got = read_zip_entry_bytes(za, pe.zip_index, raw);
+    std::string read_err;
+    bool got = read_zip_entry_bytes(za, pe.zip_index, raw, &read_err);
     zip_close(za);
-    if (!got) return false;
+    if (!got) {
+        if (!read_err.empty()) g_warning("CBZ page read failed: %s", read_err.c_str());
+        return false;
+    }
 
     GdkPixbuf *rgba = decode_pixbuf_rgba(raw);
     if (!rgba) return false;
@@ -388,7 +417,8 @@ void CbzBackend::extract_cover_async(const std::string &src_path,
             });
             if (!imgs.empty()) {
                 std::vector<uint8_t> raw;
-                if (read_zip_entry_bytes(za, imgs[0].second, raw)) {
+                std::string read_err;
+                if (read_zip_entry_bytes(za, imgs[0].second, raw, &read_err)) {
                     if (GdkPixbuf *pb = decode_pixbuf_rgba(raw)) {
                         int bw = std::max(1, gdk_pixbuf_get_width(pb));
                         int bh = std::max(1, gdk_pixbuf_get_height(pb));
@@ -402,6 +432,9 @@ void CbzBackend::extract_cover_async(const std::string &src_path,
                         }
                         g_object_unref(pb);
                     }
+                }
+                if (!ok && !read_err.empty()) {
+                    g_warning("CBZ cover read failed: %s", read_err.c_str());
                 }
             }
             zip_close(za);
@@ -422,7 +455,10 @@ void CbzBackend::clear_tiles() {
     }
     tile_lru_.clear();
     tile_map_.clear();
+    // Bump epoch instead of joining jobs: in-flight results are discarded, not cached.
+    ++tile_epoch_;
     in_flight_.clear();
+    failed_tiles_.clear();
     tile_bytes_used_ = 0;
 }
 
@@ -457,6 +493,8 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
     }
 
     TileKey key{gen, page_1b - 1, scale_bucket, tile_x, tile_y};
+    // Cache failures per key to avoid a redraw/re-request loop.
+    if (failed_tiles_.contains(key)) return nullptr;
     if (auto it = tile_map_.find(key); it != tile_map_.end()) {
         tile_lru_.splice(tile_lru_.begin(), tile_lru_, it->second);
         return it->second->texture;
@@ -465,9 +503,10 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
         return nullptr;
     }
     in_flight_.insert(key);
+    const uint64_t epoch = tile_epoch_;
 
     auto self = shared_from_this();
-    pool.post_background([self, key, pe, src_path, on_ready = std::move(on_ready)]() mutable {
+    pool.post_background([self, key, pe, src_path, epoch, on_ready = std::move(on_ready)]() mutable {
         GBytes *gbytes = nullptr;
         int out_w = 0;
         int out_h = 0;
@@ -475,11 +514,12 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
         int zerr = 0;
         if (zip_t *za = zip_open(src_path.c_str(), ZIP_RDONLY, &zerr)) {
             std::vector<uint8_t> raw;
-            if (read_zip_entry_bytes(za, pe.zip_index, raw)) {
+            std::string read_err;
+            if (read_zip_entry_bytes(za, pe.zip_index, raw, &read_err)) {
                 if (GdkPixbuf *pb = decode_pixbuf_rgba(raw)) {
-                    float zoom = static_cast<float>(key.scale_bucket) / 100.0f;
-                    int full_w = std::max(1, static_cast<int>(std::ceil(pe.width * zoom)));
-                    int full_h = std::max(1, static_cast<int>(std::ceil(pe.height * zoom)));
+                    double zoom = static_cast<double>(key.scale_bucket) / 100.0;
+                    int full_w = bounded_dim(pe.width, zoom);
+                    int full_h = bounded_dim(pe.height, zoom);
                     int px0 = key.tile_x * kTileSize;
                     int py0 = key.tile_y * kTileSize;
                     int px1 = std::min(full_w, px0 + kTileSize);
@@ -507,15 +547,28 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
                     g_object_unref(pb);
                 }
             }
+            if (!read_err.empty()) {
+                g_warning("CBZ tile read failed: %s", read_err.c_str());
+            }
             zip_close(za);
         }
 
-        WorkerPool::post_main([self, key, gbytes, out_w, out_h, on_ready = std::move(on_ready)]() mutable {
+        WorkerPool::post_main([self, key, gbytes, out_w, out_h, epoch,
+                               on_ready = std::move(on_ready)]() mutable {
+            // Epoch mismatch: clear_tiles() ran mid-job; discard the stale result.
+            if (epoch != self->tile_epoch_) {
+                if (gbytes) g_bytes_unref(gbytes);
+                return;
+            }
             self->in_flight_.erase(key);
-            if (gbytes) {
-                if (key.gen == self->layout_gen()) {
-                    GdkTexture *tex = gdk_memory_texture_new(
-                        out_w, out_h, GDK_MEMORY_R8G8B8A8, gbytes, static_cast<gsize>(out_w) * 4);
+
+            bool ok = gbytes && out_w > 0 && out_h > 0 && key.gen == self->layout_gen();
+            if (ok) {
+                GdkTexture *tex = gdk_memory_texture_new(
+                    out_w, out_h, GDK_MEMORY_R8G8B8A8, gbytes, static_cast<gsize>(out_w) * 4);
+                if (!tex) {
+                    ok = false;
+                } else {
                     size_t nbytes = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4;
                     if (auto old = self->tile_map_.find(key); old != self->tile_map_.end()) {
                         self->tile_bytes_used_ -= old->second->bytes;
@@ -528,7 +581,13 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
                     self->tile_bytes_used_ += nbytes;
                     self->evict_tiles_if_needed();
                 }
-                g_bytes_unref(gbytes);
+            }
+            if (gbytes) g_bytes_unref(gbytes);
+
+            if (!ok) {
+                // No on_ready on failure: a redraw would re-request this tile immediately.
+                self->failed_tiles_.insert(key);
+                return;
             }
             if (on_ready) on_ready();
         });

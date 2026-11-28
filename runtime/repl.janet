@@ -1,4 +1,4 @@
-# runtime/repl.janet — Corfu Completion, Split REPL Pane, Print Primitives & Direct Eval
+# runtime/repl.janet — Completion Popup, REPL Buffer, Print Primitives & Direct Eval
 
 (import hooks :prefix "")
 (import commands :prefix "")
@@ -8,40 +8,28 @@
 
 (var repl/root-env nil)
 (var repl/buf-id nil)
-(var repl/drawer-open? false)
+(var repl/last-exit 0)
 
-# `i` re-enters input after ESC while the drawer REPL is open. This is a minor
-# mode on the current buffer so no other buffer's `i` is affected.
-(defmode :repl-drawer-mode
-  {:keymap @{"i" "repl/focus-input"}
-   :modeline ""})
-
-(defn- repl/sync-drawer-mode [open?]
-  (when-let [fid (frame/current)
-             bid (pane/get-buf (pane/current))]
-    (if open?
-      (mode/enable bid :repl-drawer-mode)
-      (mode/disable bid :repl-drawer-mode)))
-  (set repl/drawer-open? open?))
+(defn repl/status [] @{:exit repl/last-exit})
 
 (defn repl/set-env [env]
   (set repl/root-env env))
 
 (defn repl/init-schema []
-  (db/exec
+  (db/sql/exec
     "CREATE TABLE IF NOT EXISTS repl_history (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        cmd TEXT NOT NULL,
        created_at INTEGER NOT NULL
      );")
-  (db/exec "CREATE INDEX IF NOT EXISTS idx_repl_hist_id ON repl_history(id);"))
+  (db/sql/exec "CREATE INDEX IF NOT EXISTS idx_repl_hist_id ON repl_history(id);"))
 
 (defn repl/load-history [&opt limit]
   (def lim (max 1 (or limit 500)))
   (try
     (do
       (def rows
-        (db/query
+        (db/sql/query
           "SELECT cmd FROM (SELECT id, cmd FROM repl_history ORDER BY id DESC LIMIT ?1) ORDER BY id ASC;"
           @[lim]))
       (map |(get $ :cmd) rows))
@@ -52,9 +40,9 @@
   (when (not (empty? c))
     (try
       (do
-        (def last-row (db/query "SELECT cmd FROM repl_history ORDER BY id DESC LIMIT 1;"))
+        (def last-row (db/sql/query "SELECT cmd FROM repl_history ORDER BY id DESC LIMIT 1;"))
         (when (or (empty? last-row) (not= (get (last-row 0) :cmd) c))
-          (db/exec "INSERT INTO repl_history(cmd, created_at) VALUES(?1, ?2);" @[c (os/time)])))
+          (db/sql/exec "INSERT INTO repl_history(cmd, created_at) VALUES(?1, ?2);" @[c (os/time)])))
       ([_ _] nil))))
 
 (defn- pango-escape [s]
@@ -82,40 +70,40 @@
   (if (or (empty? s) (string/has-suffix? "\n" s)) s (string s "\n")))
 
 (defn- target-frame [fid]
-  (or fid (frame/current)))
+  (or fid (frame/window/current)))
 
 (defn repl/color
   "Print styled line in the REPL buffer using a palette keyword or hex color."
   [col & args]
-  (when-let [fid (frame/current)]
+  (when-let [fid (frame/window/current)]
     (def pal (theme/palette))
     (def fg (resolve-color col pal))
     (def txt (ensure-nl (string/join (map string args) " ")))
-    (repl/append-markup fid (string "<span foreground=\"" (pango-escape fg) "\">" (pango-escape txt) "</span>"))
+    (repl/output/markup-append fid (string "<span foreground=\"" (pango-escape fg) "\">" (pango-escape txt) "</span>"))
     txt))
 
 (defn repl/print
   "Print formatted text (no trailing newline required) directly into REPL output."
   [& args]
   (def txt (string/join (map string args) " "))
-  (when-let [fid (frame/current)]
-    (repl/append fid txt))
+  (when-let [fid (frame/window/current)]
+    (repl/output/append fid txt))
   nil)
 
 (defn repl/println
   "Print line to REPL output followed by a newline."
   [& args]
   (def txt (string (string/join (map string args) " ") "\n"))
-  (when-let [fid (frame/current)]
-    (repl/append fid txt))
+  (when-let [fid (frame/window/current)]
+    (repl/output/append fid txt))
   nil)
 
 (defn repl/printf
   "Format string cleanly with `string/format` and print to REPL output."
   [fmt & args]
   (def txt (ensure-nl (string/format fmt ;args)))
-  (when-let [fid (frame/current)]
-    (repl/append fid txt))
+  (when-let [fid (frame/window/current)]
+    (repl/output/append fid txt))
   nil)
 
 (defn repl/pp
@@ -126,14 +114,14 @@
   (def txt (ensure-nl (string buf)))
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
-    (repl/append-markup f
+    (repl/output/markup-append f
       (string "<span foreground=\"" (pal :base07) "\">" (pango-escape txt) "</span>")))
   val)
 
 (defn repl/ok [msg &opt fid]
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
-    (repl/append-markup f
+    (repl/output/markup-append f
       (string "<span foreground=\"" (pal :base0D) "\" weight=\"bold\">[OK]</span> "
               "<span foreground=\"" (pal :base05) "\">" (pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
@@ -141,14 +129,14 @@
 (defn repl/info [msg &opt fid]
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
-    (repl/append-markup f
+    (repl/output/markup-append f
       (string "<span foreground=\"" (pal :base04) "\">" (pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
 
 (defn repl/warn [msg &opt fid]
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
-    (repl/append-markup f
+    (repl/output/markup-append f
       (string "<span foreground=\"" (pal :base09) "\" weight=\"bold\">[WARN]</span> "
               "<span foreground=\"" (pal :base06) "\">" (pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
@@ -156,7 +144,7 @@
 (defn repl/err [msg &opt fid]
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
-    (repl/append-markup f
+    (repl/output/markup-append f
       (string "<span foreground=\"" (pal :base0A) "\" weight=\"bold\">[ERR]</span> "
               "<span foreground=\"" (pal :base0A) "\">" (pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
@@ -167,7 +155,7 @@
     (def unit (or ch "─"))
     (def w (max 8 (min 120 (or width 48))))
     (def line (string/repeat unit w))
-    (repl/append-markup f
+    (repl/output/markup-append f
       (string "<span foreground=\"" (pal :base03) "\">" (pango-escape line) "\n</span>"))))
 
 (defn repl/table
@@ -202,11 +190,11 @@
             "  "))
         (def hdr (fmt-row |(string $)))
         (def sep (string/repeat "─" (length hdr)))
-        (repl/append-markup f
+        (repl/output/markup-append f
           (string "<span foreground=\"" (pal :base06) "\" weight=\"bold\">" (pango-escape hdr) "</span>\n"
                   "<span foreground=\"" (pal :base03) "\">" (pango-escape sep) "</span>\n"))
         (each r rows
-          (repl/append f (string (fmt-row |(get r $ "")) "\n")))))))
+          (repl/output/append f (string (fmt-row |(get r $ "")) "\n")))))))
 
 (defn- format-val-short [v]
   (def buf @"")
@@ -241,107 +229,134 @@
   [fid code]
   (def r (repl/eval-captured code))
   (when (not (empty? (get r :stdout "")))
-    (repl/append fid (ensure-nl (get r :stdout ""))))
+    (repl/output/append fid (ensure-nl (get r :stdout ""))))
   (when (not (empty? (get r :stderr "")))
     (repl/warn (get r :stderr "") fid))
+  (set repl/last-exit (if (get r :ok) 0 1))
   (if (get r :ok)
     (repl/ok (get r :formatted "nil") fid)
     (repl/err (get r :err "error") fid))
   r)
 
+(defn window/split-and-switch
+  "Split the current pane and show `buf-id` in the new one. Direction defaults
+   to :horizontal (a window below the current one)."
+  [buf-id &opt dir]
+  (def fid (frame/window/current))
+  (def pid (pane/focus/current))
+  (when (and fid pid buf-id)
+    (if-let [npid (pane/layout/split pid (or dir :horizontal))]
+      (do
+        (pane/buffer/set npid buf-id)
+        (pane/focus/id npid)
+        (hook/run :on-buf-switch buf-id)
+        npid))))
+
 (defn repl/ensure-buffer []
-  (def alive? (and repl/buf-id (find |(= $ repl/buf-id) (buf/list))))
+  (def alive? (and repl/buf-id (find |(= $ repl/buf-id) (buf/lifecycle/list))))
   (unless alive?
-    (set repl/buf-id (buf/create :repl {:title "*REPL*" :internal true})))
+    (set repl/buf-id (buf/lifecycle/create :repl {:title "*REPL*" :internal true})))
   repl/buf-id)
+
+(defcmd repl/popup "Open *REPL* in a new pane below the current one" []
+  (window/split-and-switch (repl/ensure-buffer) :horizontal))
 
 (var repl/return-buf nil)
 
-(defn- repl-display-mode []
-  (def m (keyword (or (get-opt :repl-display) :drawer)))
-  (if (= m :split) :window m))
-
 (defn- find-repl-pane [fid]
   (when-let [bid repl/buf-id]
-    (find (fn [pid] (= (pane/get-buf pid) bid)) (frame/panes fid))))
+    (find (fn [pid] (= (pane/buffer/get pid) bid)) (frame/layout/panes fid))))
 
-(defn- repl/open-window-impl [&opt fid]
-  "Open REPL as a normal buffer in the current pane. Split the pane manually first
-   if a split layout is wanted; this command never creates panes by itself."
-  (when-let [f (or fid (frame/current))
-             pid (frame/active-pane f)]
-    (ui/toggle-repl f false)
-    (repl/sync-drawer-mode false)
+(defn- repl/open-buffer [&opt fid]
+  "Open REPL as a normal buffer in the current pane. Never creates panes and
+   never steals focus for the input entry."
+  (when-let [f (or fid (frame/window/current))
+             pid (frame/focus/pane f)]
     (def rbid (repl/ensure-buffer))
     (unless (mode/active? rbid :repl-mode)
       (mode/enable rbid :repl-mode))
-    (def cur (pane/get-buf pid))
+    (def cur (pane/buffer/get pid))
     (if (and cur (= cur rbid))
       rbid
       (do
         (when (and cur (not= cur rbid)) (set repl/return-buf cur))
-        (pane/set-buf pid rbid)
-        (hook/run :on-buf-switch rbid)
+        (pane/buffer/set pid rbid)
         rbid))))
 
-(defn- repl/close-window [&opt fid]
-  (when-let [f (or fid (frame/current))
-             pid (frame/active-pane f)
-             rbid repl/buf-id]
-    (when (= (pane/get-buf pid) rbid)
-      (def back (or (and repl/return-buf (find |(= $ repl/return-buf) (buf/list)) repl/return-buf)
-                    (find |(and (number? $) (not= $ rbid) (not= (buf/title $) "scratch")) (buf/list))))
-      (when back (pane/set-buf pid back))
+(defn- repl/close-buffer [&opt fid pid]
+  (when-let [f (or fid (frame/window/current))
+             rbid repl/buf-id
+             target (or pid (frame/focus/pane f))]
+    (when (= (pane/buffer/get target) rbid)
+      (def back (or (and repl/return-buf (find |(= $ repl/return-buf) (buf/lifecycle/list)) repl/return-buf)
+                    (find |(and (number? $) (not= $ rbid) (not= (buf/state/title $) "scratch")) (buf/lifecycle/list))))
+      (when back (pane/buffer/set target back))
       (set repl/return-buf nil)
-      (hook/run :on-buf-switch back))))
+      back)))
 
-(defcmd repl/open-window "Open REPL in the current pane (split manually first if desired)" [&opt fid]
-  (repl/open-window-impl (or fid (frame/current))))
+(defcmd repl/toggle "Open or close the REPL buffer in the current pane" [&opt fid]
+  (when-let [f (or fid (frame/window/current))]
+    (if-let [pid (find-repl-pane f)]
+      (repl/close-buffer f pid)
+      (repl/open-buffer f))))
 
-(defcmd repl/toggle-window "Toggle REPL in the current pane" [&opt fid]
-  (when-let [f (or fid (frame/current))]
-    (if-let [existing (find-repl-pane f)]
-      (repl/close-window f)
-      (repl/open-window-impl f))))
+# Insert-mode key handling for the entry. The C++ key controller only fires a
+# generic :repl-key hook; this table is the :repl-mode insert keymap that the
+# hook consults. Normal-mode keys stay in the :repl-mode :keymap below.
+(defn- repl/insert-navigate [delta]
+  (cond
+    (completion/doc-visible?) (completion/doc-scroll (* delta 56))
+    (completion/visible?) (completion/move delta)
+    :else (repl/history/move delta)))
 
-(defcmd repl/toggle-mode "Switch REPL presentation between :drawer and :window" []
-  (def nxt (if (= (repl-display-mode) :drawer) :window :drawer))
-  (set-opt :repl-display nxt)
-  (when-let [fid (frame/current)]
-    (ui/toggle-repl fid false)
-    (repl/close-window fid)
-    (repl/sync-drawer-mode false)
-    (if (= nxt :window)
-      (repl/open-window-impl fid)
-      (do (repl/sync-drawer-mode true) (ui/toggle-repl fid true))))
-  (ui/notify :info (string "REPL display: " (string nxt)) {:timeout-ms 1200}))
+(defn- repl/insert-tab [back?]
+  (if (completion/visible?)
+    (completion/move (if back? -1 1))
+    (completion/show)))
 
-(defn repl/toggle [&opt fid]
-  (when-let [f (or fid (frame/current))]
-    (if (= (repl-display-mode) :window)
-      (do
-        (repl/sync-drawer-mode false)
-        (if (find-repl-pane f) (repl/close-window f) (repl/open-window-impl f)))
-      (do
-        (repl/close-window f)
-        (repl/sync-drawer-mode (not repl/drawer-open?))
-        (ui/toggle-repl f)))))
+(defn- repl/insert-updown [delta]
+  (if (completion/visible?)
+    (completion/move delta)
+    (repl/history/move delta)))
+
+(defn- repl/insert-return []
+  (when (completion/visible?) (completion/accept)))
+
+(def repl/insert-keymap
+  @{"ESC" (fn [_ _] (repl/input/exit))
+    "C-g" (fn [_ _] (repl/input/exit))
+    "C-l" (fn [_ _] (repl/display/clear))
+    "PGUP" (fn [_ _] (repl/history/scroll -80))
+    "PGDN" (fn [_ _] (repl/history/scroll 80))
+    "C-n" (fn [_ _] (repl/insert-navigate 1))
+    "C-p" (fn [_ _] (repl/insert-navigate -1))
+    "TAB" (fn [_ _] (repl/insert-tab false))
+    "S-TAB" (fn [_ _] (repl/insert-tab true))
+    "UP" (fn [_ _] (repl/insert-updown -1))
+    "DOWN" (fn [_ _] (repl/insert-updown 1))
+    "RET" (fn [_ _] (repl/insert-return))})
 
 (defmode :repl-mode
-  {:keymap @{"i" "repl/focus-input"
-             "ENTER" "repl/focus-input"
-             "j" (fn [cnt _] (when-let [bid repl/buf-id] (text/scroll bid 0 (* 48 (max 1 (or cnt 1))))))
-             "k" (fn [cnt _] (when-let [bid repl/buf-id] (text/scroll bid 0 (* -48 (max 1 (or cnt 1))))))
+  {:keymap @{"i" (fn [_ _] (repl/input/focus))
+             "RET" (fn [_ _] (repl/input/focus))
+             "j" (fn [_cnt _] (repl/history/scroll 80))
+             "k" (fn [_cnt _] (repl/history/scroll -80))
              "q" "repl/toggle"}
    :modeline "REPL"})
 
+(hook/add :repl-key :repl-insert-keymap
+  (fn [handled fid key]
+    (if handled
+      handled
+      (when-let [action (get repl/insert-keymap key)]
+        (if (action fid key) true nil)))))
+
 (hook/add :on-frame-new :repl-frame-setup
   (fn [fid]
-    (repl/set-height fid (max 140 (math/round (or (get-opt :repl-height) 260))))
-    (repl/set-cmd-history fid (repl/load-history 500))
+    (repl/history/set fid (repl/load-history 500))
     (def msg (string/trim (string (or (get-opt :repl-welcome-message) ""))))
     (when (not (empty? msg))
-      (def cur-hist (repl/history-text fid))
+      (def cur-hist (repl/history/text fid))
       (when (empty? cur-hist)
         (repl/info msg fid))))
   {:priority 40})
@@ -378,7 +393,7 @@
     (set cur (table/getproto cur))))
 
 (defn repl/complete
-  "Return Corfu-ready completion candidates [{:sym :kind :doc}] matching `prefix`."
+  "Return completion candidates [{:sym :kind :doc}] matching `prefix`."
   [prefix]
   (def pfx (or prefix ""))
   (def lo-pfx (string/ascii-lower pfx))
@@ -388,7 +403,7 @@
   # Collect runtime + root bindings
   (walk-env-symbols (or repl/root-env (curenv)) seen raw)
 
-  # Add registered M-x commands not already present
+  # Add registered prompt commands not already present
   (eachp [cname entry] commands/registry
     (unless (get seen cname)
       (put seen cname true)
@@ -434,15 +449,15 @@
   true)
 
 (defn state/current []
-  (def fid (frame/current))
-  (def pid (when fid (frame/active-pane fid)))
-  (def bid (when pid (pane/get-buf pid)))
-  (def info (when (and bid (= (buf/type bid) :document)) (doc/info bid)))
+  (def fid (frame/window/current))
+  (def pid (when fid (frame/focus/pane fid)))
+  (def bid (when pid (pane/buffer/get pid)))
+  (def info (when (and bid (= (buf/state/type bid) :document)) (doc/state/info bid)))
   @{ :frame fid
      :pane pid
      :buf bid
-     :type (when bid (string (buf/type bid)))
-     :title (when bid (buf/title bid))
+     :type (when bid (string (buf/state/type bid)))
+     :title (when bid (buf/state/title bid))
      :page (get info :page)
      :pages (get info :pages)
      :zoom (get info :zoom)
@@ -467,7 +482,7 @@
           (config/list-options)))
 
 (defn db/tables []
-  (db/query "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"))
+  (db/sql/query "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"))
 
 (defn db/count [table]
   (def name (string table))
@@ -481,21 +496,21 @@
                   (= ch 95))
         (set ok false))))
   (if ok
-    (db/query (string "SELECT count(*) AS n FROM " name ";"))
+    (db/sql/query (string "SELECT count(*) AS n FROM " name ";"))
     :invalid-table-name))
 
 (defn buf/find [text]
   (def q (string/ascii-lower (or text "")))
-  (map (fn [bid] @{:id bid :title (buf/title bid) :type (string (buf/type bid))})
+  (map (fn [bid] @{:id bid :title (buf/state/title bid) :type (string (buf/state/type bid))})
        (filter (fn [bid]
                  (or (empty? q)
-                     (string/find q (string/ascii-lower (string (buf/title bid))))))
-               (buf/list))))
+                     (string/find q (string/ascii-lower (string (buf/state/title bid))))))
+               (buf/lifecycle/list))))
 
 (defn doc/outline [&opt bid]
   (def target (or bid (get (state/current) :buf)))
-  (when (and target (= (buf/type target) :document))
-    (map (fn [e] @{:page (get e :page) :title (get e :title)}) (doc/toc target))))
+  (when (and target (= (buf/state/type target) :document))
+    (map (fn [e] @{:page (get e :page) :title (get e :title)}) (doc/content/toc target))))
 
 (defn log/tail [&opt n]
   (def lines (string/split "\n" (log/get-text)))
@@ -503,12 +518,12 @@
   (string/join (array/slice lines (- (length lines) k)) "\n"))
 
 (defn repl/history []
-  (if-let [fid (frame/current)]
-    (repl/history-text fid)
+  (if-let [fid (frame/window/current)]
+    (repl/history/text fid)
     ""))
 
 (defn repl/clear [&opt fid]
-  (repl/clear-history fid))
+  (repl/history/clear fid))
 
 (defn theme/swatches []
   (def pal (theme/palette))
@@ -523,44 +538,46 @@
 
 (defn tts/status-full []
   (def st (resolve-root-val "tts/state"))
-  @{:audio (audio/state) :tts st})
+  @{:audio (audio/playback/state) :tts st})
 
 (defcmd eval/expression "Evaluate a Janet expression cleanly without opening REPL" []
-  (overlay/open
+  (overlay/session/open
     {:mode :eval
      :preset :wide
      :placeholder "Eval expression"
      :history (repl/load-history 200)
      :items (fn [tok]
               (map (fn [c]
-                     (def doc (one-line (c :doc)))
+                     (def docline (one-line (c :doc)))
                      {:id (c :sym)
                       :title (c :sym)
                       :sub (c :kind)
-                      :hint (if (> (length doc) 42)
-                              (string (string/slice doc 0 41) "…")
-                              doc)})
+                      :hint (if (> (length docline) 42)
+                              (string (string/slice docline 0 41) "…")
+                              docline)})
                    (repl/complete tok)))
      :on-select (fn [code]
                   (def trimmed (string/trim (string (or code ""))))
                   (when (not (empty? trimmed))
                     (repl/record-command trimmed)
-                    (repl/set-cmd-history nil (repl/load-history 500))
-                    (when-let [fid (frame/current)]
-                      (repl/append fid (string "> " trimmed "\n")))
+                    (repl/history/set nil (repl/load-history 500))
+                    (when-let [fid (frame/window/current)]
+                      (repl/output/append fid (string "> " trimmed "\n")))
                     (def r (repl/eval-captured trimmed))
-                    (when-let [fid (frame/current)]
+                    (when-let [fid (frame/window/current)]
                       (when (not (empty? (get r :stdout "")))
-                        (repl/append fid (ensure-nl (get r :stdout ""))))
+                        (repl/output/append fid (ensure-nl (get r :stdout ""))))
                       (when (not (empty? (get r :stderr "")))
                         (repl/warn (get r :stderr "") fid))
+                      (set repl/last-exit (if (get r :ok) 0 1))
                       (if (get r :ok)
                         (repl/ok (get r :formatted "nil") fid)
-                        (repl/err (get r :err "error") fid)))
+                        (repl/err (get r :err "error") fid))
+                      (hook/run :on-header-refresh))
                     (if (get r :ok)
                       (let [out-txt (string/trim (get r :stdout ""))
                             msg (if (not (empty? out-txt))
                                   (string out-txt "  => " (get r :formatted "nil"))
                                   (string "=> " (get r :formatted "nil")))]
-                        (ui/notify :info msg {:timeout-ms 2500}))
-                      (ui/notify :error (string "Eval error: " (get r :err "error")) {:timeout-ms 3200}))))}))
+                        (ui/notification/send :info msg {:timeout-ms 2500}))
+                      (ui/notification/send :error (string "Eval error: " (get r :err "error")) {:timeout-ms 3200}))))}))

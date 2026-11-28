@@ -4,7 +4,7 @@
 
 # verso
 
-verso reads PDF, EPUB and CBZ files. It runs as one background process, so files opened from the shell or the desktop land in the same session. Keymaps, themes and settings are written in Janet.
+verso is a document reader for PDF, EPUB and CBZ files. A single IPC daemon owns the workspace, so files opened from the shell or the desktop land in the same session. Keymaps, themes and settings are written in [Janet](https://janet-lang.org).
 
 ## Showcase
 
@@ -16,13 +16,12 @@ verso reads PDF, EPUB and CBZ files. It runs as one background process, so files
 
 ## Features
 
-- PDF, EPUB and CBZ with tiled rendering, smooth scrolling, zoom and fit modes
-- Dark and sepia page colors, Base16 themes and a magnifier
-- Search, table of contents, chapters, bookmarks, jump list and link hints
-- Split panes, multiple frames, saved sessions and a local library
-- Calibre series grid, Yomitan dictionaries, OCR, Discord presence and reading statistics
-- Text to speech with word highlighting and a small player at the bottom of the window
-- A live REPL and a config file at `~/.config/verso/init.janet`
+- PDF, EPUB and CBZ with continuous scroll, zoom/fit modes, search, TOC, chapters and bookmarks
+- Split panes, multiple frames, saved sessions, jump list, link hints and a local library with a Calibre series grid
+- Offline text-to-speech with word highlighting and a mini player
+- Yomitan dictionary lookup, OCR, reading analytics and Discord presence
+- Base16 themes, dark/sepia recoloring and a circular magnifier
+- Janet config at `~/.config/verso/init.janet` (reloads on save) and a live REPL
 
 ## Build
 
@@ -33,19 +32,21 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure
 ```
 
-You can also install the package with `nix profile install .`. It installs `verso`, `verso-bake`, a desktop entry and an icon.
+Install the package with `nix profile install .`; it provides `verso`, `verso-bake` (the offline TTS baker), a desktop entry and an icon.
+
+## Run
 
 ```sh
-verso book.pdf
-verso -e '(buf/list)'
-verso-bake --help
+verso book.pdf                     # open in the daemon session
+verso -e '(buf/lifecycle/list)'    # evaluate Janet through the daemon
+verso-bake --help                  # offline TTS baker
 ```
 
-The config file is `~/.config/verso/init.janet`. It reloads when you save it.
+A minimal config:
 
 ```janet
 (set-opt :theme :sepia)
 (set-opt :startup-view :calibre)
 ```
 
-`HANDBOOK.md` has the full list of options, commands and internals.
+See `HANDBOOK.md` for the full list of options, commands and internals.

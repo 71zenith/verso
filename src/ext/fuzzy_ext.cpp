@@ -142,7 +142,7 @@ extern "C" Janet cfun_fuzzy_filter(int32_t argc, Janet *argv) {
         const Janet *items = nullptr;
         int32_t len = 0;
         if (!janet_indexed_view(items_val, &items, &len)) {
-            throw std::runtime_error("fuzzy/filter expects an array or tuple of items");
+            throw std::runtime_error("fuzzy/filter/apply expects an array or tuple of items");
         }
         std::string key_field;
         int limit = 200;
@@ -201,7 +201,7 @@ extern "C" Janet cfun_orderless_filter(int32_t argc, Janet *argv) {
         const Janet *items = nullptr;
         int32_t len = 0;
         if (!janet_indexed_view(items_val, &items, &len)) {
-            throw std::runtime_error("orderless/filter expects an array or tuple of items");
+            throw std::runtime_error("orderless/filter/apply expects an array or tuple of items");
         }
 
         std::string key_field;
@@ -314,12 +314,12 @@ extern "C" Janet cfun_orderless_filter(int32_t argc, Janet *argv) {
 }
 
 const JanetReg fuzzy_cfuns[] = {
-    {"filter", cfun_fuzzy_filter, "(fuzzy/filter query items &opt opts)\nScore and sort items by fuzzy match, returning [{:item :score :indices}]."},
+    {"filter/apply", cfun_fuzzy_filter, "(fuzzy/filter/apply query items &opt opts)\nScore and sort items by fuzzy match, returning [{:item :score :indices}]."},
     {nullptr, nullptr, nullptr},
 };
 
 const JanetReg orderless_cfuns[] = {
-    {"filter", cfun_orderless_filter, "(orderless/filter query items &opt opts)\nSpace-separated out-of-order matcher with !negation and optional :regex."},
+    {"filter/apply", cfun_orderless_filter, "(orderless/filter/apply query items &opt opts)\nSpace-separated out-of-order matcher with !negation and optional :regex."},
     {nullptr, nullptr, nullptr},
 };
 

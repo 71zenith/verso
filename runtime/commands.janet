@@ -26,7 +26,7 @@
   (def k (string name))
   (if-let [entry (get commands/registry k)]
     ((entry :fn) ;args)
-    (ui/notify :warn (string "Unknown command: " k))))
+    (ui/notification/send :warn (string "Unknown command: " k))))
 
 (defn commands/list [&opt filter-prefix]
   (def out @[])
@@ -35,16 +35,16 @@
     (when (or (nil? filter-prefix) (string/has-prefix? filter-prefix nm))
       (def hint (or (get commands/key-hints nm) ""))
       (def desc (or (entry :desc) ""))
-      (def raw-marg (if (empty? hint)
+      (def raw-meta (if (empty? hint)
                       desc
                       (string "[" hint "] " desc)))
-      (def marg (if (> (length raw-marg) 44)
-                  (string (string/slice raw-marg 0 41) "...")
-                  raw-marg))
+      (def meta (if (> (length raw-meta) 44)
+                  (string (string/slice raw-meta 0 41) "...")
+                  raw-meta))
       (array/push out {:id nm
                        :title nm
                        :sub desc
                        :hint hint
-                       :marginalia marg})))
+                       :meta meta})))
   (sort out (fn [a b] (< (a :title) (b :title))))
   out)

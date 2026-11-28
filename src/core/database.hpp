@@ -20,7 +20,6 @@ public:
     bool query(const std::string &sql, Janet params, Janet *rows_out, std::string &err_out);
 
     static std::filesystem::path default_db_path();
-    std::filesystem::path db_path() const { return current_path(); }
     std::filesystem::path current_path() const {
         const char *fn = db_ ? sqlite3_db_filename(db_, "main") : nullptr;
         return (fn && *fn) ? std::filesystem::path(fn) : default_db_path();

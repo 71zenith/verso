@@ -108,8 +108,8 @@ extern "C" Janet cfun_img_free(int32_t argc, Janet *argv) {
 }
 
 const JanetReg img_cfuns[] = {
-    {"load-async", cfun_img_load_async, "(img/load-async path &opt opts callback)\nDecode image off-thread and pass (tex-id {:w W :h H}) to callback."},
-    {"free", cfun_img_free, "(img/free tex-id)\nRelease a GPU texture allocated by img/load-async."},
+    {"texture/load", cfun_img_load_async, "(img/texture/load path &opt opts callback)\nDecode image off-thread and pass (tex-id {:w W :h H}) to callback."},
+    {"texture/free", cfun_img_free, "(img/texture/free tex-id)\nRelease a GPU texture allocated by img/texture/load."},
     {nullptr, nullptr, nullptr},
 };
 

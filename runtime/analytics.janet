@@ -9,7 +9,7 @@
 (var analytics/active-session nil)
 
 (defn analytics/init-schema []
-  (db/exec
+  (db/sql/exec
     "CREATE TABLE IF NOT EXISTS page_events (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        doc_hash TEXT NOT NULL,
@@ -18,9 +18,9 @@
        duration_sec INTEGER NOT NULL,
        day_key TEXT NOT NULL
      );")
-  (db/exec "CREATE INDEX IF NOT EXISTS idx_pe_day ON page_events(day_key);")
-  (db/exec "CREATE INDEX IF NOT EXISTS idx_pe_doc ON page_events(doc_hash);")
-  (db/exec
+  (db/sql/exec "CREATE INDEX IF NOT EXISTS idx_pe_day ON page_events(day_key);")
+  (db/sql/exec "CREATE INDEX IF NOT EXISTS idx_pe_doc ON page_events(doc_hash);")
+  (db/sql/exec
     "CREATE TABLE IF NOT EXISTS book_stats (
        doc_hash TEXT PRIMARY KEY,
        title TEXT DEFAULT '',
@@ -53,11 +53,11 @@
   (when (and dur doc-hash (not (empty? doc-hash)))
     (def ts (or ts-start (- (os/time) dur)))
     (def day (analytics/day-key ts))
-    (db/exec
+    (db/sql/exec
       "INSERT INTO page_events(doc_hash, page, ts_start, duration_sec, day_key)
        VALUES(?1, ?2, ?3, ?4, ?5);"
       @[doc-hash (or page 1) ts dur day])
-    (db/exec
+    (db/sql/exec
       "INSERT INTO book_stats(doc_hash, title, total_pages, total_sec, filtered_pages, last_page, last_read_ts)
        VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6)
        ON CONFLICT(doc_hash) DO UPDATE SET
@@ -73,7 +73,7 @@
 (defn analytics/avg-sec-per-page [doc-hash]
   (def fallback (/ 60.0 (max 0.1 (or (get-opt :default-pages-per-min) 1.0))))
   (if (and doc-hash (not (empty? doc-hash)))
-    (let [rows (db/query
+    (let [rows (db/sql/query
                  "SELECT total_sec, filtered_pages FROM book_stats WHERE doc_hash = ?1;"
                  @[doc-hash])]
       (if (and (> (length rows) 0) (> (get (rows 0) :filtered_pages 0) 0))
@@ -82,7 +82,7 @@
     fallback))
 
 (defn analytics/global-sec-per-page []
-  (def rows (db/query "SELECT COALESCE(SUM(total_sec), 0) AS s, COALESCE(SUM(filtered_pages), 0) AS p FROM book_stats;"))
+  (def rows (db/sql/query "SELECT COALESCE(SUM(total_sec), 0) AS s, COALESCE(SUM(filtered_pages), 0) AS p FROM book_stats;"))
   (def r (if (> (length rows) 0) (rows 0) @{}))
   (def total-sec (get r :s 0))
   (def pages (get r :p 0))
@@ -105,7 +105,7 @@
     (let [rem-pages (- total-pages cur-page)
           spp
           (if (and doc-hash (not (empty? doc-hash)))
-            (let [rows (db/query
+            (let [rows (db/sql/query
                           "SELECT total_sec, filtered_pages FROM book_stats WHERE doc_hash = ?1;"
                           @[doc-hash])]
               (if (and (> (length rows) 0) (>= (get (rows 0) :filtered_pages 0) 3))
@@ -122,7 +122,7 @@
     (put s :ts-start now)))
 
 (defn- start-tracking [buf-id &opt explicit-page]
-  (when-let [info (doc/info buf-id)
+  (when-let [info (doc/state/info buf-id)
              h (storage/doc-hash buf-id)]
     (unless (info :needs-password)
       (set analytics/active-session
@@ -134,7 +134,7 @@
              :ts-start (os/time)}))))
 
 (defn- streak-days []
-  (def rows (db/query "SELECT DISTINCT day_key FROM page_events ORDER BY day_key DESC;"))
+  (def rows (db/sql/query "SELECT DISTINCT day_key FROM page_events ORDER BY day_key DESC;"))
   (if (empty? rows)
     0
     (do
@@ -153,16 +153,16 @@
 
 (defn analytics/draw [&opt bid]
   (def target (or bid analytics/buf-id))
-  (when (and target (= (buf/type target) :canvas))
+  (when (and target (= (buf/state/type target) :canvas))
     (def pal (theme/palette))
-    (def sans (or (get-opt :ui-font-sans) "Google Sans, IBM Plex Sans, sans-serif"))
+    (def sans (or (get-opt :ui-font-sans) "Inter, IBM Plex Sans, sans-serif"))
     (def mono (or (get-opt :ui-font-mono) "Helix Mono, IBM Plex Mono, monospace"))
-    (def sz (canvas/size target))
+    (def sz (canvas/view/size target))
     (def cw (max 760 (get sz :w 980)))
     (def pad 30)
     (def ops @[[:clear (pal :base00)]])
 
-    (def tot-row (let [r (db/query "SELECT COALESCE(SUM(total_sec), 0) AS s, COALESCE(SUM(filtered_pages), 0) AS p, COUNT(*) AS b FROM book_stats;")]
+    (def tot-row (let [r (db/sql/query "SELECT COALESCE(SUM(total_sec), 0) AS s, COALESCE(SUM(filtered_pages), 0) AS p, COUNT(*) AS b FROM book_stats;")]
                    (if (> (length r) 0) (r 0) @{:s 0 :p 0 :b 0})))
     (def tot-sec (get tot-row :s 0))
     (def tot-hrs (string/format "%.1fh" (/ tot-sec 3600.0)))
@@ -186,7 +186,7 @@
       (array/push ops [:text (+ x 14) (+ card-y 12) lbl {:color (pal :base04) :size 11 :font mono}])
       (array/push ops [:text (+ x 14) (+ card-y 34) val {:color col :size 19 :font mono :bold true}]))
 
-    (def day-rows (db/query "SELECT day_key, SUM(duration_sec) AS sec FROM page_events GROUP BY day_key;"))
+    (def day-rows (db/sql/query "SELECT day_key, SUM(duration_sec) AS sec FROM page_events GROUP BY day_key;"))
     (def day-map @{})
     (each r day-rows (put day-map (r :day_key) (r :sec)))
 
@@ -221,7 +221,7 @@
     (def tx (if tod-inline tod-x pad))
     (def ty (if tod-inline cal-y (+ cal-top (* 7 (+ cell gap)) 28)))
     (array/push ops [:text tx ty "TIME OF DAY (WEEKDAY x HOUR)" {:color (pal :base04) :size 11.5 :font mono :bold true}])
-    (def all-events (db/query "SELECT ts_start, duration_sec FROM page_events ORDER BY id DESC LIMIT 4000;"))
+    (def all-events (db/sql/query "SELECT ts_start, duration_sec FROM page_events ORDER BY id DESC LIMIT 4000;"))
     (def grid @{})
     (each ev all-events
       (def d (os/date (ev :ts_start) true))
@@ -283,19 +283,19 @@
       (array/push ops [:rect bx by (max 10 (- dbw 12)) bh (pal :base07)])
       (array/push ops [:text bx (+ chart-y 150) (dlabels i) {:color (pal :base04) :size 11 :font mono}]))
 
-    (canvas/draw target ops)))
+    (canvas/render/draw target ops)))
 
 (defn analytics/buffer-id []
-  (unless (and analytics/buf-id (find |(= $ analytics/buf-id) (buf/list)))
-    (set analytics/buf-id (buf/create :canvas {:title "*Analytics*" :internal true})))
+  (unless (and analytics/buf-id (find |(= $ analytics/buf-id) (buf/lifecycle/list)))
+    (set analytics/buf-id (buf/lifecycle/create :canvas {:title "*Analytics*" :internal true})))
   analytics/buf-id)
 
 (defcmd analytics/open "Open Base16 *Analytics* reading dashboard" []
   (analytics/flush-active)
   (def bid (analytics/buffer-id))
-  (when-let [fid (frame/current)
-             pid (frame/active-pane fid)]
-    (pane/set-buf pid bid))
+  (when-let [fid (frame/window/current)
+             pid (frame/focus/pane fid)]
+    (pane/buffer/set pid bid))
   (analytics/draw bid)
   bid)
 
@@ -308,7 +308,7 @@
 (hook/add :on-buf-switch :analytics-switch
   (fn [buf-id]
     (analytics/flush-active)
-    (if (= (buf/type buf-id) :document)
+    (if (= (buf/state/type buf-id) :document)
       (start-tracking buf-id)
       (set analytics/active-session nil))
     (when (= buf-id analytics/buf-id)

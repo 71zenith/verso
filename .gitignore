@@ -5,26 +5,30 @@ result-*
 .direnv/
 .cache/
 
-# SQLite databases & generated test fixtures
+# Generated databases
 *.db
 *.db-wal
 *.db-shm
-build/test_fixtures/
 
-# Editor / Python swap & cache files
+# Editor / OS cruft
 *.swp
 *.swo
 *~
-__pycache__/
-*.pyc
 .DS_Store
 
-# Keep vendored Janet amalgamation tracked for offline pure nix builds
+# Python caches and local virtualenvs (never commit)
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+**/.venv/
+
+# Keep vendored third_party tracked for offline pure Nix builds
 !third_party/
 !third_party/janet/
 !third_party/janet/*
 
-# Local Python virtualenvs (never commit)
-.venv/
-**/.venv/
-tools/verso_tts_baker/.venv/
+# Fonts are fetched from pinned upstream URLs by flake.nix
+assets/fonts/

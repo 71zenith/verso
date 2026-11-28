@@ -50,20 +50,20 @@
     (= :file (get (or (os/stat upper) {}) :mode)) upper
     true lower))
 
-(defn- calibre/ingest [dbpath dir callback]
-  (db/exec "ATTACH DATABASE ?1 AS calibre" @[dbpath])
-  (defer (try (db/exec "DETACH DATABASE calibre") ([_ _] nil))
+(defn- calibre/ingest [dbpath dir]
+  (db/sql/exec "ATTACH DATABASE ?1 AS calibre" @[dbpath])
+  (defer (try (db/sql/exec "DETACH DATABASE calibre") ([_ _] nil))
     (do
       (def has-series?
         (try
           (not (nil? (find |(= (string/ascii-lower (string (get $ :name ""))) "series_index")
-                             (db/query "PRAGMA calibre.table_info(books);"))))
+                             (db/sql/query "PRAGMA calibre.table_info(books);"))))
           ([_ _] true)))
       (def rows
-        (db/query
+        (db/sql/query
           (string
             "SELECT b.id, b.title, b.path, b.has_cover, "
-            (if has-series? "COALESCE(b.series_index, 1.0)" "1.0") ", "
+            (if has-series? "COALESCE(b.series_index, 1.0) AS series_index" "1.0 AS series_index") ", "
             "COALESCE((SELECT GROUP_CONCAT(a.name, ', ') FROM calibre.books_authors_link bal "
             "JOIN calibre.authors a ON a.id = bal.author WHERE bal.book = b.id), '') AS author, "
             "COALESCE((SELECT s.name FROM calibre.books_series_link bsl JOIN calibre.series s "
@@ -100,28 +100,29 @@
                 :author (string (or (get r :author) ""))
                 :series (string (or (get r :series) ""))
                 :series-index (when (and (get r :series_id) (not (empty? (string (get r :series)))))
-                                (or (get r :series_index) 0.0))
+                                (or (get r :series_index) 1.0))
                 :format fmt
                 :tags (string (or (get r :tags) ""))
                 :path path
                 :thumb-path thumb
                 :_prio prio}))))
       (each b books (put b :_prio nil))
-      (when callback (callback books nil))
-      true)))
+      books)))
 
 (defn calibre/load-library [dir callback]
-  "Read a Calibre metadata.db with db/query (ATTACH) and pass book records to callback."
+  "Read a Calibre metadata.db with db/sql/query (ATTACH) and pass book records to callback."
   (def resolved (calibre/resolve-dir dir))
   (def dbpath (string (string/trimr resolved "/") "/metadata.db"))
   (if (not= :file (get (or (os/stat dbpath) {}) :mode))
     (do (when callback (callback @[] (string "Calibre metadata.db not found at " dbpath))) false)
-    (try
-      (calibre/ingest dbpath resolved callback)
-      ([err fib]
-        (try (db/exec "DETACH DATABASE calibre") ([_ _] nil))
-        (when callback (callback @[] (string err)))
-        false))))
+    (let [result (try
+                   @{:ok true :books (calibre/ingest dbpath resolved)}
+                   ([err fib]
+                     (try (db/sql/exec "DETACH DATABASE calibre") ([_ _] nil))
+                     @{:ok false :err (string err)}))]
+      (if (result :ok)
+        (do (when callback (callback (result :books) nil)) true)
+        (do (when callback (callback @[] (result :err))) false)))))
 
 (defn calibre/format-series-index
   "Format numeric series index without trailing .0 (preserving fractional indices like 3.5)."

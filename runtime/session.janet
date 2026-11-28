@@ -8,7 +8,7 @@
 (var session/restoring false)
 
 (defn session/init-schema []
-  (db/exec
+  (db/sql/exec
     "CREATE TABLE IF NOT EXISTS workspace_sessions (
        name TEXT PRIMARY KEY,
        payload TEXT NOT NULL,
@@ -17,25 +17,25 @@
 
 (defn session/collect-snapshot []
   (def frames-out @[])
-  (each fid (frame/list)
-    (when-let [f (frame/serialize fid)]
+  (each fid (frame/window/list)
+    (when-let [f (frame/layout/serialize fid)]
       (array/push frames-out f)))
   @{:version 1
-    :current-frame (frame/current)
+    :current-frame (frame/window/current)
     :frames frames-out})
 
 (defcmd session/save "Save current Frame/Pane workspace layout & documents to SQLite" [&opt silent]
   (session/init-schema)
   (def snap (session/collect-snapshot))
   (when (> (length (snap :frames)) 0)
-    (def payload (json/encode snap))
-    (db/exec
+    (def payload (json/value/encode snap))
+    (db/sql/exec
       "INSERT INTO workspace_sessions(name, payload, updated_at)
        VALUES(?1, ?2, ?3)
        ON CONFLICT(name) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at;"
       @["default" payload (os/time)])
     (unless silent
-      (ui/notify :info "Workspace session saved" {:timeout-ms 1500})))
+      (ui/notification/send :info "Workspace session saved" {:timeout-ms 1500})))
   true)
 
 (defn- apply-leaf-state [pid node doc-cache]
@@ -45,22 +45,22 @@
     (and (= btype "document") (string? path) (not (empty? path))
          (= :file ((or (os/stat path) {}) :mode)))
     (try
-      (let [res (or (get doc-cache path) (doc/open path))]
+      (let [res (or (get doc-cache path) (doc/lifecycle/open path))]
         (when (number? res)
           (put doc-cache path res)
-          (pane/set-buf pid res)
-          (when-let [z (get node :zoom)] (doc/set-zoom res z))
+          (pane/buffer/set pid res)
+          (when-let [z (get node :zoom)] (doc/zoom/set res z))
           (when-let [rc (get node :recolor)]
             (let [k (keyword rc)]
-              (when (not= k :none) (doc/set-recolor res k))))
+              (when (not= k :none) (doc/recolor/set res k))))
           (when-let [p (get node :page)]
-            (doc/goto res p))))
+            (doc/navigation/goto res p (or (get node :y-offset) 0.0)))))
       ([_ _] nil))
 
     true
     (let [title (or (get node :title) "scratch")]
-      (when-let [match-bid (find |(= (buf/title $) title) (buf/list))]
-        (pane/set-buf pid match-bid)))))
+      (when-let [match-bid (find |(= (buf/state/title $) title) (buf/lifecycle/list))]
+        (pane/buffer/set pid match-bid)))))
 
 (defn- restore-tree [pid node old-focused doc-cache]
   (if (get node :leaf)
@@ -69,20 +69,22 @@
       (if (= (get node :pane-id) old-focused) pid nil))
     (let [orient-str (get node :orient "vertical")
           orient (if (= orient-str "horizontal") :horizontal :vertical)
-          pid2 (pane/split pid orient)]
-      (sys/timer 80 (fn [] (pane/balance)))
+          pid2 (pane/layout/split pid orient)]
       (def f1 (when-let [ch1 (get node :first)] (restore-tree pid ch1 old-focused doc-cache)))
       (def f2 (when-let [ch2 (get node :second)] (restore-tree pid2 ch2 old-focused doc-cache)))
       (or f1 f2))))
 
 (defcmd session/restore "Restore saved workspace layout & open documents from SQLite" [&opt quiet]
   (session/init-schema)
-  (def rows (db/query "SELECT payload FROM workspace_sessions WHERE name = 'default';"))
+  (def rows (db/sql/query "SELECT payload FROM workspace_sessions WHERE name = 'default';"))
   (if (empty? rows)
     (do
-      (unless quiet (ui/notify :info "No saved workspace session found" {:timeout-ms 1500}))
+      (unless quiet (ui/notification/send :info "No saved workspace session found" {:timeout-ms 1500}))
       false)
-    (let [snap (json/decode ((rows 0) :payload))
+    (let [snap (try (json/value/decode ((rows 0) :payload))
+                    ([err _fib]
+                     (ui/notification/send :error (string "Session restore error: " err))
+                     nil))
           fspecs (get snap :frames @[])]
       (if (empty? fspecs)
         false
@@ -92,39 +94,39 @@
           (defer (set session/restoring false)
             (try
               (do
-                (def existing-frames (frame/list))
+                (def existing-frames (frame/window/list))
                 (for i 0 (length fspecs)
                   (def fspec (fspecs i))
                   (def fid
                     (if (< i (length existing-frames))
                       (existing-frames i)
-                      (frame/new {:title "verso"
+                      (frame/window/new {:title "verso"
                                   :width (or (get fspec :width) 1360)
                                   :height (or (get fspec :height) 860)})))
-                  (def root-pid (first (frame/panes fid)))
+                  (def root-pid (first (frame/layout/panes fid)))
                   (when root-pid
-                    (pane/close-others root-pid)
+                    (pane/layout/close-others root-pid)
                     (def tree (get fspec :tree))
                     (when tree
                       (def focus-pid (restore-tree root-pid tree (get fspec :focused-pane) doc-cache))
-                      (when focus-pid (pane/focus focus-pid)))))
-                (when-let [cf (first (frame/list))]
-                  (frame/focus cf))
+                      (when focus-pid (pane/focus/id focus-pid)))))
+                (when-let [cf (first (frame/window/list))]
+                  (frame/window/focus cf))
                 (unless quiet
-                  (ui/notify :info "Workspace session restored" {:timeout-ms 1500}))
+                  (ui/notification/send :info "Workspace session restored" {:timeout-ms 1500}))
                 true)
               ([err _fib]
-               (ui/notify :error (string "Session restore error: " err))
+               (ui/notification/send :error (string "Session restore error: " err))
                false))))))))
 
 (defn session/schedule-save []
   (unless session/restoring
     (when session/save-timer
-      (sys/timer-cancel session/save-timer)
+      (sys/timer/cancel session/save-timer)
       (set session/save-timer nil))
     (def ms (max 250 (or (get-opt :session-save-debounce-ms) 1500)))
     (set session/save-timer
-         (sys/timer ms (fn []
+         (sys/timer/set ms (fn []
                          (set session/save-timer nil)
                          (session/save true))))))
 
@@ -135,7 +137,7 @@
 (hook/add :on-daemon-quit :session-flush
   (fn []
     (when session/save-timer
-      (sys/timer-cancel session/save-timer)
+      (sys/timer/cancel session/save-timer)
       (set session/save-timer nil))
     (session/save true))
   {:priority 10})

@@ -8,8 +8,9 @@
 
 namespace lr {
 
+struct IpcClientConn;
+
 std::filesystem::path default_socket_path();
-std::string escape_janet_string(const std::string &s);
 
 class IpcServer {
 public:
@@ -19,21 +20,24 @@ public:
     IpcServer(const IpcServer &) = delete;
     IpcServer &operator=(const IpcServer &) = delete;
 
-    // Binds unix socket (recovering stale socket on ECONNREFUSED).
-    // Returns false if another live daemon already owns the socket or bind fails.
+    // Binds socket, unlinking stale ones; fails if a live daemon owns the path.
     bool start(const std::filesystem::path &sock_path, std::string &err_out);
     void stop();
 
-    const std::filesystem::path &socket_path() const { return sock_path_; }
-
 private:
     static gboolean on_accept_ready(gint fd, GIOCondition cond, gpointer user_data);
+    static gboolean on_client_readable(gint fd, GIOCondition cond, gpointer user_data);
+    static gboolean on_client_writable(gint fd, GIOCondition cond, gpointer user_data);
     void handle_accept();
+    void process_request(IpcClientConn *conn);
+    void queue_reply(IpcClientConn *conn, std::string reply);
+    void close_client(IpcClientConn *conn);
 
     std::filesystem::path sock_path_;
     int listen_fd_ = -1;
     guint source_id_ = 0;
     bool owns_socket_ = false;
+    std::vector<IpcClientConn *> clients_;
 };
 
 class IpcClient {

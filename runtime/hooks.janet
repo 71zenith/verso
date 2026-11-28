@@ -1,4 +1,4 @@
-# runtime/hooks.janet — Normal & Filter Hook Engine (Emacs + Nyxt inspired)
+# runtime/hooks.janet — Normal & Filter Hook Engine
 
 (def hook/table @{})
 

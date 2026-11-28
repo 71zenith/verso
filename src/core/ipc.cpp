@@ -1,4 +1,5 @@
 #include "core/ipc.hpp"
+#include "janet/helpers.hpp"
 #include "janet/vm.hpp"
 
 #include <glib-unix.h>
@@ -14,7 +15,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
 #include <thread>
 
 namespace lr {
@@ -26,21 +26,15 @@ std::filesystem::path default_socket_path() {
     return std::filesystem::path("/tmp") / ("verso-" + std::to_string(getuid()) + ".sock");
 }
 
-std::string escape_janet_string(const std::string &s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
-        switch (c) {
-        case '\\': out += "\\\\"; break;
-        case '"': out += "\\\""; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default: out.push_back(static_cast<char>(c)); break;
-        }
-    }
-    return out;
-}
+struct IpcClientConn {
+    int fd = -1;
+    guint read_source_id = 0;
+    guint write_source_id = 0;
+    IpcServer *server = nullptr;
+    std::string buf;   // inbound request, bounded
+    std::string out;   // outbound reply, written through a G_IO_OUT watch
+    size_t out_sent = 0;
+};
 
 namespace {
 
@@ -66,33 +60,52 @@ int connect_unix(const std::filesystem::path &sock_path) {
     return fd;
 }
 
+// Blocking client sockets: retry EINTR only; EAGAIN would be a bug.
 bool write_all(int fd, const char *data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = ::write(fd, data + sent, len - sent);
         if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                continue;
-            }
+            if (errno == EINTR) continue;
             return false;
         }
+        if (n == 0) return false;
         sent += static_cast<size_t>(n);
     }
     return true;
 }
 
-struct ClientConn {
-    int fd = -1;
-    guint source_id = 0;
-    std::string buf;
-};
+constexpr size_t kMaxRequestBytes = 1024 * 1024;
 
-void close_conn(ClientConn *conn) {
+// Returns 1=flushed, 0=would block, -1=error; never sleeps in the main loop.
+int flush_outbound(IpcClientConn *conn) {
+    while (conn->out_sent < conn->out.size()) {
+        ssize_t n = ::write(conn->fd,
+                            conn->out.data() + conn->out_sent,
+                            conn->out.size() - conn->out_sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            return -1;
+        }
+        if (n == 0) return -1;
+        conn->out_sent += static_cast<size_t>(n);
+    }
+    return 1;
+}
+
+} // namespace
+
+void IpcServer::close_client(IpcClientConn *conn) {
     if (!conn) return;
-    if (conn->source_id != 0) {
-        g_source_remove(conn->source_id);
-        conn->source_id = 0;
+    std::erase(clients_, conn);
+    if (conn->read_source_id != 0) {
+        g_source_remove(conn->read_source_id);
+        conn->read_source_id = 0;
+    }
+    if (conn->write_source_id != 0) {
+        g_source_remove(conn->write_source_id);
+        conn->write_source_id = 0;
     }
     if (conn->fd >= 0) {
         ::close(conn->fd);
@@ -101,7 +114,20 @@ void close_conn(ClientConn *conn) {
     delete conn;
 }
 
-void process_request(ClientConn *conn) {
+void IpcServer::queue_reply(IpcClientConn *conn, std::string reply) {
+    conn->out = std::move(reply);
+    conn->out_sent = 0;
+    int rc = flush_outbound(conn);
+    if (rc != 0) {
+        close_client(conn); // fully written or hard error
+        return;
+    }
+    // Would-block: wait for a G_IO_OUT watch instead of spinning.
+    conn->write_source_id = g_unix_fd_add(conn->fd, G_IO_OUT, on_client_writable, conn);
+    if (conn->write_source_id == 0) close_client(conn);
+}
+
+void IpcServer::process_request(IpcClientConn *conn) {
     std::string expr = conn->buf;
     while (!expr.empty() && expr.back() == '\0') {
         expr.pop_back();
@@ -118,15 +144,32 @@ void process_request(ClientConn *conn) {
             reply = "ERROR: " + err + "\n";
         }
     }
-    write_all(conn->fd, reply.data(), reply.size());
-    close_conn(conn);
+    queue_reply(conn, std::move(reply));
 }
 
-gboolean on_client_readable(gint fd, GIOCondition cond, gpointer user_data) {
-    auto *conn = static_cast<ClientConn *>(user_data);
+gboolean IpcServer::on_client_writable(gint /*fd*/, GIOCondition cond, gpointer user_data) {
+    auto *conn = static_cast<IpcClientConn *>(user_data);
+    auto *self = conn ? conn->server : nullptr;
+    if (!self) return G_SOURCE_REMOVE;
+    if (cond & (G_IO_ERR | G_IO_NVAL | G_IO_HUP)) {
+        conn->write_source_id = 0;
+        self->close_client(conn);
+        return G_SOURCE_REMOVE;
+    }
+    int rc = flush_outbound(conn);
+    if (rc == 0) return G_SOURCE_CONTINUE;
+    conn->write_source_id = 0;
+    self->close_client(conn);
+    return G_SOURCE_REMOVE;
+}
+
+gboolean IpcServer::on_client_readable(gint fd, GIOCondition cond, gpointer user_data) {
+    auto *conn = static_cast<IpcClientConn *>(user_data);
+    auto *self = conn ? conn->server : nullptr;
+    if (!self) return G_SOURCE_REMOVE;
     if (cond & (G_IO_ERR | G_IO_NVAL)) {
-        conn->source_id = 0;
-        close_conn(conn);
+        conn->read_source_id = 0;
+        self->close_client(conn);
         return G_SOURCE_REMOVE;
     }
 
@@ -134,35 +177,36 @@ gboolean on_client_readable(gint fd, GIOCondition cond, gpointer user_data) {
     while (true) {
         ssize_t n = ::read(fd, tmp, sizeof(tmp));
         if (n > 0) {
+            if (conn->buf.size() + static_cast<size_t>(n) > kMaxRequestBytes) {
+                conn->read_source_id = 0;
+                self->close_client(conn);
+                return G_SOURCE_REMOVE;
+            }
             conn->buf.append(tmp, static_cast<size_t>(n));
             if (conn->buf.find('\0') != std::string::npos) {
-                conn->source_id = 0;
-                process_request(conn);
+                conn->read_source_id = 0;
+                self->process_request(conn);
                 return G_SOURCE_REMOVE;
             }
         } else if (n == 0) {
-            conn->source_id = 0;
-            process_request(conn);
+            conn->read_source_id = 0;
+            self->process_request(conn);
             return G_SOURCE_REMOVE;
         } else {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
-            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             if (errno == EINTR) continue;
-            conn->source_id = 0;
-            close_conn(conn);
+            conn->read_source_id = 0;
+            self->close_client(conn);
             return G_SOURCE_REMOVE;
         }
     }
     if (cond & G_IO_HUP) {
-        conn->source_id = 0;
-        process_request(conn);
+        conn->read_source_id = 0;
+        self->process_request(conn);
         return G_SOURCE_REMOVE;
     }
     return G_SOURCE_CONTINUE;
 }
-
-} // namespace
 
 IpcServer::~IpcServer() {
     stop();
@@ -230,7 +274,16 @@ bool IpcServer::start(const std::filesystem::path &sock_path, std::string &err_o
         return false;
     }
 
-    source_id_ = g_unix_fd_add(listen_fd_, G_IO_IN, on_accept_ready, this);
+    guint src = g_unix_fd_add(listen_fd_, G_IO_IN, on_accept_ready, this);
+    if (src == 0) {
+        err_out = "failed to watch listening socket";
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        owns_socket_ = true; // the path was bound; stop() unlinks it
+        stop();
+        return false;
+    }
+    source_id_ = src;
     owns_socket_ = true;
     return true;
 }
@@ -240,12 +293,13 @@ void IpcServer::stop() {
         g_source_remove(source_id_);
         source_id_ = 0;
     }
+    // Close all clients (even mid-reply) or their fds, sources and objects leak.
+    while (!clients_.empty()) close_client(clients_.back());
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
     }
-    // Only remove the socket if this process actually bound it. A client that
-    // failed to bind because a live daemon owns the path must never unlink it.
+    // Unlink only a socket we bound; never unlink a live daemon's path.
     if (owns_socket_ && !sock_path_.empty()) {
         struct stat st{};
         if (::lstat(sock_path_.c_str(), &st) == 0 && S_ISSOCK(st.st_mode)) {
@@ -269,20 +323,24 @@ void IpcServer::handle_accept() {
             if (errno == EINTR) continue;
             break;
         }
-        auto *conn = new ClientConn();
+        auto *conn = new IpcClientConn();
         conn->fd = client_fd;
-        conn->source_id = g_unix_fd_add(client_fd,
-                                        static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR),
-                                        on_client_readable,
-                                        conn);
+        conn->server = this;
+        conn->read_source_id = g_unix_fd_add(client_fd,
+                                             static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR),
+                                             on_client_readable,
+                                             conn);
+        if (conn->read_source_id == 0) {
+            close_client(conn);
+            continue;
+        }
+        clients_.push_back(conn);
     }
 }
 
 namespace {
 
-int connect_unix(const std::filesystem::path &sock_path);
-
-// Fork `--daemon --socket <sock_path> [extra_args...]`, wait for readiness, and reap immediately if it exits early.
+// Spawn detached daemon, wait for its socket, and reap early exits.
 int spawn_and_wait_daemon(const std::filesystem::path &sock_path,
                           const std::filesystem::path &self_exe,
                           const std::vector<std::string> &daemon_args,
@@ -296,8 +354,7 @@ int spawn_and_wait_daemon(const std::filesystem::path &sock_path,
     }
     if (pid == 0) {
         ::setsid();
-        // Detach from the spawning client's stdio. Without this, a backgrounded
-        // daemon keeps stdout/stderr pipes open forever and `$(verso -e ...)` hangs.
+        // Detach stdio or $(verso -e ...) hangs waiting for inherited pipes.
         int devnull = ::open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             ::dup2(devnull, STDIN_FILENO);
@@ -353,8 +410,10 @@ int spawn_and_wait_daemon(const std::filesystem::path &sock_path,
 bool send_quit_and_wait(const std::filesystem::path &sock_path) {
     int fd = connect_unix(sock_path);
     if (fd < 0) return true;
-    const std::string quit_payload = "(daemon/quit)";
-    write_all(fd, quit_payload.data(), quit_payload.size());
+    const std::string quit_payload = "(ipc/daemon/quit)";
+    if (!write_all(fd, quit_payload.data(), quit_payload.size())) {
+        std::fprintf(stderr, "verso: failed to send quit request to daemon\n");
+    }
     ::shutdown(fd, SHUT_WR);
     char drain[256];
     while (::read(fd, drain, sizeof(drain)) > 0) {
@@ -400,14 +459,14 @@ int IpcClient::run_client(const std::filesystem::path &sock_path,
 
     const char *act_tok_env = std::getenv("XDG_ACTIVATION_TOKEN");
     std::string act_tok = act_tok_env ? act_tok_env : "";
-    std::string tok_lit = "\"" + escape_janet_string(act_tok) + "\"";
+    std::string tok_lit = "\"" + jhelp::escape_janet_string(act_tok) + "\"";
 
     std::string load_prefix;
     for (const auto &lf : load_files) {
         std::error_code ec;
         auto abs = std::filesystem::weakly_canonical(lf, ec);
         std::string p = ec ? lf : abs.string();
-        load_prefix += "(dofile \"" + escape_janet_string(p) + "\") ";
+        load_prefix += "(dofile \"" + jhelp::escape_janet_string(p) + "\") ";
     }
 
     std::string payload;
@@ -426,7 +485,7 @@ int IpcClient::run_client(const std::filesystem::path &sock_path,
             auto abs = std::filesystem::weakly_canonical(files[i], ec);
             std::string p = ec ? files[i] : abs.string();
             if (i > 0) open_call.push_back(' ');
-            open_call += "\"" + escape_janet_string(p) + "\"";
+            open_call += "\"" + jhelp::escape_janet_string(p) + "\"";
         }
         open_call += "] " + tok_lit + ")";
         payload = load_prefix.empty() ? open_call : ("(do " + load_prefix + open_call + ")");

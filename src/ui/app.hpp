@@ -10,6 +10,8 @@
 #include <gio/gio.h>
 #include <gtk/gtk.h>
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -19,13 +21,11 @@
 namespace lr {
 
 struct TimerEntry {
-    TimerId id = 0;
     guint source_id = 0;
     JanetRoot callback;
 };
 
 struct WatchEntry {
-    WatchId id = 0;
     std::string path;
     GFileMonitor *monitor = nullptr;
     gint64 last_changed_us = 0;
@@ -50,43 +50,54 @@ public:
     void quit();
 
     WorkerPool &worker_pool() { return pool_; }
-    bool is_daemon_running() const { return daemon_running_; }
     const AppLaunchOpts &cli_opts() const { return launch_opts_; }
 
-    // Input & Theme & Scrollbars
     bool is_capture_mode() const { return capture_mode_; }
     void set_capture_mode(bool capture);
     void load_css(const std::string &css);
     void set_view_opts(double zoom_min,
                        double zoom_max,
                        bool wheel_zoom_on_cursor,
-                       bool smooth_scroll = true,
-                       bool auto_resize = true) {
-        zoom_min_ = std::clamp(zoom_min, 0.05, 1.0);
-        zoom_max_ = std::clamp(zoom_max, 1.0, 16.0);
+                       bool smooth_scroll = true) {
+        // Reject non-finite/unsorted zoom to avoid div-by-zero; limits are Janet policy.
+        double lo = std::isfinite(zoom_min) ? std::max(zoom_min, 0.001) : 0.25;
+        double hi = std::isfinite(zoom_max) ? zoom_max : 5.0;
+        zoom_min_ = lo;
+        zoom_max_ = std::max(hi, lo);
         wheel_zoom_on_cursor_ = wheel_zoom_on_cursor;
         smooth_scroll_ = smooth_scroll;
-        auto_resize_ = auto_resize;
     }
     double zoom_min() const { return zoom_min_; }
     double zoom_max() const { return zoom_max_; }
     bool wheel_zoom_on_cursor() const { return wheel_zoom_on_cursor_; }
     bool smooth_scroll() const { return smooth_scroll_; }
-    bool auto_resize() const { return auto_resize_; }
     void set_magnifier_opts(double radius, double zoom, const RgbaColor *border_color, float border_width) {
-        mag_radius_ = std::clamp(radius, 48.0, 320.0);
-        mag_zoom_ = std::clamp(zoom, 1.25, 6.0);
+        // Values are Janet's; C++ rejects only physically invalid geometry.
+        mag_radius_ = std::isfinite(radius) ? std::max(radius, 1.0) : 120.0;
+        mag_zoom_ = std::isfinite(zoom) ? std::max(zoom, 0.001) : 2.5;
         if (border_color) mag_border_color_ = *border_color;
-        mag_border_width_ = std::clamp(border_width, 1.0f, 6.0f);
+        mag_border_width_ = std::isfinite(border_width) ? std::max(0.0f, border_width) : 2.0f;
     }
     double mag_radius() const { return mag_radius_; }
     double mag_zoom() const { return mag_zoom_; }
     RgbaColor mag_border_color() const { return mag_border_color_; }
     float mag_border_width() const { return mag_border_width_; }
+
+    // Rendering values supplied by Janet; C++ holds them but does not choose them.
+    void set_selection_color(const RgbaColor &c) { selection_color_ = c; }
+    RgbaColor selection_color() const { return selection_color_; }
+    void set_hover_delay_ms(int ms) { hover_delay_ms_ = ms; }
+    int hover_delay_ms() const { return hover_delay_ms_; }
+    void set_ocr_min_drag(double px) { ocr_min_drag_ = px; }
+    double ocr_min_drag() const { return ocr_min_drag_; }
+    void set_ocr_fill_color(const RgbaColor &c) { ocr_fill_color_ = c; }
+    RgbaColor ocr_fill_color() const { return ocr_fill_color_; }
+    void set_ocr_border_color(const RgbaColor &c) { ocr_border_color_ = c; }
+    RgbaColor ocr_border_color() const { return ocr_border_color_; }
+
     void set_activation_token(const std::string &tok) { activation_token_ = tok; }
     const std::string &activation_token() const { return activation_token_; }
 
-    // Frames & Panes
     FrameId create_frame(const std::string &title, int width, int height, BufId buf_id);
     bool close_frame(FrameId fid);
     Frame *get_frame(FrameId fid);
@@ -112,7 +123,6 @@ public:
     bool focus_pane_by_id(PaneId pane_id);
     PaneNode *find_pane(PaneId pane_id, Frame **out_frame = nullptr);
 
-    // Buffers
     BufId create_buffer(BufType type, const std::string &title = "", bool is_internal = false);
     BufId open_document_buffer(const std::string &path, std::string &err_out);
     void notify_doc_unlocked(BufId bid);
@@ -122,24 +132,26 @@ public:
     void attach_pane_to_buffer(PaneId pid, BufId bid);
     void detach_pane_from_buffer(PaneId pid, BufId bid);
     void redraw_buffer_panes(BufId bid);
+    void redraw_buffer_panes_now(BufId bid);
 
-    // Notifications / Clipboard
-    void notify(const std::string &level, const std::string &msg, int timeout_ms);
+    // Toast primitive only; Janet decides log/stderr routing.
+    bool show_toast(const std::string &level, const std::string &msg, int timeout_ms);
+    // Kept as a toast-only alias for in-process C++ callers (e.g. portal_ext).
+    void notify(const std::string &level, const std::string &msg, int timeout_ms) {
+        show_toast(level, msg, timeout_ms);
+    }
     void log_to_janet(const std::string &level, const std::string &msg);
     void clipboard_set(const std::string &text);
     void clipboard_get_async(Janet callback);
     std::string clipboard_get_sync();
 
-    // Textures (img/* + render-region)
     TexId register_texture(GdkTexture *tex);
     GdkTexture *get_texture(TexId id);
     bool free_texture(TexId id);
 
-    // Timers (sys/timer)
     TimerId add_timer(int ms, Janet callback);
     bool cancel_timer(TimerId id);
 
-    // File watches (fs/watch)
     WatchId add_watch(const std::string &path, Janet callback, std::string &err_out);
     bool remove_watch(WatchId id);
 
@@ -154,6 +166,8 @@ private:
     static void on_app_activate(GtkApplication *gtk_app, gpointer user_data);
     void init_css();
     void call_hook_safe(const char *hook_name, const std::vector<Janet> &args);
+    // Ask a Janet policy function for an id; returns 0 when absent/failed/invalid.
+    uint64_t ask_janet_id(const char *fn_name, Janet arg, const std::vector<uint64_t> &valid);
 
     WorkerPool pool_;
     IpcServer ipc_;
@@ -174,11 +188,16 @@ private:
     double zoom_max_ = 5.0;
     bool wheel_zoom_on_cursor_ = true;
     bool smooth_scroll_ = true;
-    bool auto_resize_ = true;
     double mag_radius_ = 120.0;
     double mag_zoom_ = 2.5;
     RgbaColor mag_border_color_{0.3725f, 0.6863f, 1.0f, 0.95f};
     float mag_border_width_ = 2.0f;
+    // Defaults match the pre-existing rendering so nothing changes until Janet opts in.
+    RgbaColor selection_color_{0.88f, 0.72f, 0.36f, 0.28f};
+    int hover_delay_ms_ = 250;
+    double ocr_min_drag_ = 6.0;
+    RgbaColor ocr_fill_color_{1.0f, 0.6863f, 0.0f, 0.14f};
+    RgbaColor ocr_border_color_{1.0f, 0.6863f, 0.0f, 0.95f};
     bool notifying_ = false;
     std::string activation_token_;
 

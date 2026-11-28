@@ -1,4 +1,4 @@
-# runtime/modes.janet — Composable Modes, Keymaps, Count Prefixes, which-key & Help
+# runtime/modes.janet — Composable Modes, Keymaps, Count Prefixes, key-hints & Help
 
 (import hooks :prefix "")
 (import commands :prefix "")
@@ -11,8 +11,8 @@
 # Per-dispatch transient state
 (var key-count-str "")
 (var pending-prefix-keys @[])
-(var which-key-timer nil)
-(var modes/which-key-delay-ms 280)
+(var key-hints-timer nil)
+(var modes/key-hints-delay-ms 280)
 (var describe-key-active false)
 (var describe-prefix-keys @[])
 (def modes/pre-key-hooks @[])
@@ -27,7 +27,7 @@
         :modeline (or (spec :modeline) (string name))}))
 
 (defmacro defmode
-  "Define a Nyxt-style composable mode with :keymap, :on-enable, :on-disable, :modeline."
+  "Define a composable mode with :keymap, :on-enable, :on-disable, :modeline."
   [name spec]
   ~(modes/register ,name ,spec))
 
@@ -92,34 +92,22 @@
 (defn bind-overlay [key-str action]
   (put modes/overlay-map key-str action))
 
-(defn bind-prefix-label [kmap path prefix-lbl]
-  (var cur kmap)
-  (each k path
-    (def nxt (get cur k))
-    (unless (table? nxt)
-      (def sub @{})
-      (put cur k sub)
-      (set cur sub))
-    (when (table? nxt)
-      (set cur nxt)))
-  (put cur :_label prefix-lbl))
-
 (defn modes/start-describe-key []
   (set describe-key-active true)
   (array/clear describe-prefix-keys)
-  (ui/notify :info "Describe key: press any key sequence..." {:timeout-ms 4000}))
+  (ui/notification/send :info "Describe key: press any key sequence..." {:timeout-ms 4000}))
 
-(defn- cancel-which-key []
-  (when which-key-timer
-    (sys/timer-cancel which-key-timer)
-    (set which-key-timer nil))
-  (when (overlay/is-open)
-    (overlay/close)))
+(defn- cancel-key-hints []
+  (when key-hints-timer
+    (sys/timer/cancel key-hints-timer)
+    (set key-hints-timer nil))
+  (when (overlay/state/open?)
+    (overlay/session/close)))
 
 (defn- reset-key-state []
   (set key-count-str "")
   (array/clear pending-prefix-keys)
-  (cancel-which-key))
+  (cancel-key-hints))
 
 (defn- lookup-in-map [kmap path]
   (prompt :done
@@ -133,8 +121,8 @@
 
 (defn- resolve-binding-with-source [frame-id path]
   (prompt :resolved
-    (def pid (frame/active-pane frame-id))
-    (def bid (when pid (pane/get-buf pid)))
+    (def pid (frame/focus/pane frame-id))
+    (def bid (when pid (pane/buffer/get pid)))
     (when-let [m (lookup-in-map modes/overlay-map path)]
       (return :resolved {:action m :source "overlay"}))
     (when bid
@@ -142,7 +130,7 @@
         (when-let [spec (get modes/registry mode-kw)
                    m (lookup-in-map (spec :keymap) path)]
           (return :resolved {:action m :source (string mode-kw)})))
-      (when-let [bmap (buf/get-keymap bid)
+      (when-let [bmap (buf/keymap/get bid)
                  m (lookup-in-map bmap path)]
         (return :resolved {:action m :source "buffer"})))
     (when-let [m (lookup-in-map modes/global-map path)]
@@ -156,12 +144,11 @@
 (var modes/*explicit-count* nil)
 
 (def modes/short-labels
-  @{"mx" "commands"
+  @{"command-prompt" "commands"
     "completion/open-unified-switcher" "switch"
     "completion/open-all-buffers" "all buffers"
     "completion/open-search" "search"
     "file/open-portal" "open"
-    "file/open-browser" "browse"
     "library/open" "library"
     "completion/open-recents" "recents"
     "config/reload" "reload cfg"
@@ -183,32 +170,30 @@
     "pane/split-horizontal" "hsplit"
     "pane/close-current" "close"
     "pane/maximize" "only"
-    "pane/balance" "balance"
+    "pane/layout/balance" "balance"
     "pane/resize-wider" "wider"
     "pane/resize-narrower" "narrower"
     "pane/resize-taller" "taller"
     "pane/resize-shorter" "shorter"
-    "pane/undo" "undo"
-    "pane/redo" "redo"
+    "pane/layout/undo" "undo"
+    "pane/layout/redo" "redo"
     "frame/new-window" "new frame"
     "ui/toggle-toc" "toc"
     "completion/open-toc-jump" "toc jump"
     "doc/recolor-dark" "dark"
     "doc/recolor-sepia" "sepia"
-    "theme/toggle" "flip theme"
     "theme/select" "theme"
     "ui/toggle-progress" "progress"
     "dialogue/toggle" "dialogue"
     "magnifier/toggle" "magnifier"
     "discord/toggle" "discord"
     "ui/toggle-zen" "zen"
-    "ui/toggle-repl-drawer" "repl"
-    "repl/toggle-window" "repl window"
-    "repl/toggle-mode" "repl mode"
+    "repl/toggle" "repl"
+    "repl/popup" "repl popup"
     "eval/expression" "eval"
     "completion/open-bookmarks" "bookmarks"
     "bookmark/add" "add mark"
-    "completion/open-yanks" "yanks"
+    "completion/open-clipboard-ring" "clipboard"
     "completion/clear-search" "clear"
     "yomitan/lookup-at-point" "lookup"
     "yomitan/import-file" "import"
@@ -280,9 +265,9 @@
     (function? val) "lambda"
     (string val)))
 
-(defn- show-which-key [frame-id prefix-path]
-  (def pid (frame/active-pane frame-id))
-  (def bid (when pid (pane/get-buf pid)))
+(defn- show-key-hints [frame-id prefix-path]
+  (def pid (frame/focus/pane frame-id))
+  (def bid (when pid (pane/buffer/get pid)))
   (def items @[])
   (def seen @{})
   (defn collect-from [kmap]
@@ -300,19 +285,19 @@
     (each mode-kw (mode/list bid)
       (when-let [spec (get modes/registry mode-kw)]
         (collect-from (spec :keymap))))
-    (collect-from (buf/get-keymap bid)))
+    (collect-from (buf/keymap/get bid)))
   (collect-from modes/global-map)
   (sort items (fn [a b] (< (a :hint) (b :hint))))
   (when (> (length items) 0)
-    (overlay/open {:mode :which-key
+    (overlay/session/open {:mode :key-hints
                    :preset :compact
                    :prompt (string/join prefix-path " ")
                    :items items})))
 
 (defn modes/collect-bindings [&opt frame-id]
-  (def fid (or frame-id (frame/current)))
-  (def pid (when fid (frame/active-pane fid)))
-  (def bid (when pid (pane/get-buf pid)))
+  (def fid (or frame-id (frame/window/current)))
+  (def pid (when fid (frame/focus/pane fid)))
+  (def bid (when pid (pane/buffer/get pid)))
   (def out @[])
   (def seen @{})
   (defn walk [kmap prefix src]
@@ -328,12 +313,12 @@
                                :title key-seq
                                :hint src
                                :sub (describe-action v)
-                               :marginalia (string "[" src "] " (describe-action v))})))))))
+                               :meta (string "[" src "] " (describe-action v))})))))))
   (when bid
     (each mode-kw (mode/list bid)
       (when-let [spec (get modes/registry mode-kw)]
         (walk (spec :keymap) "" (string mode-kw))))
-    (walk (buf/get-keymap bid) "" "buffer"))
+    (walk (buf/keymap/get bid) "" "buffer"))
   (walk modes/global-map "" "global")
   (sort out (fn [a b] (< (a :title) (b :title))))
   out)
@@ -355,7 +340,7 @@
       (do
         (set describe-key-active false)
         (array/clear describe-prefix-keys)
-        (ui/notify :info "Describe key cancelled" {:timeout-ms 1200})
+        (ui/notification/send :info "Describe key cancelled" {:timeout-ms 1200})
         true)
       (let [path @[;describe-prefix-keys key-str]
             res (resolve-binding-with-source frame-id path)]
@@ -364,20 +349,20 @@
           (do
             (set describe-key-active false)
             (array/clear describe-prefix-keys)
-            (ui/notify :info (string "Key `" (string/join path " ") "` is unbound") {:timeout-ms 3500})
+            (ui/notification/send :info (string "Key `" (string/join path " ") "` is unbound") {:timeout-ms 3500})
             true)
 
           (or (table? (res :action)) (struct? (res :action)))
           (do
             (set describe-prefix-keys path)
-            (ui/notify :info (string "Key prefix: " (string/join path " ") " ...") {:timeout-ms 2500})
+            (ui/notification/send :info (string "Key prefix: " (string/join path " ") " ...") {:timeout-ms 2500})
             true)
 
           true
           (do
             (set describe-key-active false)
             (array/clear describe-prefix-keys)
-            (ui/notify :info (string "Key `" (string/join path " ") "` [" (res :source) "]: "
+            (ui/notification/send :info (string "Key `" (string/join path " ") "` [" (res :source) "]: "
                                      (describe-action (res :action)))
                        {:timeout-ms 4500})
             true))))
@@ -404,20 +389,20 @@
         (nil? resolved)
         (do
           (when (> (length pending-prefix-keys) 0)
-            (ui/notify :info (string "Unbound: " (string/join path " ")) {:timeout-ms 1500}))
+            (ui/notification/send :info (string "Unbound: " (string/join path " ")) {:timeout-ms 1500}))
           (reset-key-state)
           false)
 
         (or (table? resolved) (struct? resolved))
         (do
-          (cancel-which-key)
+          (cancel-key-hints)
           (set pending-prefix-keys path)
           (def snap-path @[;path])
-          (set which-key-timer
-               (sys/timer (max 50 modes/which-key-delay-ms)
+          (set key-hints-timer
+               (sys/timer/set (max 50 modes/key-hints-delay-ms)
                           (fn []
-                            (set which-key-timer nil)
-                            (show-which-key frame-id snap-path))))
+                            (set key-hints-timer nil)
+                            (show-key-hints frame-id snap-path))))
           true)
 
         true
@@ -427,7 +412,7 @@
           (set modes/*explicit-count* (if has-count? cnt nil))
           (defer (set modes/*explicit-count* nil)
             (cond
-              (function? resolved) (resolved cnt key-str)
+              (or (function? resolved) (cfunction? resolved)) (resolved cnt key-str)
               (or (string? resolved) (symbol? resolved) (keyword? resolved))
               (let [cname (string resolved)
                     entry (get commands/registry cname)]

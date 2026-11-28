@@ -2,7 +2,7 @@
 
 namespace lr {
 
-// Default :verso-dark monochrome-first theme: crisp Sans/Mono hierarchy, tight compact spacing, 0px corners
+// Default dark theme: sans/mono hierarchy, compact spacing, square corners.
 inline constexpr const char *kDefaultThemeCss = R"CSS(
 * {
   border-radius: 0px;
@@ -33,7 +33,7 @@ label selection {
 window.lr-window {
   background-color: #121212;
   color: #e6e6e6;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 13.5px;
 }
 
@@ -50,14 +50,14 @@ window.lr-window {
 
 .lr-topbar-title {
   color: #ffffff;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 13.5px;
   font-weight: 600;
 }
 
 .lr-topbar-chapter {
   color: #9a9a9a;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 12.5px;
   font-weight: 400;
 }
@@ -70,7 +70,7 @@ window.lr-window {
 
 .lr-section-label {
   color: #9a9a9a;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.08em;
@@ -88,7 +88,7 @@ window.lr-window {
   margin-bottom: 1px;
   color: #d4d4d4;
   border-left: 2px solid transparent;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 13px;
 }
 
@@ -143,11 +143,6 @@ window.lr-window {
   font-size: 12px;
 }
 
-.lr-repl-drawer {
-  background-color: #121212;
-  padding: 14px 18px;
-}
-
 .lr-repl-history {
   background-color: transparent;
   border: none;
@@ -187,58 +182,58 @@ window.lr-window {
   min-height: 24px;
 }
 
-.lr-corfu-popup {
+.lr-completion-popup {
   background-color: #1c1c1c;
   border: 1px solid #383838;
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.7);
   padding: 4px;
 }
 
-.lr-corfu-popup scrolledwindow,
-.lr-corfu-popup viewport,
-.lr-corfu-list {
+.lr-completion-popup scrolledwindow,
+.lr-completion-popup viewport,
+.lr-completion-list {
   background-color: #1c1c1c;
 }
 
-.lr-corfu-list row {
+.lr-completion-list row {
   background-color: #1c1c1c;
   padding: 4px 8px;
   color: #e6e6e6;
 }
 
-.lr-corfu-list row:hover {
+.lr-completion-list row:hover {
   background-color: #242424;
   color: #ffffff;
 }
 
-.lr-corfu-list row:selected {
+.lr-completion-list row:selected {
   background-color: #2c2c2c;
   color: #ffffff;
 }
 
-.lr-corfu-sym {
+.lr-completion-sym {
   font-family: "Helix Mono", "IBM Plex Mono", monospace;
   font-size: 12.5px;
   font-weight: 600;
   color: #ffffff;
 }
 
-.lr-corfu-doc-popup {
+.lr-completion-doc-popup {
   background-color: #181818;
   border: 1px solid #383838;
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.76);
   padding: 8px 10px;
 }
 
-.lr-corfu-doc-title {
+.lr-completion-doc-title {
   font-family: "Helix Mono", "IBM Plex Mono", monospace;
   font-size: 12px;
   font-weight: 700;
   color: #00afaf;
 }
 
-.lr-corfu-doc-body {
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+.lr-completion-doc-body {
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 12.5px;
   color: #e6e6e6;
 }
@@ -265,7 +260,7 @@ window.lr-window {
 
 .lr-overlay-prompt {
   color: #ffffff;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 14px;
   font-weight: 600;
   margin-right: 8px;
@@ -309,15 +304,14 @@ window.lr-window {
   border-left: 2px solid transparent;
 }
 
-.lr-overlay-list row:selected,
-.lr-overlay-row-active {
+.lr-overlay-list row:selected {
   background-color: #2c2c2c;
   border-left: 2px solid #ffffff;
 }
 
 .lr-overlay-group {
   color: #9a9a9a;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.08em;
@@ -328,14 +322,14 @@ window.lr-window {
 
 .lr-overlay-item-title {
   color: #ffffff;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 13.5px;
   font-weight: 500;
 }
 
 .lr-overlay-item-sub {
   color: #9a9a9a;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 12px;
 }
 
@@ -364,14 +358,14 @@ window.lr-window {
 
 .lr-wk-group {
   color: #e0a030;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 12.5px;
   font-weight: 600;
 }
 
 .lr-wk-desc {
   color: #cfcfcf;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 12.5px;
 }
 
@@ -384,7 +378,7 @@ window.lr-window {
 
 .lr-popover-text {
   color: #e6e6e6;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 13px;
 }
 
@@ -395,7 +389,7 @@ window.lr-window {
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.65);
   padding: 8px 14px;
   color: #e6e6e6;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 14px;
 }
 
@@ -451,7 +445,7 @@ window.lr-window {
 
 .lr-series-title {
   color: #ffffff;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 16px;
   font-weight: 700;
 }
@@ -487,14 +481,14 @@ window.lr-window {
 
 .lr-list-title {
   color: #ffffff;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 13.5px;
   font-weight: 600;
 }
 
 .lr-list-sub {
   color: #9a9a9a;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 12px;
 }
 
@@ -551,7 +545,7 @@ window.lr-window {
   border: 1px solid #444444;
   border-radius: 0px;
   color: #5fafff;
-  font-family: "Google Sans", "IBM Plex Sans", sans-serif;
+  font-family: "Inter", "Google Sans", "IBM Plex Sans", sans-serif;
   font-size: 13px;
   font-weight: 600;
   padding: 2px 7px;

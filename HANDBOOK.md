@@ -4,7 +4,7 @@
 > engine code. This handbook documents the language idioms, runtime modules, native subsystems,
 > configuration surfaces, and test suites that make up the application.
 >
-> **Scope:** verso 0.4 (`CMakeLists.txt`).
+> **Scope:** verso 0.5 (`CMakeLists.txt`).
 >
 > **Maintenance rule:** This document is the canonical technical reference for verso. Whenever
 > commands, options, APIs, or architecture change, update the matching section here directly.
@@ -22,14 +22,15 @@
 7. [The C++ engine interface: extension modules](#7-the-c-engine-interface-extension-modules)
 8. [Data shapes cheat sheet](#8-data-shapes-cheat-sheet)
 9. [The hook system](#9-the-hook-system)
-10. [Commands, modes, keys, and which-key](#10-commands-modes-keys-and-which-key)
+10. [Commands, modes, keys, and key-hints](#10-commands-modes-keys-and-key-hints)
 11. [Options and themes](#11-options-and-themes)
 12. [Persistence: SQLite schemas](#12-persistence-sqlite-schemas)
 13. [IPC, CLI, and the daemon](#13-ipc-cli-and-the-daemon)
 14. [Testing, simulation, and screenshots](#14-testing-simulation-and-screenshots)
 15. [Architecture and runtime conventions](#15-architecture-and-runtime-conventions)
 16. [Recipes: how to add things](#16-recipes-how-to-add-things)
-17. [Quick reference and gotchas](#17-quick-reference-and-gotchas)
+17. [Orchestration owned by Janet](#17-orchestration-owned-by-janet-native-core-stays-minimal)
+18. [Quick reference and gotchas](#18-quick-reference-and-gotchas)
 
 ---
 
@@ -37,7 +38,7 @@
 
 verso is a document reader for PDF, EPUB and CBZ files. Two design choices shape the codebase:
 
-1. **Application behavior lives in Janet, not C++.** Under `runtime/`, ~4,500 lines of Janet own
+1. **Application behavior lives in Janet, not C++.** Under `runtime/`, ~9,000 lines of Janet own
    command dispatch, keymaps, hooks, modes, completion, chrome layout, persistence policies, and
    integrations. The native engine under `src/` owns rendering, windowing, hardware-accelerated
    viewport compositing, background worker pools, IPC, desktop portals, and SQLite drivers.
@@ -73,7 +74,7 @@ verso is a document reader for PDF, EPUB and CBZ files. Two design choices shape
 | Layer | What it owns | You touch it? |
 |---|---|---|
 | Native core (`src/`) | pixels, surfaces, worker threads, sockets, storage driver | no |
-| Scripting bridge (`bindings.cpp` + `src/ext/`) | flat namespace of builtins (`doc/goto`, `ui/notify`, `db/query`, `discord/*`) | you call these |
+| Scripting bridge (`bindings.cpp` + `src/ext/`) | flat namespace of builtins (`doc/navigation/goto`, `ui/notification/send`, `db/sql/query`, `discord/*`) | you call these |
 | Runtime (`runtime/*.janet`) | commands, hooks, keymaps, pickers, themes, options, plugins | you write these |
 
 ### Startup sequence (why order matters)
@@ -112,9 +113,17 @@ nix run              # build + run packaged binary from flake.nix
 with `TESSDATA_PREFIX` and `VERSO_RUNTIME_DIR` pointing at the installed runtime directory.
 `shell.nix` provides an equivalent `nix-shell` environment.
 
-Build dependencies resolved via `pkg-config`: `gtk4>=4.16`, `mupdf`, `sqlite3`, `libcurl`,
-`yyjson`, `libzip`, `libxxhash`, `gdk-pixbuf-2.0`, `graphene-gobject-1.0`, `openssl`, `tesseract`,
-and `lept`.
+**UI fonts are fetched at build time, not vendored.** `flake.nix` downloads Inter (OFL-1.1) from a
+pinned commit of `google/fonts` and Helix Mono (OFL-1.1, HelixDB) from a pinned upstream commit,
+installs them where fontconfig scans `$out/share/fonts/verso`, and ships both licenses under
+`$out/share/doc/verso/fonts`. Inter is the freely-licensed stand-in for proprietary Google Sans;
+Helix Mono is the genuine upstream family. The generated CSS leads with `"Inter", "Google Sans",
+"IBM Plex Sans", sans-serif` and `"Helix Mono", "IBM Plex Mono", monospace` respectively. The Nix
+package also installs `verso-bake` (the offline TTS baker) alongside `verso`.
+
+Build dependencies resolved via `pkg-config`: `gtk4>=4.16`, `mupdf`, `sqlite3`, `curl-impersonate`
+(headers and library supplied by the Nix derivation), `yyjson`, `libzip`, `libxxhash`,
+`gdk-pixbuf-2.0`, `graphene-gobject-1.0`, `openssl`, `tesseract`, `lept`, and `libpulse`.
 
 ### Where the runtime comes from
 
@@ -131,27 +140,28 @@ modules only requires restarting the daemon (or `SPC f R` / `config/reload` to r
 
 ```
 Usage: verso [OPTIONS] [FILES...]
-  --daemon                Start the IPC daemon detached in the background
-  --restart               Stop the running daemon and start a fresh one
-  --stop, --kill-daemon   Stop the running daemon gracefully
-  --status                Check the daemon on --socket
-  --init-file <path>      Load an alternate init.janet
-  --debug-init            Verbose Janet init diagnostics
-  -l, --load <file>       Load a Janet script at startup
-  -e <expr>               Evaluate Janet expression through the daemon
-  --socket <path>         Unix domain socket path
-  --no-spawn              Fail instead of spawning when the socket is unreachable
-  --version               Print version and exit
-  -h, --help              Show help
+  --daemon               Start the IPC server in the background
+  --restart              Stop running daemon (if any) and start a fresh one
+  --stop, --kill-daemon  Stop the running daemon gracefully
+  --status               Check whether daemon is running on --socket
+  --init-file <path>     Load alternate init.janet config file
+  --debug-init           Enable verbose diagnostics during Janet init
+  -l, --load <file>      Load Janet script file on startup
+  -e, --eval <expr>      Evaluate Janet S-expression
+  --socket <path>        Unix domain socket path
+  --no-spawn             Fail instead of spawning daemon when unreachable
+  --version              Print version and exit
+  -h, --help             Show this help
 ```
 
 Useful while developing:
 
 ```sh
-verso -e '(ui/notify :info "hello from CLI")'
-VERSO_TEST_MODE=1 verso -e '(frame/screenshot "/tmp/shot.png")'
-verso -e '(each bid (buf/list) (print bid " " (buf/title bid)))'
+verso -e '(buf/lifecycle/list)'             # list open buffer IDs via IPC
+VERSO_TEST_MODE=1 verso -e '(test/frame/screenshot "/tmp/shot.png")'
+verso -e '(each bid (buf/lifecycle/list) (print bid " " (buf/state/title bid)))'
 verso -e '(hook/list :on-doc-open)'
+verso-bake --help                           # offline multi-voice TTS baker (Nix `apps.verso-bake`)
 ```
 
 Socket: `$XDG_RUNTIME_DIR/verso.sock`, else `/tmp/verso-<uid>.sock` (`src/core/ipc.cpp`).
@@ -159,7 +169,7 @@ Socket: `$XDG_RUNTIME_DIR/verso.sock`, else `/tmp/verso-<uid>.sock` (`src/core/i
 ### First launch
 
 `config/ensure-default-init` writes a fully commented `~/.config/verso/init.janet` template
-(`config/default-init-template` in `runtime/config.janet`). The file is watched with `fs/watch`;
+(`config/default-init-template` in `runtime/config.janet`). The file is watched with `fs/watch/set`;
 saving changes triggers `config/reload` automatically.
 
 ---
@@ -185,23 +195,24 @@ saving changes triggers `config/reload` automatically.
 | `hooks.janet` | Priority-ordered normal & filter hook bus (`hook/add`, `hook/run`, `hook/run-filter`) |
 | `commands.janet` | `defcmd` macro, command registry, key hints, late-bound path/browser vars, `commands/list` |
 | `config.janet` | `defopt`, Base16 themes, `css-font-stack` normalization, stylesheet builder, EPUB CSS, template |
-| `modes.janet` | Composable modes, keymaps, count prefixes, which-key short labels, describe-key, dispatch |
+| `modes.janet` | Composable modes, keymaps, count prefixes, key-hints short labels, describe-key, dispatch |
 | `vim.janet` | Navigation, zoom/fit, CARET/VISUAL selection, jump list, link hints, `SPC` leader keytree |
-| `completion.janet` | Orderless + SQLite frecency ranking, `M-x`, pickers, debounced search, in-app file browser |
+| `completion.janet` | Orderless + SQLite frecency ranking, `command-prompt`, pickers, debounced search, in-app file browser |
+| `overlay.janet` | Core key-policy module: `:overlay-key` overlay keymaps and `:on-cancel` frame cancellation (imported by `completion.janet`) |
 | `ui.janet` | Top headerline, monochrome modeline, TOC sidebar, chapter progress/ETA, Zen mode |
-| `storage.janet` | SQLite persistence, debounced page-turn session save, bookmarks, quickmarks, yanks, auto-reload |
+| `storage.janet` | SQLite persistence, debounced page-turn session save, bookmarks, quickmarks, clipboard ring, auto-reload |
 | `session.janet` | Workspace snapshot and restore (frames, panes, open documents) |
 | `analytics.janet` | Page dwell tracking, reading ETA estimation, canvas statistics dashboard |
-| `dialogue.janet` | Dialogue quote-span detection and highlighting mode |
-| `repl.janet` | Symbol completion, command history, print primitives, drawer/window REPL presentation, M-x eval bridge |
+| `plugins/dialogue.janet` | **Plugin**: dialogue quote-span detection and highlighting mode |
+| `repl.janet` | Symbol completion, command history, print primitives, `:repl` buffer presentation (`repl/toggle`, `repl/popup`), eval bridge |
 | `log.janet` | Unified colorized `*Log*` buffer (`:log-mode`); font size from `:ui-log-font-size` |
 | `welcome.janet` | Minimal centered `*Welcome*` canvas dashboard with env username and rotating Base16 accents |
 | `library.janet` | `*Library*` grid/list catalog browser, thumbnail cache, Calibre import merge |
-| `plugins/footnote.janet` | Link click/double-click handling, peek popovers (anchored to the word, hidden on buffer switch) |
+| `footnote.janet` | **Core module** (not a plugin): link click/double-click handling, peek popovers (anchored to the word, hidden on buffer switch) |
 | `plugins/yomitan.janet` | Auto-download EN+JP dictionaries, startup DB warm-up, zip import, script routing, deinflection lookup popover |
 | `plugins/ocr.janet` | Page/region/document OCR command wrappers |
 | `plugins/magnifier.janet` | Circular magnifier lens mode (`m` / `SPC t m`), lens zoom/radius adjustments |
-| `plugins/calibre.janet` | Series-divided Calibre grid (`*Calibre*`, `SPC f c`), `#series_index` card formatting |
+| `plugins/calibre.janet` | Pure-Janet Calibre ingestion (`calibre/load-library`) plus series grouping / `#series_index` title formatting consumed by `*Library*` |
 | `plugins/discord.janet` | Discord Rich Presence lifecycle, activity formatting, `1.5s` debounce, `30s` reconnect backoff |
 | `plugins/tts.janet` | Offline bake-and-play multi-voice TTS read-along (`SPC a`), 30ms word highlights & mini player bar |
 
@@ -212,8 +223,8 @@ saving changes triggers `config/reload` automatically.
 | `src/janet/` | `vm.*`, `bindings.*`, `helpers.hpp` | VM lifecycle, core & extension cfuns, Janet↔C++ bindings |
 | `src/core/` | `types.hpp`, `database.*`, `jobs.*`, `ipc.*`, `worker_pool.*` | Typed IDs, SQLite WAL engine, job registry, socket IPC, thread pool |
 | `src/doc/` | `doc_backend.hpp`, `mupdf_doc.*`, `cbz_doc.*`, `doc_view.*` | Document backends, GPU recoloring, hit-testing, viewport easing, selection |
-| `src/ui/` | `app.*`, `frame.*`, `pane.*`, `buffer.*`, `overlay.*`, `popover.*`, `canvas_view.*`, `list_view.*`, `readline_keys.hpp`, `theme_css.hpp` | Frame window tree, mini audio bar, key/mouse dispatch, readline primitives, Corfu & hover popups, CSS |
-| `src/ext/` | `http_ext.*`, `json_ext.*`, `fs_watch_ext.*`, `fuzzy_ext.*`, `img_ext.*`, `zip_ext.*`, `crypto_ext.*`, `portal_ext.*`, `ocr_ext.*`, `calibre_ext.*`, `discord_ext.*`, `audio_ext.*`, `proc_ext.*` | Asynchronous/extension builtins, miniaudio engine, line subprocess runner & IPC clients |
+| `src/ui/` | `app.*`, `frame.*`, `pane.*`, `buffer.*`, `overlay.*`, `popover.*`, `canvas_view.*`, `list_view.*`, `readline_keys.hpp`, `theme_css.hpp` | Frame window tree, mini audio bar, key/mouse dispatch, readline primitives, completion & hover popups, CSS |
+| `src/ext/` | `http_impersonate_ext.cpp`, `json_ext.cpp`, `fs_watch_ext.cpp`, `fuzzy_ext.cpp`, `img_ext.cpp`, `zip_ext.cpp`, `zip_write_ext.cpp`, `crypto_ext.cpp`, `hash_ext.cpp`, `portal_ext.cpp`, `ocr_ext.cpp`, `discord_ext.cpp`, `audio_ext.cpp`, `proc_ext.cpp` | Asynchronous/extension builtins, miniaudio engine, line subprocess runner & IPC clients |
 | `third_party/` | `janet/`, `miniaudio/` | Vendored Janet 1.43.1 amalgamation & miniaudio 0.11.21 (`FLAC`/`WAV`/`MP3`) |
 | `src/main.cpp` | — | CLI parsing, runtime resolution, client/daemon fork handoff |
 
@@ -251,7 +262,7 @@ Key distinctions used constantly in this repo:
 
 - `(array? x)` / `(tuple? x)` → use `indexed?` when either is acceptable (cfuns usually accept both).
 - `(table? x)` / `(struct? x)` → use `(or (table? x) (struct? x))` for option/row dictionaries,
-  because `json/decode` returns tables but `frame/serialize` rows may be structs.
+  because `json/value/decode` returns tables but `frame/layout/serialize` rows may be structs.
 - `@[...]` is mutable and can be `put`, `array/push`, `array/clear`; `[...]` cannot.
 - `(:key table)` and `(get table :key)` both work; `(put table :key v)` mutates and returns `v`.
 - `:_label` is a convention (not core): a nested keymap table's display label.
@@ -311,7 +322,7 @@ Real examples:
 
 - `(->> tail (string/replace-all "-" " ") (string/trim))` in `modes.janet`
 - `(map |($ :item) (array/slice dec 0 lim))` in `completion.janet`
-- `(filter |(not (buf/internal? $)) (buf/list))` in `vim.janet`
+- `(filter |(not (buf/state/internal? $)) (buf/lifecycle/list))` in `vim.janet`
 - `(sort names |(< (string $0) (string $1)))` in `config.janet`
 
 ### 4.5 Core functions you will see everywhere
@@ -319,8 +330,8 @@ Real examples:
 | Function | Meaning | Example from the repo |
 |---|---|---|
 | `get`, `put`, `has-key?`, `keys`, `merge` | table access/mutation | `(merge r @{})` in `library.janet` |
-| `length`, `empty?`, `find`, `filter`, `map`, `sort` | sequence work | `(find \|(= $ bid) (buf/list))` |
-| `string`, `symbol`, `keyword`, `number`, `string?`, `number?`, `table?`, `struct?`, `array?`, `tuple?`, `function?`, `cfunction?`, `nil?`, `indexed?` | conversions/predicates | `(keyword (get-opt :theme :verso-dark))` |
+| `length`, `empty?`, `find`, `filter`, `map`, `sort` | sequence work | `(find \|(= $ bid) (buf/lifecycle/list))` |
+| `string`, `symbol`, `keyword`, `number`, `string?`, `number?`, `table?`, `struct?`, `array?`, `tuple?`, `function?`, `cfunction?`, `nil?`, `indexed?` | conversions/predicates | `(keyword (get-opt :theme :dark))` |
 | `scan-number`, `chr`, `error` | parse, codepoint, raise | `(scan-number key-count-str)` |
 | `os/time`, `os/date`, `os/getenv`, `os/stat`, `os/mkdir`, `os/dir` | OS access | `(string/format "%04d-%02d-%02d" ...)` |
 | `math/round`, `math/floor`, `math/log`, `min`, `max`, `mod`, `div` | math (`min`/`max` are core, not `math/`) | `(math/round (* 100 prog))` |
@@ -349,7 +360,7 @@ Dynamic variables are a global, dynamically scoped key/value store:
 
 ```janet
 (setdyn :verso/open-path verso/open-path)     # vim.janet
-((or (dyn :verso/open-path) doc/open) path)   # completion.janet, library.janet
+((or (dyn :verso/open-path) doc/lifecycle/open) path)   # completion.janet, library.janet
 ```
 
 | Dyn var | Set in | Used by |
@@ -371,7 +382,7 @@ Dynamic variables are a global, dynamically scoped key/value store:
 ### 4.8 Complete inventory of Janet core features used in this repo
 
 Everything in this subsection is **Janet standard library** (from `janet_core_env()`), verified
-against all 20 runtime files. Anything app-provided is listed at the end of this subsection so you
+against all 25 runtime files. Anything app-provided is listed at the end of this subsection so you
 can tell the two apart.
 
 #### 4.8.1 Reader syntax
@@ -379,124 +390,124 @@ can tell the two apart.
 | Syntax | Meaning | Real example | Gotcha |
 |---|---|---|---|
 | `:keyword` | Self-evaluating keyword; table keys / enum flags | `(get d :year 1970)` — `analytics.janet:37` | Distinct from strings; `(string :foo)` → `"foo"`. `(:key t)` ≡ `(get t :key)`. |
-| `@[...]` | **Mutable array** | `(def ops @[[:clear (pal :base00)]])` — `analytics.janet:146` | `[]` is an immutable **tuple**; use `@[]` when you need `put`/`array/push`. |
-| `[...]` | Immutable tuple | `(def dlabels ["5-15" ...])` — `analytics.janet:259` | `(tuple? x)` tests it. |
-| `@{...}` | **Mutable table** | `(def day-map @{ })` — `analytics.janet:173` | `{}` is an immutable **struct**; prefer `@{}` for state. |
-| `{...}` | Immutable struct | `{:name k :desc ""}` — `commands.janet:8` | Returned by many helpers; accepted anywhere read-only is fine. |
-| `@""` | **Buffer** (mutable string) | `(def buf @"")` — `config.janet:268` | `buffer/push`, then `(string buf)`. |
-| ```` ```...``` ```` | Long string (literal, no escaping) | `config/default-init-template` — `config.janet:469` | Backticks, not quotes. |
+| `@[...]` | **Mutable array** | `(def ops @[[:clear (pal :base00)]])` — `analytics.janet:163` | `[]` is an immutable **tuple**; use `@[]` when you need `put`/`array/push`. |
+| `[...]` | Immutable tuple | `(def dlabels ["5-15" ...])` — `analytics.janet:276` | `(tuple? x)` tests it. |
+| `@{...}` | **Mutable table** | `(def day-map @{ })` — `analytics.janet:190` | `{}` is an immutable **struct**; prefer `@{}` for state. |
+| `{...}` | Immutable struct | `{:name k :desc ""}` — `commands.janet:11` | Returned by many helpers; accepted anywhere read-only is fine. |
+| `@""` | **Buffer** (mutable string) | `(def buf @"")` — `config.janet:399` | `buffer/push`, then `(string buf)`. |
+| ```` ```...``` ```` | Long string (literal, no escaping) | `config/default-init-template` — `config.janet:661` | Backticks, not quotes. |
 | `#` | Line comment | throughout | — |
-| `\|(...)` | Short anonymous function | `(find \|(= $ analytics/buf-id) (buf/list))` — `analytics.janet:272` | `$` = arg 0; `$0`, `$1` = explicit positions. |
-| `;` | Splice a sequence into a literal/call | `(def combined @[;prefix-hits ;sub-hits])` — `repl.janet:62`; `((entry :fn) ;args)` — `hooks.janet:61` | In macros: `,;` = unquote-splice. |
-| `~` / `,` | Quasiquote / unquote | `~(upscope (defn ,name ,args ,;body) ...)` — `commands.janet:15` | Macro-building bread and butter. |
-| `->>` | Thread-last | `(->> tail (string/replace-all "-" " ") (string/trim))` — `modes.janet:232` | `->` (thread-first) is **not** used in this repo. |
+| `\|(...)` | Short anonymous function | `(find \|(= $ analytics/buf-id) (buf/lifecycle/list))` — `analytics.janet:289` | `$` = arg 0; `$0`, `$1` = explicit positions. |
+| `;` | Splice a sequence into a literal/call | `(def combined @[;prefix-hits ;sub-hits])` — `repl.janet:430`; `((entry :fn) ;args)` — `hooks.janet:61` | In macros: `,;` = unquote-splice. |
+| `~` / `,` | Quasiquote / unquote | `~(upscope (defn ,name ,args ,;body) ...)` — `commands.janet:18` | Macro-building bread and butter. |
+| `->>` | Thread-last | `(->> tail (string/replace-all "-" " ") (string/trim))` — `modes.janet:246` | `->` (thread-first) also appears, e.g. `plugins/calibre.janet:134`. |
 
-**Not used at all** (so don't expect to see them): `case`, `loop`, `continue`, `->`, `printf`, `pp`,
-`false?`, `reduce`, `values`, `slurp`, `table`, `struct` constructors.
+**Not used at all** (so don't expect to see them): core `continue`, `false?`, `reduce`, `printf`,
+`values`, and `all`, plus `table`/`struct` constructors. (`case`, `loop`, `->`, `pp`, and `slurp`
+do appear in the plugin modules; `repl/printf`/`repl/pp` are app-defined helpers, not core.)
 
 #### 4.8.2 Special forms and core macros
 
 | Form | Meaning / example |
 |---|---|
 | `def` | Immutable binding, may be namespaced: `(def commands/registry @{ })` — `commands.janet:3` |
-| `var` / `set` / `+=` / `-=` | Mutable binding and assignment: `(var streak 0)`, `(+= streak 1)` — `analytics.janet:133` |
+| `var` / `set` / `+=` / `-=` | Mutable binding and assignment: `(var streak 0)`, `(+= streak 1)` — `analytics.janet:141` |
 | `defn` | Named function; `&opt` optional args, `&` rest args: `(defn hook/run [name & args] ...)` — `hooks.janet:58` |
-| `defn-` / `def-` | Module-private function/value: `(defn- cur-buf [] ...)`, `(def- hint-alphabet "...")` — `vim.janet:631` |
+| `defn-` / `def-` | Module-private function/value: `(defn- cur-buf [] ...)`, `(def- hint-alphabet "...")` — `vim.janet:24,715` |
 | `defmacro` | Compile-time macro. Only four exist: `defcmd`, `defmode`, `defopt`, `define-theme` |
-| `upscope` | Make a macro's generated `defn` visible in the caller's scope — `commands.janet:15` |
+| `upscope` | Make a macro's generated `defn` visible in the caller's scope — `commands.janet:18` |
 | `default` | Set a `var` only if nil: `(default opts {})` — `hooks.janet:9` |
-| `fn` | Anonymous function: `(fn [buf-id page] ...)` — `analytics.janet:286` |
-| `if` / `when` / `unless` / `cond` | Branching; `cond`'s final `true` acts as else — `analytics.janet:85` |
+| `fn` | Anonymous function: `(fn [buf-id page] ...)` — `analytics.janet:303` |
+| `if` / `when` / `unless` / `cond` | Branching; `cond`'s final `true` acts as else — `analytics.janet:94` |
 | `and` / `or` / `not` | Short-circuit; return **values**, not necessarily booleans — `analytics.janet:35,53` |
 | `do` / `let` | Sequencing / sequential immutable locals — `analytics.janet:76` |
-| `when-let` / `if-let` | Sequential bind + truth test: `(when-let [fid (frame/current) pid (frame/active-pane fid)] ...)` — `completion.janet:15` |
-| `each` / `eachp` / `for` / `while` | Iteration; `for` end is **exclusive** — `analytics.janet:164` |
-| `break` | Exit innermost loop — `dialogue.janet:54`, `ui.janet:39` |
-| `try` | `(try (os/mkdir cur) ([_ _] nil))` — `config.janet:583`; handler is `([err fiber] ...)` |
-| `defer` | Cleanup on scope exit (including early `return`) — `session.janet:93`, `modes.janet:393` |
-| `prompt` / `return` | Non-local exit with a tag: `(prompt :done ... (return :done nil))` — `completion.janet:359`; other tags `:resolved` (`modes.janet:133`), `:jp` (`yomitan.janet:316`) |
+| `when-let` / `if-let` | Sequential bind + truth test: `(when-let [fid (frame/window/current) pid (frame/focus/pane fid)] ...)` — `library.janet:69` |
+| `each` / `eachp` / `for` / `while` | Iteration; `for` end is **exclusive** — `analytics.janet:146` |
+| `break` | Exit innermost loop — `plugins/dialogue.janet:54`, `ui.janet:51` |
+| `try` | `(try (os/mkdir cur) ([_ _] nil))` — `config.janet:829`; handler is `([err fiber] ...)` |
+| `defer` | Cleanup on scope exit (including early `return`) — `session.janet:91`, `modes.janet:413` |
+| `prompt` / `return` | Non-local exit with a tag: `(prompt :done ... (return :done nil))` — `completion.janet:383`; other tags `:resolved` (`modes.janet:123`), `:jp` (`plugins/yomitan.janet:354`) |
 | `import` | Load module: `(import hooks :prefix "")` |
-| `=` `not=` `<` `<=` `>` `>=` `+` `-` `*` `/` `mod` `div` `band` `bor` `blshift` | Comparisons, arithmetic, bitwise. `(def a (div i n))` — `vim.janet:642`; UTF-8 decode uses `bor`/`blshift`/`band` — `yomitan.janet:284` |
+| `=` `not=` `<` `<=` `>` `>=` `+` `-` `*` `/` `mod` `div` `band` `bor` `blshift` | Comparisons, arithmetic, bitwise. `(def a (div i n))` — `vim.janet:715`; UTF-8 decode uses `bor`/`blshift`/`band` — `plugins/yomitan.janet:322` |
 
 #### 4.8.3 `string/*`
 
 | Function | Meaning | Example |
 |---|---|---|
-| `string` | Convert any value → string | `(string (math/round ...))` — `analytics.janet:152` |
+| `string` | Convert any value → string | `(string (math/round ...))` — `analytics.janet:169` |
 | `string/format` | printf-style; `%v` formats any value | `(string/format "hook %v (%v)" name id)` — `hooks.janet:63` |
-| `string/join` | Join with separator (separator is 2nd arg) | `(string/join meta-parts " · ")` — `library.janet:77` |
-| `string/slice` | Substring, **end exclusive**, **byte** offsets | `(string/slice trimmed 2)` — `completion.janet:220` |
-| `string/split` | Split → array | `(each p (string/split "/" dir) ...)` — `config.janet:579` |
-| `string/repeat` | Repeat N times | `(string/repeat "  " level)` — `completion.janet:450` |
-| `string/find` | First index or nil — `0` is truthy! | `(string/find lo-pfx slo)` — `repl.janet:57` |
-| `string/find-all` | All indices (array) | `(last (or (string/find-all "/" path) @[]))` — `config.janet:588` |
-| `string/replace-all` | Replace all (returns a new string) | yomitan/welcome `pango-escape` |
-| `string/trim` / `triml` / `trimr` | Trim whitespace (optionally a char set) | `(string/trimr p "/")` — `completion.janet:531` |
-| `string/has-prefix?` / `has-suffix?` | Prefix/suffix tests | `(string/has-suffix? ".pdf" lo)` — `completion.janet:540` |
-| `string/ascii-lower` / `ascii-upper` | ASCII-only case conversion | `(string/ascii-lower name)` — `completion.janet:539` |
+| `string/join` | Join with separator (separator is 2nd arg) | `(string/join meta-parts " · ")` — `library.janet:82` |
+| `string/slice` | Substring, **end exclusive**, **byte** offsets | `(string/slice trimmed 2)` — `completion.janet:221` |
+| `string/split` | Split → array | `(each p (string/split "/" dir) ...)` — `config.janet:825` |
+| `string/repeat` | Repeat N times | `(string/repeat "  " level)` — `completion.janet:484` |
+| `string/find` | First index or nil — `0` is truthy! | `(string/find lo-pfx slo)` — `repl.janet:425` |
+| `string/find-all` | All indices (array) | `(last (or (string/find-all "/" path) @[]))` — `config.janet:834` |
+| `string/replace-all` | Replace all (returns a new string) | `runtime/plugins/yomitan.janet` `pango-escape` |
+| `string/trim` / `triml` / `trimr` | Trim whitespace (optionally a char set) | `(string/trimr p "/")` — `completion.janet:561` |
+| `string/has-prefix?` / `has-suffix?` | Prefix/suffix tests | `(string/has-suffix? ".pdf" lo)` — `completion.janet:570` |
+| `string/ascii-lower` / `ascii-upper` | ASCII-only case conversion | `(string/ascii-lower name)` — `completion.janet:569` |
 
 #### 4.8.4 `array/*` and `table/*`
 
 | Function | Meaning | Example |
 |---|---|---|
-| `array/push` | Append; mutates and **returns the array** | `(array/push ops [:rect ...])` — `analytics.janet:199` |
-| `array/pop` | Remove and return last | `(def dest (array/pop back))` — `vim.janet:79` |
-| `array/concat` | Append all from other indexed collections | `(array/concat all-entries dirs priority-files other-files)` — `completion.janet:604` |
-| `array/insert` | Insert at index | `(array/insert list 0 mode-kw)` — `modes.janet:44` |
-| `array/remove` | Remove range (end exclusive) | `(array/remove log/entries 0 n)` — `log.janet:32` |
-| `array/clear` | Empty in place | `(array/clear describe-prefix-keys)` — `modes.janet:107` |
-| `array/slice` | Copy sub-range (does not mutate) | `(array/slice dec 0 lim)` — `completion.janet:70` |
-| `array/new-filled` | N copies of a value | `(array/new-filled 8 0)` — `analytics.janet:232` |
-| `table/getproto` | Walk a table's prototype chain | `(set cur (table/getproto cur))` — `repl.janet:29` |
-| `table/clear` | Empty a table | `(table/clear library/calibre-cache)` — `library.janet:135` |
+| `array/push` | Append; mutates and **returns the array** | `(array/push ops [:rect ...])` — `analytics.janet:184` |
+| `array/pop` | Remove and return last | `(def dest (array/pop back))` — `vim.janet:83` |
+| `array/concat` | Append all from other indexed collections | `(array/concat all-entries dirs priority-files other-files)` — `completion.janet:634` |
+| `array/insert` | Insert at index | `(array/insert list 0 mode-kw)` — `modes.janet:46` |
+| `array/remove` | Remove range (end exclusive) | `(array/remove log/entries 0 n)` — `log.janet:73` |
+| `array/clear` | Empty in place | `(array/clear describe-prefix-keys)` — `modes.janet:97` |
+| `array/slice` | Copy sub-range (does not mutate) | `(array/slice dec 0 lim)` — `completion.janet:71` |
+| `array/new-filled` | N copies of a value | `(array/new-filled 8 0)` — `analytics.janet:249` |
+| `table/getproto` | Walk a table's prototype chain | `(set cur (table/getproto cur))` — `repl.janet:368` |
+| `table/clear` | Empty a table | `(table/clear library/calibre-cache)` — `library.janet:158` |
 | `get` | Fetch with optional default | `(get d :year 1970)` — `analytics.janet:37` |
-| `put` | Set key → value; **returns the value** | `(put s :ts-start now)` — `analytics.janet:105` |
-| `has-key?` | Key presence (distinct from nil value) | `(unless (has-key? config/values k) ...)` — `config.janet:18` |
-| `keys` | All keys (unspecified order — sort if needed) | `(sort (map keyword (keys theme/registry)) ...)` — `config.janet:248` |
-| `merge` | New map, later maps override | `(merge config/default-base16 {...})` — `config.janet:91` |
+| `put` | Set key → value; **returns the value** | `(put s :ts-start now)` — `analytics.janet:122` |
+| `has-key?` | Key presence (distinct from nil value) | `(unless (has-key? config/values k) ...)` — `config.janet:29` |
+| `keys` | All keys (unspecified order — sort if needed) | `(sort (map keyword (keys theme/registry)) ...)` — `config.janet:379` |
+| `merge` | New map, later maps override | `(merge config/default-base16 {...})` — `config.janet:114` |
 
 #### 4.8.5 `math/*` and `os/*`
 
 | Function | Meaning | Example |
 |---|---|---|
 | `math/round` | Nearest integer | `(math/round (* 100 prog))` — `library.janet:38` |
-| `math/floor` | Round down (float) | `(math/floor (/ total-sec 3600))` — `analytics.janet:89` |
-| `math/log` | Natural log | `(* 120.0 (math/log (+ 1.0 f)))` — `completion.janet:76` |
+| `math/floor` | Round down (float) | `(math/floor (/ total-sec 3600))` — `analytics.janet:98` |
+| `math/log` | Natural log | `(* 120.0 (math/log (+ 1.0 f)))` — `completion.janet:77` |
 | `min` / `max` | Core (not `math/`) variadic clamping | `(min 1.0 (max 0.0 ...))` — `library.janet:37` |
 | `os/time` | Unix epoch seconds | `(os/time)` — `analytics.janet:35` |
 | `os/date` | Date fields; `:month` is **0-based**; 2nd arg `true` = local time | `(get d :month 0)` +1 — `analytics.janet:38` |
-| `os/getenv` | Env var or nil | `(or (os/getenv "USER") "reader")` — `config.janet:389` |
-| `os/stat` | `:mode` (`:file`/`:directory`), `:size`; nil on failure | `(if (= :directory ((or (os/stat raw-dir) {}) :mode)) ...)` — `completion.janet:553` |
-| `os/mkdir` | One level only; wrap in `try` | `config.janet:583` loops over path segments |
-| `os/dir` | Array of names; wrap in `try` | `(sort (os/dir dir))` — `completion.janet:570` |
-| `buffer/push` | Append to `@""` buffer; `(string buf)` to finish | `config/build-epub-css` — `config.janet:272` |
+| `os/getenv` | Env var or nil | `(or (let [u (os/getenv "USER")] ... ) ... "reader")` — `welcome.janet:32` |
+| `os/stat` | `:mode` (`:file`/`:directory`), `:size`; nil on failure | `(if (= :directory ((or (os/stat raw-dir) {}) :mode)) ...)` — `completion.janet:583` |
+| `os/mkdir` | One level only; wrap in `try` | `config.janet:829` loops over path segments |
+| `os/dir` | Array of names; wrap in `try` | `(sort (os/dir dir))` — `completion.janet:600` |
+| `buffer/push` | Append to `@""` buffer; `(string buf)` to finish | `config/build-epub-css` — `config.janet:403` |
 
 #### 4.8.6 Core sequence functions and predicates
 
 | Function | Meaning | Example |
 |---|---|---|
 | `length` | Size; **byte length** for strings | `(> (length rows) 0)` — `analytics.janet:79` |
-| `find` | First matching element or nil (**not** its index) | `(find \|(= $ bid) (buf/list))` — `analytics.janet:272` |
-| `filter` / `map` / `sort` | New arrays; `sort` comparator returns truthy when `a` precedes `b` | `commands.janet:42`, `completion.janet:70` |
-| `first` / `last` | nil on empty | `(first (frame/panes fid))` — `session.janet:105` |
-| `all` | Predicate holds for every element | `footnote.janet:37` |
-| `indexed?` | Array or tuple | `(and (indexed? paths) (> (length paths) 0))` — `vim.janet:374` |
-| `scan-number` | Parse number or nil | `(scan-number key-count-str)` — `modes.janet:390` |
-| `chr` | Codepoint ↔ char, both directions | `(>= (k 0) (chr "0"))` — `modes.janet:314` |
-| `error` | Raise | `(error "Invalid Yomitan archive ...")` — `yomitan.janet:90` |
+| `find` | First matching element or nil (**not** its index) | `(find \|(= $ bid) (buf/lifecycle/list))` — `analytics.janet:289` |
+| `filter` / `map` / `sort` | New arrays; `sort` comparator returns truthy when `a` precedes `b` | `commands.janet:49`, `completion.janet:71` |
+| `first` / `last` | nil on empty | `(first (frame/layout/panes fid))` — `session.janet:103` |
+| `indexed?` | Array or tuple | `(and (indexed? paths) (> (length paths) 0))` — `vim.janet:422` |
+| `scan-number` | Parse number or nil | `(scan-number key-count-str)` — `modes.janet:410` |
+| `chr` | Codepoint ↔ char, both directions | `(>= (k 0) (chr "0"))` — `modes.janet:328` |
+| `error` | Raise | `(error "Invalid Yomitan archive ...")` — `plugins/yomitan.janet:125` |
 | `eprintf` | Formatted stderr write | `(eprintf "%s" msg)` — `hooks.janet:54` |
-| `spit` | Write whole file | `(spit path body)` — `config.janet:594` |
-| `dofile` | Evaluate a file in current env | `(dofile p)` — `config.janet:602` |
-| `curenv` | Current environment (prototype chain) | `(repl/set-env (curenv))` — `init.janet:31` |
-| `nil?` `empty?` `true?` `number?` `string?` `table?` `struct?` `array?` `tuple?` `function?` `cfunction?` `keyword?` `symbol?` `indexed?` | Predicates | `(or (table? item) (struct? item))` — `completion.janet:98`; `true?` means exactly `true`; `empty?` covers nil and zero-length collections |
+| `spit` | Write whole file | `(spit path body)` — `config.janet:840` |
+| `dofile` | Evaluate a file in current env | `(dofile p)` — `config.janet:848` |
+| `curenv` | Current environment (prototype chain) | `(repl/set-env (curenv))` — `init.janet:38` |
+| `nil?` `empty?` `true?` `number?` `string?` `table?` `struct?` `array?` `tuple?` `function?` `cfunction?` `keyword?` `symbol?` `indexed?` | Predicates | `(or (table? item) (struct? item))` — `completion.janet:99`; `true?` means exactly `true`; `empty?` covers nil and zero-length collections |
 
 #### 4.8.7 Dynamic variables and imports
 
 | Dyn var | Set at | Read at | Purpose |
 |---|---|---|---|
-| `:verso/open-path` | `vim.janet:153` | `completion.janet:203/278/284/624/637`, `library.janet:160/188` | Overridable document-opening function |
-| `:verso/file-browser` | `vim.janet:154` | `yomitan.janet:454` | In-app browser fallback when portal unavailable |
-| `:verso/log-fn` | `log.janet:56` | `hooks.janet:52` | Hook-error logging callback |
+| `:verso/open-path` | `vim.janet:157` | `completion.janet:204/279/285/653/666`, `library.janet:188/244` | Overridable document-opening function |
+| `:verso/file-browser` | `vim.janet:158` | `plugins/yomitan.janet:582` | In-app browser fallback when portal unavailable |
+| `:verso/log-fn` | `log.janet:223` | `hooks.janet:52` | Hook-error logging callback |
 | `:err`, `:err-color` | C++ VM helper | `debug/stacktrace` | Error formatting |
 
 Every import uses `(import <module> :prefix "")`: symbols are bound **unqualified** (that is why
@@ -512,7 +523,7 @@ App-defined macros (not core): `defcmd`, `defopt`, `define-theme`, `defmode`.
 Non-core namespaces you will call but that are **not** Janet standard library: `sys/`, `doc/`,
 `buf/`, `pane/`, `frame/`, `overlay/`, `canvas/`, `text/`, `list/`, `input/`, `ui/`, `json/`,
 `orderless/`, `http/`, `fs/`, `crypto/`, `zip/`, `yomitan/`, `portal/`, `ocr/`, `calibre/`,
-`img/`, `daemon/`, `db/`. Test-only `sim/*` and `frame/screenshot` are registered only when
+`img/`, `ipc/`, `db/`, `repl/`, `audio/`, `proc/`, `encoding/`. Test-only `test/*` cfuns are registered only when
 `VERSO_TEST_MODE=1`. See [§6](#6-the-c-engine-interface-core-cfuns) and
 [§7](#7-the-c-engine-interface-extension-modules).
 
@@ -522,7 +533,7 @@ Non-core namespaces you will call but that are **not** Janet standard library: `
 2. `(t :key)` = `(get t :key)` **without** a default — prefer the 3-arg `get`.
 3. `put` → value; `array/push` → array.
 4. `for i 0 n`, `string/slice`, `array/slice`, `array/remove` use **exclusive end**.
-5. String `length`/`slice` are **byte**-based (see manual UTF-8 decode in `yomitan.janet:274`).
+5. String `length`/`slice` are **byte**-based (see manual UTF-8 decode in `plugins/yomitan.janet:312`).
 6. `os/date :month` is 0-based.
 7. `|(...)` uses `$`, `$0`, `$1`; `;` splices; `~`/`,` are macro quote/unquote.
 8. `try` handler is `([err fiber] ...)`; `defer` always runs; `prompt`/`return` provide early exit.
@@ -547,7 +558,7 @@ Non-core namespaces you will call but that are **not** Janet standard library: `
 ```janet
 (defcmd name "Description" [args...] body...)   # defines a function and registers it
 (commands/run "name" args...)
-(commands/list)          # → [{:id :title :sub :hint :marginalia} ...]
+(commands/list)          # → [{:id :title :sub :hint :meta} ...]
 (commands/set-key-hint "cmd" "SPC f f")
 ```
 
@@ -564,13 +575,13 @@ Non-core namespaces you will call but that are **not** Janet standard library: `
 Options are declared in `config.janet` and mirrored in `config/default-init-template`. Themes are
 Base16 palettes registered with `define-theme`; `theme/palette` returns a table of `:base00`…`:base0F`
 plus `:recolor`. `css-font-stack` quotes unquoted multi-word font names cleanly, and
-`config/build-theme-css` builds the application stylesheet loaded via `ui/load-css`.
+`config/build-theme-css` builds the application stylesheet loaded via `ui/css/load`.
 
 ### `modes.janet` — dispatch
 
 Keymaps are nested tables. Resolution order for a key path:
 **overlay map → buffer modes (newest first) → buffer keymap → global map**.
-`dispatch-key` handles numeric counts, prefix accumulation, which-key timers, describe-key, and
+`dispatch-key` handles numeric counts, prefix accumulation, key-hints timers, describe-key, and
 finally invokes a function or registered command name (repeating it `count` times).
 
 ### `vim.janet` — commands and behavior
@@ -579,13 +590,15 @@ The largest module. Contains:
 
 - continuous document navigation/scroll/zoom/fit commands (`doc/next-page`, `doc/zoom-in`, `doc/fit-width`, …),
   including `J`/`K` next/prev page, `s` = fit-width, `a` = fit-best, `+`/`-` zoom, `0` reset, `m` magnifier toggle;
-- pane/frame/buffer commands (`pane/split-*`, `buf/kill`, `file/open-portal`, …) plus late-bound `commands/open-path` and `commands/file-browser`;
-- CARET → VISUAL two-stage selection (`v`) anchored at the active search hit or visible viewport content (`doc/caret-anchor`) with explicit yank (mouse selection never auto-yanks);
+- pane/frame/buffer commands (`pane/split-*`, `buf/kill`, `file/open-portal`, …) plus late-bound
+  `commands/open-path` and `commands/file-browser`; `file/open-browser` is now an internal fallback
+  helper used by `file/open-portal`, not a command (`SPC f o` was removed);
+- CARET → VISUAL two-stage selection (`v`) anchored at the active search hit or visible viewport content (`doc/state/caret-anchor`) with explicit copy via `copy` (`y` / `C-c`); mouse selection never auto-copies;
 - jump list (`C-o`/`C-i`);
 - hint-jump mode (`f`, `F`, `;`) with Nyxt-style labels positioned above links;
 - smart lookup/peek (`g k`), footnote peek (`SPC s p`), Yomitan lookup (`SPC d d`), and `ESC` exiting modes/magnifier + quietly clearing active search highlights;
 - `doc-common-keymap` shared by `:pdf-mode`, `:epub-mode`, `:comic-mode`;
-- the Doom-style `SPC` leader tree (`SPC f c` Calibre series grid, `SPC t m` magnifier, `SPC t D` Discord RPC toggle, `SPC h l` log buffer) and `commands/set-key-hint` registrations.
+- the `SPC` leader tree (`SPC r b` REPL popup, `SPC t m` magnifier, `SPC t D` Discord RPC toggle, `SPC h l` log buffer) and `commands/set-key-hint` registrations.
 
 ### `completion.janet` — pickers and frecency
 
@@ -595,7 +608,7 @@ last_used)`. `completion/frecency-map` scores `use_count / (1 + age_days)`.
 and recently used items float to the top of M-x, buffers, files, themes, bookmarks, TOC, library.
 `completion/record-usage` is called on selection.
 
-Pickers are all `overlay/open` with `:items` either an array or a `(fn [query] ...)` and callbacks
+Pickers are all `overlay/session/open` with `:items` either an array or a `(fn [query] ...)` and callbacks
 `:on-change`, `:on-highlight`, `:on-select`, `:on-close`. Live preview is done in `:on-highlight`
 with rollback in `:on-close`. Live search highlights matches without toast spam and updates the
 modeline search counter via `(dyn :verso/search-status-fn)`.
@@ -603,46 +616,60 @@ modeline search counter via `(dyn :verso/search-status-fn)`.
 ### `ui.janet` — chrome
 
 Builds the modeline/headerline as Pango markup segments, computes chapter progress and ETA, manages
-the TOC sidebar, and implements Zen mode (saving/restoring `frame/chrome-state`). Automatically hides
+the TOC sidebar, and implements Zen mode (saving/restoring `frame/chrome/state`). Automatically hides
 topbar and modeline chrome on `*Welcome*` (unless already in Zen mode), keeps mode indicators free of
 background boxes, and places the search match counter leftmost on the right modeline section.
 
 ### `storage.janet`, `session.janet`, `analytics.janet`
 
-Persistence (including 80 ms open fit refinement and 300 ms debounced page-turn session saves) and
-dwell analytics; see [§12](#12-persistence-sqlite-schemas).
+Persistence (one-shot fit on document open and 300 ms debounced page-turn session saves) and dwell
+analytics; see [§12](#12-persistence-sqlite-schemas).
 
-### `dialogue.janet`, `repl.janet`, `log.janet`, `welcome.janet`, `library.janet`
+### `footnote.janet` — core link/peek module
 
-Focused UI and helper modules: quote highlighting; REPL command history, print primitives
-(`repl/print`, `println`, `printf`, `pp`, `ok`, `info`, `warn`, `err`, `hr`, `table`, `color`),
-`describe/functions` and `eval/expression`; big colorized `*Logs*` buffer with `:log-mode` vim keys
-(`j/k/h/l`, `d/u`, `J/K`, `gg/G`, `/`, `n/N`, `y` — no `c` binding); minimal centered canvas dashboard
-(username from env with non-repeating rotating Base16 accent colors); `*Library*` grid.
+`footnote.janet` is a **core module**, not a plugin. On single-click on a link it shows a theme-aware
+preview popover; double-click follows the link; right-click cancels. Preview textures are freed with
+`img/texture/free` before a new one is shown.
+
+### `plugins/dialogue.janet`, `repl.janet`, `log.janet`, `welcome.janet`, `library.janet`
+
+Focused UI and helper modules: the **dialogue plugin's** quote highlighting; REPL command history,
+print primitives (`repl/print`, `println`, `printf`, `pp`, `ok`, `info`, `warn`, `err`, `hr`, `table`,
+`color`), `describe/functions` and `eval/expression`, `repl/toggle` (in-pane buffer swap) and
+`repl/popup` (split-and-switch into a bottom pane); big colorized `*Logs*` buffer with `:log-mode`
+vim keys (`j/k/h/l`, `d/u`, `J/K`, `gg/G`, `/`, `n/N`, `y` — no `c` binding; search stays in-buffer);
+minimal centered canvas dashboard (username from env with non-repeating rotating Base16 accent
+colors); `*Library*` grid (series-grouped, with Calibre metadata merged in).
 
 ### `plugins/`
 
-- `footnote.janet`: on single-click on a link → show theme-aware preview popover; double-click → follow;
-  right-click → cancel.
 - `yomitan.janet`: startup DB warm-up + auto-download EN+JP dictionaries, import zips into SQLite
   (invalidating lookup caches on completion), Unicode-script routing + deinflection, themed popover
   results. Result popovers are centered for normal lookups and anchored to the word for point lookups;
   they never follow the mouse and are hidden when the buffer changes.
 - `ocr.janet`: command wrappers around `ocr/*` cfuns.
 - `magnifier.janet`: circular magnifying lens mode (`m` / `SPC t m`, `:magnifier-mode`) wrapping
-  `doc/set-magnifier` and `doc/set-magnifier-opts` with configurable lens zoom, radius, and border.
-- `calibre.janet`: series-divided Calibre grid (`SPC f c`, `*Calibre*`, `:calibre-mode`, `:sectioned-grid`)
-  sorting each series by `:series-index` and formatting cards as `<Book Name> #<N>` (or `<Book Name>` when unnumbered).
+  `doc/magnifier/set` and `doc/magnifier/opts-set` with configurable lens zoom, radius, and border.
+- `calibre.janet`: pure-Janet Calibre ingestion via `ATTACH DATABASE` + `db/sql/query`; helpers
+  `calibre/group-by-series` and `calibre/format-book-title` feed the series-grouped `*Library*`
+  `:sectioned-grid`, sorting each series by `:series-index` and titling cards `<Book Name> #<N>`
+  (or `<Book Name>` when unnumbered). There is no separate `*Calibre*` grid command.
 - `discord.janet`: Discord Rich Presence activity tracking (`discord/toggle`, `discord/show-status`),
   1.5 s debounced updates on open/switch/page-turn/opt changes, and 30 s reconnect backoff.
+- `comix.janet`: comix.to reader — reproduces the site's signed API token and response stream
+  cipher with `crypto/hash/sha256` + `encoding/base64/*`, then downloads a chapter's pages into a cached CBZ
+  (`comix/search`, `comix/open-url`, `SPC m s` / `SPC m o`). Options: `:comix-cache-dir`,
+  `:comix-search-limit`, `:comix-chapter-limit`.
 
 ---
 
 ## 6. The C++ engine interface: core cfuns
 
 This section is your API reference. Every function below is **already compiled into the daemon**;
-there is nothing to link or import. Names are `<prefix>/<name>` because `bindings.cpp` calls
-`janet_cfuns_prefix(env, "<prefix>", <prefix>_cfuns)`.
+there is nothing to link or import. Names follow the strict three-tier form
+`<category>/<subsystem>/<action>`: `bindings.cpp` calls
+`janet_cfuns_prefix(env, "<category>", <category>_cfuns)` and the registry entries supply the
+`"<subsystem>/<action>"` half (for example `frame/window/new`, `doc/navigation/goto`).
 
 ### 6.0 How the boundary works (read this once)
 
@@ -656,7 +683,7 @@ there is nothing to link or import. Names are `<prefix>/<name>` because `binding
 - **Callbacks are invoked on the main event loop thread**, never on a worker thread, via `JanetVm::pcall`.
   Errors in callbacks are reported to stderr / REPL / toast; they do not propagate to the original
   caller. `MainCallbackStore` roots callback values so GC cannot collect them.
-- `sys/job-spawn` is an exception: its *task* also runs on the main thread — a long Janet job blocks
+- `sys/job/spawn` is an exception: its *task* also runs on the main thread — a long Janet job blocks
   the UI.
 - Colors are hex strings: `#RGB`, `#RRGGBB`, or `#RRGGBBAA` (alpha suffix is used heavily for
   translucent page overlays, e.g. `"#5fafff24"`).
@@ -665,54 +692,57 @@ there is nothing to link or import. Names are `<prefix>/<name>` because `binding
 
 | Call | Returns | Notes |
 |---|---|---|
-| `(frame/new &opt {:title str :width int :height int :buf buf-id})` | `FrameId` | Defaults 1360×860, no initial buffer. Panics `"frame/new failed"` on failure. |
-| `(frame/close frame-id)` | bool | |
-| `(frame/current)` | `FrameId` or nil | Current focused frame. |
-| `(frame/focus frame-id)` | bool | Presents window, consumes activation token. |
-| `(frame/set-title frame-id title)` | nil | |
-| `(frame/panes frame-id)` | array of `PaneId` | |
-| `(frame/active-pane frame-id)` | `PaneId` or nil | |
-| `(frame/repl-height frame-id)` | number | `0` if frame missing. |
-| `(frame/list)` | array of `FrameId` | |
-| `(frame/set-fullscreen frame-id &opt bool)` | bool | **No arg = toggle**; explicit arg sets state. |
-| `(frame/is-fullscreen frame-id)` | bool | |
-| `(frame/chrome-state frame-id)` | table or nil | `:topbar :modeline :sidebar :repl :fullscreen :audio-bar` (bool) and `:audio-bar-height` (`int`). |
-| `(frame/serialize frame-id)` | table or nil | `:frame-id :width :height :focused-pane :tree` — see [§8](#8-data-shapes-cheat-sheet). |
-| `(frame/screenshot frame-id path)` / `(frame/screenshot path)` | bool | **Test-only** (`VERSO_TEST_MODE=1`); saves a PNG of the frame. |
+| `(frame/window/new &opt {:title str :width int :height int :buf buf-id})` | `FrameId` | Defaults 1360×860, no initial buffer. Panics `"frame/window/new failed"` on failure. |
+| `(frame/window/close frame-id)` | bool | |
+| `(frame/window/current)` | `FrameId` or nil | Current focused frame. |
+| `(frame/window/focus frame-id)` | bool | Presents window, consumes activation token. |
+| `(frame/title/set frame-id title)` | nil | |
+| `(frame/layout/panes frame-id)` | array of `PaneId` | |
+| `(frame/focus/pane frame-id)` | `PaneId` or nil | |
+| `(frame/window/list)` | array of `FrameId` | |
+| `(frame/fullscreen/set frame-id &opt bool)` | bool | **No arg = toggle**; explicit arg sets state. |
+| `(frame/fullscreen/active? frame-id)` | bool | |
+| `(frame/chrome/state frame-id)` | table or nil | `:topbar :modeline :sidebar :fullscreen :audio-bar` (bool) and `:audio-bar-height` (`int`). |
+| `(frame/layout/serialize frame-id)` | table or nil | `:frame-id :width :height :focused-pane :tree` — see [§8](#8-data-shapes-cheat-sheet). |
+| `(test/frame/screenshot frame-id path)` / `(test/frame/screenshot path)` | bool | **Test-only** (`VERSO_TEST_MODE=1`); saves a PNG of the frame. |
 
 ### 6.2 `pane/*` — splits
 
 | Call | Returns | Notes |
 |---|---|---|
-| `(pane/split pane-id :horizontal|:vertical &opt buf-id)` | new `PaneId` or nil | Only `:horizontal` is horizontal; everything else is vertical. |
-| `(pane/close pane-id)` / `(pane/close-others pane-id)` | bool | |
-| `(pane/balance &opt frame-id)` | nil | Even split ratios. |
-| `(pane/focus-dir :left|:right|:up|:down)` | bool | |
-| `(pane/swap-dir :left|:right|:up|:down)` | bool | |
-| `(pane/undo &opt frame-id)` / `(pane/redo &opt frame-id)` | bool | Layout history. |
-| `(pane/set-buf pane-id buf-id)` | bool | Fires `:on-buf-switch`. |
-| `(pane/get-buf pane-id)` | `BufId` or nil | |
-| `(pane/focus pane-id)` | bool | |
-| `(pane/current)` | `PaneId` or nil | Of current frame. |
+| `(pane/layout/split pane-id :horizontal\|:vertical &opt buf-id)` | new `PaneId` or nil | Only `:horizontal` is horizontal; everything else is vertical. |
+| `(pane/layout/close pane-id)` / `(pane/layout/close-others pane-id)` | bool | |
+| `(pane/layout/balance &opt frame-id)` | nil | Even split ratios. |
+| `(pane/layout/resize pane-id :left\|:right\|:up\|:down\|:wider\|:narrower\|:taller\|:shorter &opt delta-px)` | bool | Janet-driven resize (`pane/resize-*` commands). |
+| `(pane/ratio/set pane-id ratio)` | bool | Direct split ratio. |
+| `(pane/focus/dir :left\|:right\|:up\|:down)` | bool | |
+| `(pane/swap/dir :left\|:right\|:up\|:down)` | bool | |
+| `(pane/layout/undo &opt frame-id)` / `(pane/layout/redo &opt frame-id)` | bool | Layout history. |
+| `(pane/buffer/set pane-id buf-id)` | bool | Fires `:on-buf-switch`. |
+| `(pane/buffer/get pane-id)` | `BufId` or nil | |
+| `(pane/focus/id pane-id)` | bool | |
+| `(pane/focus/current)` | `PaneId` or nil | Of current frame. |
 
 ### 6.3 `buf/*` — buffers
 
 | Call | Returns | Notes |
 |---|---|---|
-| `(buf/create :document|:canvas|:list|:grid|:text &opt opts)` | `BufId` | opts: `:title`, `:internal`, `:content` (text only). A title like `*Log*` is auto-internal. Unknown kind panics. |
-| `(buf/destroy buf-id)` | bool | `:on-doc-close` fires for documents. |
-| `(buf/list)` | array of `BufId` | Creation order. |
-| `(buf/internal? buf-id)` | bool | Internal buffers are excluded from `SPC b b` and buffer cycling. |
-| `(buf/type buf-id)` | keyword or nil | `:document :canvas :list :grid :text`. |
-| `(buf/title buf-id &opt new-title)` | string or nil | With 2 args it sets the title. |
-| `(buf/set-keymap buf-id keymap-table)` | nil | Janet-side buffer keymaps (used by `modes.janet`). |
-| `(buf/get-keymap buf-id)` | stored value or nil | |
+| `(buf/lifecycle/create :document\|:canvas\|:list\|:grid\|:text\|:repl &opt opts)` | `BufId` | opts: `:title`, `:internal`, `:content` (text only). `:repl` creates the REPL buffer. A title like `*Log*` is auto-internal. Unknown kind panics. |
+| `(buf/lifecycle/destroy buf-id)` | bool | `:on-doc-close` fires for documents. |
+| `(buf/lifecycle/list)` | array of `BufId` | Creation order. |
+| `(buf/focus/current)` | `BufId` or nil | Active pane's buffer. |
+| `(buf/state/info buf-id)` | table | `{:id :title :type :internal :path}`. |
+| `(buf/state/internal? buf-id)` | bool | Internal buffers are excluded from `SPC b b` and buffer cycling. |
+| `(buf/state/type buf-id)` | keyword or nil | `:document :canvas :list :grid :text :repl`. |
+| `(buf/state/title buf-id &opt new-title)` | string or nil | With 2 args it sets the title. |
+| `(buf/keymap/set buf-id keymap-table)` | nil | Janet-side buffer keymaps (used by `modes.janet`). |
+| `(buf/keymap/get buf-id)` | stored value or nil | |
 
 ### 6.4 `text/*` — text buffers
 
-`(text/set-content buf-id str)`,
-`(text/append-markup buf-id pango-markup)` → bool (also scrolls attached views to end);
-`(text/get-content buf-id)` → string (raw UTF-8 bytes) or nil.
+`(text/content/set buf-id str)`,
+`(text/content/markup-append buf-id pango-markup)` → bool (also scrolls attached views to end);
+`(text/content/get buf-id)` → string (raw UTF-8 bytes) or nil.
 
 ### 6.5 `doc/*` — documents (the biggest surface)
 
@@ -721,41 +751,41 @@ buffer, else the first attached pane.
 
 | Call | Returns / behavior |
 |---|---|
-| `(doc/open path)` | `BufId`; or `{:status :needs-password :buf id}`; **panics** on hard failure. Fires `:on-doc-open`. |
-| `(doc/unlock buf-id password)` | bool; on success fires unlock notification. |
-| `(doc/info buf-id)` | table (see [§8](#8-data-shapes-cheat-sheet)) or nil. |
-| `(doc/page-size buf-id &opt page)` | `{:w :h}` or nil. |
-| `(doc/goto buf-id page &opt y-offset)` | nil; 1-based page, fires `:on-page-turn` when the reported page changes. |
-| `(doc/scroll buf-id dx dy &opt {:smooth true})` | nil; frame-clock easing with direction-reversal backlog cancellation and kinetic touchpad deceleration when smooth scrolling is enabled. |
-| `(doc/set-zoom buf-id factor)` | nil; clamps to `zoom-min..zoom-max`. |
-| `(doc/set-view-opts {:zoom-min :zoom-max :wheel-zoom-on-cursor :smooth-scroll})` | always true; global viewport settings. |
-| `(doc/fit buf-id :fit-width|:best-fit|:fit-height|:fit-content|:original)` | nil; preserves current mid-page scroll fraction across zoom changes. |
-| `(doc/set-magnifier buf-id bool)` | bool; toggles circular magnifying lens across attached document views. |
-| `(doc/magnifier-active? buf-id)` | bool; returns active state on focused/first document view. |
-| `(doc/set-magnifier-opts {:radius :zoom :border-color :border-width})` | true; updates lens geometry/border and redraws document panes. |
-| `(doc/set-recolor buf-id :none|:dark|:sepia &opt {:bg hex :fg hex :contrast f})` | nil. |
-| `(doc/set-epub-layout buf-id opts &opt callback)` | async; opts `:width :height :font-size :ignore-publisher-css :css`; callback `(ok, err)`. |
-| `(doc/render-region buf-id page [x0 y0 x1 y1] scale callback)` | async; callback `(tex-id, {:w :h})` or `(nil, err)`; applies active buffer recolor theme. Free texture with `img/free`. |
-| `(doc/extract-cover src out-png &opt target-h callback)` | async; callback `(ok, out-path)`. |
-| `(doc/toc buf-id)` | array of `{:title :page :children}` (recursive). |
-| `(doc/search buf-id query &opt opts callback)` | async; callback gets **one** argument: array of hits. opts `:case-mode` (`:smart` default, `:sensitive`, `:insensitive`), `:regex`. Caps at 1500 hits. |
-| `(doc/stext-range buf-id page start end)` | `{:text :quads :total}`; character indices. |
-| `(doc/stext-hit buf-id page x y)` / `(doc/stext-char buf-id page idx)` | hit table (see [§8](#8-data-shapes-cheat-sheet)) or nil. |
-| `(doc/stext-words buf-id page)` | array of `{:idx :page :block :line :text :bboxes}` with merged cross-line hyphens. |
-| `(doc/caret-anchor buf-id)` | `{:page :char-idx}` for the visible viewport text start, or nil. |
-| `(doc/links buf-id page)` | array of link tables. |
-| `(doc/screen-point buf-id page bbox)` | `{:x :y :w :h}` in widget/root-overlay coordinates; bbox is `[x0 y0 x1 y1]` or `{:x0 :y0 :x1 :y1}`. |
-| `(doc/visible-pages buf-id)` | array of page numbers. |
-| `(doc/reload buf-id &opt callback)` | sync (panics on error) or async with callback `(ok, err)`. |
+| `(doc/lifecycle/open path)` | `BufId`; or `{:status :needs-password :buf id}`; **panics** on hard failure. Fires `:on-doc-open`. |
+| `(doc/security/unlock buf-id password)` | bool; on success fires unlock notification. |
+| `(doc/state/info buf-id)` | table (see [§8](#8-data-shapes-cheat-sheet)) or nil. |
+| `(doc/page/size buf-id &opt page)` | `{:w :h}` or nil. |
+| `(doc/navigation/goto buf-id page &opt y-offset)` | nil; 1-based page, fires `:on-page-turn` when the reported page changes. |
+| `(doc/navigation/scroll buf-id dx dy &opt {:smooth true})` | nil; frame-clock easing with direction-reversal backlog cancellation and kinetic touchpad deceleration when smooth scrolling is enabled. |
+| `(doc/zoom/set buf-id factor)` | nil; clamps to `zoom-min..zoom-max`. |
+| `(doc/view/opts-set {:zoom-min :zoom-max :wheel-zoom-on-cursor :smooth-scroll})` | always true; global viewport settings. |
+| `(doc/view/fit buf-id :fit-width\|:best-fit\|:fit-height\|:fit-content\|:original)` | nil; preserves current mid-page scroll fraction across zoom changes. |
+| `(doc/magnifier/set buf-id bool)` | bool; toggles circular magnifying lens across attached document views. |
+| `(doc/magnifier/active? buf-id)` | bool; returns active state on focused/first document view. |
+| `(doc/magnifier/opts-set {:radius :zoom :border-color :border-width})` | true; updates lens geometry/border and redraws document panes. |
+| `(doc/recolor/set buf-id :none\|:dark\|:sepia &opt {:bg hex :fg hex :contrast f})` | nil. |
+| `(doc/epub/layout-set buf-id opts &opt callback)` | async; opts `:width :height :font-size :ignore-publisher-css :css`; callback `(ok, err)`. |
+| `(doc/region/render buf-id page [x0 y0 x1 y1] scale callback)` | async; callback `(tex-id, {:w :h})` or `(nil, err)`; applies active buffer recolor theme. Free texture with `img/texture/free`. |
+| `(doc/cover/extract src out-png &opt target-h callback)` | async; callback `(ok, out-path)`. |
+| `(doc/content/toc buf-id)` | array of `{:title :page :children}` (recursive). |
+| `(doc/search/run buf-id query &opt opts callback)` | async; callback gets **one** argument: array of hits. opts `:case-mode` (`:smart` default, `:sensitive`, `:insensitive`), `:regex`. Caps at 1500 hits. |
+| `(doc/stext/range buf-id page start end)` | `{:text :quads :total}`; character indices. |
+| `(doc/stext/hit buf-id page x y)` / `(doc/stext/char buf-id page idx)` | hit table (see [§8](#8-data-shapes-cheat-sheet)) or nil. |
+| `(doc/stext/words buf-id page)` | array of `{:idx :page :block :line :text :bboxes}` with merged cross-line hyphens. |
+| `(doc/state/caret-anchor buf-id)` | `{:page :char-idx}` for the visible viewport text start, or nil. |
+| `(doc/content/links buf-id page)` | array of link tables. |
+| `(doc/region/screen-point buf-id page bbox)` | `{:x :y :w :h}` in widget/root-overlay coordinates; bbox is `[x0 y0 x1 y1]` or `{:x0 :y0 :x1 :y1}`. |
+| `(doc/page/visible buf-id)` | array of page numbers. |
+| `(doc/lifecycle/reload buf-id &opt callback)` | sync (panics on error) or async with callback `(ok, err)`. |
 
 ### 6.6 `canvas/*` — immediate-mode canvas buffers
 
 | Call | Returns |
 |---|---|
-| `(canvas/draw buf-id draw-ops)` | nil; parses ops, stores on the buffer, redraws panes |
-| `(canvas/on-click buf-id callback)` | nil; callback `(x y 1)` (button hardcoded 1) |
-| `(canvas/on-hover buf-id callback)` | nil; callback `(x y)` |
-| `(canvas/size buf-id)` | `{:w :h}` (defaults 800×600) |
+| `(canvas/render/draw buf-id draw-ops)` | nil; parses ops, stores on the buffer, redraws panes |
+| `(canvas/input/on-click buf-id callback)` | nil; callback `(x y 1)` (button hardcoded 1) |
+| `(canvas/input/on-hover buf-id callback)` | nil; callback `(x y)` |
+| `(canvas/view/size buf-id)` | `{:w :h}` (defaults 800×600) |
 
 **Draw-op format** (top level is an array/tuple of ops; each op is a tuple whose first element is a
 kind string, coordinates are widget pixels, colors are hex strings):
@@ -767,7 +797,7 @@ kind string, coordinates are widget pixels, colors are hex strings):
 [:border x y w h &opt line-width color]
 [:line x1 y1 x2 y2 &opt line-width color]
 [:text x y str &opt style]                      # style table: :color :size :font :bold :markup :align
-[:image x y w h tex-id]                         # texture from img/load-async or doc/render-region
+[:image x y w h tex-id]                         # texture from img/texture/load or doc/region/render
 ```
 
 Example from `runtime/analytics.janet`:
@@ -777,7 +807,7 @@ Example from `runtime/analytics.janet`:
            [:rect x card-y card-w card-h (pal :base01)]
            [:border x card-y card-w card-h 1 (pal :base02)]
            [:text (+ x 14) (+ card-y 12) lbl {:color (pal :base04) :size 11 :font mono}]])
-(canvas/draw target ops)
+(canvas/render/draw target ops)
 ```
 
 Invalid ops are silently skipped; passing a non-indexed value clears the canvas.
@@ -786,45 +816,48 @@ Invalid ops are silently skipped; passing a non-indexed value clears the canvas.
 
 | Call | Notes |
 |---|---|
-| `(list/set-items buf-id items-array)` | Each item table: `:id :section :title :sub :meta :thumb-path :progress`. Original Janet value is retained and passed to callbacks. |
-| `(list/set-layout buf-id :list|:grid|:sectioned-grid &opt {:cols 4 :thumb-h 200})` | `:list`, flat `:grid`, or header-grouped `:sectioned-grid`. |
-| `(list/on-activate buf-id callback)` / `(list/on-select buf-id callback)` | Callback receives the raw item value. |
-| `(list/move-selection buf-id delta)` / `(list/move-selection buf-id dx dy)` | nil. |
-| `(list/activate-selected buf-id)` | nil. |
+| `(list/items/set buf-id items-array)` | Each item table: `:id :section :title :sub :meta :thumb-path :progress`. Original Janet value is retained and passed to callbacks. |
+| `(list/layout/set buf-id :list\|:grid\|:sectioned-grid &opt {:cols 4 :thumb-h 200})` | `:list`, flat `:grid`, or header-grouped `:sectioned-grid`. |
+| `(list/activation/set buf-id callback)` / `(list/selection/set buf-id callback)` | Callback receives the raw item value. |
+| `(list/selection/move buf-id delta)` / `(list/selection/move buf-id dx dy)` | nil. |
+| `(list/activation/trigger buf-id)` | nil. |
 
 ### 6.8 `overlay/*` — minibuffer / picker panel
 
-`(overlay/open opts)` → false if no current frame, else true. Options:
+`(overlay/session/open opts)` → false if no current frame, else true. Options:
 
 | Key | Meaning |
 |---|---|
-| `:mode` | `:search`, `:which-key`, `:password`, else picker |
+| `:mode` | `:search`, `:key-hints`, `:password`, `:eval`, else picker |
 | `:preset` | `:wide` / `:compact` (affects width) |
 | `:width` | px, clamped 460–1280 |
-| `:prompt` | title text shown ONLY for `:which-key`; suppressed on all input overlays |
+| `:prompt` | title text shown ONLY for `:key-hints`; suppressed on all input overlays |
 | `:placeholder` | entry placeholder text shown until typing (defaults to `"Enter Password"` for `:password`; omitted on selection/search pickers) |
 | `:query` | initial input text |
 | `:count-label` | overrides `[cur / total]` (hidden automatically on password and text-only prompts) |
 | `:items` | array **or** `(fn [query] ...)` recomputed on every keystroke |
 | `:on-change` | `(query-string)` |
-| `:on-highlight` | `(raw-item)` — used for Consult-style live preview; group headers skipped |
+| `:on-highlight` | `(raw-item)` — used for picker-style live preview; group headers skipped |
 | `:on-select` | `(item-or-entry-text)` — panel closes first |
 | `:on-close` | `()` — runs on Escape / close |
 
 Item format: string/symbol/keyword → title=id=string; table/struct keys `:group-header`, `:group`,
-`:title` (or `:name`/`:snippet`), `:sub` (or `:desc`), `:marginalia` (or `:hint`/`:key`), `:id`.
+`:title` (or `:name`/`:snippet`), `:sub` (or `:desc`), `:meta` (or `:hint`/`:key`), `:id`.
 Only the first 180 items are displayed; group headers are not selectable.
 
 Other calls:
 
-- `(overlay/close)` — with `:on-close`; `(overlay/is-open)` → bool.
-- `(overlay/set-items items &opt counter-str)` — resets selection.
-- `(overlay/cycle-marginalia)` — Full → Compact → Hidden.
-- `(overlay/set-marginalia-style :full|:compact|:hidden)` — global.
-- `(overlay/set-width px)` — global, clamped 480–1200.
-- `(overlay/draw-page-layer buf-id :layer-name ops)` — page-space overlay; empty ops **removes** the layer. Reserved layer: `:selection`.
-- `(overlay/state)` → `{:open :mode :query :placeholder :prompt-visible :counter-visible :selected-idx :selected-title :count}` (no frame → only `:open :mode`).
-- `(overlay/set-query q)`, `(overlay/move delta)` → state table or false; `(overlay/activate)` → bool.
+- `(overlay/session/close)` — with `:on-close`; `(overlay/state/open?)` → bool.
+- `(overlay/items/set items &opt counter-str)` — resets selection.
+- `(overlay/meta/cycle)` — Full → Compact → Hidden.
+- `(overlay/meta/style-set :full|:compact|:hidden)` — global.
+- `(overlay/width/set px)` — global, clamped 480–1200.
+- `(overlay/layer/draw buf-id :layer-name ops)` — page-space overlay; empty ops **removes** the layer. Reserved layer: `:selection`.
+- `(overlay/state/get)` → `{:open :mode :query :placeholder :prompt-visible :counter-visible :selected-idx :selected-title :count}` (no frame → only `:open :mode`).
+- `(overlay/query/set q)`, `(overlay/selection/move delta)` → state table or false; `(overlay/selection/activate)` → bool.
+- Narrow primitives used by `runtime/overlay.janet`: `(overlay/list/scroll dy)`,
+  `(overlay/history/prev)`, `(overlay/history/next)`, `(overlay/completion/accept)`,
+  `(overlay/completion/refresh)`, `(overlay/input/focus)`.
 
 **Page-layer draw ops** — page number is always element 1:
 
@@ -845,65 +878,76 @@ Real example (`vim.janet`, hint labels):
 
 | Call | Notes |
 |---|---|
-| `(ui/set-headerline frame-id book-title chapter-name)` | nil |
-| `(ui/set-progress frame-id fraction)` | 0.0–1.0 |
-| `(ui/set-progress-ticks frame-id fractions)` | array of 0.0–1.0 positions |
-| `(ui/set-progress-ticks-visible frame-id bool)` | nil |
-| `(ui/set-progress-colors frame-id track-fill-tick)` | 3 hex strings |
-| `(ui/set-modeline frame-id left center right &opt markup?)` | Pango markup when truthy |
-| `(ui/toggle-modeline frame-id &opt show)` | bool; no arg = toggle |
-| `(ui/set-sidebar frame-id :toc|:search|:none &opt data active-idx)` | data rows `{:title :page :meta :children}`, `active-idx` is **0-based** |
-| `(ui/set-sidebar-width frame-id px)` | nil |
-| `(ui/toggle-topbar frame-id &opt show)` / `(ui/toggle-repl frame-id &opt show)` | bool |
-| `(ui/notify :info|:warn|:error msg &opt {:timeout-ms 3000})` | toast |
-| `(ui/load-css css-string)` | global application stylesheet provider |
-| `(ui/popover-show buf-id [x0 y0 x1 y1] {:page :text :tex-id :max-w :markup :center})` | anchor bbox is **document-space**; `:center true` centers the card for lookups with no word at point |
-| `(ui/popover-hide)` | nil; also fires on `:on-buf-switch` so stale cards never linger |
-| `(ui/set-audio-bar frame-id opts)` | show/hide & update docked mini player bar (`:visible :playing :pos-ms :duration-ms :speed :speaker :speaker-color :title`) |
-| `(ui/on-audio-bar-action frame-id callback)` | callback `(action value)` for `:play-pause`, `:stop`, `:seek-ms`, `:skip-back`, `:skip-fwd`, `:prev-chapter`, `:cycle-speed` |
-
-### 6.3b `buf/current` and `buf/info`
-
-`(buf/current)` returns the active pane's buffer id (nil without a frame). `(buf/info buf-id)` returns
-`{:id :title :type :internal :path}` — one call instead of composing `buf/type`, `buf/title` and
-`doc/info`.
+| `(ui/headerline/set frame-id book-title chapter-name)` | nil |
+| `(ui/progress/set frame-id fraction)` | 0.0–1.0 |
+| `(ui/progress/ticks-set frame-id fractions)` | array of 0.0–1.0 positions |
+| `(ui/progress/ticks-toggle frame-id bool)` | nil |
+| `(ui/progress/colors-set frame-id track-fill-tick)` | 3 hex strings |
+| `(ui/modeline/set frame-id left center right &opt markup?)` | Pango markup when truthy |
+| `(ui/modeline/toggle frame-id &opt show)` | bool; no arg = toggle |
+| `(ui/sidebar/set frame-id :toc\|:search\|:none &opt data active-idx)` | data rows `{:title :page :meta :children}`, `active-idx` is **0-based** |
+| `(ui/sidebar/width-set frame-id px)` | nil |
+| `(ui/topbar/toggle frame-id &opt show)` | bool; no arg = toggle |
+| `(ui/notification/send :info\|:warn\|:error msg &opt {:timeout-ms 3000})` | toast |
+| `(ui/css/load css-string)` | global application stylesheet provider |
+| `(ui/popover/show buf-id [x0 y0 x1 y1] {:page :text :tex-id :max-w :markup :center})` | anchor bbox is **document-space**; `:center true` centers the card for lookups with no word at point |
+| `(ui/popover/hide)` | nil; also fires on `:on-buf-switch` so stale cards never linger |
+| `(ui/audio-bar/set frame-id opts)` | show/hide & update docked mini player bar (`:visible :playing :pos-ms :duration-ms :speed :speaker :speaker-color :title`) |
+| `(ui/audio-bar/on-action frame-id callback)` | callback `(action value)` for `:play-pause`, `:stop`, `:seek-ms`, `:skip-back`, `:skip-fwd`, `:prev-chapter`, `:cycle-speed` |
 
 ### 6.10 `input/*` — input mode & clipboard
 
 - `(input/mode &opt :capture|:passthrough)` — with no argument returns `:capture` or `:passthrough`; passing a keyword sets it.
-- `(input/clipboard-set text)` — nil.
-- `(input/clipboard-get &opt callback)` — async form: callback gets one string (empty on error);
+- `(input/clipboard/set text)` — nil.
+- `(input/clipboard/get &opt callback)` — async form: callback gets one string (empty on error);
   without callback it spins the main loop briefly and returns the string.
 
-### 6.11a `db/*` — SQLite
-
-`(db/exec sql &opt params)` and `(db/query sql &opt params)` are the SQLite primitives previously
-under `sys/*`.
-
-### 6.11 `sys/*` — SQLite, jobs, timers
+### 6.11 `db/*` and `sys/*` — SQLite, jobs, timers
 
 | Call | Returns / notes |
 |---|---|
-| `(db/exec sql &opt params)` | `{:changes :last-id}`; panics on SQL error. Params are an array/tuple; `?1`, `?2` placeholders. |
-| `(db/query sql &opt params)` | array of rows keyed by **column name as keyword**; BLOB → buffer, NULL → nil. |
-| `(sys/job-spawn name task-fn &opt on-progress on-done)` | `JobId`. Task runs on main thread; if it takes args it receives `(progress-fn done-fn)`. Hooks `:on-job-done` / `:on-job-error` fire. |
-| `(sys/timer ms callback)` | `TimerId`; one-shot, callback takes no args, fires on main thread. |
-| `(sys/timer-cancel timer-id)` | bool. |
+| `(db/sql/exec sql &opt params)` | `{:changes :last-id}`; panics on SQL error. Params are an array/tuple; `?1`, `?2` placeholders. |
+| `(db/sql/query sql &opt params)` | array of rows keyed by **column name as keyword**; BLOB → buffer, NULL → nil. |
+| `(sys/job/spawn name task-fn &opt on-progress on-done)` | `JobId`. Task runs on main thread; if it takes args it receives `(progress-fn done-fn)`. Hooks `:on-job-done` / `:on-job-error` fire. |
+| `(sys/timer/set ms callback)` | `TimerId`; one-shot, callback takes no args, fires on main thread. |
+| `(sys/timer/cancel timer-id)` | bool. |
 
-### 6.12 `daemon/*` and `sim/*` (test-only)
+### 6.12 `ipc/*` and `test/*` (test-only helpers)
 
-- `(daemon/quit)` → true; `(daemon/set-activation-token token)` → nil.
-- `(sim/key frame-id key-str)` or `(sim/key key-str)` → bool; injects a key into dispatch.
-- `(sim/click buf-id x y &opt button n-press)` → bool; right button (3) tries cancel-action first.
-- `(sim/pointer buf-id x y)` → bool; updates widget pointer coordinates for hover and circular magnifier center.
-- `(sim/zoom-at buf-id zoom anchor-x anchor-y)` → bool; anchored zoom clamped to view opts.
-- `(sim/repl-text [frame-id] text)` → bool; opens REPL if needed, sets entry text, refreshes completions.
-- `(sim/corfu-hover [frame-id] idx)` → bool; updates hover documentation popup (`-1` hides).
-- `(sim/corfu-state &opt frame-id)` → `{:visible :doc-visible :count :repl-open}` or nil.
+- `(ipc/daemon/quit)` → true; `(ipc/activation/token-set token)` → nil.
+- `(test/input/key frame-id key-str)` or `(test/input/key key-str)` → bool; injects a key into dispatch.
+- `(test/input/click buf-id x y &opt button n-press)` → bool; right button (3) tries cancel-action first.
+- `(test/input/pointer buf-id x y)` → bool; updates widget pointer coordinates for hover and circular magnifier center.
+- `(test/input/drag-region buf-id x0 y0 x1 y1)` → bool; simulates a selection drag.
+- `(test/view/zoom-at buf-id zoom anchor-x anchor-y)` → bool; anchored zoom clamped to view opts.
+- `(test/repl/text [frame-id] text)` → bool; opens REPL if needed, sets entry text, refreshes completions.
+- `(test/completion/hover [frame-id] idx)` → bool; updates hover documentation popup (`-1` hides).
+- `(test/completion/state &opt frame-id)` → `{:visible :doc-visible :count}` or nil.
+- `(test/repl/state &opt frame-id)` → `{:history :scroll-y :completion-scroll-y :completion-doc-scroll-y :cmd-history-count}` or nil.
+- `(test/repl/eval [frame-id] code)` → bool; evaluates a string in the REPL.
+- `(test/overlay/state &opt frame-id)` / `(test/popover/state &opt frame-id)` → overlay/popover inspection tables.
 
-**Key-name grammar for `sim/key`:** modifiers `C-` (ctrl), `M-` (alt), `S-` (shift); named keys
+**Key-name grammar for `test/input/key`:** modifiers `C-` (ctrl), `M-` (alt), `S-` (shift); named keys
 `SPC ESC RET TAB BS DEL UP DOWN LEFT RIGHT HOME END PGUP PGDN`; single Unicode chars; otherwise a
 canonical windowing key symbol name (e.g. `F11`, `ISO_Left_Tab`).
+
+### 6.13 `repl/*` and `completion/*` — REPL buffer & suggestion popup
+
+The REPL is an ordinary `:repl` buffer; these cfuns drive its entry/history and the symbol-completion
+popup. All take an optional trailing `frame-id` and default to the current frame.
+
+| Call | Notes |
+|---|---|
+| `(repl/input/focus &opt frame-id)` | bool; focus the entry (`i` / `RET` in `:repl-mode`). |
+| `(repl/input/exit &opt frame-id)` | leave input mode. |
+| `(repl/display/clear &opt frame-id)` / `(repl/history/clear &opt frame-id)` | clear output / command history. |
+| `(repl/history/move delta &opt frame-id)` / `(repl/history/scroll dy &opt frame-id)` | command history navigation. |
+| `(repl/history/text &opt frame-id)` / `(repl/history/set items &opt frame-id)` | read / set command history. |
+| `(repl/output/append &opt frame-id str)` / `(repl/output/markup-append &opt frame-id markup-str)` | raw / Pango-markup output. |
+| `(repl/display/height-set &opt frame-id px)` | REPL pane height (from `:repl-height`). |
+| `(completion/visible? &opt frame-id)` / `(completion/doc-visible? &opt frame-id)` | popup state. |
+| `(completion/show &opt frame-id)` / `(completion/hide &opt frame-id)` / `(completion/accept &opt frame-id)` | popup control. |
+| `(completion/move delta &opt frame-id)` / `(completion/doc-scroll dy &opt frame-id)` | candidate list / doc popup scrolling. |
 
 ---
 
@@ -912,10 +956,10 @@ canonical windowing key symbol name (e.g. `F11`, `ISO_Left_Tab`).
 These are registered by `register_janet_bindings` alongside the core cfuns. They are **not Janet
 core** — `json` and `orderless` in particular are app-provided.
 
-### 7.1 `http/request`
+### 7.1 `http/request/send`
 
 ```janet
-(http/request {:url "https://..." :method :get
+(http/request/send {:url "https://..." :method :get
                :headers {"Accept" "application/json"}
                :on-done (fn [resp] ...)
                :on-error (fn [err] ...)})
@@ -923,89 +967,109 @@ core** — `json` and `orderless` in particular are app-provided.
 
 - Returns a `JobId` immediately; curl runs on the worker pool, callbacks fire on the main thread.
 - Options: `:url` (required), `:method` (default `GET`), `:body`, `:output-path` (atomic `.part`
-  download + rename; implies 300 s timeout), `:timeout-ms` (min 100, default 30 s / 300 s for
-  downloads), `:headers` (table), `:on-chunk(str)` (fires per chunk; suppressed on redirects),
-  `:on-done(resp)`, `:on-error(err-str)`.
+  download + rename; implies 300 s timeout), `:timeout-ms` (finite, clamped to 100…604800000 ms;
+  default 30 s / 300 s for downloads), `:headers` (table), `:on-chunk(str)` (fires per chunk for
+  both in-memory bodies and downloads; suppressed on 3xx redirects), `:on-done(resp)`,
+  `:on-error(err-str)`.
+- `:profile` (default `"chrome"`) selects the curl-impersonate browser fingerprint.
+- By default **only the fingerprint** is applied: no browser default headers are injected, so no
+  `Accept` (or browser `User-Agent`/`Accept-Encoding`) is sent unless the caller supplies one —
+  this keeps the "no Accept by default" contract and avoids duplicate-header 403s. Set
+  `:default-headers true` to opt into the impersonated browser's full default header set (caller
+  `:headers` still win). Compressed responses are decoded transparently, so `:on-done` always sees
+  plain bytes.
+- Downloads write to a private `0600` temp file created with `O_EXCL|O_NOFOLLOW`, then atomically
+  rename it into place on success; partial files are removed on failure.
 - `resp` table: `:status` (HTTP code), `:headers` (lowercased name → value), `:body`, and for
   downloads `:path` and `:bytes`.
 - Only downloads (`:output-path`) treat non-2xx as an error; plain requests report the status.
+- `(http/request-batch requests &opt opts)` → `JobId`; bounded-parallel `curl_multi` transfers with
+  independent per-request retries. `requests` is an array of `{:url :output-path? :method? :body?
+  :headers? :timeout-ms?}`; `opts` is `{:parallel N :retries N :retry-delay-ms N :profile str
+  :on-done (fn [results]) :on-error (fn [err])}`. Results align with requests:
+  `{:status :headers :body|:path|:bytes}` or `{:error str}`.
 
 ### 7.2 `json/*`
 
-- `(json/decode str)` → Janet value. JSON objects become **tables with keyword keys**; arrays become
+- `(json/value/decode str)` → Janet value. JSON objects become **tables with keyword keys**; arrays become
   arrays; `null` → nil. Parse errors panic.
-- `(json/encode val &opt pretty)` → JSON string. Keywords/symbols become plain string keys; nesting
+- `(json/value/encode val &opt pretty)` → JSON string. Keywords/symbols become plain string keys; nesting
   deeper than 128 panics.
 
 ### 7.3 `fs/*`
 
-- `(fs/watch path callback)` → `WatchId`; callback `(path-string, event-keyword)` on the main loop.
+- `(fs/watch/set path callback)` → `WatchId`; callback `(path-string, event-keyword)` on the main loop.
   Events: `:changed`, `:created`, `:deleted`, `:renamed`.
-- `(fs/unwatch watch-id)` → bool.
+- `(fs/watch/cancel watch-id)` → bool.
 
 Used by `storage.janet` (auto-reload) and `init.janet` (user config hot-reload).
 
 ### 7.4 `fuzzy/*` and `orderless/*`
 
-- `(fuzzy/filter query items &opt {:key :title :limit 200})` → array of
+- `(fuzzy/filter/apply query items &opt {:key :title :limit 200})` → array of
   `{:item :score :indices}`. Case-insensitive unless the query contains uppercase; rewards start,
   separators, camelCase, adjacency; greedy subsequence.
-- `(orderless/filter query items &opt {:key :title :limit 250 :regex false})` → array of
+- `(orderless/filter/apply query items &opt {:key :title :limit 250 :regex false})` → array of
   `{:item :score}`. Space-separated tokens may appear in any order; `!token` negates; `~pattern`
   (or `:regex true`) enables ECMAScript regex (invalid patterns simply never match). Searches
-  `:title :name :sub :desc :author :series :tags :group :marginalia`.
+  `:title :name :sub :desc :author :series :tags :group :meta`.
 - Both accept arrays/tuples of strings or tables; candidate text comes from `:key` (if given), then
-  `:title`, `:name`, `:text`. `fuzzy/filter` has `:indices`; `orderless/filter` does not.
+  `:title`, `:name`, `:text`. `fuzzy/filter/apply` has `:indices`; `orderless/filter/apply` does not.
 
-`completion.janet` uses `orderless/filter` and then adds frecency to `:score`.
+`completion.janet` uses `orderless/filter/apply` and then adds frecency to `:score`.
 
 ### 7.5 `img/*`
 
-- `(img/load-async path &opt {:width :height} callback)` → `JobId`; callback `(tex-id, {:w :h})`
+- `(img/texture/load path &opt {:width :height} callback)` → `JobId`; callback `(tex-id, {:w :h})`
   or `(nil, err)`. Decode happens on workers; texture creation on the main thread.
-- `(img/free tex-id)` → bool. Always free textures obtained here or from `doc/render-region`.
+- `(img/texture/free tex-id)` → bool. Always free textures obtained here or from `doc/region/render`.
 
-`footnote.janet` frees its preview texture with `img/free` before showing a new one.
+`footnote.janet` frees its preview texture with `img/texture/free` before showing a new one.
 
 ### 7.6 `zip/*` and `yomitan/*`
 
-- `(zip/list path &opt callback)` → array of `{:name :size :compressed-size :index}` synchronously,
+- `(zip/archive/list path &opt callback)` → array of `{:name :size :compressed-size :index}` synchronously,
   or `true` + callback `(entries, nil)` / `(nil, err)` asynchronously.
-- `(zip/read-entry path name &opt callback)` → string synchronously, or `true` + callback
+- `(zip/entry/read path name &opt callback)` → string synchronously, or `true` + callback
   `(data, nil)` / `(nil, err)`.
-- `(yomitan/import-zip-async zip-path &opt callback)` → `JobId`; callback
+- `(zip/archive/create path entries &opt callback)` → sync without a callback, async with one;
+  each entry is `{:name :path|:data}` (exactly one source; names are checked for path traversal).
+- `(yomitan/dict/import zip-path &opt callback)` → `JobId`; callback
   `({:title :terms :meta}, nil)` or `(nil, err)`. Imports `term_bank_*` and `term_meta_bank_*`
   into SQLite; re-import by title is idempotent (old rows deleted).
 
 ### 7.7 `crypto/*`
 
-`(crypto/xxhash bytes)` → 16-hex-char XXH3; `(crypto/sha256 bytes)` → 64-hex-char SHA-256;
+`(crypto/hash/xxhash bytes)` → 16-hex-char XXH3; `(crypto/hash/sha256 bytes &opt state length-bias)`
+→ 64-hex-char SHA-256 (with an optional 32-byte custom initial state and message-length bias, used
+by the comix scraper); `(crypto/hash/sha256-file path)` streams a file. `encoding/base64/encode`
+and `/decode` (standard/url/hex alphabets) are also extension cfuns.
 
-`storage.janet` uses `crypto/xxhash` of the document path as the document hash key.
+`storage.janet` uses `crypto/hash/xxhash` of the document path as the document hash key.
 
 ### 7.8 `portal/*` — native file dialogs and URI opening
 
-- `(portal/open-file &opt opts callback)` → true. Callback receives **one argument**:
+- `(portal/file/open &opt opts callback)` → true. Callback receives **one argument**:
   - an array of local path strings on success (nil if empty/cancelled), **or**
   - the keyword `:fallback` when no native chooser is available.
   - opts: `:title`, `:dir`, `:multiple`, `:filters` (`[{:name :globs}]`).
   - Tries the desktop portal, then implementation backends, then falls back.
-- `(portal/open-uri uri &opt callback)` → bool; callback `(ok?, err-or-nil)`. Falls back to
+- `(portal/uri/open uri &opt callback)` → bool; callback `(ok?, err-or-nil)`. Falls back to
   `xdg-open` when no session bus.
-- `(portal/build-open-file-spec &opt opts sender)` → `{:token :request-path :title :multiple :filters}`
+- `(portal/file/spec &opt opts sender)` → `{:token :request-path :title :multiple :filters}`
   (testing helper; note `:dir` is not returned).
-- `(portal/discover-impl-backends)` → array of bus names.
+- `(portal/backend/discover)` → array of bus names.
 
 **The `:fallback` sentinel is important.** `vim.janet::file/open-portal` and
 `yomitan.janet::yomitan/import-file` handle it by calling `(or commands/file-browser (dyn :verso/file-browser))`.
 
 ### 7.9 `ocr/*`
 
-- `(ocr/page buf-id page &opt lang callback)` → `JobId`; callback gets one table
+- `(ocr/page/run buf-id page &opt lang callback)` → `JobId`; callback gets one table
   `{:page :text :words}` or `{:error}`; words are `[{:text :bbox}...]` in document coordinates.
-- `(ocr/region buf-id page [x0 y0 x1 y1] &opt lang callback)` → true; same result table.
-- `(ocr/image-file path &opt lang callback)` → true; bboxes in pixel coordinates.
-- `(ocr/document buf-id &opt lang callback)` → `JobId`; writes pages into the `ocr_pages_fts`
+- `(ocr/region/run buf-id page [x0 y0 x1 y1] &opt lang callback)` → true; same result table.
+- `(ocr/image/run path &opt lang callback)` → true; bboxes in pixel coordinates.
+- `(ocr/document/run buf-id &opt lang callback)` → `JobId`; writes pages into the `ocr_pages_fts`
   FTS5 table and calls back with the **number** of pages OCR'd. Repeated runs append (no delete).
 
 ### 7.10 `calibre/load-library` (Janet)
@@ -1014,9 +1078,11 @@ Used by `storage.janet` (auto-reload) and `init.janet` (user config hot-reload).
 case-insensitively on disk so `"~/docs/books/kindle"` matches `Kindle`); callback
 `(books-array, err-or-nil)`. Each book:
 `{:id :calibre-id :title :author :series :series-index :format :tags :path :thumb-path}`.
-`library.janet` merges these into the local SQLite library, while `plugins/calibre.janet` builds the
-series-divided `*Calibre*` grid (`:sectioned-grid`) sorted by `:series-index` and titled
-`<title> #<series_index>` (or `<title>` when standalone).
+`library.janet` merges these into the local SQLite library. `plugins/calibre.janet` supplies the
+pure-Janet grouping/formatting helpers (`calibre/group-by-series`, `calibre/format-book-title`) used
+by the series-grouped `*Library*` `:sectioned-grid`: series sorted by `:series-index` and cards titled
+`<title> #<series_index>` (or `<title>` when standalone). There is no separate `*Calibre*` buffer or
+`SPC f c` binding; Calibre books are merged into `*Library*` via `library/refresh`.
 
 ### 7.11 `discord/*` — Discord Rich Presence IPC
 
@@ -1025,11 +1091,11 @@ RPC framing protocol on `$XDG_RUNTIME_DIR/discord-ipc-0..9` (and Flatpak/Snap va
 
 | Call | Returns / behavior |
 |---|---|
-| `(discord/connect client-id &opt sock-path callback)` | async (`true`); performs handshake opcode 0 with `client_id`; callback `(ok?, err)` |
-| `(discord/set-activity opts &opt callback)` | async (`true`); opts `:details :state :start-ts :large-image :large-text :small-image :small-text`; callback `(ok?, err)` |
-| `(discord/clear-activity &opt callback)` | async (`true`); clears active presence payload; callback `(ok?, err)` |
-| `(discord/disconnect)` | `true`; closes IPC socket cleanly |
-| `(discord/status)` | `{:connected bool :client-id str :socket str :last-error str}` |
+| `(discord/session/connect client-id &opt sock-path callback)` | async (`true`); performs handshake opcode 0 with `client_id`; callback `(ok?, err)` |
+| `(discord/activity/set opts &opt callback)` | async (`true`); opts `:details :state :start-ts :large-image :large-text :small-image :small-text`; callback `(ok?, err)` |
+| `(discord/activity/clear &opt callback)` | async (`true`); clears active presence payload; callback `(ok?, err)` |
+| `(discord/session/disconnect)` | `true`; closes IPC socket cleanly |
+| `(discord/session/status)` | `{:connected bool :client-id str :socket str :last-error str}` |
 
 `runtime/plugins/discord.janet` layers `discord/toggle` (`SPC t D`), `discord/show-status`,
 activity payload builder `discord/build-activity` (honoring `:discord-show-title`,
@@ -1042,27 +1108,27 @@ Backed by vendored `miniaudio` (`src/ext/audio_ext.cpp`, `third_party/miniaudio/
 
 | Call | Returns / behavior |
 |---|---|
-| `(audio/load path &opt {:on-end fn})` | bool; streams audio file, fires `:on-end` on GTK main thread |
-| `(audio/play)` / `(audio/pause)` / `(audio/stop)` | bool |
-| `(audio/seek-ms ms)` | bool; frame-accurate seek clamped `0..duration` |
-| `(audio/position-ms)` / `(audio/duration-ms)` | integer milliseconds |
-| `(audio/set-speed factor)` | bool; clamps `0.5`–`3.0` |
-| `(audio/state)` | `{:status :playing\|:paused\|:stopped :pos-ms N :duration-ms N :speed F :path str}` |
+| `(audio/playback/load path &opt {:on-end fn})` | bool; streams audio file, fires `:on-end` on GTK main thread |
+| `(audio/playback/play)` / `(audio/playback/pause)` / `(audio/playback/stop)` | bool |
+| `(audio/seek ms)` | bool; frame-accurate seek clamped `0..duration` |
+| `(audio/playback/position)` / `(audio/playback/duration)` | integer milliseconds |
+| `(audio/speed/set factor)` | bool; clamps `0.5`–`3.0` |
+| `(audio/playback/state)` | `{:status :playing\|:paused\|:stopped :pos-ms N :duration-ms N :speed F :path str}` |
 
 ### 7.13 `proc/*` — Async line-streaming subprocess runner
 
-Runs external CLI processes on `WorkerPool` (`src/ext/proc_ext.cpp`) so `sys/job-spawn`-style main-thread blocking never freezes the UI:
+Runs external CLI processes on `WorkerPool` (`src/ext/proc_ext.cpp`) so `sys/job/spawn`-style main-thread blocking never freezes the UI:
 
 | Call | Returns / behavior |
 |---|---|
-| `(proc/spawn-lines argv &opt {:on-line fn :on-done fn :cwd str})` | returns `proc-id`; streams stdout lines (`(on-line line)`) via `g_idle_add`, invokes `(on-done exit-code stderr)` on completion |
-| `(proc/kill proc-id)` | bool; sends `SIGTERM` cleanly |
+| `(proc/lines/spawn argv &opt {:on-line fn :on-done fn :cwd str})` | returns `proc-id`; streams stdout lines (`(on-line line)`) via `g_idle_add`, invokes `(on-done exit-code stderr)` on completion |
+| `(proc/process/kill proc-id)` | bool; sends `SIGTERM` cleanly |
 
 ---
 
 ## 8. Data shapes cheat sheet
 
-### `doc/info`
+### `doc/state/info`
 
 ```janet
 {:kind :pdf|:epub|:comic
@@ -1095,7 +1161,7 @@ Runs external CLI processes on `WorkerPool` (`src/ext/proc_ext.cpp`) so `sys/job
  :page number :dest-x number :dest-y number}
 ```
 
-### Structured-text hit (`doc/stext-hit`, `doc/stext-char`)
+### Structured-text hit (`doc/stext/hit`, `doc/stext/char`)
 
 ```janet
 {:char-idx number :word string
@@ -1104,18 +1170,18 @@ Runs external CLI processes on `WorkerPool` (`src/ext/proc_ext.cpp`) so `sys/job
  :line-start number :line-end number}
 ```
 
-### Structured-text range (`doc/stext-range`)
+### Structured-text range (`doc/stext/range`)
 
 ```janet
 {:text string :quads @[[x0 y0 x1 y1] ...] :total number}
 ```
 
-### `frame/serialize`
+### `frame/layout/serialize`
 
 ```janet
 {:frame-id id :width int :height int :focused-pane id
  :tree {:leaf true|:false
-        :pane-id id :buf-type :document|:canvas|:list|:grid|:text :title string
+        :pane-id id :buf-type :document|:canvas|:list|:grid|:text|:repl :title string
         ;; document leaves additionally:
         :path string :page number :zoom number :y-offset number
         :recolor "none"|"dark"|"sepia"
@@ -1127,11 +1193,11 @@ Runs external CLI processes on `WorkerPool` (`src/ext/proc_ext.cpp`) so `sys/job
 
 | Source | Shape |
 |---|---|
-| `overlay/state` | `{:open :mode :query :placeholder :prompt-visible :counter-visible :selected-idx :selected-title :count}` |
-| `ui/set-sidebar` row | `{:title|:snippet :page :meta :children [...]}` (flattened recursively) |
-| `db/query` row | keyword column names; nil/number/string/buffer values |
-| Picker item | `{:id :title :sub :hint :marginalia :group-header ...}` plus any custom keys you want back in `:on-select` |
-| `frame/chrome-state` | `{:topbar :modeline :sidebar :repl :fullscreen}` |
+| `overlay/state/get` | `{:open :mode :query :placeholder :prompt-visible :counter-visible :selected-idx :selected-title :count}` |
+| `ui/sidebar/set` row | `{:title :page :meta :children [...]}` (or `:snippet` instead of `:title`; flattened recursively) |
+| `db/sql/query` row | keyword column names; nil/number/string/buffer values |
+| Picker item | `{:id :title :sub :hint :meta :group-header ...}` plus any custom keys you want back in `:on-select` |
+| `frame/chrome/state` | `{:topbar :modeline :sidebar :fullscreen :audio-bar :audio-bar-height}` |
 
 **Idiom:** keep custom data on picker items (`:path`, `:page`, `:hit`, `:dir?`) and read it back in
 `:on-select` — the raw item object is passed through unchanged.
@@ -1140,7 +1206,7 @@ Runs external CLI processes on `WorkerPool` (`src/ext/proc_ext.cpp`) so `sys/job
 
 ## 9. The hook system
 
-`hooks.janet` implements a small Emacs/Nyxt-style event bus.
+`hooks.janet` implements a small priority-ordered event bus.
 
 ```janet
 (hook/add :on-page-turn :my-id (fn [buf-id page] ...) {:buf buf-id :priority 70})
@@ -1159,11 +1225,11 @@ argument). `hook/add` with an existing `(:name, :id, :buf)` triple replaces that
 |---|---|---|---|
 | `:on-daemon-start` | — | `app.cpp` after runtime load | `init.janet`: session auto-restore (25), Yomitan auto-download (80), Discord RPC |
 | `:on-daemon-quit` | — | App shutdown | `session.janet` (10), `discord.janet` clear/disconnect |
-| `:on-doc-open` | `buf-id path` | `app.cpp` | vim (major mode, 15), storage (20 + 80ms fit), ui (90), analytics, dialogue, discord, session |
+| `:on-doc-open` | `buf-id path` | `app.cpp` | vim (major mode, 15), storage (20, one-shot fit), ui (90), analytics, dialogue (65), discord, session (95) |
 | `:on-doc-close` | `buf-id path` | `app.cpp` | storage (80), analytics (70), discord, session (95) |
 | `:on-buf-switch` | `buf-id` | `app.cpp` | ui (90), analytics (70), welcome (40), discord, session (95) |
 | `:on-page-turn` | `buf-id page` | `doc_view.cpp` when reported page changes | analytics (70), storage (80, 300ms debounce), ui (90), dialogue (65), discord, session (95) |
-| `:on-selection` | `buf-id text page {:start :end}` | `doc_view.cpp` on mouse/text selection | vim (30) stores selection (never auto-yanks) |
+| `:on-selection` | `buf-id text page {:start :end}` | `doc_view.cpp` on mouse/text selection | vim (30) stores selection (never auto-copies) |
 | `:on-selection-clear` | `buf-id` | `doc_view.cpp`, `vim/exit-modes` | vim (30) |
 | `:on-word-hover` | `buf-id word bbox` | `doc_view.cpp` hover timer | yomitan (75), footnote (80) track last hover |
 | `:on-link-click` | `buf-id link` | `doc_view.cpp` single click | footnote (40) → preview popover |
@@ -1175,15 +1241,20 @@ argument). `hook/add` with an existing `(:name, :id, :buf)` triple replaces that
 | `:on-theme-change` | `theme-kw` | `theme/load` | ui (90), welcome (60), analytics (70) |
 | `:on-header-refresh` | — | config handlers, `config/reload`, search updates | ui (90) → `ui/refresh-chrome` |
 | `:on-discord-opt-change` | `key value` | `config.janet` (`:discord-*`) | `discord.janet` (150ms debounced sync) |
-| `:on-job-done` / `:on-job-error` | `job-id result` / `job-id err` | `sys/job-spawn` | generic job tracking |
-| `:filter-modeline` | `segments frame-id buf-id` | `ui/refresh-chrome` | user filter hooks |
+| `:on-job-done` / `:on-job-error` | `job-id result` / `job-id err` | `sys/job/spawn` | generic job tracking |
+| `:on-frame-new` | `frame-id` | `app.cpp` after frame creation | repl (40, command history + greeting), tts (40, audio bar bind) |
+| `:on-zen-toggle` | `frame-id on?` | `ui.janet` Zen mode | tts (mini player bar visibility) |
+| `:overlay-key` | `handled frame-id mode key` | `frame.cpp` overlay key dispatch (`hook/run-filter`) | `overlay.janet`: per-mode overlay keymaps |
+| `:repl-key` | `handled frame-id key` | `frame.cpp` REPL entry key dispatch (`hook/run-filter`) | `repl.janet`: insert-keymap; unconsumed keys go to C++ readline byte editing |
+| `:on-cancel` | `handled frame-id key capture? popover? overlay?` | `frame.cpp` for every non-overlay key | `overlay.janet`: dismiss popover/overlay/completion suggestions, else defer to `dispatch-key` |
+| `:filter-modeline` | `segments frame-id` | `ui/refresh-chrome` | tts modeline segment, user filter hooks |
 
 ### Mouse behavior you can rely on (implemented in native view layer)
 
 - **Single click on link** → `:on-link-click` → theme-aware footnote preview popover ("dbl-click to jump").
-- **Double click on link** → `:on-link-activate` → jump to internal target or `portal/open-uri`.
+- **Double click on link** → `:on-link-activate` → jump to internal target or `portal/uri/open`.
 - **Right click** → `Frame::handle_cancel_action()`: hides popover, closes overlay (or sends `ESC`
-  to which-key), hides Corfu/REPL, then falls back to `dispatch-key ESC` (exits caret/visual/hint modes and clears search).
+  to key-hints), hides completion suggestions/REPL, then falls back to `dispatch-key ESC` (exits caret/visual/hint modes and clears search).
 - **Middle/back/forward buttons (8/9)** → `jump/back` / `jump/forward`.
 - **Double click on text** → word selection + `:on-selection`.
 
@@ -1194,23 +1265,28 @@ visibility, or search state updates in `ui/refresh-chrome`.
 
 ---
 
-## 10. Commands, modes, keys, and which-key
+## 10. Commands, modes, keys, and key-hints
 
 ### `defcmd` — defining a command
 
 ```janet
 (defcmd doc/zoom-in "Zoom in by configured :zoom-step" []
-  (when-let [bid (cur-buf) info (doc/info bid)]
+  (when-let [bid (cur-buf) info (doc/state/info bid)]
     (def zf (max 1.01 (or (get-opt :zoom-step) 1.15)))
-    (doc/set-zoom bid (* (info :zoom) zf))
+    (doc/zoom/set bid (* (info :zoom) zf))
     (ui/refresh-chrome)))
 ```
 
 `defcmd` (in `commands.janet`) expands to a `defn` in the caller's scope plus
 `(commands/register "name" "desc" function)`. That registration is what makes it appear in `M-x`
-and in `help/bindings`. **Every command you want discoverable must be a `defcmd`.**
+and in `help/bindings`. **Every command you want discoverable must be a `defcmd`.** Plain `defn`s
+(e.g. `theme/load`, `file/open-browser`, `log/search-*`) remain callable from keymaps and tests but
+are intentionally absent from the command registry / `M-x`.
 
-Command names follow `<domain>/<verb>` (for example `doc/recolor-dark`, `tts/toggle-play`, `pane/undo`, `session/save`).
+Command names follow `<domain>/<verb>` (for example `doc/recolor-dark`, `tts/toggle-play`,
+`pane/layout/undo`, `session/save`). The v0.4 command-surface trim leaves **~136 registered
+commands**; helpers such as `theme/load`, `file/open-browser`, and `log/search-*` are deliberately
+not commands.
 
 ### Modes
 
@@ -1233,7 +1309,7 @@ There are two kinds:
 - **Major modes** attached on document open by `:on-doc-open :attach-major-mode`: `:pdf-mode`,
   `:epub-mode`, `:comic-mode`. They share `doc-common-keymap`.
 - **Minor/state modes**: `:dark-mode`, `:sepia-mode`, `:caret-mode`, `:visual-mode`, `:hint-mode`,
-  `:magnifier-mode`, `:dialogue-highlight-mode`, `:library-mode`, `:calibre-mode`, `:log-mode`.
+  `:magnifier-mode`, `:dialogue-highlight-mode`, `:library-mode`, `:log-mode`, `:repl-mode`.
 
 ### Key dispatch
 
@@ -1243,8 +1319,8 @@ There are two kinds:
 2. `ESC` / `C-g` cancels a pending prefix or numeric count.
 3. Digits accumulate a count (a leading `0` alone is not a count).
 4. Resolve the path in precedence order: overlay → buffer modes → buffer keymap → global.
-5. If the result is a table → store as pending prefix and start a which-key timer
-   (`modes/which-key-delay-ms`, default 280 ms).
+5. If the result is a table → store as pending prefix and start a key-hints timer
+   (`modes/key-hints-delay-ms`, default 280 ms).
 6. If the result is a function → call it with `(count key-str)`.
 7. If it is a string/symbol/keyword → look up `commands/registry` and run it `count` times (max 100).
    `modes/*explicit-count*` is set to the typed count (`nil` when none) for count-sensitive commands,
@@ -1253,34 +1329,41 @@ There are two kinds:
 Binding helpers:
 
 ```janet
-(bind-global "M-x" "mx")
+(bind-global "M-x" "command-prompt")
 (bind-global "C-w" @{"v" "pane/split-vertical" ... :_label "+window"})
-(bind-overlay "M-A" (fn [_ _] (overlay/cycle-marginalia)))
+(bind-overlay "M-A" (fn [_ _] (overlay/meta/cycle)))
 ```
 
 `bind-global` also records a key hint via `commands/set-key-hint` for string/symbol/keyword actions.
 
-### The Doom-style `SPC` leader tree
+### The `SPC` leader tree
 
-Defined as `doom-leader-map` in `vim.janet` and installed with
-`(put modes/global-map "SPC" doom-leader-map)`.
+Defined as `leader-map` in `vim.janet` and installed with
+`(put modes/global-map "SPC" leader-map)`.
 
 | Prefix | Leaves |
 |---|---|
-| `SPC SPC` | `mx` (command palette) |
+| `SPC SPC` | `command-prompt` (command palette) |
 | `SPC ,` / `SPC <` | unified switcher / all buffers |
-| `SPC /` | live search |
-| `SPC f` | `f` portal open, `o` in-app browser, `l` library, `c` Calibre series grid, `r` recents, `R` reload config, `e` reload doc |
+| `SPC /` | live search (`completion/open-search`; `n`/`N` run `completion/search-next`/`completion/search-prev`) |
+| `SPC f` | `f` portal open, `l` library, `r` recents, `R` reload config, `e` reload doc |
 | `SPC b` | `b` buffers, `a` all buffers, `k` kill, `n`/`p` next/prev, `w` welcome |
 | `SPC w` | `h/j/k/l` focus, `H/J/K/L` swap, `v/s` split, `c/q` close, `o` only, `=/-/u/U` balance/undo/redo, `n` new frame |
-| `SPC t` | `t` TOC, `j` TOC jump, `d` dark, `s` sepia, `T` theme toggle, `c` theme select, `m` magnifier, `P` progress, `q` dialogue, `D` Discord RPC, `z` zen, `r` REPL |
-| `SPC s` | `s` search, `b` bookmarks, `m` add mark, `y` yanks, `p` footnote/link peek at point, `c` clear search |
-| `SPC d` | `d` Yomitan lookup, `i` import, `D` download URL, `u` download EN+JP defaults, `o`/`O` OCR page/document |
+| `SPC t` | `t` TOC, `j` TOC jump, `d` dark, `s` sepia, `c` theme select, `m` magnifier, `P` progress, `q` dialogue, `D` Discord RPC, `z` zen, `r` REPL toggle |
+| `SPC s` | `s` search, `b` bookmarks, `m` add mark, `y` clipboard ring, `p` footnote/link peek at point, `c` clear search |
+| `SPC d` | `d` Yomitan lookup, `i` import, `D` download URL, `u` download EN+JP defaults, `o`/`r`/`O` OCR page/region/document |
+| `SPC m` | `s` comix.to search, `o` open comix.to URL/chapter id |
+| `SPC r` | `b` REPL popup (`repl/popup`), `e` eval expression |
 | `SPC h` | `l` log (`+`/`=`/`-`/`_`/`0`/`c` in `:log-mode`), `a` analytics, `k` describe-key, `b` bindings |
 | `SPC a` | `p` play/pause, `s` stop, `b` bake chap, `B` bake book, `r` rebake, `R` recast, `i` inspect, `e` export, `c` cast, `V` voices, `j` chapters, `S` status, `L` library, `d` doctor, `x` clear, `h`/`l` `-10s`/`+10s`, `+`/`-` faster/slower, `v` toggle bar |
-| `SPC q` | `q` quit, `s` save session, `r` restore session |
+| `SPC Q` | `s` save session, `r` restore session |
 
-`C-w` is a parallel window-prefix map. `C-c` yanks, `F11` toggles zen, `C-h/j/k/l` focus panes.
+`completion/open-unified-switcher` is kept alongside the separate `completion/open-buffers`
+(`SPC b b`), `completion/open-recents` (`SPC f r`), and `completion/open-bookmarks` (`SPC s b`).
+
+`C-w` is a parallel window-prefix map. `C-c` copies the active selection, `F11` toggles zen,
+`C-h/j/k/l` focus panes. `SPC f o`, `SPC f c`, `SPC t T`, `SPC r s` and `SPC r m` were removed with
+the command-surface trim.
 
 ### Document keymap highlights (`doc-common-keymap`)
 
@@ -1289,8 +1372,9 @@ Defined as `doom-leader-map` in `vim.janet` and installed with
 `C-o/C-i` jump list, `g g` top, `g k` smart lookup/peek, `G` goto page (with count), `+`/`=` in,
 `-`/`_` out, `0` reset, `s`/`W` fit width, `a` fit best, `H` fit height, `c` fit content,
 `z r` zoom reset, `m` circular magnifier toggle, `r` reload, `C-r` dark, `v` caret/visual (starts on active
-search hit or visible viewport text via `doc/caret-anchor`), `y` yank, `/` search, `n`/`N`
-next/prev match, `f`/`F`/`;` hints, `ESC` exit modes/magnifier & quietly clear search highlights.
+search hit or visible viewport text via `doc/state/caret-anchor`), `y` copy, `/` search, `n`/`N`
+next/prev match (`completion/search-next` / `completion/search-prev`), `f`/`F`/`;` hints, `ESC` exit
+modes/magnifier & quietly clear search highlights.
 
 ### Minimal modeline, pickers, and REPL completion
 
@@ -1304,38 +1388,52 @@ The modeline is monochrome-first with concise foreground state accents:
 - **right (left-to-right):** `[current/total search match]` (leftmost module of the right side when
   active, cleared quietly by `ESC`/`C-g`, with zero search toast notifications) · ETA · zoom% ·
   `page/total` (far right).
+- **special buffers:** `REPL`, `LOGS`, and `LIBRARY` keep both bars but replace the document
+  modules. The left badge names the buffer (`REPL`/`LOGS`/`LIBRARY`); the right side carries
+  only numbers. `REPL` shows the last evaluation exit code (green `0`, red non-zero), `LOGS`
+  shows `info N · err N · all N`, and `LIBRARY` shows `books N · series N`. Headerlines are
+  empty for `REPL` and `LOGS`; `LIBRARY` keeps a clean headerline with the counts at right.
 
 Input overlays (`OverlayPanel`) keep the header uncluttered: no side label next to the entry bar,
 in-entry `:placeholder` text only on password (`"Enter Password"`) and free-text/custom prompts
 (hiding `[Enter / Esc]` and empty counters), and right-aligned `[n / m]` counters only on
 selection pickers and live search.
 
-The live REPL popup shows a compact **symbol-only** candidate list paired with a hover-triggered,
-scrollable documentation popup. `C-n`/`C-p` scroll an open definition popover (global keymap →
-`ui/popover-scroll`) and the completion list when no doc popup is shown; `C-S-n`/`C-S-p` also work in
-the REPL entry. `ESC` (or `C-g`) dismisses only the suggestion — it never closes the REPL. The REPL is
-closed with `repl/toggle` (or `q` in the window-buffer mode). With the drawer open, `i`
-re-enters the input from normal mode via the `:repl-drawer-mode` minor mode (Janet), not
-C++. See `:repl-display` below.
+The REPL is a **normal `:repl` buffer**, not a drawer, overlay, or minor mode. `repl/toggle`
+(`SPC t r`) swaps the current pane's buffer to `*REPL*` (and back); `repl/popup` (`SPC r b`) splits
+the current pane and switches into a new bottom pane via `window/split-and-switch`. In the buffer,
+`i` (or `RET`) focuses the input, `j/k` scroll history, and `q` runs `repl/toggle`.
 
-### Which-key, short labels, and the "less text" pass
+All key policy lives in Janet: the `:repl-key` hook consults `repl/insert-keymap`, the `:overlay-key`
+hook consults `runtime/overlay.janet`'s per-mode keymaps, and `:on-cancel` decides dismissal. C++ only
+normalizes key names and runs readline byte-editing for unconsumed keys in the entry
+(`src/ui/readline_keys.hpp`).
 
-`show-which-key` collects keys from all four maps into items with `:hint key`, `:group`, and
-`:title (modes/short-label v)`; it opens an overlay with `:mode :which-key :preset :compact`.
+The symbol-completion popup shows a compact **symbol-only** candidate list paired with a
+hover-triggered, scrollable documentation popup. `C-n`/`C-p` scroll an open definition popover
+(global keymap → `ui/popover/scroll`) and the completion list when no doc popup is shown;
+`C-S-n`/`C-S-p` also work in the REPL entry. `ESC`/`C-g` **only dismisses suggestions** — it never
+closes the REPL. Re-entering the input from normal mode and moving through REPL history are handled
+by the `:repl-mode` keymap (Janet).
 
-`modes/short-labels` is a lookup table of short command names (`"mx" → "commands"`,
+### Key-hints, short labels, and the "less text" pass
+
+`show-key-hints` collects keys from all four maps into items with `:hint key`, `:group`, and
+`:title (modes/short-label v)`; it opens an overlay with `:mode :key-hints :preset :compact`.
+
+`modes/short-labels` is a lookup table of short command names (`"command-prompt" → "commands"`,
 `"file/open-portal" → "open"`, `"yomitan/download-defaults" → "dl EN+JP"`, …). `modes/short-label`
 falls back to the substring after the last `/`, replaces `-` with spaces, and truncates at 16
-characters. Unit tests assert every `doom-leader-map` label is ≤ 18 chars and contains no `" — "`.
+characters. Unit tests assert every `leader-map` label is ≤ 18 chars and contains no `" — "`.
 
 ### Hint mode
 
-`f` / `F` / `;` starts hint mode: `doc/visible-pages` + `doc/links` → labels from
+`f` / `F` / `;` starts hint mode: `doc/page/visible` + `doc/content/links` → labels from
 `"asdfghjklqwertyuiopzxcvbnm"` (single letter for ≤26, two letters up to 26²). Labels and boxes are
-drawn with `overlay/draw-page-layer` `[:rect ...]` + `[:label ...]` positioned above the link box
+drawn with `overlay/layer/draw` `[:rect ...]` + `[:label ...]` positioned above the link box
 so anchor text stays clear. Typing a label's letters narrows the prefix; `BS` deletes one character;
-`ESC`/`C-g` cancels. Activating a link fires `portal/open-uri` for external links or
-`(hook/run :on-jump-record)` + `doc/goto` for internal ones.
+`ESC`/`C-g` cancels. Activating a link fires `portal/uri/open` for external links or
+`(hook/run :on-jump-record)` + `doc/navigation/goto` for internal ones.
 
 ---
 
@@ -1343,44 +1441,48 @@ so anchor text stays clear. Typing a label's letters narrows the prefix; `BS` de
 
 ### Options
 
-`config.janet` declares ~78 options with `defopt`. Read them with `(get-opt :key fallback)`, write
+`config.janet` declares ~113 options with `defopt`. Read them with `(get-opt :key fallback)`, write
 with `(set-opt :key value)`. `set-opt` calls the option's `:on-change` callback (if any) and fires
 `:on-opt-change`. `config/list-options` returns all specs. The user config at
 `$XDG_CONFIG_HOME/verso/init.janet` (default `~/.config/verso/init.janet`) is auto-generated with a
-commented copy of every option and reloaded on save via `fs/watch`.
+commented copy of every option and reloaded on save via `fs/watch/set`.
 
 Groups:
 
-1. **Theme/colors**: `:theme`, `:toggle-themes`, `:dark-mode-contrast`, `:base00`…`:base0F`
+1. **Theme/colors**: `:theme`, `:toggle-themes` (internal config for the non-command theme helper, no key binding), `:dark-mode-contrast`, `:base00`…`:base0F`
 2. **Typography/spacing**: `:ui-font-sans`, `:ui-font-mono`, `:ui-font-size-*`, `:ui-log-font-size` (`16`), `:ui-padding-scale`, `:ui-bar-height`, `:sidebar-width`, `:overlay-width`
 3. **Chrome/Dashboard**: `:show-headerline`, `:show-modeline`, `:header-progress-mode`, `:header-progress-ticks`, `:headerline-format`, `:modeline-format`, `:startup-view`, `:dashboard-username` (`""` auto-resolves `$USER`/`$LOGNAME`/`$USERNAME`), `:dashboard-accent-color` (`""` rotates Base16 palette accents per visit)
-4. **Scroll/zoom/layout**: `:smooth-scroll`, `:scroll-step`, `:move-screen-ratio`, `:default-fit-mode`, `:zoom-step`, `:zoom-min`, `:zoom-max`, `:wheel-zoom-on-cursor`, `:auto-resize-on-window`
+4. **Scroll/zoom/layout**: `:smooth-scroll`, `:scroll-step`, `:move-screen-ratio`, `:default-fit-mode`, `:zoom-step`, `:zoom-min`, `:zoom-max`, `:wheel-zoom-on-cursor`
 5. **EPUB**: `:epub-page-width/height`, `:epub-font-size/family/path`, `:epub-line-height`, `:epub-margin-x/y`, `:epub-text-align`, `:epub-ignore-publisher-css`, `:epub-custom-css`
 6. **CBZ**: `:comic-disable-recolor`, `:comic-default-fit-mode`
-7. **Search/completion**: `:search-case-mode`, `:search-regex`, `:search-wrap`, `:search-debounce-ms`, `:search-highlight-all`, `:marginalia-style`, `:which-key-delay-ms`
+7. **Search/completion**: `:search-case-mode`, `:search-regex`, `:search-wrap`, `:search-debounce-ms`, `:search-highlight-all`, `:meta-style`, `:key-hints-delay-ms`
 8. **Sessions/reload/zen**: `:session-auto-restore`, `:session-save-debounce-ms`, `:auto-reload`, `:auto-reload-debounce-ms`, `:zen-fullscreen`
 9. **Plugins**: `:calibre-library-path` (`"~/docs/books/kindle"`), `:yomitan-dict-dir`, `:yomitan-auto-download`, `:yomitan-default-dicts`, `:yomitan-auto-script-route`, `:yomitan-max-results`, `:ocr-language`, `:dialogue-quote-pairs`, `:dialogue-dim-narration`, `:analytics-min-dwell-sec`, `:analytics-max-dwell-sec`, `:default-pages-per-min`, `:magnifier-radius`, `:magnifier-zoom`, `:magnifier-border-width`, `:magnifier-border-color`
 10. **Discord RPC**: `:discord-rpc-enabled`, `:discord-client-id`, `:discord-show-title`, `:discord-show-chapter`, `:discord-show-page`, `:discord-idle-text`
-11. **REPL**: `:repl-display` (`:drawer` below the modeline | `:window` in the current pane; `:split` is an alias), `:repl-height`, `:repl-welcome-message` ("REPL ready.")
+11. **REPL**: `:repl-height` (REPL pane height via `repl/display/height-set`), `:repl-welcome-message` ("REPL ready.")
 12. **Offline Multi-Voice TTS**: `:tts-baker-cmd` (`"verso-bake"`; source checkouts can set the uv command), `:tts-audio-dir` (`""` -> `$XDG_CACHE_HOME/verso/tts`), `:tts-engine` (`:pocket` | `:kitten`), `:tts-model`, `:tts-attribution-mode` (`:llm` | `:heuristic` | `:narrator-only`), `:tts-llm-endpoint`, `:tts-llm-model`, `:tts-narrator-voice` (`"alba"`), `:tts-default-speed` (`1.0`), `:tts-pause-dialogue-ms` (`180`), `:tts-pause-paragraph-ms` (`350`)
 
 ### Themes and stylesheet generation
 
 `:theme` styles **both** document rendering (`:recolor` `:dark`, `:sepia`, or `:none`) **and** UI
 chrome/overlays/popovers via `(theme/palette theme-kw)` in `config/build-theme-css`. Built-in themes
-are `:dark` (`:dark`), `:light` (`:none`), and `:sepia` (`:sepia`), cycled by `theme/toggle`
-(`SPC t T`). The old names `:verso-dark`, `:verso-light` and `:mono-light` remain accepted aliases
-and normalize via `(theme/canonical-name ...)`. User `:baseXX` overrides always apply to the theme
-selected as the configured default, including when that default is set through `(theme/load :light)` in
-`init.janet`. Inline footnote link peeks (`doc/render-region`) apply the buffer's active `:recolor`
+are `:dark` (`:dark`), `:light` (`:none`), and `:sepia` (`:sepia`); the only interactive theme command
+is `theme/select` (`SPC t c`), which previews candidates live. `theme/load` and `:toggle-themes` remain
+as internal helpers only — `theme/toggle`, `theme/rotate`, and the `SPC t T` binding were removed.
+Names are normalized via `(theme/canonical-name ...)`. User `:baseXX` overrides always apply
+to the theme selected as the configured default, including when that default is set through an internal
+`(theme/load :light)` call in `init.janet`. Inline footnote link peeks (`doc/region/render`) apply the buffer's active `:recolor`
 matrix so peek previews match `:dark`, `:sepia`, or light rendering faithfully. `.lr-audio-bar` always
 uses `(theme/palette :dark)` (`#262626` / `base02`) so the collapsible mini audio bar stays dark
 regardless of active reading theme. Define more variants with `(define-theme :name (merge config/default-base16 {:recolor :sepia}))`.
 
 `theme/palette` merges the default Base16 map, the registered theme, and user-set color overrides
-(`:base00`–`:base0F` when `:verso-dark` is active). `css-font-stack` automatically quotes unquoted
+(`:base00`–`:base0F` when `:dark` is active). `css-font-stack` automatically quotes unquoted
 single multi-word font names (such as `"Helix Mono"` → `"\"Helix Mono\", monospace"`), ensuring custom
-user font settings always parse reliably in the application stylesheet.
+user font settings always parse reliably in the application stylesheet. The generated CSS leads with
+`"Inter", "Google Sans", "IBM Plex Sans", sans-serif` and `"Helix Mono", "IBM Plex Mono", monospace`;
+Inter (OFL-1.1) is a freely-licensed stand-in for proprietary Google Sans, Helix Mono is genuine
+upstream, and both are fetched from pinned URLs at build time by `flake.nix` (not vendored here).
 
 The UI is deliberately **monochrome-first**: greys for surfaces (`base00`–`base06`, `base0C`, `base0F`)
 with restrained semantic accents — teal `base07 #00afaf`, cyan `base08`, amber `base09`, red
@@ -1391,10 +1493,10 @@ CSS classes you can target from a custom theme/CSS string (defined both in `src/
 and regenerated by `config/build-theme-css`): `window.lr-window`, `.lr-header-wrap`, `.lr-topbar`,
 `.lr-topbar-title`, `.lr-topbar-chapter`, `.lr-sidebar`, `.lr-section-label`, `.lr-sidebar-list`,
 `.lr-sidebar-meta`, `.lr-pane-focused`, `.lr-pane-unfocused`, `.lr-modeline`,
-`.lr-modeline-label`, `.lr-modeline-right`, `.lr-repl-drawer`, `.lr-repl-history`,
-`.lr-repl-prompt-bar`, `.lr-repl-prompt-label`, `.lr-repl-entry`, `.lr-corfu-popup`,
-`.lr-corfu-list`, `.lr-corfu-sym`, `.lr-corfu-meta`, `.lr-corfu-doc-popup`,
-`.lr-corfu-doc-title`, `.lr-corfu-doc-kind`, `.lr-corfu-doc-body`, `.lr-overlay-panel`,
+`.lr-modeline-label`, `.lr-modeline-right`, `.lr-repl-history`,
+`.lr-repl-prompt-bar`, `.lr-repl-prompt-label`, `.lr-repl-entry`, `.lr-completion-popup`,
+`.lr-completion-list`, `.lr-completion-sym`, `.lr-completion-meta`, `.lr-completion-doc-popup`,
+`.lr-completion-doc-title`, `.lr-completion-doc-kind`, `.lr-completion-doc-body`, `.lr-overlay-panel`,
 `.lr-overlay-header` (+ `-compact`), `.lr-overlay-prompt`, `.lr-overlay-entry` (+ `-no-counter`), `.lr-overlay-counter`,
 `.lr-overlay-list`, `.lr-overlay-group`, `.lr-overlay-item-title`, `.lr-overlay-item-sub`,
 `.lr-overlay-item-hint`, `.lr-wk-key`, `.lr-wk-prefix-key`, `.lr-wk-group`, `.lr-wk-desc`,
@@ -1416,11 +1518,11 @@ Database path: `$VERSO_DB_PATH`, else `$XDG_DATA_HOME/verso/verso.db`, else
 
 | Table | Created by | Purpose |
 |---|---|---|
-| `documents(hash, path, title, updated_at)` | `storage` | document registry, keyed by `crypto/xxhash(path)` |
+| `documents(hash, path, title, updated_at)` | `storage` | document registry, keyed by `crypto/hash/xxhash(path)` |
 | `sessions(doc_hash, page, y_offset, zoom, scroll_mode, recolor, updated_at)` | `storage` | per-document view state |
 | `bookmarks(id, doc_hash, page, title, note, created_at)` | `storage` | bookmarks |
 | `quickmarks(doc_hash, mark, page, y_offset)` | `storage` | single-char marks |
-| `yank_history(id, doc_hash, page, text, created_at)` | `storage` | clipboard history (`completion/open-yanks`) |
+| `yank_history(id, doc_hash, page, text, created_at)` | `storage` | clipboard history (`completion/open-clipboard-ring`); table name is historical |
 | `library_books(id, path, title, author, series, tags, thumb_path, total_pages, added_at)` | `storage` | library catalog |
 | `library_fts` (FTS5) | `storage` | full-text search over library |
 | `workspace_sessions(name, payload, updated_at)` | `session` | JSON snapshot of frames/panes/docs |
@@ -1428,12 +1530,12 @@ Database path: `$VERSO_DB_PATH`, else `$XDG_DATA_HOME/verso/verso.db`, else
 | `book_stats(doc_hash, title, total_pages, total_sec, filtered_pages, last_page, last_read_ts)` | `analytics` | aggregated stats |
 | `completion_history(scope, item_key, use_count, last_used)` | `completion` | **frecency** for pickers |
 | `yomitan_dicts`, `yomitan_terms`, `yomitan_meta`, `yomitan_auto_state` | `yomitan` | dictionaries + auto-download bookkeeping |
-| `ocr_pages_fts` (FTS5) | C++ `ocr/document` | OCR text (append-only) |
+| `ocr_pages_fts` (FTS5) | C++ `ocr/document/run` | OCR text (append-only) |
 | `tts_cast(doc_hash, speaker, aliases_json, voice_id, speed, color_hex, locked)` | `tts` | detected speakers, voice assignments & lock bit |
 | `tts_chapters(doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine, updated_at)` | `tts` | baked chapter audio index |
 | `tts_words(doc_hash, chapter_idx, seq, start_ms, end_ms, page, word_idx, speaker, bboxes_json)` | `tts` | word-level timestamps & bboxes (`idx_tts_words_time`, `idx_tts_words_page`) |
 
-Use `db/query` / `db/exec` directly for anything custom. Always use `?1`-style parameters,
+Use `db/sql/query` / `db/sql/exec` directly for anything custom. Always use `?1`-style parameters,
 never string interpolation, and wrap optional schema migrations in `try`.
 
 ---
@@ -1453,7 +1555,7 @@ Client payloads:
 | nothing | `(ipc/open-default "tok")` |
 
 Janet-side handlers live in `init.janet`. If the socket is unreachable, the client forks a daemon
-(unless `--no-spawn`) and waits ~3 s. The systemd user unit runs `verso --daemon` as a `Type=simple`
+(unless `--no-spawn`) and waits ~3 s. The systemd user unit runs `verso --daemon` as a `Type=forking`
 service tied to `graphical-session.target`. Desktop activation passes file URIs as positional args.
 A Janet startup/config error exits with status 2, which the unit lists in
 `RestartPreventExitStatus` so a broken `init.janet` cannot cause a restart loop. Control flags
@@ -1463,12 +1565,12 @@ decision; `--no-spawn` cannot be combined with the two flags that must spawn a d
 Useful probes:
 
 ```sh
-verso --no-spawn -e '(frame/list)'
-verso --no-spawn -e '(buf/list)'
+verso --no-spawn -e '(frame/window/list)'
+verso --no-spawn -e '(buf/lifecycle/list)'
 verso --no-spawn -e '(hook/list :on-page-turn)'
 verso --no-spawn -e '(config/list-options)'
 verso --no-spawn -e '(commands/list "doc/")'
-verso --no-spawn -e '(daemon/quit)'
+verso --no-spawn -e '(ipc/daemon/quit)'
 ```
 
 ---
@@ -1481,7 +1583,7 @@ verso --no-spawn -e '(daemon/quit)'
 |---|---|
 | `ctest --test-dir build --output-on-failure` | `verso-tests` native + Janet core integration tests |
 | `build/verso-tests` | standalone binary for core unit tests |
-| `bash tests/test_ipc_e2e.sh` | full daemon lifecycle, IPC, keybindings, password PDFs, auto-reload, sessions, REPL/window/split regressions |
+| `bash tests/test_ipc_e2e.sh` | full daemon lifecycle, IPC, keybindings, password PDFs, auto-reload, sessions, REPL buffer/split regressions |
 | `bash tests/test_user_library.sh` | opt-in: real `~/docs/books/Kindle` Calibre merge and a real CBZ from `~/dl`; skips when absent |
 | `python3 tests/test_portal_dbus.py` | 3-tier isolated D-Bus portal file chooser tests (desktop, impl backend, fallback) |
 | `bash tests/test_visual_audit.sh` | headless capture of 4 focused screenshots (password prompt, M-x prompt, circular magnifier, Calibre series grid) |
@@ -1489,14 +1591,14 @@ verso --no-spawn -e '(daemon/quit)'
 
 `verso-tests` isolates `XDG_CONFIG_HOME`/`CACHE`/`DATA`, sets `VERSO_DB_PATH` to a temp DB, and sets
 `VERSO_NO_AUTO_DOWNLOAD=1`. It asserts VM GC/pcall behavior, fuzzy/orderless/json/crypto/zip, SQLite
-WAL + FTS5, PDF/EPUB/CBZ loading and password/reload, OCR, Calibre, portal spec, HTTP + fs/watch + img,
+WAL + FTS5, PDF/EPUB/CBZ loading and password/reload, OCR, Calibre, portal spec, HTTP + fs/watch/set + img,
 Discord RPC IPC mock framing, runtime config/theme/CSS/analytics/Yomitan/dialogue/counts/frecency/short labels,
 colorized log markup/zoom, rotating dashboard accents, and quiet search clearance. The E2E shell test
-exercises all registered commands (excluding destructive/blocking dialogs) and every leaf of `doom-leader-map`.
+exercises all registered commands (excluding destructive/blocking dialogs) and every leaf of `leader-map`.
 
 ### Real keyboard testing
 
-`sim/key` injects events through window dispatch and overlay handlers without exercising compositor
+`test/input/key` injects events through window dispatch and overlay handlers without exercising compositor
 IME / text-input focus transitions directly. For Wayland keyboard input verification, focus the verso
 window in your compositor and send synthetic keystrokes (for example with `wtype`). `OverlayPanel::set_items`
 restores entry focus, end caret position, and empty text selection after every list rebuild so
@@ -1504,52 +1606,52 @@ type-ahead never clobbers the query.
 
 ### Simulation and visual auditing
 
-`sim/*` cfuns plus `frame/screenshot` are registered only with `VERSO_TEST_MODE=1` and drive UI states directly from Janet for automated functional and
+`test/*` cfuns (including `test/frame/screenshot`) are registered only with `VERSO_TEST_MODE=1` and drive UI states directly from Janet for automated functional and
 visual verification:
 
 ```janet
-(def fid (frame/current))
-(def bid (pane/get-buf (frame/active-pane fid)))
+(def fid (frame/window/current))
+(def bid (pane/buffer/get (frame/focus/pane fid)))
 
-# keyboard & REPL/Corfu simulation
-(sim/key fid "SPC")
-(sim/key fid "f")
-(sim/key fid "o")
-(sim/repl-text fid "doc/")
-(sim/corfu-hover fid 0)
-(sim/corfu-state fid)
+# keyboard & REPL/completion simulation
+(test/input/key fid "SPC")
+(test/input/key fid "f")
+(test/input/key fid "o")
+(test/repl/text fid "doc/")
+(test/completion/hover fid 0)
+(test/completion/state fid)
 
 # pointer
-(sim/click bid 320 240)             # left click (link preview)
-(sim/click bid 320 240 1 2)         # double click (link activate)
-(sim/click bid 320 240 3)           # right click (cancel)
+(test/input/click bid 320 240)             # left click (link preview)
+(test/input/click bid 320 240 1 2)         # double click (link activate)
+(test/input/click bid 320 240 3)           # right click (cancel)
 
 # zoom anchoring
-(sim/zoom-at bid 1.75 400 300)
+(test/view/zoom-at bid 1.75 400 300)
 
 # picker state inspection
-(overlay/state)
-(overlay/set-query "doc/zoom")
-(overlay/move 1)
-(overlay/activate)
+(overlay/state/get)
+(overlay/query/set "doc/zoom")
+(overlay/selection/move 1)
+(overlay/selection/activate)
 
 # capture
-(frame/screenshot fid "/tmp/verso-shot.png")
-(frame/screenshot "/tmp/verso-shot.png")   # current frame
+(test/frame/screenshot fid "/tmp/verso-shot.png")
+(test/frame/screenshot "/tmp/verso-shot.png")   # current frame
 ```
 
 Key strings: modifiers `C-`, `M-`, `S-`; names `SPC ESC RET TAB BS DEL UP DOWN LEFT RIGHT HOME END
-PGUP PGDN`; single characters; canonical key symbol names like `F11`. `sim/click` button 3 runs
+PGUP PGDN`; single characters; canonical key symbol names like `F11`. `test/input/click` button 3 runs
 `Frame::handle_cancel_action`; buttons 8/9 are jump back/forward.
 
 Inspection helpers for checking overlaps and chrome geometry:
 
-- `doc/screen-point` — document bbox → widget rect (popover/hint placement).
-- `doc/visible-pages` — currently visible page numbers.
-- `doc/caret-anchor` — visible viewport text anchor used by caret initialization.
-- `overlay/state` — picker mode/query/selection/count.
-- `sim/corfu-state` — REPL drawer and completion/hover popup state.
-- `frame/chrome-state` — visible chrome booleans.
+- `doc/region/screen-point` — document bbox → widget rect (popover/hint placement).
+- `doc/page/visible` — currently visible page numbers.
+- `doc/state/caret-anchor` — visible viewport text anchor used by caret initialization.
+- `overlay/state/get` — picker mode/query/selection/count.
+- `test/completion/state` — completion/hover popup state.
+- `frame/chrome/state` — visible chrome booleans.
 - `config/last-css` — active generated stylesheet.
 - `*Log*` buffer via `log/get-text` — timestamped event and error stream.
 
@@ -1560,7 +1662,7 @@ clean `M-x` overlay, circular magnifier lens, and series-grouped Calibre grid) f
 
 ## 15. Architecture and runtime conventions
 
-Key invariants maintained across the v0.3 codebase:
+Key invariants maintained across the v0.4 codebase:
 
 - **Chrome minimalism & dashboard hiding:** `*Welcome*` hides headerline and modeline automatically
   unless Zen mode is active. Mode badges (`NORMAL`, `CARET`, `VISUAL`, `HINT`) render as colored bold
@@ -1575,30 +1677,33 @@ Key invariants maintained across the v0.3 codebase:
 - **Continuous scroll & circular magnifier:** documents operate exclusively in continuous scroll mode;
   `doc_view.cpp` separates 1:1 surface scroll deltas (`GDK_SCROLL_UNIT_SURFACE`) from smooth wheel easing
   (`GDK_SCROLL_UNIT_WHEEL` governed by `:smooth-scroll`), uses frame-clock timestamps for easing, and defers
-  `:on-page-turn` emission until easing settles; `storage.janet` refines initial open fit after 80 ms and
+  `:on-page-turn` emission until easing settles; `storage.janet` applies one fit on document open and
   debounces session saves by 300 ms. `draw_magnifier` composites a GPU-clipped circular lens directly over
   visible pages using high-DPI tiles and active recolor shaders.
 - **Navigation, peeking & viewport caret:** `J` / `K` step forward/backward by page; `g k` invokes
-  smart lookup/peek and `SPC s p` peeks links at point. Inline previews (`doc/render-region`) apply
+  smart lookup/peek and `SPC s p` peeks links at point. Inline previews (`doc/region/render`) apply
   the active `:dark`, `:sepia`, or `:none` recolor transform and match themed popover surfaces.
-  `init-caret` anchors `v` on the active search hit or `(doc/caret-anchor bid)` inside the visible
+  `init-caret` anchors `v` on the active search hit or `(doc/state/caret-anchor bid)` inside the visible
   viewport rather than jumping to page index `0`.
-- **REPL & Corfu completions:** Corfu lists display symbol names cleanly without inline doc bloat,
-  revealing full documentation in a scrollable side hover popup (`.lr-corfu-doc-popup`). `ESC`/`C-g`
-  dismisses the suggestion only; `repl/toggle` closes the REPL. `:repl-display :window` opens the REPL
-  as a normal buffer in the current pane (no auto-split — split manually first if desired).
+- **REPL & symbol completions:** the completion list displays symbol names cleanly without inline doc
+  bloat, revealing full documentation in a scrollable side hover popup (`.lr-completion-doc-popup`).
+  `ESC`/`C-g` dismisses the suggestion only. The REPL is a normal `:repl` buffer: `repl/toggle`
+  swaps the current pane's buffer, while `repl/popup` (`SPC r b`) splits and switches into a new bottom
+  pane. All key semantics live in Janet hooks (`:repl-key`, `:overlay-key`, `:on-cancel`); C++ only
+  normalizes keys and runs readline byte-editing.
 - **Colorized `*Logs*`:** `log.janet` emits Pango-marked timestamped lines via
-  `text/append-markup`; font size comes from `:ui-log-font-size` (default `16`), `:log-mode` provides
-  vim-style scrolling/search/yank keys, and there is no `c` clear binding.
-- **3-tier file picker:** `portal/open-file` tries `org.freedesktop.portal.Desktop`, then discovered
+  `text/content/markup-append`; font size comes from `:ui-log-font-size` (default `16`), `:log-mode` provides
+  vim-style scrolling/search/copy keys, and there is no `c` clear binding; log search uses in-buffer
+  `/`, `n`, `N`, `ESC`/`C-g` (no command-registry entries).
+- **3-tier file picker:** `portal/file/open` tries `org.freedesktop.portal.Desktop`, then discovered
   `org.freedesktop.impl.portal.desktop.*` backends (3 s timeout), then invokes `:fallback` so
   `commands/file-browser` opens the in-app navigator cleanly.
 - **Discord Rich Presence:** native Unix socket RPC client (`discord/*`) driven by `plugins/discord.janet`
   with 1.5 s debounced updates and 30 s reconnect backoff.
 - **Boundary conventions to keep in mind:**
-  - `ocr/document` rows in `ocr_pages_fts` are append-only (repeated runs insert new rows).
+  - `ocr/document/run` rows in `ocr_pages_fts` are append-only (repeated runs insert new rows).
   - `calibre/load-library` returns file path in `:id` and numeric row ID in `:calibre-id`.
-  - `json/decode` emits keyword keys; `json/encode` emits plain string keys.
+  - `json/value/decode` emits keyword keys; `json/value/encode` emits plain string keys.
   - `os/date :month` is 0-based; `string/slice` and `length` operate on UTF-8 bytes.
 
 ---
@@ -1609,8 +1714,8 @@ Key invariants maintained across the v0.3 codebase:
 
 1. `(defcmd my/command "One-line description" [&opt arg] ...)` in the most relevant runtime module,
    or in a new module imported from `init.janet`.
-2. Bind it: `(bind-global "C-x" "my/command")` or add a leaf to `doom-leader-map`.
-3. Add a short label to `modes/short-labels` so which-key stays terse.
+2. Bind it: `(bind-global "C-x" "my/command")` or add a leaf to `leader-map`.
+3. Add a short label to `modes/short-labels` so key-hints stays terse.
 4. It is automatically in `M-x` and `SPC h b`.
 
 ### Add a keybinding
@@ -1618,7 +1723,7 @@ Key invariants maintained across the v0.3 codebase:
 - Single key in a mode's `:keymap` (string command name or function).
 - Prefix: nested table with `:_label "+group"`.
 - Use `bind-global` for globals, `bind-overlay` for overlay-only keys.
-- Key names follow `parse_key_str` (see [§6.12](#612-daemon-and-sim)).
+- Key names follow `parse_key_str` (see [§6.12](#612-ipc-and-test-test-only-helpers)).
 
 ### Add a hook listener
 
@@ -1645,7 +1750,7 @@ redraw chrome, fire `(hook/run :on-header-refresh)` or use `:on-opt-change`.
 ```janet
 (defcmd my/picker "Pick something" []
   (let [items @[{:id "a" :title "Alpha" :frec-key "alpha"} ...]]
-    (overlay/open {:mode :picker :preset :compact
+    (overlay/session/open {:mode :picker :preset :compact
                    :items (fn [q] (completion/rank-items "my-scope" q items 100))
                    :on-select (fn [item]
                                 (completion/record-usage "my-scope" (or (item :frec-key) (item :id)))
@@ -1656,8 +1761,8 @@ redraw chrome, fire `(hook/run :on-header-refresh)` or use `:on-opt-change`.
 
 ```janet
 (var accepted false)
-(def orig (get-opt :theme :verso-dark))
-(overlay/open {:mode :picker
+(def orig (get-opt :theme :dark))
+(overlay/session/open {:mode :picker
                :on-highlight (fn [it] (theme/load (it :id) true))   # preview
                :on-select (fn [it] (set accepted true) (theme/load (it :id)))
                :on-close (fn [] (unless accepted (theme/load orig true)))})
@@ -1671,8 +1776,8 @@ an event with `(mode/enable buf-id :my-mode)`. To enable automatically for docum
 
 ### Add a canvas/overlay drawing feature
 
-Build draw ops with `(def ops @[...])` and call `(canvas/draw buf-id ops)` or
-`(overlay/draw-page-layer buf-id :my-layer ops)`. Use `theme/palette` for colors, add hex alpha for
+Build draw ops with `(def ops @[...])` and call `(canvas/render/draw buf-id ops)` or
+`(overlay/layer/draw buf-id :my-layer ops)`. Use `theme/palette` for colors, add hex alpha for
 translucency, redraw on `:on-canvas-resize` and `:on-theme-change`.
 
 ### Add a theme
@@ -1684,42 +1789,44 @@ translucency, redraw on `:on-canvas-resize` and `:on-theme-change`.
 
 ```sh
 verso --no-spawn -e '(my/command)'
-VERSO_TEST_MODE=1 verso --no-spawn -e '(sim/key (frame/current) "SPC")'
-VERSO_TEST_MODE=1 verso --no-spawn -e '(frame/screenshot "/tmp/check.png")'
+VERSO_TEST_MODE=1 verso --no-spawn -e '(test/input/key (frame/window/current) "SPC")'
+VERSO_TEST_MODE=1 verso --no-spawn -e '(test/frame/screenshot "/tmp/check.png")'
 ctest --test-dir build --output-on-failure
 ```
 
 ---
 
-## 16a. Orchestration owned by Janet (native core stays minimal)
+## 17. Orchestration owned by Janet (native core stays minimal)
 
 Recent v0.4 work deliberately moved policy out of C++ into Janet using existing primitives:
 
-- **Post-split normalization:** `(pane/split …)` is followed by `(sys/timer 80 (fn [] (pane/balance)))` in
-  `vim.janet` and `session.janet`, so both sides of a new split settle at 50/50 (calling `pane/balance`
-  immediately can race GTK allocation).
-- **Definition popover scrolling:** global `C-n`/`C-p` bindings call `(ui/popover-scroll 72/-72)`;
-  the old C++ key-controller branch was removed. The REPL entry keeps its own readline/Corfu bindings
+- **Split normalization is explicit:** `pane/layout/balance` is a Janet command (`SPC w =` /
+  `C-w =`); the old 80 ms post-split rebalance timers were removed. `repl/popup` uses
+  `window/split-and-switch` to split and focus the new bottom pane in one step.
+- **Key policy is entirely in Janet:** `:repl-key` (`repl.janet`), `:overlay-key` and `:on-cancel`
+  (`overlay.janet`), plus `dispatch-key` (`modes.janet`) decide every key's meaning. C++ only
+  normalizes key strings and runs readline byte-editing for unconsumed REPL-entry keys
   (`src/ui/readline_keys.hpp`).
+- **Definition popover scrolling:** global `C-n`/`C-p` bindings call `(ui/popover/scroll 72/-72)`;
+  the old C++ key-controller branch was removed. The REPL entry keeps its own readline/completion bindings.
 - **Popover width:** callers pass `:max-w (get-opt :overlay-width)` instead of hardcoded pixel widths.
-- **Window title:** `ui.janet` calls `(ui/set-headerline …)` on `:on-buf-switch`/`:on-doc-open`;
+- **Window title:** `ui.janet` calls `(ui/headerline/set …)` on `:on-buf-switch`/`:on-doc-open`;
   `Frame::set_headerline` only applies the string to GTK.
 - **Buffer close fallback:** `buf/on-last-closed` in `library.janet` chooses `*Library*` when the last
   non-internal buffer is destroyed. Pane-close fallback remains structural (sibling pane) in C++.
-- **No process monitor:** there is no `proc/stats` or per-buffer monitor buffer; `proc/*` is only
-  `spawn-lines` and `kill`.
 - **Sharp UI:** every `border-radius` in generated and static CSS is `0px`, including the mini audio bar.
 
-## 17. Quick reference and gotchas
+## 18. Quick reference and gotchas
 
 ### Namespace index
 
 | Prefix | Provider | What it is |
 |---|---|---|
-| `frame/`, `pane/`, `buf/`, `text/`, `doc/`, `canvas/`, `list/`, `overlay/`, `ui/`, `input/`, `sys/`, `db/`, `daemon/` | `src/janet/bindings.cpp` | Native core cfuns (`sim/*` and `frame/screenshot` only with `VERSO_TEST_MODE=1`) |
-| `http/`, `json/`, `fs/`, `fuzzy/`, `orderless/`, `img/`, `zip/`, `yomitan/`, `crypto/`, `portal/`, `ocr/`, `discord/` | `src/ext/*.cpp` | Extension cfuns |
-| Calibre ingestion | `runtime/plugins/calibre.janet` | Pure Janet: `calibre/load-library` uses `ATTACH DATABASE` + `db/query` |
-| `hook/`, `commands/`, `modes/`, `config/`, `theme/`, `completion/`, `storage/`, `session/`, `analytics/`, `log/`, `welcome/`, `library/`, `vim/`-helpers, `footnote/`, `ocr/*`, `yomitan/*`, `discord/*` | `runtime/*.janet` | Janet runtime |
+| `frame/`, `pane/`, `buf/`, `text/`, `doc/`, `canvas/`, `list/`, `overlay/`, `ui/`, `input/`, `sys/`, `db/`, `ipc/`, `repl/` | `src/janet/bindings.cpp` | Native core cfuns (`test/*` only with `VERSO_TEST_MODE=1`) |
+| `http/`, `json/`, `fs/`, `fuzzy/`, `orderless/`, `img/`, `zip/`, `yomitan/`, `crypto/`, `encoding/`, `portal/`, `ocr/`, `discord/`, `audio/`, `proc/` | `src/ext/*.cpp` | Extension cfuns |
+| Calibre ingestion | `runtime/plugins/calibre.janet` | Pure Janet: `calibre/load-library` uses `ATTACH DATABASE` + `db/sql/query` |
+| `hook/`, `commands/`, `modes/`, `config/`, `theme/`, `completion/`, `overlay/`, `storage/`, `session/`, `analytics/`, `log/`, `welcome/`, `library/`, `vim/`-helpers, `footnote/` (core) | `runtime/*.janet` | Janet runtime + core modules |
+| `dialogue/`, `ocr/*`, `yomitan/*`, `calibre/*`, `comix/*`, `discord/*`, `magnifier/*`, `tts/*` | `runtime/plugins/*.janet` | Janet plugins |
 | core (`string/*`, `array/*`, `table/*`, `math/*`, `os/*`, `buffer/*`, `sort`, `map`, `filter`, `find`, `get`, `put`, …) | Janet core env | Language standard library |
 
 ### Top gotchas
@@ -1730,13 +1837,13 @@ Recent v0.4 work deliberately moved policy out of C++ into Janet using existing 
 4. Ranges and slices use an **exclusive end**; `for i 0 n` stops before `n`.
 5. String `length`/`slice` are **byte**-based, not Unicode-character-based.
 6. `os/date` `:month` is 0-based.
-7. `true?` means exactly `true`; `:continuous` is truthy but not `true?`.
+7. `true?` means exactly `true`; other truthy values (including keywords) are not `true?`.
 8. `and`/`or` return values, not booleans.
 9. `string/find` returns an index — `0` is truthy in Janet.
 10. `try` handlers are `([err fiber] ...)`; `defer` always runs; `prompt`/`return` give early exit.
 11. `|` short functions: `$` / `$0` / `$1`; `;` splices; `~`/`,` are macro quote/unquote.
-12. `json/decode` → keyword keys; `json/encode` → string keys.
-13. `portal/open-file` may call back with `:fallback`; `json`/`orderless` are app-provided, not core.
+12. `json/value/decode` → keyword keys; `json/value/encode` → string keys.
+13. `portal/file/open` may call back with `:fallback`; `json`/`orderless` are app-provided, not core.
 14. IDs are numbers and `nil` means "missing"; callbacks run on the main event loop thread.
 15. `defn-`/`def-` are private and survive `:prefix ""` imports without collisions.
 16. Late-bound refs (`commands/open-path`, `commands/file-browser`) avoid dynamic-binding surprises across async callbacks.
@@ -1745,9 +1852,9 @@ Recent v0.4 work deliberately moved policy out of C++ into Janet using existing 
 
 | Question | File |
 |---|---|
-| "What keys exist?" | `runtime/vim.janet` (`doc-common-keymap`, `doom-leader-map`) |
+| "What keys exist?" | `runtime/vim.janet` (`doc-common-keymap`, `leader-map`) |
 | "Why didn't my command run?" | `runtime/commands.janet`, `runtime/modes.janet::dispatch-key` |
-| "What data does `doc/info` have?" | §8 above; `cfun_doc_info` in `bindings.cpp` |
+| "What data does `doc/state/info` have?" | §8 above; `cfun_doc_info` in `bindings.cpp` |
 | "How do I style it?" | `config/build-theme-css`, `src/ui/theme_css.hpp`, §11 |
 | "How do I persist it?" | §12; `storage.janet`, `session.janet` |
 | "How do I test it?" | §14; `tests/test_core.cpp`, `tests/test_ipc_e2e.sh`, `tests/test_visual_audit.sh` |

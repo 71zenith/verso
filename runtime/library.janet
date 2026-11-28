@@ -11,6 +11,13 @@
 (var library/buf-id nil)
 (var library/layout :grid)
 (var library/items @[])
+
+(defn library/stats []
+  (def series @{})
+  (each it library/items
+    (def s (string/trim (or (it :series) "")))
+    (when (not (empty? s)) (put series s true)))
+  @{:books (length library/items) :series (length series)})
 (def library/calibre-cache @{})
 (def library/pending-covers @{})
 
@@ -33,7 +40,7 @@
   (def author (or (get row :author) ""))
   (def total (or (get row :total_pages) (get row :total-pages) 0))
   (def page (or (get row :page) 1))
-  (def doc-hash (get row :hash (when (not (empty? path)) (crypto/xxhash path))))
+  (def doc-hash (get row :hash (when (not (empty? path)) (crypto/hash/xxhash path))))
   (def prog (if (> total 0) (min 1.0 (max 0.0 (/ page total))) 0.0))
   (def pct-str (if (> total 0) (string/format "%d%%" (math/round (* 100 prog))) ""))
   (def eta (if (and doc-hash (> total 0)) (analytics/book-eta doc-hash page total) ""))
@@ -59,15 +66,15 @@
                  (not (get library/pending-covers path)))
         (ensure-dir cov-dir)
         (put library/pending-covers path true)
-        (doc/extract-cover path cov-cache 220
+        (doc/cover/extract path cov-cache 220
           (fn [ok _out]
             (put library/pending-covers path nil)
             (when (and ok library/buf-id)
               (each it library/items
                 (when (= (it :path) path)
                   (put it :thumb-path cov-cache)))
-              (when (= library/buf-id (when-let [fid (frame/current) pid (frame/active-pane fid)] (pane/get-buf pid)))
-                (list/set-items library/buf-id library/items))))))))
+              (when (= library/buf-id (when-let [fid (frame/window/current) pid (frame/focus/pane fid)] (pane/buffer/get pid)))
+                (list/items/set library/buf-id library/items))))))))
 
   (def series (string/trim (or (get row :series) "")))
   (def sidx (or (get row :series-index) (get row :series_index)))
@@ -87,7 +94,7 @@
   (def by-path @{})
   # 1. Local SQLite library + sessions
   (def rows
-    (db/query
+    (db/sql/query
       "SELECT lb.path, lb.title, lb.author, lb.series, lb.tags, lb.thumb_path, lb.total_pages,
               d.hash, COALESCE(s.page, 1) AS page, COALESCE(s.updated_at, lb.added_at, 0) AS sort_ts
        FROM library_books lb
@@ -143,7 +150,7 @@
                    (string/ascii-lower (or (b :title) ""))))))))
   (set library/items out)
   (when library/buf-id
-    (list/set-items library/buf-id library/items))
+    (list/items/set library/buf-id library/items))
   out)
 
 (defcmd library/refresh "Refresh *Library* catalog and merge Calibre metadata" []
@@ -153,7 +160,7 @@
     (calibre/load-library cdir
       (fn [books err]
         (if err
-          (ui/notify :warn (string "Calibre: " err) {:timeout-ms 2000})
+          (ui/notification/send :warn (string "Calibre: " err) {:timeout-ms 2000})
           (do
             (table/clear library/calibre-cache)
             (each b books
@@ -170,14 +177,14 @@
 (defcmd library/toggle-view "Toggle *Library* between series-grouped grid and list layout" []
   (set library/layout (if (= library/layout :grid) :list :grid))
   (when library/buf-id
-    (list/set-layout library/buf-id (library/layout-kind library/layout) {:cols 4 :thumb-h 190})
-    (ui/notify :info (string "Library layout: " (string library/layout)) {:timeout-ms 1200})))
+    (list/layout/set library/buf-id (library/layout-kind library/layout) {:cols 4 :thumb-h 190})
+    (ui/notification/send :info (string "Library layout: " (string library/layout)) {:timeout-ms 1200})))
 
 (defcmd library/filter "Filter *Library* catalog using Orderless" []
   (library/rebuild-items)
-  (def fid (frame/current))
-  (def pid (when fid (frame/active-pane fid)))
-  (overlay/open
+  (def fid (frame/window/current))
+  (def pid (when fid (frame/focus/pane fid)))
+  (overlay/session/open
     {:mode :picker
      :preset :wide
      :items (fn [q]
@@ -185,47 +192,47 @@
      :on-select (fn [item]
                   (when (and (or (table? item) (struct? item)) (item :path))
                     (completion/record-usage "library" (item :path))
-                    (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/open)]
+                    (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)]
                       (open-fn (item :path) pid))))}))
 
 (defcmd library/clear-filter "Reset *Library* list and jump to top item" []
   (library/rebuild-items)
   (when library/buf-id
-    (list/select-index library/buf-id 0)))
+    (list/selection/index library/buf-id 0)))
 
 (defmode :library-mode
-  {:keymap @{"h" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id -1 0)))
-             "l" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 1 0)))
-             "j" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 0 1)))
-             "k" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 0 -1)))
-             "LEFT" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id -1 0)))
-             "RIGHT" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 1 0)))
-             "DOWN" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 0 1)))
-             "UP" (fn [_cnt _] (when library/buf-id (list/move-selection library/buf-id 0 -1)))
-             "RET" (fn [_cnt _] (when library/buf-id (list/activate-selected library/buf-id)))
+  {:keymap @{"h" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id -1 0)))
+             "l" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 1 0)))
+             "j" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 0 1)))
+             "k" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 0 -1)))
+             "LEFT" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id -1 0)))
+             "RIGHT" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 1 0)))
+             "DOWN" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 0 1)))
+             "UP" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 0 -1)))
+             "RET" (fn [_cnt _] (when library/buf-id (list/activation/trigger library/buf-id)))
              "v" "library/toggle-view"
              "/" "library/filter"
-             "]" (fn [cnt _] (when library/buf-id (list/jump-section library/buf-id (max 1 (or cnt 1)))))
-             "[" (fn [cnt _] (when library/buf-id (list/jump-section library/buf-id (- (max 1 (or cnt 1))))))
-             "d" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* 0.5 (max 1 (or cnt 1))))))
-             "C-d" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* 0.5 (max 1 (or cnt 1))))))
-             "u" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* -0.5 (max 1 (or cnt 1))))))
-             "C-u" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* -0.5 (max 1 (or cnt 1))))))
-             "C-f" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* 1.0 (max 1 (or cnt 1))))))
-             "PGDN" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* 1.0 (max 1 (or cnt 1))))))
-             "C-b" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* -1.0 (max 1 (or cnt 1))))))
-             "PGUP" (fn [cnt _] (when library/buf-id (list/scroll-page library/buf-id (* -1.0 (max 1 (or cnt 1))))))
-             "HOME" (fn [_cnt _] (when library/buf-id (list/select-index library/buf-id 0)))
+             "]" (fn [cnt _] (when library/buf-id (list/navigation/section library/buf-id (max 1 (or cnt 1)))))
+             "[" (fn [cnt _] (when library/buf-id (list/navigation/section library/buf-id (- (max 1 (or cnt 1))))))
+             "d" (fn [cnt _] (when library/buf-id (list/navigation/page library/buf-id (* 0.5 (max 1 (or cnt 1))))))
+             "C-d" (fn [cnt _] (when library/buf-id (list/navigation/page library/buf-id (* 0.5 (max 1 (or cnt 1))))))
+             "u" (fn [cnt _] (when library/buf-id (list/navigation/page library/buf-id (* -0.5 (max 1 (or cnt 1))))))
+             "C-u" (fn [cnt _] (when library/buf-id (list/navigation/page library/buf-id (* -0.5 (max 1 (or cnt 1))))))
+             "C-f" (fn [cnt _] (when library/buf-id (list/navigation/page library/buf-id (* 1.0 (max 1 (or cnt 1))))))
+             "PGDN" (fn [cnt _] (when library/buf-id (list/navigation/page library/buf-id (* 1.0 (max 1 (or cnt 1))))))
+             "C-b" (fn [cnt _] (when library/buf-id (list/navigation/page library/buf-id (* -1.0 (max 1 (or cnt 1))))))
+             "PGUP" (fn [cnt _] (when library/buf-id (list/navigation/page library/buf-id (* -1.0 (max 1 (or cnt 1))))))
+             "HOME" (fn [_cnt _] (when library/buf-id (list/selection/index library/buf-id 0)))
              "G" (fn [_cnt _] (when (and library/buf-id (> (length library/items) 0))
-                                (list/select-index library/buf-id (- (length library/items) 1))))
+                                (list/selection/index library/buf-id (- (length library/items) 1))))
              "END" (fn [_cnt _] (when (and library/buf-id (> (length library/items) 0))
-                                  (list/select-index library/buf-id (- (length library/items) 1))))
+                                  (list/selection/index library/buf-id (- (length library/items) 1))))
              "ESC" "library/clear-filter"
-             "g" @{"g" (fn [_cnt _] (when library/buf-id (list/select-index library/buf-id 0)))
+             "g" @{"g" (fn [_cnt _] (when library/buf-id (list/selection/index library/buf-id 0)))
                    "e" (fn [_cnt _] (when (and library/buf-id (> (length library/items) 0))
-                                      (list/select-index library/buf-id (- (length library/items) 1))))
-                   "n" (fn [cnt _] (when library/buf-id (list/jump-section library/buf-id (max 1 (or cnt 1)))))
-                   "p" (fn [cnt _] (when library/buf-id (list/jump-section library/buf-id (- (max 1 (or cnt 1))))))
+                                      (list/selection/index library/buf-id (- (length library/items) 1))))
+                   "n" (fn [cnt _] (when library/buf-id (list/navigation/section library/buf-id (max 1 (or cnt 1)))))
+                   "p" (fn [cnt _] (when library/buf-id (list/navigation/section library/buf-id (- (max 1 (or cnt 1))))))
                    "r" "library/refresh"
                    "v" "library/toggle-view"
                    "0" "library/clear-filter"
@@ -233,17 +240,17 @@
    :modeline "LIB"})
 
 (defn library/ensure-buffer []
-  (def alive? (and library/buf-id (find |(= $ library/buf-id) (buf/list))))
+  (def alive? (and library/buf-id (find |(= $ library/buf-id) (buf/lifecycle/list))))
   (unless alive?
-    (set library/buf-id (buf/create :grid {:title "*Library*" :internal true}))
-    (list/set-layout library/buf-id (library/layout-kind library/layout) {:cols 4 :thumb-h 190})
-    (list/on-activate library/buf-id
+    (set library/buf-id (buf/lifecycle/create :grid {:title "*Library*" :internal true}))
+    (list/layout/set library/buf-id (library/layout-kind library/layout) {:cols 4 :thumb-h 190})
+    (list/activation/set library/buf-id
       (fn [item]
         (when (and (or (table? item) (struct? item)) (item :path))
           (completion/record-usage "library" (item :path))
-          (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/open)
-                fid (frame/current)
-                pid (when fid (frame/active-pane fid))]
+          (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)
+                fid (frame/window/current)
+                pid (when fid (frame/focus/pane fid))]
             (open-fn (item :path) pid)))))
     (mode/enable library/buf-id :library-mode))
   library/buf-id)
@@ -251,13 +258,13 @@
 (defcmd library/open "Open *Library* book browser" []
   (def bid (library/ensure-buffer))
   (library/refresh)
-  (when-let [fid (frame/current)
-             pid (frame/active-pane fid)]
-    (pane/set-buf pid bid))
+  (when-let [fid (frame/window/current)
+             pid (frame/focus/pane fid)]
+    (pane/buffer/set pid bid))
   bid)
 
 # C++ destroy_buffer fallback when no non-internal buffer remains open
-(defn buf/on-last-closed []
+(defn buf/on-last-closed [&opt _closing-bid]
   (def bid (library/ensure-buffer))
   (library/rebuild-items)
   bid)

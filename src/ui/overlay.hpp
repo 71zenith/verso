@@ -19,7 +19,7 @@ enum class OverlayMode {
     Eval,
 };
 
-enum class MarginaliaMode {
+enum class MetaMode {
     Full,
     Compact,
     Hidden,
@@ -43,7 +43,8 @@ public:
     GtkWidget *widget() const { return root_; }
     bool is_open() const { return mode_ != OverlayMode::None; }
     OverlayMode mode() const { return mode_; }
-    MarginaliaMode marginalia_mode() const { return marginalia_; }
+    // Stable keyword form of the mode, passed verbatim to Janet hooks.
+    const char *mode_keyword() const;
 
     void open(FrameId owner_frame, Janet opts);
     void close(bool invoke_callback = true);
@@ -54,8 +55,13 @@ public:
     double list_scroll_value() const;
     bool accept_eval_completion();
     void activate_selected();
-    void cycle_marginalia();
-    void set_marginalia_mode(MarginaliaMode mode);
+    // Narrow primitives invoked by Janet cfuns; they contain no key policy.
+    bool history_prev();
+    bool history_next();
+    void refresh_completions();
+    void focus_entry();
+    void cycle_meta();
+    void set_meta_mode(MetaMode mode);
     void set_default_width(int px);
     bool handle_key(guint keyval, GdkModifierType state);
     std::string current_query() const;
@@ -84,7 +90,7 @@ private:
 
     FrameId owner_frame_ = 0;
     OverlayMode mode_ = OverlayMode::None;
-    MarginaliaMode marginalia_ = MarginaliaMode::Compact;
+    MetaMode meta_ = MetaMode::Compact;
     int default_width_ = 640;
     bool prev_capture_mode_ = true;
     bool updating_text_ = false;

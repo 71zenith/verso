@@ -6,10 +6,10 @@
 (import config :prefix "")
 
 (defn- active-doc-buf []
-  (when-let [fid (frame/current)
-             pid (frame/active-pane fid)
-             bid (pane/get-buf pid)]
-    (when (= (buf/type bid) :document)
+  (when-let [fid (frame/window/current)
+             pid (frame/focus/pane fid)
+             bid (pane/buffer/get pid)]
+    (when (= (buf/state/type bid) :document)
       bid)))
 
 (defn magnifier/sync-opts []
@@ -19,18 +19,18 @@
   (def bw (max 1.0 (min 6.0 (or (get-opt :magnifier-border-width) 2.0))))
   (def bc (let [v (get-opt :magnifier-border-color nil)]
             (if (and (string? v) (not (empty? v))) v (or (pal :base0B) "#5fafff"))))
-  (doc/set-magnifier-opts {:radius r :zoom z :border-color bc :border-width bw}))
+  (doc/magnifier/opts-set {:radius r :zoom z :border-color bc :border-width bw}))
 
 (defcmd magnifier/disable "Turn off circular magnifier lens" []
   (when-let [bid (active-doc-buf)]
-    (doc/set-magnifier bid false)
+    (doc/magnifier/set bid false)
     (mode/disable bid :magnifier-mode)))
 
 (defcmd magnifier/toggle "Toggle circular magnifier lens on active document" []
   (when-let [bid (active-doc-buf)]
     (magnifier/sync-opts)
-    (def nxt (not (doc/magnifier-active? bid)))
-    (doc/set-magnifier bid nxt)
+    (def nxt (not (doc/magnifier/active? bid)))
+    (doc/magnifier/set bid nxt)
     (if nxt
       (mode/enable bid :magnifier-mode)
       (mode/disable bid :magnifier-mode))

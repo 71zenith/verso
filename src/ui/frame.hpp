@@ -13,6 +13,12 @@
 
 namespace lr {
 
+// Mechanical keyval -> key-string translation only; no command policy.
+std::string normalize_key_event(guint keyval, GdkModifierType state);
+// Also encodes Shift as "S-" in modified keys (C-S-n, S-TAB) to keep chords distinct.
+std::string normalize_overlay_key_event(guint keyval, GdkModifierType state);
+bool parse_key_str(const std::string &key_str, guint &keyval_out, GdkModifierType &state_out);
+
 struct SidebarItem {
     std::string title;
     int page = 1;
@@ -20,7 +26,7 @@ struct SidebarItem {
     std::string meta;
 };
 
-struct CorfuItem {
+struct CompletionItem {
     std::string sym;
     std::string kind;
     std::string doc;
@@ -81,16 +87,15 @@ public:
     void set_sidebar_width(int px);
     bool is_sidebar_open() const { return sidebar_mode_ != "none"; }
 
-    void toggle_repl(bool show);
-    bool is_repl_open() const { return repl_open_; }
-    int repl_height() const;
-    void set_repl_height(int px);
     void append_repl_line(const std::string &line);
     void append_repl_markup(const std::string &markup);
     void append_repl_raw(const std::string &text);
     void clear_repl_display();
+    void scroll_repl_by(double dy);
     const std::vector<std::string> &repl_cmd_history() const { return repl_cmd_history_; }
     void set_repl_cmd_history(const std::vector<std::string> &hist);
+    void repl_history_move(int delta);
+    void repl_exit_input();
     GtkWidget *create_repl_pane_widget(PaneId pid, BufId bid);
     void set_fullscreen(bool fs);
     bool is_fullscreen() const { return fullscreen_; }
@@ -109,36 +114,44 @@ public:
     bool simulate_key_str(const std::string &key_str);
     bool simulate_repl_text(const std::string &text);
     bool simulate_repl_eval(const std::string &code);
-    bool simulate_corfu_hover(int idx);
-    bool is_corfu_visible() const { return corfu_visible_; }
-    bool is_corfu_doc_visible() const;
-    int corfu_count() const { return static_cast<int>(corfu_items_.size()); }
-    void scroll_corfu_doc(double dy);
-    double corfu_doc_scroll_value() const;
+    bool simulate_completion_hover(int idx);
+    bool is_completion_visible() const { return completion_visible_; }
+    bool is_completion_doc_visible() const;
+    void completion_move(int delta) { move_completion_selection(delta); }
+    void completion_accept() { accept_completion_selection(); }
+    void completion_hide() { hide_completion(); }
+    void completion_show() { update_completion_completions(); }
+    void completion_doc_scroll(double dy) { scroll_completion_doc(dy); }
+    int completion_count() const { return static_cast<int>(completion_items_.size()); }
+    void scroll_completion_doc(double dy);
+    double completion_doc_scroll_value() const;
     void clear_repl_history();
     std::string repl_history_text() const;
     double repl_scroll_value() const;
-    double corfu_scroll_value() const;
+    double completion_scroll_value() const;
     bool save_screenshot(const std::string &out_png_path);
     bool focus_repl_input();
 
+    bool is_closing() const { return closing_ || destroying_; }
+
 private:
     void build_ui(GtkApplication *app, const std::string &title, int width, int height, BufId initial_buf, PaneId initial_pane);
-    void update_corfu_completions();
-    bool update_corfu_doc_popup(int idx);
-    void hide_corfu();
-    void accept_corfu_selection();
-    void move_corfu_selection(int delta);
+    void schedule_destroy_notification();
+    void update_completion_completions();
+    bool update_completion_doc_popup(int idx);
+    void hide_completion();
+    void accept_completion_selection();
+    void move_completion_selection(int delta);
     std::string current_repl_token(int *out_start_pos = nullptr) const;
     GtkWidget *active_repl_entry_widget() const;
     GtkWidget *active_repl_scroll_widget() const;
     void insert_repl_buffer_impl(const char *data, size_t len, bool is_markup);
-    void exit_repl_input(GtkEntry *entry);
-    bool dispatch_key_str(const std::string &key);
+    void exit_repl_input();
+    // Simulations may precede the pane; open via Janet so the normal pane path runs.
+    GtkWidget *ensure_repl_entry_for_sim();
     void invoke_audio_bar_action(const char *action, Janet value);
     void seek_audio_from_x(double x, bool emit_action);
     void scroll_repl_to_bottom();
-    void scroll_repl_by(double dy);
 
     static void draw_progress_bar(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user_data);
     static void draw_audio_seekbar(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user_data);
@@ -149,26 +162,27 @@ private:
     static void on_audio_btn_clicked(GtkButton *btn, gpointer user_data);
     static gboolean get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widget, GdkRectangle *alloc, gpointer user_data);
     static gboolean on_close_request(GtkWindow *win, gpointer user_data);
+    static void on_window_destroy(GtkWidget *widget, gpointer user_data);
     static void on_is_active_notify(GObject *obj, GParamSpec *pspec, gpointer user_data);
     static void on_window_size_notify(GObject *obj, GParamSpec *pspec, gpointer user_data);
     static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer user_data);
-    static void on_root_motion(GtkEventControllerMotion *ctrl, double x, double y, gpointer user_data);
     static void on_right_click_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
     static void on_sidebar_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
     static void on_repl_changed(GtkEditable *editable, gpointer user_data);
     static void on_repl_activate(GtkEntry *entry, gpointer user_data);
     static gboolean on_repl_key(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer user_data);
-    static gboolean on_repl_prompt_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, gpointer user_data);
-    static void on_corfu_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
-    static void on_corfu_motion(GtkEventControllerMotion *ctrl, double x, double y, gpointer user_data);
-    static void on_corfu_leave(GtkEventControllerMotion *ctrl, gpointer user_data);
+    static void on_completion_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
+    static void on_completion_motion(GtkEventControllerMotion *ctrl, double x, double y, gpointer user_data);
+    static void on_completion_leave(GtkEventControllerMotion *ctrl, gpointer user_data);
 
     FrameId id_ = 0;
     PaneId focused_pane_ = 0;
     bool closing_ = false;
+    // Destructor sets this to stop "destroy" from scheduling teardown twice.
+    bool destroying_ = false;
+    guint destroy_idle_id_ = 0;
     bool topbar_visible_ = true;
     bool modeline_visible_ = true;
-    bool repl_open_ = false;
     bool fullscreen_ = false;
 
     GtkWidget *window_ = nullptr;
@@ -209,6 +223,7 @@ private:
     GtkWidget *audio_play_btn_ = nullptr;
     GtkWidget *audio_seek_area_ = nullptr;
     GtkWidget *audio_time_lbl_ = nullptr;
+    GtkWidget *audio_duration_lbl_ = nullptr;
     GtkWidget *audio_speaker_lbl_ = nullptr;
     GtkWidget *audio_speed_btn_ = nullptr;
     bool audio_bar_visible_ = false;
@@ -217,32 +232,28 @@ private:
     AudioBarState audio_bar_state_{};
     uint64_t audio_bar_cb_id_ = 0;
 
-    GtkWidget *repl_box_ = nullptr;
-    GtkWidget *repl_scroll_ = nullptr;
-    GtkWidget *repl_history_view_ = nullptr;
+    // Shared by all :repl panes; the pane owns the only REPL UI.
     GtkTextBuffer *repl_history_buf_ = nullptr;
     GtkTextMark *repl_end_mark_ = nullptr;
-    GtkWidget *repl_entry_ = nullptr;
     GtkWidget *active_repl_entry_ = nullptr;
     GtkWidget *active_repl_scroll_ = nullptr;
-    int repl_preferred_height_ = 260;
     std::vector<std::string> repl_cmd_history_;
     int repl_history_cursor_ = -1;
     std::string repl_draft_;
     std::string repl_kill_ring_;
     bool updating_repl_entry_ = false;
 
-    GtkWidget *corfu_popup_ = nullptr;
-    GtkWidget *corfu_scroll_ = nullptr;
-    GtkWidget *corfu_list_ = nullptr;
-    GtkWidget *corfu_doc_popup_ = nullptr;
-    GtkWidget *corfu_doc_scroll_ = nullptr;
-    GtkWidget *corfu_doc_title_ = nullptr;
-    GtkWidget *corfu_doc_body_ = nullptr;
-    std::vector<CorfuItem> corfu_items_;
-    int corfu_selected_ = -1;
-    int corfu_hovered_ = -1;
-    bool corfu_visible_ = false;
+    GtkWidget *completion_popup_ = nullptr;
+    GtkWidget *completion_scroll_ = nullptr;
+    GtkWidget *completion_list_ = nullptr;
+    GtkWidget *completion_doc_popup_ = nullptr;
+    GtkWidget *completion_doc_scroll_ = nullptr;
+    GtkWidget *completion_doc_title_ = nullptr;
+    GtkWidget *completion_doc_body_ = nullptr;
+    std::vector<CompletionItem> completion_items_;
+    int completion_selected_ = -1;
+    int completion_hovered_ = -1;
+    bool completion_visible_ = false;
 
     std::unique_ptr<OverlayPanel> overlay_;
     std::unique_ptr<AnchoredPopover> popover_;

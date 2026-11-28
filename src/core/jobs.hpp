@@ -40,7 +40,6 @@ public:
     void fail(JobId id, const std::string &error_msg);
 
     JobId spawn_janet_job(const std::string &name, Janet task_fn, Janet on_progress, Janet on_done);
-    Janet list_janet();
 
     void clear();
 

@@ -30,6 +30,53 @@ struct ZipEntryInfo {
     uint64_t index = 0;
 };
 
+// Zip-bomb limits: 256 MiB per entry, 1 GiB per archive operation.
+constexpr uint64_t kMaxEntryUncompressed = 256ULL * 1024 * 1024;
+constexpr uint64_t kMaxTotalUncompressed = 1024ULL * 1024 * 1024;
+
+struct ZipArchiveGuard {
+    zip_t *za = nullptr;
+    ~ZipArchiveGuard() { if (za) zip_close(za); }
+};
+
+struct ZipFileGuard {
+    zip_file_t *zf = nullptr;
+    ~ZipFileGuard() { if (zf) zip_fclose(zf); }
+};
+
+// Read an entry under both zip-bomb limits; `total` accumulates across entries.
+std::string read_zip_entry_limited(zip_file_t *zf,
+                                   bool has_size,
+                                   uint64_t declared_size,
+                                   uint64_t *total,
+                                   const char *read_error) {
+    if (has_size && declared_size > kMaxEntryUncompressed) {
+        throw std::runtime_error(
+            "zip bomb: entry declares " + std::to_string(declared_size) +
+            " uncompressed bytes (limit 256 MB)");
+    }
+    std::string data;
+    if (has_size && declared_size <= kMaxEntryUncompressed) {
+        data.reserve(static_cast<size_t>(declared_size));
+    }
+    char buf[16384];
+    while (true) {
+        zip_int64_t n = zip_fread(zf, buf, sizeof(buf));
+        if (n == 0) break;
+        if (n < 0) throw std::runtime_error(read_error);
+        uint64_t added = static_cast<uint64_t>(n);
+        if (data.size() + added > kMaxEntryUncompressed) {
+            throw std::runtime_error("zip bomb: entry exceeds 256 MB uncompressed limit");
+        }
+        if (total && *total + added > kMaxTotalUncompressed) {
+            throw std::runtime_error("zip bomb: archive exceeds 1 GB total uncompressed limit");
+        }
+        data.append(buf, static_cast<size_t>(n));
+        if (total) *total += added;
+    }
+    return data;
+}
+
 std::vector<ZipEntryInfo> list_zip_sync(const std::string &path) {
     int err = 0;
     zip_t *za = zip_open(path.c_str(), ZIP_RDONLY, &err);
@@ -38,7 +85,7 @@ std::vector<ZipEntryInfo> list_zip_sync(const std::string &path) {
         zip_error_init_with_code(&ze, err);
         std::string msg = zip_error_strerror(&ze);
         zip_error_fini(&ze);
-        throw std::runtime_error("zip/list failed: " + msg);
+        throw std::runtime_error("zip/archive/list failed: " + msg);
     }
 
     std::vector<ZipEntryInfo> out;
@@ -67,42 +114,26 @@ std::string read_zip_entry_sync(const std::string &path, const std::string &entr
         zip_error_init_with_code(&ze, err);
         std::string msg = zip_error_strerror(&ze);
         zip_error_fini(&ze);
-        throw std::runtime_error("zip/read-entry open failed: " + msg);
+        throw std::runtime_error("zip/entry/read open failed: " + msg);
     }
 
+    ZipArchiveGuard zag{za};
     zip_stat_t st{};
     if (zip_stat(za, entry_name.c_str(), 0, &st) != 0) {
-        zip_close(za);
-        throw std::runtime_error("zip/read-entry entry not found: " + entry_name);
+        throw std::runtime_error("zip/entry/read entry not found: " + entry_name);
     }
 
     zip_file_t *zf = zip_fopen(za, entry_name.c_str(), 0);
     if (!zf) {
         std::string msg = zip_strerror(za);
-        zip_close(za);
-        throw std::runtime_error("zip/read-entry fopen failed: " + msg);
+        throw std::runtime_error("zip/entry/read fopen failed: " + msg);
     }
 
-    std::string data;
-    if (st.valid & ZIP_STAT_SIZE) {
-        data.reserve(static_cast<size_t>(st.size));
+    {
+        ZipFileGuard zfg{zf};
+        return read_zip_entry_limited(zf, (st.valid & ZIP_STAT_SIZE) != 0, st.size,
+                                      nullptr, "zip/entry/read read error");
     }
-    char buf[8192];
-    while (true) {
-        zip_int64_t n = zip_fread(zf, buf, sizeof(buf));
-        if (n > 0) {
-            data.append(buf, static_cast<size_t>(n));
-        } else if (n == 0) {
-            break;
-        } else {
-            zip_fclose(zf);
-            zip_close(za);
-            throw std::runtime_error("zip/read-entry read error");
-        }
-    }
-    zip_fclose(zf);
-    zip_close(za);
-    return data;
 }
 
 Janet zip_entries_to_janet(const std::vector<ZipEntryInfo> &entries) {
@@ -202,7 +233,7 @@ struct YomitanImportStats {
     int64_t meta = 0;
 };
 
-std::string read_opened_zip_index(zip_t *za, zip_uint64_t index) {
+std::string read_opened_zip_index(zip_t *za, zip_uint64_t index, uint64_t *total = nullptr) {
     zip_stat_t st{};
     if (zip_stat_index(za, index, 0, &st) != 0) {
         throw std::runtime_error("zip_stat_index failed");
@@ -211,24 +242,9 @@ std::string read_opened_zip_index(zip_t *za, zip_uint64_t index) {
     if (!zf) {
         throw std::runtime_error(std::string("zip_fopen_index failed: ") + zip_strerror(za));
     }
-    std::string data;
-    if (st.valid & ZIP_STAT_SIZE) {
-        data.reserve(static_cast<size_t>(st.size));
-    }
-    char buf[16384];
-    while (true) {
-        zip_int64_t n = zip_fread(zf, buf, sizeof(buf));
-        if (n > 0) {
-            data.append(buf, static_cast<size_t>(n));
-        } else if (n == 0) {
-            break;
-        } else {
-            zip_fclose(zf);
-            throw std::runtime_error("zip_fread failed");
-        }
-    }
-    zip_fclose(zf);
-    return data;
+    ZipFileGuard zfg{zf};
+    return read_zip_entry_limited(zf, (st.valid & ZIP_STAT_SIZE) != 0, st.size,
+                                  total, "zip_fread failed");
 }
 
 std::string trim_ascii(const char *s, size_t len) {
@@ -306,6 +322,7 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
         zip_t *z;
         ~ZipGuard() { if (z) zip_close(z); }
     } zguard{za};
+    uint64_t total_decompressed = 0; // shared zip-bomb budget for all entries in this archive
 
     zip_int64_t n_entries = zip_get_num_entries(za, 0);
     zip_int64_t idx_entry = -1;
@@ -327,7 +344,7 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
         throw std::runtime_error("Invalid Yomitan archive (missing index.json): " + zip_path);
     }
 
-    std::string idx_json = read_opened_zip_index(za, static_cast<zip_uint64_t>(idx_entry));
+    std::string idx_json = read_opened_zip_index(za, static_cast<zip_uint64_t>(idx_entry), &total_decompressed);
     yyjson_doc *idx_doc = yyjson_read(idx_json.data(), idx_json.size(), 0);
     if (!idx_doc) {
         throw std::runtime_error("Failed to parse Yomitan index.json in: " + zip_path);
@@ -478,7 +495,7 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
     stats.title = title;
 
     for (const auto &[zidx, base] : banks) {
-        std::string json_raw = read_opened_zip_index(za, zidx);
+        std::string json_raw = read_opened_zip_index(za, zidx, &total_decompressed);
         yyjson_doc *doc = yyjson_read(json_raw.data(), json_raw.size(), 0);
         if (!doc) continue;
         yyjson_val *root = yyjson_doc_get_root(doc);
@@ -601,13 +618,13 @@ extern "C" Janet cfun_yomitan_import_zip_async(int32_t argc, Janet *argv) {
 }
 
 const JanetReg zip_cfuns[] = {
-    {"list", cfun_zip_list, "(zip/list path &opt callback)\nList entries in a zip archive (sync, or async if callback given)."},
-    {"read-entry", cfun_zip_read_entry, "(zip/read-entry path entry-name &opt callback)\nRead an entry from a zip archive into memory."},
+    {"archive/list", cfun_zip_list, "(zip/archive/list path &opt callback)\nList entries in a zip archive (sync, or async if callback given)."},
+    {"entry/read", cfun_zip_read_entry, "(zip/entry/read path entry-name &opt callback)\nRead an entry from a zip archive into memory."},
     {nullptr, nullptr, nullptr},
 };
 
 const JanetReg yomitan_cfuns[] = {
-    {"import-zip-async", cfun_yomitan_import_zip_async, "(yomitan/import-zip-async zip-path &opt callback)\nImport a Yomitan .zip dictionary archive off-thread via libzip + yyjson + SQLite."},
+    {"dict/import", cfun_yomitan_import_zip_async, "(yomitan/dict/import zip-path &opt callback)\nImport a Yomitan .zip dictionary archive off-thread via libzip + yyjson + SQLite."},
     {nullptr, nullptr, nullptr},
 };
 

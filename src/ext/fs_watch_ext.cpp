@@ -15,7 +15,7 @@ extern "C" Janet cfun_fs_watch(int32_t argc, Janet *argv) {
         std::string err;
         WatchId id = App::instance().add_watch(path, cb, err);
         if (id == 0) {
-            throw std::runtime_error("fs/watch: " + err);
+            throw std::runtime_error("fs/watch/set: " + err);
         }
         return jhelp::make_id(id);
     });
@@ -30,8 +30,8 @@ extern "C" Janet cfun_fs_unwatch(int32_t argc, Janet *argv) {
 }
 
 const JanetReg fs_cfuns[] = {
-    {"watch", cfun_fs_watch, "(fs/watch path callback)\nWatch a file for changes via GLib/inotify; callback receives (path event-kw)."},
-    {"unwatch", cfun_fs_unwatch, "(fs/unwatch watch-id)\nStop watching a file."},
+    {"watch/set", cfun_fs_watch, "(fs/watch/set path callback)\nWatch a file for changes via GLib/inotify; callback receives (path event-kw)."},
+    {"watch/cancel", cfun_fs_unwatch, "(fs/watch/cancel watch-id)\nStop watching a file."},
     {nullptr, nullptr, nullptr},
 };
 

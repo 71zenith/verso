@@ -1,6 +1,6 @@
 [project]
 name = "verso-tts-baker"
-version = "0.2.0"
+version = "0.3.0"
 description = "Standalone & daemon offline multi-voice TTS baker for verso"
 requires-python = ">=3.12,<3.13"
 dependencies = [

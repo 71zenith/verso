@@ -1,4 +1,5 @@
 #include "janet/vm.hpp"
+#include "janet/helpers.hpp"
 
 #include <cstdio>
 #include <fstream>
@@ -195,37 +196,12 @@ bool JanetVm::eval_file(const std::filesystem::path &path, Janet *out, std::stri
     return eval_string(oss.str(), path.string(), out, err_out);
 }
 
-bool JanetVm::call_global(const char *symbol_name, const std::vector<Janet> &args, Janet *out, std::string *err_out) {
-    if (!initialized_ || !env_) {
-        if (err_out) *err_out = "VM not initialized";
-        return false;
-    }
-    Janet binding = janet_wrap_nil();
-    JanetBindingType bt = janet_resolve(env_, janet_csymbol(symbol_name), &binding);
-    if (bt == JANET_BINDING_NONE || !janet_checktype(binding, JANET_FUNCTION)) {
-        if (err_out) *err_out = std::string("symbol not a function: ") + symbol_name;
-        return false;
-    }
-    return pcall(janet_unwrap_function(binding),
-                 static_cast<int32_t>(args.size()),
-                 args.empty() ? nullptr : args.data(),
-                 out,
-                 err_out);
-}
-
 bool JanetVm::load_runtime(const std::filesystem::path &runtime_dir, std::string *err_out) {
     if (!initialized_) {
         if (err_out) *err_out = "VM not initialized";
         return false;
     }
-    std::string dir_str = runtime_dir.string();
-    // Escape backslashes and quotes for embedding in Janet string literal
-    std::string escaped;
-    escaped.reserve(dir_str.size());
-    for (char c : dir_str) {
-        if (c == '\\' || c == '"') escaped.push_back('\\');
-        escaped.push_back(c);
-    }
+    std::string escaped = jhelp::escape_janet_string(runtime_dir.string());
 
     std::string setup =
         "(do "

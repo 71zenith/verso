@@ -1,4 +1,4 @@
-# runtime/completion.janet — Vertico, Orderless, Marginalia, Consult & Debounced Chapter-Grouped Search
+# runtime/completion.janet — Completion Picker, Out-of-Order Matching & Debounced Chapter-Grouped Search
 
 (import hooks :prefix "")
 (import commands :prefix "")
@@ -6,19 +6,20 @@
 (import config :prefix "")
 (import storage :prefix "")
 (import log :prefix "")
+(import overlay :prefix "")
 
 (def completion/search-state @{})
 (var completion/search-timer nil)
 (var completion/schema-ready false)
 
 (defn- cur-buf []
-  (when-let [fid (frame/current)
-             pid (frame/active-pane fid)]
-    (pane/get-buf pid)))
+  (when-let [fid (frame/window/current)
+             pid (frame/focus/pane fid)]
+    (pane/buffer/get pid)))
 
 (defn completion/init-schema []
   (unless completion/schema-ready
-    (db/exec
+    (db/sql/exec
       "CREATE TABLE IF NOT EXISTS completion_history (
          scope TEXT NOT NULL,
          item_key TEXT NOT NULL,
@@ -31,7 +32,7 @@
 (defn completion/record-usage [scope item-key]
   (when (and scope item-key (not (empty? (string item-key))))
     (completion/init-schema)
-    (db/exec
+    (db/sql/exec
       "INSERT INTO completion_history(scope, item_key, use_count, last_used)
        VALUES(?1, ?2, 1, ?3)
        ON CONFLICT(scope, item_key) DO UPDATE SET
@@ -43,7 +44,7 @@
   (completion/init-schema)
   (def now (os/time))
   (def rows
-    (db/query
+    (db/sql/query
       "SELECT item_key, use_count, last_used FROM completion_history WHERE scope = ?1;"
       @[(string scope)]))
   (def fmap @{})
@@ -68,7 +69,7 @@
                       (or (> (a :frec) (b :frec))
                           (and (= (a :frec) (b :frec)) (< (a :idx) (b :idx))))))
           (map |($ :item) (array/slice dec 0 (min lim (length dec)))))
-        (let [matches (orderless/filter query items {:key :title :limit lim})
+        (let [matches (orderless/filter/apply query items {:key :title :limit lim})
               dec @[]]
           (for i 0 (length matches)
             (def m (matches i))
@@ -83,25 +84,25 @@
 (defn- orderless-filter-items [query items &opt limit]
   (if (empty? query)
     items
-    (map |($ :item) (orderless/filter query items {:key :title :limit (or limit 120)}))))
+    (map |($ :item) (orderless/filter/apply query items {:key :title :limit (or limit 120)}))))
 
-# ---------- M-x Command Palette (Orderless + Marginalia + Frecency) ----------
+# ---------- Command Prompt (out-of-order matching + metadata + frecency) ----------
 
-(defcmd mx "Open M-x command palette" []
+(defcmd command-prompt "Open the command prompt (M-x)" []
   (def all-cmds (commands/list))
-  (overlay/open
+  (overlay/session/open
     {:mode :picker
      :preset :compact
      :prompt ""
-     :items (fn [q] (completion/rank-items "mx" q all-cmds 120))
+     :items (fn [q] (completion/rank-items "command-prompt" q all-cmds 120))
      :on-select (fn [item]
                   (when (or (table? item) (struct? item))
-                    (completion/record-usage "mx" (item :id))
+                    (completion/record-usage "command-prompt" (item :id))
                     (commands/run (item :id))))}))
 
-# ---------- Theme Picker with Live Preview (Consult-Style + Frecency) ----------
+# ---------- Theme Picker with Live Preview (Frecency) ----------
 
-(defcmd theme/select "Choose theme with live Consult preview" []
+(defcmd theme/select "Choose theme with live preview" []
   (def orig-theme (theme/canonical-name (get-opt :theme :dark)))
   (def items
     (map (fn [k]
@@ -109,10 +110,10 @@
            {:id k
             :title (string k)
             :sub (string "recolor=" (or (t :recolor) :none))
-            :marginalia (string (or (t :base00) "") " · " (or (t :recolor) :none))})
+            :meta (string (or (t :base00) "") " · " (or (t :recolor) :none))})
          (sort (map keyword (keys theme/registry)) |(< (string $0) (string $1)))))
   (var accepted false)
-  (overlay/open
+  (overlay/session/open
     {:mode :picker
      :preset :compact
      :prompt ""
@@ -133,47 +134,47 @@
 
 (defn- buffer-picker-items [include-internal?]
   (def out @[])
-  (each bid (buf/list)
-    (def internal? (buf/internal? bid))
+  (each bid (buf/lifecycle/list)
+    (def internal? (buf/state/internal? bid))
     (when (or include-internal? (not internal?))
-      (def btype (buf/type bid))
-      (def info (when (= btype :document) (doc/info bid)))
+      (def btype (buf/state/type bid))
+      (def info (when (= btype :document) (doc/state/info bid)))
       (def hint (string btype))
-      (def marg
+      (def meta
         (cond
           info (string/format "p.%d/%d · %.0f%%"
                               (info :page) (info :pages) (* 100 (info :zoom)))
           internal? "internal"
           (string btype)))
       (array/push out {:id bid
-                       :frec-key (or (buf/title bid) (string "buf-" bid))
-                       :title (or (buf/title bid) (string "buf-" bid))
+                       :frec-key (or (buf/state/title bid) (string "buf-" bid))
+                       :title (or (buf/state/title bid) (string "buf-" bid))
                        :hint hint
-                       :marginalia marg})))
+                       :meta meta})))
   out)
 
 (defn- open-buffer-picker [prompt-str include-internal?]
-  (def fid (frame/current))
-  (def pid (when fid (frame/active-pane fid)))
-  (def orig-bid (when pid (pane/get-buf pid)))
+  (def fid (frame/window/current))
+  (def pid (when fid (frame/focus/pane fid)))
+  (def orig-bid (when pid (pane/buffer/get pid)))
   (def items (buffer-picker-items include-internal?))
   (var accepted false)
-  (overlay/open
+  (overlay/session/open
     {:mode :picker
      :preset :compact
      :prompt prompt-str
      :items (fn [q] (completion/rank-items "buffer" q items 100))
      :on-highlight (fn [item]
                      (when (and pid item (item :id))
-                       (pane/set-buf pid (item :id))))
+                       (pane/buffer/set pid (item :id))))
      :on-select (fn [item]
                   (set accepted true)
                   (when (and pid item (item :id))
                     (completion/record-usage "buffer" (or (item :frec-key) (item :title)))
-                    (pane/set-buf pid (item :id))))
+                    (pane/buffer/set pid (item :id))))
      :on-close (fn []
                  (when (and (not accepted) pid orig-bid)
-                   (pane/set-buf pid orig-bid)))}))
+                   (pane/buffer/set pid orig-bid)))}))
 
 (defcmd completion/open-buffers "Switch user/document buffer (SPC b b)" []
   (open-buffer-picker "" false))
@@ -181,18 +182,18 @@
 (defcmd completion/open-all-buffers "Switch buffer including *Welcome*/*Log*/*Analytics*/*Library* (SPC b a)" []
   (open-buffer-picker "" true))
 
-(defcmd completion/open-recents "Open recent documents picker (Orderless)" []
-  (def fid (frame/current))
-  (def pid (when fid (frame/active-pane fid)))
+(defcmd completion/open-recents "Open recent documents picker" []
+  (def fid (frame/window/current))
+  (def pid (when fid (frame/focus/pane fid)))
   (def recs
     (map (fn [r]
            {:id (r :path)
             :title (or (r :title) (r :path))
             :hint "RECENT"
-            :marginalia (string/format "p.%d · %s" (get r :page 1) (r :path))
+            :meta (string/format "p.%d · %s" (get r :page 1) (r :path))
             :path (r :path)})
          (storage/list-recent-docs 60)))
-  (overlay/open
+  (overlay/session/open
     {:mode :picker
      :preset :wide
      :prompt ""
@@ -200,14 +201,14 @@
      :on-select (fn [item]
                   (when (and (or (table? item) (struct? item)) (item :path))
                     (completion/record-usage "file" (item :path))
-                    (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/open)]
+                    (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)]
                       (open-fn (item :path) pid))))}))
 
 # ---------- Unified Switcher (SPC , : buffers, recents, bookmarks) ----------
 
-(defcmd completion/open-unified-switcher "Unified Consult switcher: b buffers, r recents, m bookmarks" []
-  (def fid (frame/current))
-  (def pid (when fid (frame/active-pane fid)))
+(defcmd completion/open-unified-switcher "Unified switcher: b buffers, r recents, m bookmarks" []
+  (def fid (frame/window/current))
+  (def pid (when fid (frame/focus/pane fid)))
 
   (defn build-all [raw-q]
     (def trimmed (string/triml raw-q))
@@ -234,7 +235,7 @@
                 :kind :recent
                 :title (or (r :title) (r :path))
                 :hint "RECENT"
-                :marginalia (string/format "p.%d · %s" (get r :page 1) (r :path))
+                :meta (string/format "p.%d · %s" (get r :page 1) (r :path))
                 :path (r :path)})
              (storage/list-recent-docs 40)))
       (def recs (completion/rank-items "file" q recs-raw 30))
@@ -249,7 +250,7 @@
                 :kind :bookmark
                 :title (r :title)
                 :hint (string "p." (r :page))
-                :marginalia (or (r :doc_title) (r :path) "")
+                :meta (or (r :doc_title) (r :path) "")
                 :path (r :path)
                 :page (r :page)})
              (storage/list-all-bookmarks 50)))
@@ -259,7 +260,7 @@
         (each m bms (array/push res m))))
     res)
 
-  (overlay/open
+  (overlay/session/open
     {:mode :picker
      :preset :wide
      :prompt ""
@@ -270,23 +271,23 @@
                       (= (item :kind) :buffer)
                       (do
                         (completion/record-usage "buffer" (or (item :frec-key) (item :title)))
-                        (pane/set-buf pid (item :id)))
+                        (pane/buffer/set pid (item :id)))
 
                       (= (item :kind) :recent)
                       (when (item :path)
                         (completion/record-usage "file" (item :path))
-                        (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/open)]
+                        (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)]
                           (open-fn (item :path) pid)))
 
                       (= (item :kind) :bookmark)
                       (when (item :path)
                         (completion/record-usage "bookmark" (string (item :id)))
-                        (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/open)
+                        (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)
                               res (open-fn (item :path) pid)]
                           (when (number? res)
-                            (doc/goto res (item :page))))))))}))
+                            (doc/navigation/goto res (item :page))))))))}))
 
-# ---------- Debounced Chapter-Grouped Live Search (Consult) ----------
+# ---------- Debounced Chapter-Grouped Live Search ----------
 
 (defn- apply-search-highlights [buf-id hits active-idx]
   (def pal (theme/palette))
@@ -300,7 +301,7 @@
             b (h :bbox)
             col (if (= i active-idx) active-col other-col)]
         (array/push ops [:rect (h :page) (b 0) (b 1) (max 1 (- (b 2) (b 0))) (max 1 (- (b 3) (b 1))) col]))))
-  (overlay/draw-page-layer buf-id :search ops))
+  (overlay/layer/draw buf-id :search ops))
 
 (defn completion/chapter-for-page [toc page]
   (var chap "Document")
@@ -324,7 +325,7 @@
                          :idx i
                          :title (string/trim (h :snippet))
                          :hint (string "p." (h :page))
-                         :marginalia chap
+                         :meta chap
                          :hit h})))
   items)
 
@@ -348,8 +349,8 @@
   (when-let [bid (or target-bid (cur-buf))]
     (def had? (not (nil? (get completion/search-state bid))))
     (put completion/search-state bid nil)
-    (when (= (buf/type bid) :document)
-      (overlay/draw-page-layer bid :search @[]))
+    (when (= (buf/state/type bid) :document)
+      (overlay/layer/draw bid :search @[]))
     (when had?
       (hook/run :on-header-refresh))
     had?))
@@ -365,7 +366,7 @@
           (max 0 (min (- n 1) idx))))
       (put st :idx next-idx)
       (def hit (hits next-idx))
-      (doc/goto buf-id (hit :page))
+      (doc/navigation/goto buf-id (hit :page))
       (apply-search-highlights buf-id hits next-idx)
       (hook/run :on-header-refresh))))
 
@@ -375,23 +376,23 @@
 
 (defn- cancel-search-timer []
   (when completion/search-timer
-    (sys/timer-cancel completion/search-timer)
+    (sys/timer/cancel completion/search-timer)
     (set completion/search-timer nil)))
 
-(defcmd completion/open-search "Live debounced chapter-grouped search with Consult preview" []
+(defcmd completion/open-search "Live debounced chapter-grouped search with preview" []
   (prompt :done
     (def bid (cur-buf))
-    (when (or (nil? bid) (not= (buf/type bid) :document))
-      (ui/notify :warn "Search is available in document buffers")
+    (when (or (nil? bid) (not= (buf/state/type bid) :document))
+      (ui/notification/send :warn "Search is available in document buffers")
       (return :done nil))
-    (def orig-info (doc/info bid))
+    (def orig-info (doc/state/info bid))
     (def orig-page (if orig-info (orig-info :page) 1))
     (def orig-y (if orig-info (orig-info :y-offset) 0.0))
-    (def toc (doc/toc bid))
+    (def toc (doc/content/toc bid))
     (var accepted false)
     (var seq-id 0)
 
-    (overlay/open
+    (overlay/session/open
       {:mode :search
        :preset :wide
        :prompt ""
@@ -403,36 +404,36 @@
                     (if (empty? query)
                       (do
                         (put completion/search-state bid nil)
-                        (overlay/draw-page-layer bid :search @[])
-                        (overlay/set-items @[] "[0/0]")
+                        (overlay/layer/draw bid :search @[])
+                        (overlay/items/set @[] "[0/0]")
                         (hook/run :on-header-refresh))
                       (let [delay-ms (max 0 (or (get-opt :search-debounce-ms) 200))
                             opts @{:case-mode (keyword (get-opt :search-case-mode :smart))
                                    :regex (true? (get-opt :search-regex))}]
                         (set completion/search-timer
-                             (sys/timer delay-ms
+                             (sys/timer/set delay-ms
                                (fn []
                                  (set completion/search-timer nil)
-                                 (doc/search bid query opts
+                                 (doc/search/run bid query opts
                                    (fn [hits]
                                      (when (= my-seq seq-id)
                                        (if (> (length hits) 0)
                                          (put completion/search-state bid @{:query query :hits hits :idx 0})
                                          (put completion/search-state bid nil))
-                                       (when (overlay/is-open)
+                                       (when (overlay/state/open?)
                                          (def grouped (completion/group-search-hits toc hits))
-                                         (overlay/set-items grouped
+                                         (overlay/items/set grouped
                                            (if (> (length hits) 0)
                                              (string "[1/" (length hits) "]")
                                              "[0/0]")))
                                        (if (> (length hits) 0)
                                          (apply-search-highlights bid hits 0)
-                                         (overlay/draw-page-layer bid :search @[]))
+                                         (overlay/layer/draw bid :search @[]))
                                        (hook/run :on-header-refresh))))))))))
        :on-highlight (fn [item]
                        (when (and item (item :hit))
                          (def h (item :hit))
-                         (doc/goto bid (h :page))
+                         (doc/navigation/goto bid (h :page))
                          (when-let [st (get completion/search-state bid)]
                            (put st :idx (or (item :idx) 0))
                            (apply-search-highlights bid (st :hits) (or (item :idx) 0))
@@ -445,7 +446,7 @@
                         (when-let [st (get completion/search-state bid)]
                           (put st :idx (or (item :idx) 0))
                           (apply-search-highlights bid (st :hits) (or (item :idx) 0)))
-                        (doc/goto bid (h :page))
+                        (doc/navigation/goto bid (h :page))
                         (hook/run :on-header-refresh))
                       (when-let [st (get completion/search-state bid)]
                         (when (> (length (st :hits)) 0)
@@ -454,8 +455,8 @@
                    (cancel-search-timer)
                    (unless accepted
                      (put completion/search-state bid nil)
-                     (doc/goto bid orig-page)
-                     (overlay/draw-page-layer bid :search @[])
+                     (doc/navigation/goto bid orig-page)
+                     (overlay/layer/draw bid :search @[])
                      (hook/run :on-header-refresh)))})))
 
 (defcmd completion/search-next "Jump to next search match" []
@@ -468,13 +469,13 @@
              st (get completion/search-state bid)]
     (completion/jump-to-search-hit bid (- (st :idx) 1))))
 
-# ---------- TOC Outline Jump (Consult), Bookmarks, Yanks & Help Bindings ----------
+# ---------- TOC Outline Jump, Bookmarks, Clipboard Ring & Help Bindings ----------
 
-(defcmd completion/open-toc-jump "Jump to TOC chapter with Consult live preview" []
+(defcmd completion/open-toc-jump "Jump to TOC chapter with live preview" []
   (prompt :done
     (def bid (cur-buf))
-    (when (or (nil? bid) (not= (buf/type bid) :document)) (return :done nil))
-    (def info (doc/info bid))
+    (when (or (nil? bid) (not= (buf/state/type bid) :document)) (return :done nil))
+    (def info (doc/state/info bid))
     (def orig-page (if info (info :page) 1))
     (def orig-y (if info (info :y-offset) 0.0))
     (def items @[])
@@ -485,76 +486,76 @@
           {:id (e :page)
            :title (string indent (or (e :title) ""))
            :hint (string "p." (e :page))
-           :marginalia (string "Level " lvl)
+           :meta (string "Level " lvl)
            :page (e :page)})
         (when-let [ch (get e :children)]
           (when (> (length ch) 0)
             (flatten-toc ch (+ lvl 1))))))
-    (flatten-toc (doc/toc bid) 1)
+    (flatten-toc (doc/content/toc bid) 1)
     (var accepted false)
-    (overlay/open
+    (overlay/session/open
       {:mode :picker
        :preset :wide
        :items (fn [q] (completion/rank-items (string "toc:" (or (info :path) bid)) q items 200))
        :on-highlight (fn [item]
                        (when (and item (item :page))
-                         (doc/goto bid (item :page))))
+                         (doc/navigation/goto bid (item :page))))
        :on-select (fn [item]
                     (set accepted true)
                     (when (and item (item :page))
                       (completion/record-usage (string "toc:" (or (info :path) bid)) (string (item :id)))
-                      (doc/goto bid (item :page))))
+                      (doc/navigation/goto bid (item :page))))
        :on-close (fn []
                    (unless accepted
-                     (doc/goto bid orig-page)))})))
+                     (doc/navigation/goto bid orig-page)))})))
 
-(defcmd completion/open-bookmarks "Open bookmarks picker (Orderless + Marginalia)" []
+(defcmd completion/open-bookmarks "Open bookmarks picker" []
   (prompt :done
     (def bid (cur-buf))
-    (when (or (nil? bid) (not= (buf/type bid) :document)) (return :done nil))
+    (when (or (nil? bid) (not= (buf/state/type bid) :document)) (return :done nil))
     (def bms (map (fn [row]
                     {:id (row :id)
                      :title (row :title)
                      :sub (row :note)
                      :hint (string "p." (row :page))
-                     :marginalia (row :note)
+                     :meta (row :note)
                      :page (row :page)})
                   (storage/list-bookmarks bid)))
-    (overlay/open
+    (overlay/session/open
       {:mode :picker
        :preset :compact
        :items (fn [q] (completion/rank-items "bookmark" q bms 100))
        :on-select (fn [item]
                     (when (and (or (table? item) (struct? item)) (item :page))
                       (completion/record-usage "bookmark" (string (item :id)))
-                      (doc/goto bid (item :page))))})))
+                      (doc/navigation/goto bid (item :page))))})))
 
-(defcmd completion/open-yanks "Open yank history picker (Orderless)" []
-  (def yanks (map (fn [row]
+(defcmd completion/open-clipboard-ring "Open clipboard ring picker" []
+  (def clipboard-entries (map (fn [row]
                     {:id (row :id)
                      :title (string/replace-all "\n" " " (row :text))
                      :hint (string "p." (row :page))
-                     :marginalia (string (length (row :text)) " chars")
+                     :meta (string (length (row :text)) " chars")
                      :text (row :text)})
-                  (storage/list-yanks)))
-  (overlay/open
+                  (storage/ring/list)))
+  (overlay/session/open
     {:mode :picker
      :preset :wide
-     :items (fn [q] (orderless-filter-items q yanks 100))
+     :items (fn [q] (orderless-filter-items q clipboard-entries 100))
      :on-select (fn [item]
                   (when (and (or (table? item) (struct? item)) (item :text))
-                    (input/clipboard-set (item :text))
-                    (ui/notify :info (string "Yanked " (length (item :text)) " chars")))) }))
+                    (input/clipboard/set (item :text))
+                    (ui/notification/send :info (string "Copied " (length (item :text)) " chars")))) }))
 
-(defcmd help/bindings "Browse all active keybindings with Orderless" []
+(defcmd help/bindings "Browse all active keybindings" []
   (def items (modes/collect-bindings))
-  (overlay/open
+  (overlay/session/open
     {:mode :picker
      :preset :wide
      :items (fn [q] (orderless-filter-items q items 200))
      :on-select (fn [item]
                   (when (and item (item :title))
-                    (ui/notify :info (string (item :title) " -> " (item :sub)))))}))
+                    (ui/notification/send :info (string (item :title) " -> " (item :sub)))))}))
 
 (defn- path-dirname [p]
   (def clean (if (= p "/") "/" (string/trimr p "/")))
@@ -571,13 +572,19 @@
       (string/has-suffix? ".cbz" lo)
       (string/has-suffix? ".zip" lo)))
 
-(defcmd file/open-browser "Browse files in-app with Orderless completion (fallback/SPC f o)" [&opt start-dir]
+(defn- expand-home [p]
+  (def s (string/trim (string (or p ""))))
+  (if (or (= s "~") (string/has-prefix? "~/" s))
+    (string (or (os/getenv "HOME") "") (string/slice s 1))
+    s))
+
+(defn file/open-browser [&opt start-dir]
   (def bid (cur-buf))
   (def doc-dir
-    (when (and bid (= (buf/type bid) :document))
-      (when-let [info (doc/info bid) p (info :path)]
+    (when (and bid (= (buf/state/type bid) :document))
+      (when-let [info (doc/state/info bid) p (info :path)]
         (path-dirname p))))
-  (def raw-dir (or start-dir doc-dir (os/getenv "HOME") "/"))
+  (def raw-dir (expand-home (or start-dir doc-dir (os/getenv "HOME") "/")))
   (def dir
     (if (= :directory ((or (os/stat raw-dir) {}) :mode))
       (if (= raw-dir "/") "/" (string/trimr raw-dir "/"))
@@ -623,7 +630,7 @@
                    :frec-key full
                    :title nm
                    :hint (if (is-supported-doc? nm) "DOC" "FILE")
-                   :marginalia sz-str
+                   :meta sz-str
                    :path full
                    :dir? false
                    :dot? dot?}]
@@ -632,9 +639,9 @@
             (array/push other-files rec))))))
   (array/concat all-entries dirs priority-files other-files)
 
-  (def fid (frame/current))
-  (def pid (when fid (frame/active-pane fid)))
-  (overlay/open
+  (def fid (frame/window/current))
+  (def pid (when fid (frame/focus/pane fid)))
+  (overlay/session/open
     {:mode :picker
      :preset :wide
      :items (fn [q]
@@ -649,11 +656,11 @@
                     (and (or (table? item) (struct? item)) (item :path))
                     (do
                       (completion/record-usage "file" (item :path))
-                      (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/open)]
+                      (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)]
                         (open-fn (item :path) pid)))
 
                     (string? item)
-                    (let [p (string/trim item)
+                    (let [p (expand-home (string/trim item))
                           full (if (string/has-prefix? "/" p) p (if (= dir "/") (string "/" p) (string dir "/" p)))
                           st (try (os/stat full) ([_ _] nil))]
                       (cond
@@ -662,9 +669,7 @@
                         (and st (= (st :mode) :file))
                         (do
                           (completion/record-usage "file" full)
-                          ((or commands/open-path (dyn :verso/open-path) doc/open) full pid))))))}))
+                          ((or commands/open-path (dyn :verso/open-path) doc/lifecycle/open) full pid))))))}))
 
-(defcmd completion/cycle-marginalia "Cycle Marginalia annotation detail (full/compact/hidden)" []
-  (overlay/cycle-marginalia))
-
-(bind-overlay "M-A" (fn [_ _] (overlay/cycle-marginalia)))
+(defcmd completion/cycle-meta "Cycle annotation detail (full/compact/hidden)" []
+  (overlay/meta/cycle))

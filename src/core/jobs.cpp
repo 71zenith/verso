@@ -29,7 +29,6 @@ JobId JobRegistry::create_job(const std::string &name, Janet on_progress, Janet 
     jobs_.emplace(id, std::move(entry));
     order_.push_back(id);
 
-    // Keep recent job history bounded
     if (order_.size() > 128) {
         for (auto it = order_.begin(); it != order_.end() && order_.size() > 128;) {
             auto found = jobs_.find(*it);
@@ -88,7 +87,6 @@ void JobRegistry::fail(JobId id, const std::string &error_msg) {
     JanetRoot err_root(err_val);
 
     if (JanetFunction *cb = it->second.on_done.as_function()) {
-        // Call with nil or error table if 1-arg
         JanetTable *t = janet_table(2);
         janet_table_put(t, janet_ckeywordv("error"), err_root.get());
         Janet argv[1] = {janet_wrap_table(t)};
@@ -102,15 +100,19 @@ extern "C" Janet cfun_job_progress_helper(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 2);
     JobId id = janet_getuinteger64(argv, 0);
     double p = janet_getnumber(argv, 1);
-    JobRegistry::instance().update_progress(id, p);
-    return janet_wrap_nil();
+    return jhelp::safe_cfun([&]() -> Janet {
+        JobRegistry::instance().update_progress(id, p);
+        return janet_wrap_nil();
+    });
 }
 
 extern "C" Janet cfun_job_done_helper(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 2);
     JobId id = janet_getuinteger64(argv, 0);
-    JobRegistry::instance().complete(id, argv[1]);
-    return janet_wrap_nil();
+    return jhelp::safe_cfun([&]() -> Janet {
+        JobRegistry::instance().complete(id, argv[1]);
+        return janet_wrap_nil();
+    });
 }
 } // namespace
 
@@ -123,7 +125,7 @@ JobId JobRegistry::spawn_janet_job(const std::string &name, Janet task_fn, Janet
         if (it == reg.jobs_.end()) return;
         JanetFunction *fn = it->second.task_fn.as_function();
         if (!fn) {
-            reg.fail(id, "sys/job-spawn: task-fn is not a function");
+            reg.fail(id, "sys/job/spawn: task-fn is not a function");
             return;
         }
 
@@ -136,13 +138,15 @@ JobId JobRegistry::spawn_janet_job(const std::string &name, Janet task_fn, Janet
                 reg.fail(id, err);
             }
         } else {
-            // Pass (progress-fn done-fn) bound to this JobId via small Janet wrapper
             std::string code =
                 "(fn [job-id prog-c done-c] "
                 "  [(fn [p] (prog-c job-id p)) "
                 "   (fn [& opt] (done-c job-id (if (> (length opt) 0) (opt 0) nil)))])";
             Janet factory = janet_wrap_nil();
-            JanetVm::instance().eval_string(code, "<job-helper>", &factory, &err);
+            if (!JanetVm::instance().eval_string(code, "<job-helper>", &factory, &err)) {
+                reg.fail(id, err.empty() ? "sys/job/spawn: failed to create job helpers" : err);
+                return;
+            }
             Janet pair = janet_wrap_nil();
             if (janet_checktype(factory, JANET_FUNCTION)) {
                 Janet fargs[3] = {
@@ -166,28 +170,6 @@ JobId JobRegistry::spawn_janet_job(const std::string &name, Janet task_fn, Janet
     });
 
     return id;
-}
-
-Janet JobRegistry::list_janet() {
-    JanetArray *arr = janet_array(static_cast<int32_t>(order_.size()));
-    for (JobId id : order_) {
-        auto it = jobs_.find(id);
-        if (it == jobs_.end()) continue;
-        const auto &j = it->second;
-        JanetTable *t = janet_table(5);
-        janet_table_put(t, janet_ckeywordv("id"), jhelp::make_id(j.id));
-        janet_table_put(t, janet_ckeywordv("name"), jhelp::make_str(j.name));
-        janet_table_put(t, janet_ckeywordv("progress"), janet_wrap_number(j.progress));
-        const char *st = "running";
-        if (j.status == JobStatus::Done) st = "done";
-        else if (j.status == JobStatus::Error) st = "error";
-        janet_table_put(t, janet_ckeywordv("status"), janet_ckeywordv(st));
-        if (!j.error.empty()) {
-            janet_table_put(t, janet_ckeywordv("error"), jhelp::make_str(j.error));
-        }
-        janet_array_push(arr, janet_wrap_table(t));
-    }
-    return janet_wrap_array(arr);
 }
 
 } // namespace lr

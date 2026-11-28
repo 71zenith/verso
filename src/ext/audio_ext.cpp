@@ -11,9 +11,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
-#include <numbers>
 #include <string>
-#include <vector>
 
 namespace lr {
 
@@ -25,9 +23,10 @@ enum class PlaybackStatus {
     Paused = 2,
 };
 
+// Audio-thread callback context: stable address, atomic fields, gen check avoids stale callbacks.
 struct SoundEndCtx {
-    uint64_t gen = 0;
-    uint64_t cb_id = 0;
+    std::atomic<uint64_t> gen{0};
+    std::atomic<uint64_t> cb_id{0};
 };
 
 class AudioEngine {
@@ -76,8 +75,9 @@ public:
         if (janet_checktype(on_end_val, JANET_FUNCTION)) {
             on_end_cb_id_ = MainCallbackStore::instance().store(on_end_val);
         }
-        end_ctx_ = std::make_unique<SoundEndCtx>(SoundEndCtx{gen, on_end_cb_id_});
-        ma_sound_set_end_callback(&sound_, &AudioEngine::on_end_trampoline, end_ctx_.get());
+        end_ctx_.gen.store(gen, std::memory_order_release);
+        end_ctx_.cb_id.store(on_end_cb_id_, std::memory_order_release);
+        ma_sound_set_end_callback(&sound_, &AudioEngine::on_end_trampoline, &end_ctx_);
 
         status_.store(PlaybackStatus::Stopped, std::memory_order_release);
         return true;
@@ -184,59 +184,8 @@ public:
         return ensure_engine_locked();
     }
 
-    bool play_sfx(const std::string &kind) {
-        std::lock_guard lk(mu_);
-        if (!ensure_engine_locked()) return false;
-        if (kind != "tick" && kind != "boot") return false;
-        unload_sfx_locked();
-
-        constexpr ma_uint32 kSampleRate = 48000;
-        constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
-        if (kind == "tick") {
-            const ma_uint64 frames = (kSampleRate * 8) / 1000; // 8ms
-            sfx_pcm_.resize(static_cast<size_t>(frames));
-            for (ma_uint64 i = 0; i < frames; ++i) {
-                float t = static_cast<float>(i) / static_cast<float>(kSampleRate);
-                float atk = std::min(1.0f, static_cast<float>(i) / 12.0f);
-                float env = atk * std::exp(-t * 520.0f);
-                sfx_pcm_[static_cast<size_t>(i)] = 0.06f * env * std::sin(kTwoPi * 2200.0f * t);
-            }
-        } else {
-            const ma_uint64 frames = (kSampleRate * 80) / 1000; // 80ms
-            sfx_pcm_.resize(static_cast<size_t>(frames));
-            for (ma_uint64 i = 0; i < frames; ++i) {
-                float t = static_cast<float>(i) / static_cast<float>(kSampleRate);
-                float atk = std::min(1.0f, static_cast<float>(i) / 240.0f);
-                float env = atk * std::exp(-t * 32.0f);
-                float tone = 0.65f * std::sin(kTwoPi * 440.0f * t) +
-                             0.35f * std::sin(kTwoPi * 880.0f * t);
-                sfx_pcm_[static_cast<size_t>(i)] = 0.05f * env * tone;
-            }
-        }
-
-        ma_audio_buffer_config cfg = ma_audio_buffer_config_init(
-            ma_format_f32, 1, static_cast<ma_uint64>(sfx_pcm_.size()), sfx_pcm_.data(), nullptr);
-        if (ma_audio_buffer_init(&cfg, &sfx_buf_) != MA_SUCCESS) {
-            sfx_pcm_.clear();
-            return false;
-        }
-        if (ma_sound_init_from_data_source(&engine_, &sfx_buf_, MA_SOUND_FLAG_NO_SPATIALIZATION,
-                                           nullptr, &sfx_sound_) != MA_SUCCESS) {
-            ma_audio_buffer_uninit(&sfx_buf_);
-            sfx_pcm_.clear();
-            return false;
-        }
-        sfx_loaded_ = true;
-        if (ma_sound_start(&sfx_sound_) != MA_SUCCESS) {
-            unload_sfx_locked();
-            return false;
-        }
-        return true;
-    }
-
     void shutdown() {
         std::lock_guard lk(mu_);
-        unload_sfx_locked();
         unload_sound_locked();
         if (engine_init_) {
             ma_engine_uninit(&engine_);
@@ -281,25 +230,17 @@ private:
         return true;
     }
 
-    void unload_sfx_locked() {
-        if (sfx_loaded_) {
-            ma_sound_stop(&sfx_sound_);
-            ma_sound_uninit(&sfx_sound_);
-            ma_audio_buffer_uninit(&sfx_buf_);
-            sfx_loaded_ = false;
-        }
-        sfx_pcm_.clear();
-    }
-
     void unload_sound_locked() {
         load_gen_.fetch_add(1, std::memory_order_acq_rel);
+        // Invalidate end callbacks before uninit; context stays alive, gen check drops stale ones.
+        end_ctx_.gen.store(0, std::memory_order_release);
+        end_ctx_.cb_id.store(0, std::memory_order_release);
         status_.store(PlaybackStatus::Stopped, std::memory_order_release);
         if (sound_loaded_) {
             ma_sound_stop(&sound_);
             ma_sound_uninit(&sound_);
             sound_loaded_ = false;
         }
-        end_ctx_.reset();
         if (on_end_cb_id_ != 0) {
             MainCallbackStore::instance().erase(on_end_cb_id_);
             on_end_cb_id_ = 0;
@@ -313,8 +254,8 @@ private:
     static void on_end_trampoline(void *user_data, ma_sound * /*sound*/) {
         auto *ctx = static_cast<SoundEndCtx *>(user_data);
         if (!ctx) return;
-        uint64_t gen = ctx->gen;
-        uint64_t cb_id = ctx->cb_id;
+        uint64_t gen = ctx->gen.load(std::memory_order_acquire);
+        uint64_t cb_id = ctx->cb_id.load(std::memory_order_acquire);
         auto &eng = AudioEngine::instance();
         if (eng.load_gen_.load(std::memory_order_acquire) != gen) return;
         eng.status_.store(PlaybackStatus::Stopped, std::memory_order_release);
@@ -333,20 +274,16 @@ private:
     ma_context context_{};
     ma_engine engine_{};
     ma_sound sound_{};
-    ma_audio_buffer sfx_buf_{};
-    ma_sound sfx_sound_{};
-    std::vector<float> sfx_pcm_;
     bool context_init_ = false;
     bool engine_init_ = false;
     bool sound_loaded_ = false;
-    bool sfx_loaded_ = false;
     std::string path_;
     ma_uint32 sample_rate_ = 0;
     ma_uint64 total_frames_ = 0;
     int64_t duration_ms_ = 0;
     double speed_ = 1.0;
     uint64_t on_end_cb_id_ = 0;
-    std::unique_ptr<SoundEndCtx> end_ctx_;
+    SoundEndCtx end_ctx_; // stable address passed to miniaudio; never destroyed early
     std::atomic<uint64_t> load_gen_{0};
     std::atomic<PlaybackStatus> status_{PlaybackStatus::Stopped};
 };
@@ -420,15 +357,6 @@ extern "C" Janet cfun_audio_state(int32_t argc, Janet * /*argv*/) {
     });
 }
 
-extern "C" Janet cfun_audio_play_sfx(int32_t argc, Janet *argv) {
-    janet_fixarity(argc, 1);
-    std::string kind = jhelp::to_std_string(argv[0]);
-    if (kind.empty()) return janet_wrap_boolean(0);
-    return jhelp::safe_cfun([&]() -> Janet {
-        return janet_wrap_boolean(AudioEngine::instance().play_sfx(kind) ? 1 : 0);
-    });
-}
-
 extern "C" Janet cfun_audio_available(int32_t argc, Janet * /*argv*/) {
     janet_fixarity(argc, 0);
     return jhelp::safe_cfun([]() -> Janet {
@@ -437,16 +365,16 @@ extern "C" Janet cfun_audio_available(int32_t argc, Janet * /*argv*/) {
 }
 
 const JanetReg audio_cfuns[] = {
-    {"load", cfun_audio_load, "(audio/load path &opt {:on-end fn})"},
-    {"play", cfun_audio_play, "(audio/play)"},
-    {"pause", cfun_audio_pause, "(audio/pause)"},
-    {"stop", cfun_audio_stop, "(audio/stop)"},
-    {"seek-ms", cfun_audio_seek_ms, "(audio/seek-ms ms)"},
-    {"position-ms", cfun_audio_position_ms, "(audio/position-ms)"},
-    {"duration-ms", cfun_audio_duration_ms, "(audio/duration-ms)"},
-    {"set-speed", cfun_audio_set_speed, "(audio/set-speed factor)"},
-    {"state", cfun_audio_state, "(audio/state)"},
-    {"available?", cfun_audio_available, "(audio/available?)"},
+    {"playback/load", cfun_audio_load, "(audio/playback/load path &opt {:on-end fn})"},
+    {"playback/play", cfun_audio_play, "(audio/playback/play)"},
+    {"playback/pause", cfun_audio_pause, "(audio/playback/pause)"},
+    {"playback/stop", cfun_audio_stop, "(audio/playback/stop)"},
+    {"seek", cfun_audio_seek_ms, "(audio/seek ms)"},
+    {"playback/position", cfun_audio_position_ms, "(audio/playback/position)"},
+    {"playback/duration", cfun_audio_duration_ms, "(audio/playback/duration)"},
+    {"speed/set", cfun_audio_set_speed, "(audio/speed/set factor)"},
+    {"playback/state", cfun_audio_state, "(audio/playback/state)"},
+    {"playback/available?", cfun_audio_available, "(audio/playback/available?)"},
     {nullptr, nullptr, nullptr},
 };
 

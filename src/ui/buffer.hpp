@@ -67,7 +67,6 @@ struct BufferModel {
     bool internal = false;
     JanetRoot keymap;
 
-    // :document state
     std::shared_ptr<IDocBackend> doc;
     DocRecolorMode doc_recolor = DocRecolorMode::None;
     RgbaColor recolor_bg{0.0706f, 0.0706f, 0.0706f, 1.0f};
@@ -77,14 +76,12 @@ struct BufferModel {
     int default_page = 1;
     std::unordered_map<std::string, std::vector<PageLayerOp>> page_layers;
 
-    // :canvas state
     std::vector<CanvasDrawOp> canvas_ops;
     JanetRoot canvas_on_click;
     JanetRoot canvas_on_hover;
     int canvas_w = 800;
     int canvas_h = 600;
 
-    // :list / :grid state
     GListStore *list_store = nullptr;
     bool list_sectioned = false;
     int grid_cols = 4;
@@ -92,7 +89,6 @@ struct BufferModel {
     JanetRoot list_on_activate;
     JanetRoot list_on_select;
 
-    // :text state
     GtkTextBuffer *text_buffer = nullptr;
 
     std::vector<PaneId> attached_panes;

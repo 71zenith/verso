@@ -1,8 +1,6 @@
 #include "core/ipc.hpp"
 #include "ui/app.hpp"
 
-#include <unistd.h>
-
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>

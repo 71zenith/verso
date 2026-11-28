@@ -2,7 +2,6 @@
 #include "janet/helpers.hpp"
 
 #include <cstdlib>
-#include <cstring>
 
 namespace lr {
 
@@ -30,7 +29,11 @@ bool Database::open(const std::filesystem::path &path) {
         std::filesystem::create_directories(target.parent_path(), ec);
     }
     if (sqlite3_open_v2(target.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
-        db_ = nullptr;
+        // sqlite3_open_v2() may allocate a handle even on failure; never drop it.
+        if (db_) {
+            sqlite3_close_v2(db_);
+            db_ = nullptr;
+        }
         return false;
     }
     char *errmsg = nullptr;

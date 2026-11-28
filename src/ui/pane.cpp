@@ -301,8 +301,15 @@ bool PaneTree::split_pane(PaneId target_pane_id, bool horizontal_split, PaneId n
         gtk_paned_set_end_child(GTK_PANED(split->paned), split->second->root_widget());
         g_object_unref(existing_widget);
 
-        int half = horizontal_split ? (cur_h > 40 ? cur_h / 2 : 300) : (cur_w > 40 ? cur_w / 2 : 450);
-        gtk_paned_set_position(GTK_PANED(split->paned), half);
+        int extent = horizontal_split ? cur_h : cur_w;
+        if (extent <= 40) {
+            if (GtkWidget *win = gtk_widget_get_ancestor(workspace_box_, GTK_TYPE_WINDOW)) {
+                int dw = 0, dh = 0;
+                gtk_window_get_default_size(GTK_WINDOW(win), &dw, &dh);
+                extent = horizontal_split ? dh : dw;
+            }
+        }
+        if (extent > 40) gtk_paned_set_position(GTK_PANED(split->paned), extent / 2);
 
         slot = std::move(split);
         replace_container_child(parent_container, nullptr, slot->paned, is_first_child);

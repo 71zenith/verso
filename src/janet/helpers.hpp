@@ -3,12 +3,29 @@
 #include <janet.h>
 
 #include <cstdio>
-#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
 
 namespace lr::jhelp {
+
+// Escape a string for embedding in a Janet string literal. Shared by every
+// C++ -> Janet code path that builds source text (IPC payloads, runtime paths).
+inline std::string escape_janet_string(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '"': out += "\\\""; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default: out.push_back(static_cast<char>(c)); break;
+        }
+    }
+    return out;
+}
 
 inline std::string to_std_string(Janet v) {
     if (janet_checktype(v, JANET_STRING) || janet_checktype(v, JANET_SYMBOL) ||

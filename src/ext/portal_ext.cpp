@@ -412,6 +412,8 @@ void try_next_impl_backend(PortalFileReq *req) {
 
 void on_open_file_call_done(GObject *source, GAsyncResult *res, gpointer user_data) {
     auto *req = static_cast<PortalFileReq *>(user_data);
+    // req may already be freed: check finished before touching any field.
+    if (!req || req->finished) return;
     GError *err = nullptr;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
     if (!reply) {
@@ -538,7 +540,7 @@ extern "C" Janet cfun_portal_open_file(int32_t argc, Janet *argv) {
     if (argc == 1) {
         cb_val = janet_wrap_function(janet_getfunction(argv, 0));
     } else if (janet_checktype(argv[0], JANET_FUNCTION)) {
-        // Also tolerate (portal/open-file cb opts)
+        // Also tolerate (portal/file/open cb opts)
         cb_val = argv[0];
         opts = argv[1];
     } else {
@@ -709,10 +711,10 @@ extern "C" Janet cfun_portal_discover_backends(int32_t argc, Janet * /*argv*/) {
 }
 
 const JanetReg portal_cfuns[] = {
-    {"open-file", cfun_portal_open_file, "(portal/open-file &opt opts callback)\nOpen native Wayland portal FileChooser via GDBus."},
-    {"open-uri", cfun_portal_open_uri, "(portal/open-uri uri &opt callback)\nOpen an external URI via org.freedesktop.portal.OpenURI or xdg-open fallback."},
-    {"build-open-file-spec", cfun_portal_build_spec, "(portal/build-open-file-spec &opt opts sender)\nConstruct portal OpenFile request metadata for testing/inspection."},
-    {"discover-impl-backends", cfun_portal_discover_backends, "(portal/discover-impl-backends)\nDiscover configured or running org.freedesktop.impl.portal.FileChooser backends."},
+    {"file/open", cfun_portal_open_file, "(portal/file/open &opt opts callback)\nOpen native Wayland portal FileChooser via GDBus."},
+    {"uri/open", cfun_portal_open_uri, "(portal/uri/open uri &opt callback)\nOpen an external URI via org.freedesktop.portal.OpenURI or xdg-open fallback."},
+    {"file/spec", cfun_portal_build_spec, "(portal/file/spec &opt opts sender)\nConstruct portal OpenFile request metadata for testing/inspection."},
+    {"backend/discover", cfun_portal_discover_backends, "(portal/backend/discover)\nDiscover configured or running org.freedesktop.impl.portal.FileChooser backends."},
     {nullptr, nullptr, nullptr},
 };
 

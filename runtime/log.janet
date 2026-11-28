@@ -7,8 +7,18 @@
 
 (var log/buf-id nil)
 (def log/entries @[])
+(def log/markup-entries @[])
 (def log/max-entries 2000)
 (def log/search-state @{:query "" :idx 0 :count 0 :matches @[]})
+
+(defn log/stats []
+  (var info 0)
+  (var errors 0)
+  (each line log/entries
+    (when (string/find "[INFO]" line) (++ info))
+    (when (or (string/find "[ERROR]" line) (string/find "[ERR]" line) (string/find "[FAIL]" line))
+      (++ errors)))
+  @{:info info :errors errors :total (length log/entries)})
 
 (defn- pango-escape [s]
   (->> (string (or s ""))
@@ -39,11 +49,6 @@
     "CMD"     (pal :base0E)
     (pal :base05)))
 
-(defn- header-markup []
-  (def pal (theme/palette))
-  (string
-    "<span foreground=\"" (pal :base07) "\" size=\"24576\" weight=\"bold\">*Logs*</span>\n\n"))
-
 (defn- ensure-log-mode [bid]
   (when bid
     (unless (mode/active? bid :log-mode)
@@ -51,11 +56,10 @@
 
 (defn log/buffer-id []
   (unless log/buf-id
-    (def bid (buf/create :text {:title "*Logs*"
+    (def bid (buf/lifecycle/create :text {:title "*Logs*"
                                 :internal true
                                 :content ""}))
     (set log/buf-id bid)
-    (text/append-markup bid (header-markup))
     (ensure-log-mode bid))
   log/buf-id)
 
@@ -69,8 +73,7 @@
   (def text-msg (string (or msg "")))
   (def line (string "[" ts "] [" lvl "] " text-msg "\n"))
   (array/push log/entries line)
-  (when (> (length log/entries) log/max-entries)
-    (array/remove log/entries 0 (- (length log/entries) log/max-entries)))
+  (var trimmed? false)
   (when bid
     (ensure-log-mode bid)
     (def lvl-col (level-color lvl pal))
@@ -84,28 +87,36 @@
         "<span foreground=\"" (pal :base04) "\">[" (pango-escape ts) "]</span> "
         "<span foreground=\"" lvl-col "\" weight=\"bold\">[" (pango-escape lvl) "]</span> "
         "<span foreground=\"" msg-col "\">" (pango-escape text-msg) "</span>\n"))
-    (text/append-markup bid markup))
+    (array/push log/markup-entries markup)
+    (when (> (length log/entries) log/max-entries)
+      (def drop (- (length log/entries) log/max-entries))
+      (array/remove log/entries 0 drop)
+      (array/remove log/markup-entries 0 drop)
+      (text/content/set bid "")
+      (each m log/markup-entries (text/content/markup-append bid m))
+      (set trimmed? true))
+    (unless trimmed? (text/content/markup-append bid markup)))
   line)
 
 (defn log/clear []
   (array/clear log/entries)
+  (array/clear log/markup-entries)
   (put log/search-state :query "")
   (put log/search-state :idx 0)
   (put log/search-state :count 0)
   (put log/search-state :matches @[])
   (when-let [bid (log/buffer-id)]
-    (text/set-content bid "")
-    (text/append-markup bid (header-markup))
+    (text/content/set bid "")
     (ensure-log-mode bid)))
 
 (defn log/get-text []
   (if-let [bid (log/buffer-id)]
-    (or (text/get-content bid) "")
+    (or (text/content/get bid) "")
     ""))
 
 (defcmd log/clear-all "Clear all entries in *Logs*" []
   (log/clear)
-  (ui/notify :info "Logs cleared" {:timeout-ms 900}))
+  (ui/notification/send :info "Logs cleared" {:timeout-ms 900}))
 
 (defn- log/apply-search [query idx]
   (when-let [bid (log/buffer-id)]
@@ -113,13 +124,13 @@
     (put log/search-state :query q)
     (if (empty? q)
       (do
-        (text/clear-search bid)
+        (text/search/clear bid)
         (put log/search-state :idx 0)
         (put log/search-state :count 0)
         (put log/search-state :matches @[])
         0)
       (do
-        (def res (text/search bid q idx))
+        (def res (text/search/run bid q idx))
         (def cnt (or (get res :count) 0))
         (def act (or (get res :active) 0))
         (put log/search-state :count cnt)
@@ -127,64 +138,59 @@
         (put log/search-state :matches (or (get res :matches) @[]))
         cnt))))
 
-(defcmd log/search-prompt "Search entries in *Logs*" []
-  (overlay/open
+(defn log/search-prompt []
+  (overlay/session/open
     {:mode :search
      :preset :wide
-     :on-change (fn [q]
-                  (def cnt (log/apply-search q 0))
-                  (def idx (get log/search-state :idx 0))
-                  (if (> cnt 0)
-                    (string "[" (+ idx 1) "/" cnt "]")
-                    "[0/0]"))
-     :on-select (fn [_item] (overlay/close))
+     :on-change (fn [q] (log/apply-search q 0))
+     :on-select (fn [_item] (overlay/session/close))
      :on-cancel (fn []
                   (log/apply-search "" 0))}))
 
-(defcmd log/search-next "Jump to next search match in *Logs*" [&opt count]
+(defn log/search-next [&opt count]
   (def q (get log/search-state :query ""))
   (when (not (empty? q))
     (def step (max 1 (or count 1)))
     (log/apply-search q (+ (get log/search-state :idx 0) step))))
 
-(defcmd log/search-prev "Jump to previous search match in *Logs*" [&opt count]
+(defn log/search-prev [&opt count]
   (def q (get log/search-state :query ""))
   (when (not (empty? q))
     (def step (max 1 (or count 1)))
     (log/apply-search q (- (get log/search-state :idx 0) step))))
 
-(defcmd log/clear-search "Clear active search highlights in *Logs*" []
+(defn log/clear-search []
   (log/apply-search "" 0))
 
-(defcmd log/yank-all "Copy *Logs* contents to system clipboard" []
+(defcmd log/copy-all "Copy *Logs* contents to system clipboard" []
   (def txt (log/get-text))
-  (input/clipboard-set txt)
-  (ui/notify :info (string "Copied " (length txt) " chars to clipboard") {:timeout-ms 1200}))
+  (input/clipboard/set txt)
+  (ui/notification/send :info (string "Copied " (length txt) " chars to clipboard") {:timeout-ms 1200}))
 
 (defcmd log/close "Close *Logs* pane or switch to previous buffer" []
-  (let [fid (frame/current)
-        pid (when fid (frame/active-pane fid))]
-    (if (and pid (> (length (frame/panes fid)) 1))
-      (pane/close pid)
-      (when-let [alt (find |(and (not= $ (log/buffer-id)) (not= (buf/title $) "scratch")) (buf/list))]
+  (let [fid (frame/window/current)
+        pid (when fid (frame/focus/pane fid))]
+    (if (and pid (> (length (frame/layout/panes fid)) 1))
+      (pane/layout/close pid)
+      (when-let [alt (find |(and (not= $ (log/buffer-id)) (not= (buf/state/title $) "scratch")) (buf/lifecycle/list))]
         (when pid
-          (pane/set-buf pid alt)
+          (pane/buffer/set pid alt)
           (hook/run :on-buf-switch alt))))))
 
 (defn- log/scroll-page [frac]
   (when-let [bid (log/buffer-id)]
-    (def vp (or (text/viewport-size bid) @{:width 800 :height 600}))
-    (text/scroll bid 0 (* frac (max 120 (get vp :height 600))))))
+    (def vp (or (text/view/size bid) @{:width 800 :height 600}))
+    (text/scroll/by bid 0 (* frac (max 120 (get vp :height 600))))))
 
 (defmode :log-mode
-  {:keymap @{"j" (fn [cnt _] (text/scroll (log/buffer-id) 0 (* 48 (max 1 (or cnt 1)))))
-             "k" (fn [cnt _] (text/scroll (log/buffer-id) 0 (* -48 (max 1 (or cnt 1)))))
-             "h" (fn [cnt _] (text/scroll (log/buffer-id) (* -48 (max 1 (or cnt 1))) 0))
-             "l" (fn [cnt _] (text/scroll (log/buffer-id) (* 48 (max 1 (or cnt 1))) 0))
-             "DOWN" (fn [cnt _] (text/scroll (log/buffer-id) 0 (* 48 (max 1 (or cnt 1)))))
-             "UP" (fn [cnt _] (text/scroll (log/buffer-id) 0 (* -48 (max 1 (or cnt 1)))))
-             "LEFT" (fn [cnt _] (text/scroll (log/buffer-id) (* -48 (max 1 (or cnt 1))) 0))
-             "RIGHT" (fn [cnt _] (text/scroll (log/buffer-id) (* 48 (max 1 (or cnt 1))) 0))
+  {:keymap @{"j" (fn [cnt _] (text/scroll/by (log/buffer-id) 0 (* 48 (max 1 (or cnt 1)))))
+             "k" (fn [cnt _] (text/scroll/by (log/buffer-id) 0 (* -48 (max 1 (or cnt 1)))))
+             "h" (fn [cnt _] (text/scroll/by (log/buffer-id) (* -48 (max 1 (or cnt 1))) 0))
+             "l" (fn [cnt _] (text/scroll/by (log/buffer-id) (* 48 (max 1 (or cnt 1))) 0))
+             "DOWN" (fn [cnt _] (text/scroll/by (log/buffer-id) 0 (* 48 (max 1 (or cnt 1)))))
+             "UP" (fn [cnt _] (text/scroll/by (log/buffer-id) 0 (* -48 (max 1 (or cnt 1)))))
+             "LEFT" (fn [cnt _] (text/scroll/by (log/buffer-id) (* -48 (max 1 (or cnt 1))) 0))
+             "RIGHT" (fn [cnt _] (text/scroll/by (log/buffer-id) (* 48 (max 1 (or cnt 1))) 0))
              "d" (fn [cnt _] (log/scroll-page (* 0.5 (max 1 (or cnt 1)))))
              "C-d" (fn [cnt _] (log/scroll-page (* 0.5 (max 1 (or cnt 1)))))
              "u" (fn [cnt _] (log/scroll-page (* -0.5 (max 1 (or cnt 1)))))
@@ -195,26 +201,26 @@
              "K" (fn [cnt _] (log/scroll-page (* -0.85 (max 1 (or cnt 1)))))
              "C-b" (fn [cnt _] (log/scroll-page (* -0.85 (max 1 (or cnt 1)))))
              "PGUP" (fn [cnt _] (log/scroll-page (* -0.85 (max 1 (or cnt 1)))))
-             "g" @{"g" (fn [_cnt _] (text/scroll-to (log/buffer-id) :top))
+             "g" @{"g" (fn [_cnt _] (text/scroll/to (log/buffer-id) :top))
                    :_label "+goto"}
-             "HOME" (fn [_cnt _] (text/scroll-to (log/buffer-id) :top))
-             "G" (fn [_cnt _] (text/scroll-to (log/buffer-id) :bottom))
-             "END" (fn [_cnt _] (text/scroll-to (log/buffer-id) :bottom))
-             "/" "log/search-prompt"
+             "HOME" (fn [_cnt _] (text/scroll/to (log/buffer-id) :top))
+             "G" (fn [_cnt _] (text/scroll/to (log/buffer-id) :bottom))
+             "END" (fn [_cnt _] (text/scroll/to (log/buffer-id) :bottom))
+             "/" (fn [_ _] (log/search-prompt))
              "n" (fn [cnt _] (log/search-next cnt))
              "N" (fn [cnt _] (log/search-prev cnt))
-             "ESC" "log/clear-search"
-             "C-g" "log/clear-search"
-             "y" "log/yank-all"
+             "ESC" (fn [_ _] (log/clear-search))
+             "C-g" (fn [_ _] (log/clear-search))
+             "y" "log/copy-all"
              "q" "log/close"}
    :modeline "LOG"})
 
 (defcmd log/open "Open unified *Logs* buffer" []
   (def bid (log/buffer-id))
   (ensure-log-mode bid)
-  (when-let [fid (frame/current)
-             pid (frame/active-pane fid)]
-    (pane/set-buf pid bid)
+  (when-let [fid (frame/window/current)
+             pid (frame/focus/pane fid)]
+    (pane/buffer/set pid bid)
     (hook/run :on-buf-switch bid))
   bid)
 

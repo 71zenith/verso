@@ -13,8 +13,11 @@
 #include <glib-unix.h>
 
 #include <algorithm>
+#include <cstring>
 #include <csignal>
 #include <cstdio>
+#include <memory>
+#include <mutex>
 
 namespace lr {
 
@@ -192,8 +195,9 @@ int App::run_gtk_lifecycle(const std::filesystem::path &sock_path,
         sigterm_id_ = 0;
     }
 
-    timers_.clear();
-    watches_.clear();
+    // Cancel GLib sources before dropping entries to avoid stale user_data pointers.
+    while (!timers_.empty()) cancel_timer(timers_.begin()->first);
+    while (!watches_.empty()) remove_watch(watches_.begin()->first);
     frames_.clear();
     buffers_.clear();
     buffer_order_.clear();
@@ -255,7 +259,9 @@ void App::quit() {
 std::vector<FrameId> App::frame_ids() const {
     std::vector<FrameId> out;
     out.reserve(frames_.size());
-    for (const auto &[fid, _] : frames_) out.push_back(fid);
+    for (const auto &[fid, frame] : frames_) {
+        if (frame && !frame->is_closing()) out.push_back(fid);
+    }
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -290,24 +296,20 @@ FrameId App::create_frame(const std::string &title, int width, int height, BufId
 bool App::close_frame(FrameId fid) {
     auto it = frames_.find(fid);
     if (it == frames_.end()) return false;
+    Frame *frame = it->second.get();
 
-    std::vector<PaneId> pids;
-    it->second->panes().collect_panes(pids);
-    for (PaneId pid : pids) {
-        if (auto *pn = it->second->panes().find_pane(pid)) {
-            detach_pane_from_buffer(pid, pn->buf_id);
-        }
-        pane_to_frame_.erase(pid);
-    }
-
-    auto owned = std::move(it->second);
-    frames_.erase(it);
+    // Teardown is deferred: child "destroy" handlers still reference the Frame.
+    frame->close_window();
     if (current_frame_id_ == fid) {
-        current_frame_id_ = frames_.empty() ? 0 : frames_.begin()->first;
+        current_frame_id_ = 0;
+        for (const auto &[other_fid, other] : frames_) {
+            if (other_fid != fid && other && !other->is_closing()) {
+                current_frame_id_ = other_fid;
+                break;
+            }
+        }
     }
-
-    owned->close_window();
-    call_hook_safe("on-frame-close", {jhelp::make_id(fid)});
+    // Deferred destroy notification performs teardown exactly once.
     return true;
 }
 
@@ -327,9 +329,14 @@ void App::on_frame_destroyed(FrameId fid) {
     auto owned = std::move(it->second);
     frames_.erase(it);
     if (current_frame_id_ == fid) {
-        current_frame_id_ = frames_.empty() ? 0 : frames_.begin()->first;
+        current_frame_id_ = 0;
+        for (const auto &[other_fid, other] : frames_) {
+            if (other && !other->is_closing()) {
+                current_frame_id_ = other_fid;
+                break;
+            }
+        }
     }
-    call_hook_safe("on-frame-close", {jhelp::make_id(fid)});
 }
 
 Frame *App::get_frame(FrameId fid) {
@@ -339,9 +346,12 @@ Frame *App::get_frame(FrameId fid) {
 
 Frame *App::current_frame() {
     if (current_frame_id_ != 0) {
-        if (Frame *f = get_frame(current_frame_id_)) return f;
+        if (Frame *f = get_frame(current_frame_id_); f && !f->is_closing()) return f;
     }
-    return frames_.empty() ? nullptr : frames_.begin()->second.get();
+    for (const auto &[fid, frame] : frames_) {
+        if (frame && !frame->is_closing()) return frame.get();
+    }
+    return nullptr;
 }
 
 void App::set_current_frame(FrameId fid) {
@@ -396,11 +406,18 @@ PaneId App::split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id) {
 bool App::close_pane(PaneId pane_id) {
     Frame *f = nullptr;
     if (!find_pane(pane_id, &f) || !f) return false;
-    PaneId fallback = 0;
-    if (!f->panes().close_pane(pane_id, fallback)) return false;
+    PaneId structural = 0;
+    if (!f->panes().close_pane(pane_id, structural)) return false;
     pane_to_frame_.erase(pane_id);
-    if (f->focused_pane() == pane_id && fallback != 0) {
-        f->set_focused_pane(fallback);
+    if (f->focused_pane() == pane_id) {
+        std::vector<PaneId> remaining;
+        f->panes().collect_panes(remaining);
+        std::vector<uint64_t> valid(remaining.begin(), remaining.end());
+        Janet arg = janet_wrap_array(janet_array(static_cast<int32_t>(remaining.size())));
+        for (PaneId p : remaining) janet_array_push(janet_unwrap_array(arg), jhelp::make_id(p));
+        PaneId chosen = static_cast<PaneId>(ask_janet_id("pane/fallback", arg, valid));
+        if (chosen == 0) chosen = structural;
+        f->set_focused_pane(chosen);
     }
     FrameId fid = f->id();
     WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
@@ -504,6 +521,8 @@ bool App::set_pane_buf(PaneId pane_id, BufId buf_id) {
     auto buf = get_buffer(buf_id);
     if (!find_pane(pane_id, &f) || !f || !buf) return false;
     f->panes().set_pane_buffer(pane_id, buf_id);
+    // Re-apply focus after widget replacement; :repl focuses history, not entry.
+    if (f->focused_pane() == pane_id) f->set_focused_pane(pane_id);
     call_hook_safe("on-buf-switch", {jhelp::make_id(buf_id)});
     return true;
 }
@@ -532,7 +551,6 @@ BufId App::create_buffer(BufType type, const std::string &title, bool is_interna
     }
     buffers_.emplace(id, buf);
     buffer_order_.push_back(id);
-    call_hook_safe("on-buf-create", {jhelp::make_id(id)});
     return id;
 }
 
@@ -541,7 +559,6 @@ BufId App::open_document_buffer(const std::string &path, std::string &err_out) {
     auto canon_p = std::filesystem::weakly_canonical(path, ec);
     std::string canon = ec ? path : canon_p.string();
 
-    // Deduplicate already-open documents
     for (BufId bid : buffer_order_) {
         if (auto existing = get_buffer(bid);
             existing && existing->type == BufType::Document && existing->canonical_path == canon) {
@@ -563,7 +580,6 @@ BufId App::open_document_buffer(const std::string &path, std::string &err_out) {
 
     buffers_.emplace(id, buf);
     buffer_order_.push_back(id);
-    call_hook_safe("on-buf-create", {jhelp::make_id(id)});
     if (!buf->doc->needs_password()) {
         call_hook_safe("on-doc-open", {jhelp::make_id(id), jhelp::make_str(canon)});
     }
@@ -584,43 +600,34 @@ bool App::destroy_buffer(BufId bid) {
 
     std::vector<PaneId> affected_panes = it->second->attached_panes;
     if (!affected_panes.empty()) {
-        // Choose replacement buffer: MRU non-internal, then MRU internal, then Janet fallback, then scratch
-        BufId replacement = 0;
-        for (auto rit = buffer_order_.rbegin(); rit != buffer_order_.rend(); ++rit) {
-            if (*rit == bid) continue;
-            if (auto cand = get_buffer(*rit); cand && !cand->internal) {
-                replacement = *rit;
-                break;
-            }
-        }
-        if (replacement == 0) {
+        std::vector<uint64_t> candidates;
+        for (BufId b : buffer_order_) if (b != bid) candidates.push_back(b);
+        BufId replacement = static_cast<BufId>(ask_janet_id("buf/replacement",
+                                                          jhelp::make_id(bid), candidates));
+        // buf/replacement is a no-op; buf/on-last-closed materializes *Library* when no buffers remain.
+        if (replacement == 0 && candidates.empty()) {
             auto &vm = JanetVm::instance();
-            if (vm.env()) {
-                Janet fn = janet_wrap_nil();
-                if (janet_resolve(vm.env(), janet_csymbol("buf/on-last-closed"), &fn) != JANET_BINDING_NONE &&
-                    janet_checktype(fn, JANET_FUNCTION)) {
-                    Janet out = janet_wrap_nil();
-                    if (vm.pcall(janet_unwrap_function(fn), 0, nullptr, &out) &&
-                        janet_checktype(out, JANET_NUMBER)) {
-                        BufId cand = static_cast<BufId>(janet_unwrap_number(out));
-                        if (cand != bid && get_buffer(cand)) replacement = cand;
-                    }
+            Janet fn = janet_wrap_nil();
+            if (vm.env() &&
+                janet_resolve(vm.env(), janet_csymbol("buf/on-last-closed"), &fn) != JANET_BINDING_NONE &&
+                janet_checktype(fn, JANET_FUNCTION)) {
+                Janet out = janet_wrap_nil();
+                Janet arg = jhelp::make_id(bid);
+                if (vm.pcall(janet_unwrap_function(fn), 1, &arg, &out) &&
+                    janet_checktype(out, JANET_NUMBER)) {
+                    BufId hook_bid = static_cast<BufId>(janet_unwrap_number(out));
+                    if (hook_bid != 0 && get_buffer(hook_bid)) replacement = hook_bid;
                 }
             }
         }
-        if (replacement == 0) {
-            for (auto rit = buffer_order_.rbegin(); rit != buffer_order_.rend(); ++rit) {
-                if (*rit != bid && get_buffer(*rit)) {
-                    replacement = *rit;
-                    break;
-                }
+        // Reuse an existing buffer rather than creating an empty one.
+        if (replacement == 0 && !candidates.empty()) {
+            replacement = static_cast<BufId>(candidates.front());
+        }
+        if (replacement != 0) {
+            for (PaneId pid : affected_panes) {
+                set_pane_buf(pid, replacement);
             }
-        }
-        if (replacement == 0) {
-            replacement = create_buffer(BufType::Text, "*Library*", true);
-        }
-        for (PaneId pid : affected_panes) {
-            set_pane_buf(pid, replacement);
         }
     }
 
@@ -657,21 +664,35 @@ void App::detach_pane_from_buffer(PaneId pid, BufId bid) {
 }
 
 void App::redraw_buffer_panes(BufId bid) {
-    auto buf = get_buffer(bid);
-    if (!buf) return;
-    for (PaneId pid : buf->attached_panes) {
-        if (PaneNode *pn = find_pane(pid); pn && pn->view_widget) {
-            if (LR_IS_DOC_VIEW(pn->view_widget)) {
-                lr_doc_view_invalidate(LR_DOC_VIEW(pn->view_widget));
-            } else if (LR_IS_CANVAS_VIEW(pn->view_widget)) {
-                lr_canvas_view_invalidate(LR_CANVAS_VIEW(pn->view_widget));
-            } else if (LR_IS_LIST_VIEW(pn->view_widget)) {
-                lr_list_view_sync_layout(LR_LIST_VIEW(pn->view_widget));
-            } else {
-                gtk_widget_queue_draw(pn->view_widget);
-            }
-        }
+    auto *boxed = g_memdup2(&bid, sizeof(bid));
+    g_idle_add_once(+[](gpointer data) {
+        BufId id = 0;
+        std::memcpy(&id, data, sizeof(id));
+        g_free(data);
+        App::instance().redraw_buffer_panes_now(id);
+    }, boxed);
+}
+
+void App::redraw_buffer_panes_now(BufId /*bid*/) {
+    if (quitting_) return;
+    for (auto &[fid, frame] : frames_) {
+        if (!frame) continue;
+        GtkWindow *win = frame->gtk_window();
+        if (GTK_IS_WINDOW(win)) gtk_widget_queue_draw(GTK_WIDGET(win));
     }
+}
+
+uint64_t App::ask_janet_id(const char *fn_name, Janet arg, const std::vector<uint64_t> &valid) {
+    auto &vm = JanetVm::instance();
+    if (!vm.env()) return 0;
+    Janet fn = janet_wrap_nil();
+    if (janet_resolve(vm.env(), janet_csymbol(fn_name), &fn) == JANET_BINDING_NONE ||
+        !janet_checktype(fn, JANET_FUNCTION)) return 0;
+    Janet out = janet_wrap_nil();
+    if (!vm.pcall(janet_unwrap_function(fn), 1, &arg, &out) || !janet_checktype(out, JANET_NUMBER)) return 0;
+    uint64_t id = static_cast<uint64_t>(janet_unwrap_number(out));
+    for (uint64_t v : valid) if (v == id) return id;
+    return 0;
 }
 
 void App::log_to_janet(const std::string &level, const std::string &msg) {
@@ -688,13 +709,13 @@ void App::log_to_janet(const std::string &level, const std::string &msg) {
     }
 }
 
-void App::notify(const std::string &level, const std::string &msg, int timeout_ms) {
-    log_to_janet(level, msg);
+bool App::show_toast(const std::string &level, const std::string &msg, int timeout_ms) {
+    // Primitive only shows the toast; Janet decides logging/stderr routing.
     if (Frame *f = current_frame()) {
         f->push_toast(level, msg, timeout_ms);
-    } else {
-        std::fprintf(stderr, "verso [%s]: %s\n", level.c_str(), msg.c_str());
+        return true;
     }
+    return false;
 }
 
 void App::clipboard_set(const std::string &text) {
@@ -739,35 +760,73 @@ void App::clipboard_get_async(Janet callback) {
     }
 }
 
+namespace {
+// Heap-owned, refcounted state: the async callback may outlive the caller.
+struct SyncClipboardState {
+    std::mutex mu;
+    bool finished = false;
+    bool cancelled = false;
+    std::string text;
+};
+
+struct SyncClipboardHolder {
+    std::shared_ptr<SyncClipboardState> state;
+};
+
+void on_sync_clipboard_ready(GObject *src, GAsyncResult *res, gpointer user_data) {
+    std::unique_ptr<SyncClipboardHolder> holder(static_cast<SyncClipboardHolder *>(user_data));
+    auto state = holder->state; // keep the state alive until the callback returns
+    GError *err = nullptr;
+    char *txt = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(src), res, &err);
+    if (err) g_error_free(err);
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        if (!state->cancelled) {
+            if (txt) state->text = txt;
+            state->finished = true;
+        }
+    }
+    if (txt) g_free(txt);
+}
+
+gboolean clipboard_sync_deadline(gpointer user_data) {
+    auto *state = static_cast<SyncClipboardState *>(user_data);
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        if (!state->finished) state->cancelled = true;
+    }
+    return G_SOURCE_REMOVE;
+}
+} // namespace
+
 std::string App::clipboard_get_sync() {
     GdkDisplay *disp = gdk_display_get_default();
     if (!disp) return {};
     GdkClipboard *cb = gdk_display_get_clipboard(disp);
     if (!cb) return {};
-    struct SyncState {
-        bool done = false;
-        std::string text;
-    } state;
-    gdk_clipboard_read_text_async(
-        cb, nullptr,
-        [](GObject *src, GAsyncResult *res, gpointer ud) {
-            auto *st = static_cast<SyncState *>(ud);
-            GError *err = nullptr;
-            char *t = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(src), res, &err);
-            if (err) g_error_free(err);
-            if (t) {
-                st->text = t;
-                g_free(t);
-            }
-            st->done = true;
-        },
-        &state);
-    int spins = 0;
-    while (!state.done && spins < 50) {
+
+    auto state = std::make_shared<SyncClipboardState>();
+    auto *holder = new SyncClipboardHolder{state};
+    gdk_clipboard_read_text_async(cb, nullptr, on_sync_clipboard_ready, holder);
+
+    // Deadline guarantees nested iteration makes progress if the owner never answers.
+    guint deadline_id = g_timeout_add(1000, clipboard_sync_deadline, state.get());
+    for (int spins = 0; spins < 50; ++spins) {
+        {
+            std::lock_guard<std::mutex> lk(state->mu);
+            if (state->finished || state->cancelled) break;
+        }
         g_main_context_iteration(nullptr, TRUE);
-        ++spins;
     }
-    return state.text;
+    if (deadline_id != 0) g_source_remove(deadline_id);
+
+    std::string out;
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        state->cancelled = true; // any late callback must not write into the result
+        out = state->text;
+    }
+    return out;
 }
 
 TexId App::register_texture(GdkTexture *tex) {
@@ -793,17 +852,17 @@ bool App::free_texture(TexId id) {
 TimerId App::add_timer(int ms, Janet callback) {
     TimerId id = next_handle_id();
     auto entry = std::make_unique<TimerEntry>();
-    entry->id = id;
     entry->callback.reset(callback);
 
     auto *ctx = new std::pair<App *, TimerId>(this, id);
-    entry->source_id = g_timeout_add(
+    // Destroy notify also frees user_data if cancel_timer removes an unfired source.
+    entry->source_id = g_timeout_add_full(
+        G_PRIORITY_DEFAULT,
         static_cast<guint>(std::max(1, ms)),
         [](gpointer ud) -> gboolean {
             auto *p = static_cast<std::pair<App *, TimerId> *>(ud);
             App *app = p->first;
             TimerId tid = p->second;
-            delete p;
 
             auto it = app->timers_.find(tid);
             if (it == app->timers_.end()) return G_SOURCE_REMOVE;
@@ -814,7 +873,8 @@ TimerId App::add_timer(int ms, Janet callback) {
             }
             return G_SOURCE_REMOVE;
         },
-        ctx);
+        ctx,
+        [](gpointer ud) { delete static_cast<std::pair<App *, TimerId> *>(ud); });
 
     timers_.emplace(id, std::move(entry));
     return id;
@@ -883,7 +943,6 @@ WatchId App::add_watch(const std::string &path, Janet callback, std::string &err
 
     WatchId id = next_handle_id();
     auto entry = std::make_unique<WatchEntry>();
-    entry->id = id;
     entry->path = path;
     entry->monitor = mon;
     entry->callback.reset(callback);

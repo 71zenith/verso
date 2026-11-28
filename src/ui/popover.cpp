@@ -49,12 +49,17 @@ void AnchoredPopover::show(double anchor_x,
                            TexId tex_id,
                            int max_w,
                            bool is_markup,
-                           bool center) {
+                           bool center,
+                           const PopoverLayoutOpts &layout) {
     anchor_x_ = anchor_x;
     anchor_y_ = anchor_y;
     anchor_w_ = anchor_w;
     anchor_h_ = anchor_h;
-    max_w_ = std::clamp(max_w, 420, 960);
+    layout_ = layout;
+    // Bounds come from Janet; only keep them positive and ordered so the clamp is well-defined.
+    int lim_lo = std::max(1, layout_.width_limit_min);
+    int lim_hi = std::max(lim_lo, layout_.width_limit_max);
+    max_w_ = std::clamp(max_w, lim_lo, lim_hi);
     center_ = center;
 
     gtk_widget_set_size_request(card_, std::min(max_w_, 460), -1);
@@ -144,8 +149,13 @@ bool AnchoredPopover::compute_position(GtkOverlay *overlay, GdkRectangle *alloc)
 
     GtkRequisition min_req{}, nat_req{};
     gtk_widget_get_preferred_size(card_, &min_req, &nat_req);
-    int cw = std::clamp(nat_req.width > 0 ? nat_req.width : max_w_, 320, std::max(320, std::min(max_w_, ow - 24)));
-    int ch = std::clamp(nat_req.height > 0 ? nat_req.height : 120, 48, std::max(80, oh - 48));
+    // Min card dims come from Janet; only the 24px edge margin is engine-side.
+    int min_cw = std::max(1, layout_.min_card_w);
+    int min_ch = std::max(1, layout_.min_card_h);
+    int avail_w = std::max(min_cw, std::min(max_w_, ow - 24));
+    int avail_h = std::max(min_ch, oh - 48);
+    int cw = std::clamp(nat_req.width > 0 ? nat_req.width : max_w_, min_cw, std::max(min_cw, avail_w));
+    int ch = std::clamp(nat_req.height > 0 ? nat_req.height : 120, min_ch, avail_h);
 
     int px = 12;
     int py = 28;

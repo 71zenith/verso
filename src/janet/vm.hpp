@@ -6,7 +6,6 @@
 #include <filesystem>
 #include <functional>
 #include <string>
-#include <vector>
 
 namespace lr {
 
@@ -69,7 +68,6 @@ public:
     }
 
     Janet get() const { return val_; }
-    bool is_nil() const { return janet_checktype(val_, JANET_NIL); }
     bool is_function() const { return janet_checktype(val_, JANET_FUNCTION); }
     JanetFunction *as_function() const {
         return janet_checktype(val_, JANET_FUNCTION) ? janet_unwrap_function(val_) : nullptr;
@@ -100,7 +98,6 @@ public:
                      std::string *err_out = nullptr,
                      bool report = true);
     bool eval_file(const std::filesystem::path &path, Janet *out = nullptr, std::string *err_out = nullptr);
-    bool call_global(const char *symbol_name, const std::vector<Janet> &args = {}, Janet *out = nullptr, std::string *err_out = nullptr);
     bool load_runtime(const std::filesystem::path &runtime_dir, std::string *err_out = nullptr);
 
     std::string format_value(Janet v) const;

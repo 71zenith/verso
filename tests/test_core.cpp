@@ -89,9 +89,9 @@ void test_fuzzy_orderless_json_crypto_zip() {
     Janet out = janet_wrap_nil();
     std::string err;
 
-    // fuzzy/filter
+    // fuzzy/filter/apply
     CHECK(vm.eval_string(
-        "(let [res (fuzzy/filter \"dt\" @[\"doc/goto-top\" \"doc/recolor-dark\" \"pane/split\"])] "
+        "(let [res (fuzzy/filter/apply \"dt\" @[\"doc/goto-top\" \"doc/recolor-dark\" \"pane/layout/split\"])] "
         "  (assert (> (length res) 0)) "
         "  (assert (> (length ((res 0) :indices)) 0)) "
         "  ((res 0) :item))",
@@ -99,21 +99,21 @@ void test_fuzzy_orderless_json_crypto_zip() {
     CHECK(lr::jhelp::to_std_string(out) == "doc/recolor-dark" ||
           lr::jhelp::to_std_string(out) == "doc/goto-top");
 
-    // orderless/filter out-of-order + !negation
+    // orderless/filter/apply out-of-order + !negation
     CHECK(vm.eval_string(
         "(let [items @[{:title \"dark toggle mode\" :sub \"gpu\"} "
         "              {:title \"toggle light theme\" :sub \"css\"} "
         "              {:title \"toggle dark sepia\" :sub \"gpu\"}] "
-        "      res (orderless/filter \"toggle dark !sepia\" items {:key :title})] "
+        "      res (orderless/filter/apply \"toggle dark !sepia\" items {:key :title})] "
         "  (assert (= (length res) 1)) "
         "  (((res 0) :item) :title))",
         "<orderless-test>", &out, &err));
     CHECK(lr::jhelp::to_std_string(out) == "dark toggle mode");
 
-    // json/encode + json/decode
+    // json/value/encode + json/value/decode
     CHECK(vm.eval_string(
-        "(let [s (json/encode {:name \"verso\" :n 42 :arr @[1 true nil]}) "
-        "      d (json/decode s)] "
+        "(let [s (json/value/encode {:name \"verso\" :n 42 :arr @[1 true nil]}) "
+        "      d (json/value/decode s)] "
         "  (assert (= (d :name) \"verso\")) "
         "  (assert (= (d :n) 42)) "
         "  (assert (= (length (d :arr)) 3)) "
@@ -121,21 +121,21 @@ void test_fuzzy_orderless_json_crypto_zip() {
         "<json-test>", &out, &err));
     CHECK(janet_truthy(out));
 
-    // crypto/xxhash & crypto/sha256
+    // crypto/hash/xxhash & crypto/hash/sha256
     CHECK(vm.eval_string(
         "(do "
-        "  (assert (= (length (crypto/xxhash \"abc\")) 16)) "
-        "  (assert (= (crypto/sha256 \"abc\") "
+        "  (assert (= (length (crypto/hash/xxhash \"abc\")) 16)) "
+        "  (assert (= (crypto/hash/sha256 \"abc\") "
         "             \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\")) "
         "  true)",
         "<crypto-test>", &out, &err));
     CHECK(janet_truthy(out));
 
-    // zip/list & zip/read-entry
+    // zip/archive/list & zip/entry/read
     std::string zip_path = std::string(VERSO_FIXTURES_DIR) + "/sample.zip";
     CHECK(vm.eval_string(
-        "(let [entries (zip/list \"" + zip_path + "\") "
-        "      txt (zip/read-entry \"" + zip_path + "\" \"hello.txt\")] "
+        "(let [entries (zip/archive/list \"" + zip_path + "\") "
+        "      txt (zip/entry/read \"" + zip_path + "\" \"hello.txt\")] "
         "  (assert (>= (length entries) 2)) "
         "  (assert (= txt \"hello from zip\")) "
         "  true)",
@@ -154,12 +154,12 @@ void test_sqlite_wal_fts5(const std::filesystem::path &tmp_dir) {
     std::string err;
     CHECK(vm.eval_string(
         "(do "
-        "  (def jm (((db/query \"PRAGMA journal_mode;\") 0) :journal_mode)) "
+        "  (def jm (((db/sql/query \"PRAGMA journal_mode;\") 0) :journal_mode)) "
         "  (assert (= (string/ascii-lower jm) \"wal\")) "
-        "  (db/exec \"CREATE VIRTUAL TABLE IF NOT EXISTS books_fts USING fts5(title, body);\") "
-        "  (db/exec \"INSERT INTO books_fts(title, body) VALUES(?1, ?2);\" "
+        "  (db/sql/exec \"CREATE VIRTUAL TABLE IF NOT EXISTS books_fts USING fts5(title, body);\") "
+        "  (db/sql/exec \"INSERT INTO books_fts(title, body) VALUES(?1, ?2);\" "
         "               @[\"SICP\" \"Structure and Interpretation of Computer Programs\"]) "
-        "  (def hits (db/query \"SELECT title FROM books_fts WHERE books_fts MATCH ?1;\" @[\"Interpretation\"])) "
+        "  (def hits (db/sql/query \"SELECT title FROM books_fts WHERE books_fts MATCH ?1;\" @[\"Interpretation\"])) "
         "  (assert (= (length hits) 1)) "
         "  (assert (= ((hits 0) :title) \"SICP\")) "
         "  true)",
@@ -376,7 +376,7 @@ void test_ocr_calibre_and_portal_spec() {
     // 1. Portal OpenFile request metadata + signal pre-subscription spec
     CHECK(vm.eval_string(
         "(do "
-        "  (def sp (portal/build-open-file-spec {:title \"Pick\"} \":1.99\")) "
+        "  (def sp (portal/file/spec {:title \"Pick\"} \":1.99\")) "
         "  (assert (string/has-prefix? \"verso_\" (sp :token))) "
         "  (assert (= (sp :request-path) (string \"/org/freedesktop/portal/desktop/request/1_99/\" (sp :token)))) "
         "  (assert (= (sp :multiple) false)) "
@@ -389,7 +389,7 @@ void test_ocr_calibre_and_portal_spec() {
     std::string ocr_png = std::string(VERSO_FIXTURES_DIR) + "/ocr_sample.png";
     CHECK(vm.eval_string(
         "(var ocr-res nil) "
-        "(ocr/image-file \"" + ocr_png + "\" \"eng\" (fn [r] (set ocr-res r))) "
+        "(ocr/image/run \"" + ocr_png + "\" \"eng\" (fn [r] (set ocr-res r))) "
         "true",
         "<ocr-img>", &out, &err));
     pump_until([&]() {
@@ -407,7 +407,7 @@ void test_ocr_calibre_and_portal_spec() {
         "<ocr-verify>", &out, &err));
     CHECK(janet_truthy(out));
 
-    std::cout << "[PASS] Portal OpenFile spec, Tesseract ocr/image-file, Calibre metadata.db ingestion\n";
+    std::cout << "[PASS] Portal OpenFile spec, Tesseract ocr/image/run, Calibre metadata.db ingestion\n";
 }
 
 void test_async_http_and_fs_watch(const std::filesystem::path &tmp_dir) {
@@ -454,7 +454,7 @@ void test_async_http_and_fs_watch(const std::filesystem::path &tmp_dir) {
     std::string err;
     CHECK(vm.eval_string(
         "(var http-res nil)\n"
-        "(http/request {:method :get :url \"http://127.0.0.1:" +
+        "(http/request/send {:method :get :url \"http://127.0.0.1:" +
             std::to_string(port) + "/test\" :on-done (fn [r] (set http-res r))})\n"
         "true",
         "<http-setup>", &out, &err));
@@ -465,13 +465,13 @@ void test_async_http_and_fs_watch(const std::filesystem::path &tmp_dir) {
     });
     CHECK(vm.eval_string(
         "(do (assert (= (http-res :status) 200)) "
-        "    (assert (= ((json/decode (http-res :body)) :hello) \"world\")) "
+        "    (assert (= ((json/value/decode (http-res :body)) :hello) \"world\")) "
         "    true)",
         "<http-verify>", &out, &err));
     CHECK(janet_truthy(out));
     http_srv.join();
 
-    // fs/watch
+    // fs/watch/set
     auto watched = tmp_dir / "watched.txt";
     {
         std::ofstream ofs(watched);
@@ -479,7 +479,7 @@ void test_async_http_and_fs_watch(const std::filesystem::path &tmp_dir) {
     }
     CHECK(vm.eval_string(
         "(var watch-ev nil)\n"
-        "(def wid (fs/watch \"" +
+        "(def wid (fs/watch/set \"" +
             watched.string() + "\" (fn [_p ev] (set watch-ev ev))))\n"
         "true",
         "<watch-setup>", &out, &err));
@@ -495,13 +495,13 @@ void test_async_http_and_fs_watch(const std::filesystem::path &tmp_dir) {
         vm.eval_string("watch-ev", "<watch-check>", &v, &err);
         return !janet_checktype(v, JANET_NIL);
     });
-    CHECK(vm.eval_string("(fs/unwatch wid)", "<watch-cleanup>", &out, &err));
+    CHECK(vm.eval_string("(fs/watch/cancel wid)", "<watch-cleanup>", &out, &err));
 
-    // Async img/load-async
+    // Async img/texture/load
     std::string png_path = std::string(VERSO_FIXTURES_DIR) + "/sample.png";
     CHECK(vm.eval_string(
         "(var loaded-tex nil)\n"
-        "(img/load-async \"" +
+        "(img/texture/load \"" +
             png_path + "\" (fn [tid meta] (set loaded-tex [tid meta])))\n"
         "true",
         "<img-test>", &out, &err));
@@ -513,12 +513,12 @@ void test_async_http_and_fs_watch(const std::filesystem::path &tmp_dir) {
     CHECK(vm.eval_string(
         "(do "
         "  (assert (= ((loaded-tex 1) :w) 16)) "
-        "  (assert (img/free (loaded-tex 0))) "
+        "  (assert (img/texture/free (loaded-tex 0))) "
         "  true)",
         "<img-verify>", &out, &err));
     CHECK(janet_truthy(out));
 
-    std::cout << "[PASS] async http/request, fs/watch, img/load-async\n";
+    std::cout << "[PASS] async http/request/send, fs/watch/set, img/texture/load\n";
 }
 
 void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
@@ -529,11 +529,27 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
     Janet out = janet_wrap_nil();
     std::string yom_zip = std::string(VERSO_FIXTURES_DIR) + "/yomitan_sample.zip";
 
+    // v0.4 command-surface trim: exactly 136 registered commands (down from 150).
+    CHECK(vm.eval_string(
+        "(assert (= (length (keys commands/registry)) 136)) "
+        "true",
+        "<command-count>", &out, &err));
+    CHECK(janet_truthy(out));
+
+    // v0.4 module move: dialogue is a plugin, footnote is core.
     CHECK(vm.eval_string(
         "(do "
-        "  # 0. Verify WordNet/dict is completely removed\n"
-        "  (assert (nil? (get (curenv) 'dict/lookup))) "
-        "  (assert (nil? (get commands/registry \"dict/lookup-word\"))) "
+        "  (def rt \"" + std::string(VERSO_SOURCE_RUNTIME_DIR) + "\") "
+        "  (assert (= :file ((os/stat (string rt \"/plugins/dialogue.janet\")) :mode))) "
+        "  (assert (= :file ((os/stat (string rt \"/footnote.janet\")) :mode))) "
+        "  (assert (nil? (os/stat (string rt \"/dialogue.janet\")))) "
+        "  (assert (nil? (os/stat (string rt \"/plugins/footnote.janet\")))) "
+        "  true)",
+        "<module-paths>", &out, &err));
+    CHECK(janet_truthy(out));
+
+    CHECK(vm.eval_string(
+        "(do "
         "  # 1. Verify exhaustive init.janet auto-export happened in isolated XDG_CONFIG_HOME\n"
         "  (def ipath (config/user-init-path)) "
         "  (assert (= :file ((os/stat ipath) :mode))) "
@@ -541,13 +557,18 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (each sec [\":base00\" \":ui-font-sans\" \":ui-font-mono\" \":dashboard-username\" \":scroll-step\" "
         "             \":epub-font-path\" \":comic-disable-recolor\" \":search-wrap\" \":session-auto-restore\" \":yomitan-dict-dir\"] "
         "    (assert (string/find sec itxt))) "
-        "  # 2. Verify Base16 :dark default, Sans+Mono+0px CSS & theme/toggle\n"
+        "  # 2. Verify Base16 :dark default, Sans+Mono+0px CSS & internal theme helpers\n"
         "  (assert (= (get-opt :theme) :dark)) "
         "  (def css (config/build-theme-css :dark)) "
-        "  (assert (string/find \"Google Sans\" css)) "
+        "  # Inter leads the licensed sans stack; Google Sans remains only as a fallback.\n"
+        "  (def inter-at (string/find \"\\\"Inter\\\"\" css)) "
+        "  (def google-at (string/find \"\\\"Google Sans\\\"\" css)) "
+        "  (assert (and inter-at google-at (< inter-at google-at))) "
         "  (assert (string/find \"Helix Mono\" css)) "
         "  (assert (string/find \"border-radius: 0px\" css)) "
         "  (assert (string/find \"#00afaf\" css)) "
+        "  # theme/toggle is now a plain internal helper, not a registered command.\n"
+        "  (assert (nil? (get commands/registry \"theme/toggle\"))) "
         "  (assert (= (theme/toggle) :light)) "
         "  (assert (= (theme/toggle) :dark)) "
         "  # 3. Verify EPUB @font-face CSS generation\n"
@@ -556,11 +577,11 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (string/find \"@font-face\" ecss)) "
         "  (assert (string/find \"verso-epub-custom\" ecss)) "
         "  # 4. Verify REPL completion\n"
-        "  (def comps (repl/complete \"doc/go\")) "
-        "  (assert (not (nil? (find |(= ($ :sym) \"doc/goto\") comps)))) "
+        "  (def comps (repl/complete \"doc/navig\")) "
+        "  (assert (not (nil? (find |(= ($ :sym) \"doc/navigation/goto\") comps)))) "
         "  # 5. Verify unified *Log*\n"
         "  (log/clear) "
-        "  (ui/notify :info \"Unified log line 1\") "
+        "  (ui/notification/send :info \"Unified log line 1\") "
         "  (def ltxt (log/get-text)) "
         "  (assert (string/find \"[INFO] Unified log line 1\" ltxt)) "
         "  # 6. Verify KOReader analytics dwell filter (<5s ignored, >120s capped)\n"
@@ -600,12 +621,9 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (dispatch-key 0 \"2\") "
         "  (dispatch-key 0 \"X\") "
         "  (assert (= cmd-hits 12)) "
-        "  # Check excluded features stay absent\n"
-        "  (assert (nil? (get modes/global-map \"C-.\"))) "
-        "  # 9. Verify v0.3 defaults (monochrome base, compact spacing, no lambda)\n"
-        "  (assert (= (get-opt :marginalia-style) :compact)) "
+        "  # 9. Verify v0.3 defaults (monochrome base, compact spacing)\n"
+        "  (assert (= (get-opt :meta-style) :compact)) "
         "  (assert (= (get-opt :overlay-width) 620)) "
-        "  (assert (nil? (string/find \"lr-topbar-lambda\" css))) "
         "  # 10. Verify completion frecency ranking boosts frequently used items\n"
         "  (completion/init-schema) "
         "  (def fitems @[{:id \"alpha\" :title \"item alpha\"} {:id \"beta\" :title \"item beta\"} {:id \"gamma\" :title \"item gamma\"}]) "
@@ -615,7 +633,7 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (= ((ranked-empty 0) :id) \"gamma\")) "
         "  (def ranked-q (completion/rank-items \"unit-test\" \"item\" fitems 10)) "
         "  (assert (= ((ranked-q 0) :id) \"gamma\")) "
-        "  # 11. Verify which-key labels stay minimal (<= 18 chars, no verbose descriptions)\n"
+        "  # 11. Verify key-hints labels stay minimal (<= 18 chars, no verbose descriptions)\n"
         "  (defn check-wk [tbl] "
         "    (eachp [k v] tbl "
         "      (when (string? k) "
@@ -623,14 +641,14 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "        (assert (<= (length lbl) 18) (string \"Label too long: \" lbl)) "
         "        (assert (nil? (string/find \" — \" lbl)) (string \"Verbose desc in label: \" lbl)) "
         "        (when (or (table? v) (struct? v)) (check-wk v))))) "
-        "  (check-wk doom-leader-map) "
+        "  (check-wk leader-map) "
         "  # 12. Verify v0.3 fixes: unquoted fonts, colorized zoomable *Log*, env/rotating Welcome, K/J/g-k/Discord bindings, quiet search\n"
         "  (set-opt :ui-font-sans \"Helix Mono\") "
         "  (set-opt :ui-font-mono \"Helix Mono\") "
         "  (def fcss (config/build-theme-css)) "
         "  (assert (not (nil? (string/find \"\\\"Helix Mono\\\", sans-serif\" fcss)))) "
         "  (assert (not (nil? (string/find \"\\\"Helix Mono\\\", monospace\" fcss)))) "
-        "  (assert (not (nil? (string/find \".lr-corfu-doc-popup\" fcss)))) "
+        "  (assert (not (nil? (string/find \".lr-completion-doc-popup\" fcss)))) "
         "  (assert (not (nil? (string/find \".lr-text-scroll\" fcss)))) "
         "  (assert (= (get-opt :ui-log-font-size) 16)) "
         "  (log/clear) "
@@ -656,11 +674,11 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (= (get-in modes/registry [:pdf-mode :keymap \"K\"]) \"doc/prev-page\")) "
         "  (assert (= (get-in modes/registry [:pdf-mode :keymap \"J\"]) \"doc/next-page\")) "
         "  (assert (= (get-in modes/registry [:pdf-mode :keymap \"g\" \"k\"]) \"smart/peek-or-lookup\")) "
-        "  (assert (= (get-in doom-leader-map [\"t\" \"D\"]) \"discord/toggle\")) "
-        "  (assert (= (get-in doom-leader-map [\"s\" \"p\"]) \"footnote/peek-at-point\")) "
+        "  (assert (= (get-in leader-map [\"t\" \"D\"]) \"discord/toggle\")) "
+        "  (assert (= (get-in leader-map [\"s\" \"p\"]) \"footnote/peek-at-point\")) "
         "  (assert (function? commands/open-path)) "
         "  (assert (function? commands/file-browser)) "
-        "  (def sdoc (doc/open \"" + std::string(VERSO_FIXTURES_DIR) + "/sample.pdf\")) "
+        "  (def sdoc (doc/lifecycle/open \"" + std::string(VERSO_FIXTURES_DIR) + "/sample.pdf\")) "
         "  (log/clear) "
         "  (put completion/search-state sdoc @{:query \"Sample\" :hits @[@{:page 1 :bbox [10 10 80 24] :snippet \"Sample\"} @{:page 2 :bbox [10 10 80 24] :snippet \"Sample\"}] :idx 0}) "
         "  (assert (= ((completion/search-status-for-buf sdoc) :current) 1)) "
@@ -670,11 +688,10 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (nil? (string/find \"Match [\" (log/get-text)))) "
         "  (completion/clear-search-quiet sdoc) "
         "  (assert (nil? (completion/search-status-for-buf sdoc))) "
-        "  (assert (nil? (get commands/registry \"doc/toggle-paged\"))) "
         "  (assert (= (get-opt :calibre-library-path) \"~/docs/books/kindle\")) "
-        "  (assert (cfunction? doc/set-magnifier)) "
-        "  (assert (cfunction? doc/magnifier-active?)) "
-        "  (assert (cfunction? doc/set-magnifier-opts)) "
+        "  (assert (cfunction? doc/magnifier/set)) "
+        "  (assert (cfunction? doc/magnifier/active?)) "
+        "  (assert (cfunction? doc/magnifier/opts-set)) "
         "  (assert (= (calibre/format-book-title {:title \"Dune\" :series \"Dune Chronicles\" :series-index 1.0}) \"Dune #1\")) "
         "  (assert (= (calibre/format-book-title {:title \"Side Story\" :series \"Arc\" :series-index 3.5}) \"Side Story #3.5\")) "
         "  (assert (= (calibre/format-book-title {:title \"Solo Novel\" :series \"\" :series-index nil}) \"Solo Novel\")) "
@@ -689,7 +706,7 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (= ((grouped 2) :title) \"Two #2\")) "
         "  (assert (= ((grouped 3) :section) \"Standalone\")) "
         "  (assert (= ((grouped 3) :title) \"Solo\")) "
-        "  # 14. v0.4 log/repl refinements and theme aliases\n"
+        "  # 14. v0.4 log/repl refinements\n"
         "  (var cal-res nil) "
         "  (calibre/load-library \"" + std::string(VERSO_FIXTURES_DIR) + "/Calibre_Mock\" (fn [books err] (set cal-res [books err]))) "
         "  (assert (nil? (cal-res 1))) "
@@ -699,10 +716,42 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (= (cb :series) \"MIT Classics\")) "
         "  (assert (= (cb :format) \"pdf\")) "
         "  (assert (not (empty? (cb :thumb-path)))) "
-        "  (assert (= (theme/canonical-name :verso-dark) :dark)) "
-        "  (assert (= (theme/canonical-name :mono-light) :light)) "
         "  (assert (nil? (get (get-in modes/registry [:log-mode :keymap]) \"c\"))) "
         "  (assert (= (get-opt :repl-welcome-message) \"REPL ready.\")) "
+        "  # 15. v0.4 command-surface trim, key policy & jargon-free names\n"
+        "  (each removed [\"repl/toggle-window\" \"repl/toggle-pane\" \"repl/open-window\" \"repl/toggle-mode\" "
+        "                  \"doc/copy-selection\" \"vim/copy-visual\" \"theme/load\" \"theme/rotate\" \"theme/toggle\" "
+        "                  \"file/open-browser\" \"log/search-prompt\" \"log/search-next\" \"log/search-prev\" \"log/clear-search\"] "
+        "    (assert (nil? (get commands/registry removed)) (string \"Stale command registered: \" removed))) "
+        "  (each present [\"repl/toggle\" \"repl/popup\" \"copy\" \"theme/select\" \"file/open-portal\" "
+        "                  \"completion/open-unified-switcher\" \"completion/open-buffers\" \"completion/open-recents\" "
+        "                  \"completion/open-bookmarks\" \"log/open\" \"log/copy-all\"] "
+        "    (assert (get commands/registry present) (string \"Missing command: \" present))) "
+        "  # Converted helpers remain callable but are no longer interactive commands.\n"
+        "  (each helper [theme/load theme/toggle theme/rotate file/open-browser "
+        "                log/search-prompt log/search-next log/search-prev log/clear-search] "
+        "    (assert (function? helper))) "
+        "  # Key policy lives in Janet hooks; C++ only normalizes keys.\n"
+        "  (each h [:repl-key :overlay-key :on-cancel] "
+        "    (assert (> (length (hook/list h)) 0) (string \"Missing hook listeners: \" (string h)))) "
+        "  (assert (nil? (get config/options :auto-resize-on-window))) "
+        "  # SPC leader reflects the trimmed command surface.\n"
+        "  (assert (nil? (get-in leader-map [\"t\" \"T\"]))) "
+        "  (assert (= (get-in leader-map [\"t\" \"c\"]) \"theme/select\")) "
+        "  (assert (= (get-in leader-map [\"t\" \"r\"]) \"repl/toggle\")) "
+        "  (assert (= (get-in leader-map [\"r\" \"b\"]) \"repl/popup\")) "
+        "  (assert (nil? (get-in leader-map [\"f\" \"o\"]))) "
+        "  (assert (= (get-in leader-map [\"f\" \"f\"]) \"file/open-portal\")) "
+        "  (assert (function? (get-in modes/registry [:log-mode :keymap \"/\"]))) "
+        "  (assert (function? (get-in modes/registry [:log-mode :keymap \"n\"]))) "
+        "  (assert (function? (get-in modes/registry [:log-mode :keymap \"N\"]))) "
+        "  (assert (function? (get-in modes/registry [:log-mode :keymap \"ESC\"]))) "
+        "  (assert (function? (get-in modes/registry [:log-mode :keymap \"C-g\"]))) "
+        "  # Emacs-era jargon is gone from public bindings.\n"
+        "  (each stale ['doom-leader-map 'corfu-state 'marginalia-style 'which-key-map 'mx-state 'yank] "
+        "    (assert (nil? (get (curenv) stale)) (string \"Stale jargon binding: \" (string stale)))) "
+        "  (assert (table? leader-map)) "
+        "  (assert (function? command-prompt)) "
         "  true)",
         "<verso-runtime-test>", &out, &err));
     if (!janet_truthy(out)) {
@@ -722,7 +771,7 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
     CHECK(parsed_ops[0].text == "ab");
     CHECK(parsed_ops[0].has_bg == true);
 
-    std::cout << "[PASS] verso v0.3 Janet runtime (frecency, short which-key, monochrome CSS, label ops, EN+JP Yomitan, analytics, modes)\n";
+    std::cout << "[PASS] verso Janet runtime (v0.4 command trim, module paths, key hooks, jargon-free names, frecency, CSS, Yomitan, analytics, modes)\n";
 }
 
 void test_streaming_http_and_yomitan_auto_download(const std::filesystem::path &tmp_dir) {
@@ -781,11 +830,11 @@ void test_streaming_http_and_yomitan_auto_download(const std::filesystem::path &
     std::string url_direct = "http://127.0.0.1:" + std::to_string(port) + "/stream.zip";
     std::string url_auto = "http://127.0.0.1:" + std::to_string(port) + "/auto_yomitan.zip";
 
-    // 1. Test http/request :output-path + yomitan/import-zip-async
+    // 1. Test http/request/send :output-path + yomitan/dict/import
     CHECK(vm.eval_string(
         "(var stream-res nil)\n"
-        "(http/request {:method :get :url \"" + url_direct + "\" :output-path \"" + stream_dest + "\" "
-        "  :on-done (fn [r] (yomitan/import-zip-async (r :path) (fn [imp ierr] (set stream-res [r imp ierr]))))})\n"
+        "(http/request/send {:method :get :url \"" + url_direct + "\" :output-path \"" + stream_dest + "\" "
+        "  :on-done (fn [r] (yomitan/dict/import (r :path) (fn [imp ierr] (set stream-res [r imp ierr]))))})\n"
         "true",
         "<stream-http>", &out, &err));
     pump_until([&]() {
@@ -837,7 +886,7 @@ void test_streaming_http_and_yomitan_auto_download(const std::filesystem::path &
     setenv("VERSO_NO_AUTO_DOWNLOAD", "1", 1);
 
     srv_thr.join();
-    std::cout << "[PASS] streaming http :output-path, off-thread yomitan/import-zip-async, and ensure-default-dicts\n";
+    std::cout << "[PASS] streaming http :output-path, off-thread yomitan/dict/import, and ensure-default-dicts\n";
 }
 
 void test_discord_rpc_mock(const std::filesystem::path &tmp_dir) {
@@ -899,7 +948,7 @@ void test_discord_rpc_mock(const std::filesystem::path &tmp_dir) {
 
     CHECK(vm.eval_string(
         "(var drpc-conn nil)\n"
-        "(discord/connect \"123456789\" \"" + sock_path + "\" (fn [ok e] (set drpc-conn [ok e])))\n"
+        "(discord/session/connect \"123456789\" \"" + sock_path + "\" (fn [ok e] (set drpc-conn [ok e])))\n"
         "true",
         "<drpc-conn>", &out, &err));
     pump_until([&]() {
@@ -908,13 +957,13 @@ void test_discord_rpc_mock(const std::filesystem::path &tmp_dir) {
         return !janet_checktype(v, JANET_NIL);
     }, 5000);
     CHECK(vm.eval_string(
-        "(do (assert (drpc-conn 0)) (assert ((discord/status) :connected)) true)",
+        "(do (assert (drpc-conn 0)) (assert ((discord/session/status) :connected)) true)",
         "<drpc-conn-chk>", &out, &err));
     CHECK(janet_truthy(out));
 
     CHECK(vm.eval_string(
         "(var drpc-act nil)\n"
-        "(discord/set-activity {:details \"Reading SICP\" :state \"Chapter 1 · Page 4 / 10\" :large-image \"verso\"} (fn [ok e] (set drpc-act [ok e])))\n"
+        "(discord/activity/set {:details \"Reading SICP\" :state \"Chapter 1 · Page 4 / 10\" :large-image \"verso\"} (fn [ok e] (set drpc-act [ok e])))\n"
         "true",
         "<drpc-act>", &out, &err));
     pump_until([&]() {
@@ -927,7 +976,7 @@ void test_discord_rpc_mock(const std::filesystem::path &tmp_dir) {
 
     CHECK(vm.eval_string(
         "(var drpc-clr nil)\n"
-        "(discord/clear-activity (fn [ok e] (set drpc-clr [ok e])))\n"
+        "(discord/activity/clear (fn [ok e] (set drpc-clr [ok e])))\n"
         "true",
         "<drpc-clr>", &out, &err));
     pump_until([&]() {
@@ -936,7 +985,7 @@ void test_discord_rpc_mock(const std::filesystem::path &tmp_dir) {
         return !janet_checktype(v, JANET_NIL);
     }, 5000);
     CHECK(vm.eval_string(
-        "(do (assert (drpc-clr 0)) (discord/disconnect) (assert (not ((discord/status) :connected))) true)",
+        "(do (assert (drpc-clr 0)) (discord/session/disconnect) (assert (not ((discord/session/status) :connected))) true)",
         "<drpc-clr-chk>", &out, &err));
     CHECK(janet_truthy(out));
 
@@ -961,36 +1010,36 @@ void test_audio_proc_and_tts() {
     // 1. Test miniaudio engine via audio/* cfuns
     CHECK(vm.eval_string(
         "(var audio-ended false)\n"
-        "(assert (audio/load \"" + wav_path + "\" {:on-end (fn [] (set audio-ended true))}))\n"
-        "(assert (>= (audio/duration-ms) 990))\n"
-        "(assert (<= (audio/duration-ms) 1010))\n"
-        "(assert (audio/seek-ms 500))\n"
-        "(def pm (audio/position-ms))\n"
+        "(assert (audio/playback/load \"" + wav_path + "\" {:on-end (fn [] (set audio-ended true))}))\n"
+        "(assert (>= (audio/playback/duration) 990))\n"
+        "(assert (<= (audio/playback/duration) 1010))\n"
+        "(assert (audio/seek 500))\n"
+        "(def pm (audio/playback/position))\n"
         "(assert (and (>= pm 490) (<= pm 510)))\n"
-        "(assert (audio/set-speed 1.5))\n"
-        "(def st1 (audio/state))\n"
+        "(assert (audio/speed/set 1.5))\n"
+        "(def st1 (audio/playback/state))\n"
         "(assert (= (st1 :speed) 1.5))\n"
-        "(assert (audio/set-speed 5.0))\n"
-        "(assert (= ((audio/state) :speed) 3.0))\n"
-        "(assert (audio/set-speed 0.1))\n"
-        "(assert (= ((audio/state) :speed) 0.5))\n"
-        "(assert (audio/set-speed 1.0))\n"
-        "(assert (audio/play))\n"
-        "(assert (= ((audio/state) :status) :playing))\n"
-        "(assert (audio/pause))\n"
-        "(assert (= ((audio/state) :status) :paused))\n"
-        "(assert (audio/stop))\n"
-        "(assert (= ((audio/state) :status) :stopped))\n"
-        "(assert (= (audio/position-ms) 0))\n"
+        "(assert (audio/speed/set 5.0))\n"
+        "(assert (= ((audio/playback/state) :speed) 3.0))\n"
+        "(assert (audio/speed/set 0.1))\n"
+        "(assert (= ((audio/playback/state) :speed) 0.5))\n"
+        "(assert (audio/speed/set 1.0))\n"
+        "(assert (audio/playback/play))\n"
+        "(assert (= ((audio/playback/state) :status) :playing))\n"
+        "(assert (audio/playback/pause))\n"
+        "(assert (= ((audio/playback/state) :status) :paused))\n"
+        "(assert (audio/playback/stop))\n"
+        "(assert (= ((audio/playback/state) :status) :stopped))\n"
+        "(assert (= (audio/playback/position) 0))\n"
         "true",
         "<audio-test>", &out, &err));
     CHECK(janet_truthy(out));
 
-    // 2. Test proc/spawn-lines JSONL streaming + exit code
+    // 2. Test proc/lines/spawn JSONL streaming + exit code
     CHECK(vm.eval_string(
         "(var proc-lines @[])\n"
         "(var proc-done nil)\n"
-        "(def pid (proc/spawn-lines [\"/bin/sh\" \"-c\" \"printf '{\\\"type\\\":\\\"progress\\\",\\\"fraction\\\":0.5}\\n{\\\"type\\\":\\\"done\\\"}\\n'\"]\n"
+        "(def pid (proc/lines/spawn [\"/bin/sh\" \"-c\" \"printf '{\\\"type\\\":\\\"progress\\\",\\\"fraction\\\":0.5}\\n{\\\"type\\\":\\\"done\\\"}\\n'\"]\n"
         "  {:on-line (fn [l] (array/push proc-lines l))\n"
         "   :on-done (fn [rc se] (set proc-done [rc se]))}))\n"
         "(assert (number? pid))\n"
@@ -1006,8 +1055,8 @@ void test_audio_proc_and_tts() {
         "(do\n"
         "  (assert (= (proc-done 0) 0))\n"
         "  (assert (= (length proc-lines) 2))\n"
-        "  (assert (= ((json/decode (proc-lines 0)) :fraction) 0.5))\n"
-        "  (assert (= ((json/decode (proc-lines 1)) :type) \"done\"))\n"
+        "  (assert (= ((json/value/decode (proc-lines 0)) :fraction) 0.5))\n"
+        "  (assert (= ((json/value/decode (proc-lines 1)) :type) \"done\"))\n"
         "  true)",
         "<proc-verify>", &out, &err));
     CHECK(janet_truthy(out));
@@ -1020,7 +1069,7 @@ void test_audio_proc_and_tts() {
         "  (assert (= (get-opt :tts-narrator-voice) \"alba\"))\n"
         "  (assert (= (get-opt :tts-default-speed) 1.0))\n"
         "  (tts/init-schema)\n"
-        "  (def tbls (map |($ :name) (db/query \"SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tts_%';\")))\n"
+        "  (def tbls (map |($ :name) (db/sql/query \"SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tts_%';\")))\n"
         "  (assert (not (nil? (find |(= $ \"tts_cast\") tbls))))\n"
         "  (assert (not (nil? (find |(= $ \"tts_chapters\") tbls))))\n"
         "  (assert (not (nil? (find |(= $ \"tts_words\") tbls))))\n"
@@ -1029,7 +1078,7 @@ void test_audio_proc_and_tts() {
         "  (assert (= ((tts/find-word-at-ms sample-words 100) :seq) 0))\n"
         "  (assert (nil? (tts/find-word-at-ms sample-words 220)))\n"
         "  (assert (= ((tts/find-word-at-ms sample-words 300) :speaker) \"Alice\"))\n"
-        "  (def audio-map (get doom-leader-map \"a\"))\n"
+        "  (def audio-map (get leader-map \"a\"))\n"
         "  (assert (table? audio-map))\n"
         "  (eachp [k v] audio-map\n"
         "    (when (string? k)\n"
@@ -1038,7 +1087,7 @@ void test_audio_proc_and_tts() {
         "<tts-meta>", &out, &err));
     CHECK(janet_truthy(out));
 
-    std::cout << "[PASS] miniaudio engine (load/seek/speed/state), proc/spawn-lines JSONL & TTS runtime\n";
+    std::cout << "[PASS] miniaudio engine (load/seek/speed/state), proc/lines/spawn JSONL & TTS runtime\n";
 }
 
 } // namespace

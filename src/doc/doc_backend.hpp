@@ -159,7 +159,7 @@ public:
     virtual void reload_async(WorkerPool &pool,
                               std::function<void(bool ok, std::string err)> cb) = 0;
 
-    // Main-thread only: returns cached GdkTexture* (unowned) or nullptr and schedules async render
+    // Main-thread only: unowned cached texture or nullptr (schedules async render).
     virtual GdkTexture *get_or_request_tile(int page_1b,
                                             int scale_bucket,
                                             int tile_x,

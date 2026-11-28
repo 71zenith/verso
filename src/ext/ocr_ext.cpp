@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,14 @@ const char *resolve_tessdata_prefix() {
         return p;
     }
     return nullptr;
+}
+
+// janet_indexed_view() only guarantees an indexed container, not numeric elements.
+double checked_bbox_coord(const Janet *coords, int32_t i) {
+    if (!janet_checktype(coords[i], JANET_NUMBER)) {
+        throw std::runtime_error("ocr/region/run: bbox coordinates must be numbers");
+    }
+    return janet_unwrap_number(coords[i]);
 }
 
 OcrResult run_tesseract_rgba(const uint8_t *rgba,
@@ -134,7 +143,7 @@ extern "C" Janet cfun_ocr_page(int32_t argc, Janet *argv) {
 
     return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid);
-        if (!buf || !buf->doc) throw std::runtime_error("ocr/page: invalid document buffer");
+        if (!buf || !buf->doc) throw std::runtime_error("ocr/page/run: invalid document buffer");
         std::string lang = lang_c ? lang_c : "eng";
         uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
         JobId jid = JobRegistry::instance().create_job("ocr page " + std::to_string(page));
@@ -179,17 +188,17 @@ extern "C" Janet cfun_ocr_region(int32_t argc, Janet *argv) {
 
     return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid);
-        if (!buf || !buf->doc) throw std::runtime_error("ocr/region: invalid document buffer");
+        if (!buf || !buf->doc) throw std::runtime_error("ocr/region/run: invalid document buffer");
         const Janet *coords = nullptr;
         int32_t clen = 0;
         if (!janet_indexed_view(bbox_val, &coords, &clen) || clen < 4) {
-            throw std::runtime_error("ocr/region expects [x0 y0 x1 y1] bbox");
+            throw std::runtime_error("ocr/region/run expects [x0 y0 x1 y1] bbox");
         }
         RectF bbox{
-            static_cast<float>(janet_unwrap_number(coords[0])),
-            static_cast<float>(janet_unwrap_number(coords[1])),
-            static_cast<float>(janet_unwrap_number(coords[2])),
-            static_cast<float>(janet_unwrap_number(coords[3])),
+            static_cast<float>(checked_bbox_coord(coords, 0)),
+            static_cast<float>(checked_bbox_coord(coords, 1)),
+            static_cast<float>(checked_bbox_coord(coords, 2)),
+            static_cast<float>(checked_bbox_coord(coords, 3)),
         };
         std::string lang = lang_c ? lang_c : "eng";
         uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
@@ -296,7 +305,7 @@ extern "C" Janet cfun_ocr_document(int32_t argc, Janet *argv) {
 
     return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid);
-        if (!buf || !buf->doc) throw std::runtime_error("ocr/document: invalid document buffer");
+        if (!buf || !buf->doc) throw std::runtime_error("ocr/document/run: invalid document buffer");
         std::string lang = lang_c ? lang_c : "eng";
         auto doc = buf->doc;
         int total = doc->page_count();
@@ -358,10 +367,10 @@ extern "C" Janet cfun_ocr_document(int32_t argc, Janet *argv) {
 }
 
 const JanetReg ocr_cfuns[] = {
-    {"page", cfun_ocr_page, "(ocr/page buf-id page &opt lang callback)\nOCR a single document page using Tesseract."},
-    {"region", cfun_ocr_region, "(ocr/region buf-id page bbox &opt lang callback)\nOCR a cropped region of a document page."},
-    {"image-file", cfun_ocr_image_file, "(ocr/image-file path &opt lang callback)\nOCR an image file directly via Leptonica + Tesseract."},
-    {"document", cfun_ocr_document, "(ocr/document buf-id &opt lang callback)\nOCR an entire document into SQLite FTS5 as a background job."},
+    {"page/run", cfun_ocr_page, "(ocr/page/run buf-id page &opt lang callback)\nOCR a single document page using Tesseract."},
+    {"region/run", cfun_ocr_region, "(ocr/region/run buf-id page bbox &opt lang callback)\nOCR a cropped region of a document page."},
+    {"image/run", cfun_ocr_image_file, "(ocr/image/run path &opt lang callback)\nOCR an image file directly via Leptonica + Tesseract."},
+    {"document/run", cfun_ocr_document, "(ocr/document/run buf-id &opt lang callback)\nOCR an entire document into SQLite FTS5 as a background job."},
     {nullptr, nullptr, nullptr},
 };
 

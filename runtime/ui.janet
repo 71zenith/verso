@@ -6,6 +6,9 @@
 (import config :prefix "")
 (import storage :prefix "")
 (import analytics :prefix "")
+(import log :prefix "")
+(import repl :prefix "")
+(import library :prefix "")
 
 (def ui/sidebar-state @{})
 (def ui/zen-state @{})
@@ -56,32 +59,35 @@
 
 (defn ui/refresh-chrome [&opt frame-id]
   (prompt :done
-    (def fid (or frame-id (frame/current)))
+    (def fid (or frame-id (frame/window/current)))
     (when (nil? fid) (return :done nil))
-    (def pid (frame/active-pane fid))
-    (def bid (when pid (pane/get-buf pid)))
+    (def pid (frame/focus/pane fid))
+    (def bid (when pid (pane/buffer/get pid)))
     (when (nil? bid) (return :done nil))
 
     (def pal (theme/palette))
     (def c (fn [k] (valid-markup-color (get pal k) (get config/default-base16 k "#9a9a9a"))))
-    (def btype (buf/type bid))
-    (def btitle (or (buf/title bid) "verso"))
+    (def btype (buf/state/type bid))
+    (def btitle (or (buf/state/title bid) "verso"))
     (def modes-list (mode/list bid))
 
     # Sync bar theme colors, tick visibility & sidebar width
-    (ui/set-progress-colors fid (pal :base02) (pal :base0B) (pal :base07))
-    (ui/set-progress-ticks-visible fid (true? (get-opt :header-progress-ticks true)))
-    (ui/set-sidebar-width fid (max 180 (or (get-opt :sidebar-width) 260)))
+    (ui/progress/colors-set fid (pal :base02) (pal :base0B) (pal :base07))
+    (ui/progress/ticks-toggle fid (true? (get-opt :header-progress-ticks true)))
+    (ui/sidebar/width-set fid (max 180 (or (get-opt :sidebar-width) 260)))
 
     (def is-reader (= btype :document))
+    (def is-repl (= btype :repl))
+    (def is-logs (or (= btitle "*Logs*") (= btitle "*Log*")))
+    (def is-library (or (= btype :grid) (= btype :list)))
     (unless (get ui/zen-state fid)
-      (if is-reader
+      (if (or is-reader is-repl is-logs is-library)
         (do
-          (ui/toggle-topbar fid (true? (get-opt :show-headerline true)))
-          (ui/toggle-modeline fid (true? (get-opt :show-modeline true))))
+          (ui/topbar/toggle fid (true? (get-opt :show-headerline true)))
+          (ui/modeline/toggle fid (true? (get-opt :show-modeline true))))
         (do
-          (ui/toggle-topbar fid false)
-          (ui/toggle-modeline fid false))))
+          (ui/topbar/toggle fid false)
+          (ui/modeline/toggle fid false))))
 
     # Determine Vim state & active minor modes cleanly
     (var vim-state "NORMAL")
@@ -93,11 +99,11 @@
     (def minor-badges @[])
     (when (get ui/zen-state fid)
       (array/push minor-badges "ZEN"))
-    (def recolor-kw (get (or (doc/info bid) @{}) :recolor))
+    (def recolor-kw (get (or (doc/state/info bid) @{}) :recolor))
     (when (or (= recolor-kw :dark) (= recolor-kw :sepia))
       (array/push minor-badges (if (= recolor-kw :dark) "DARK" "SEPIA")))
     (each m modes-list
-      (unless (or (= m :visual-mode) (= m :caret-mode) (= m :hint-mode)
+      (unless (or (= m :repl-mode) (= m :visual-mode) (= m :caret-mode) (= m :hint-mode)
                   (= m :dark-mode) (= m :sepia-mode)
                   (= m :library-mode) (= m :pdf-mode) (= m :epub-mode) (= m :comic-mode)
                   (= m :log-mode))
@@ -121,12 +127,12 @@
     (var segs nil)
     (def hfmt (get-opt :headerline-format :default))
     (if (= btype :document)
-      (if-let [info (doc/info bid)]
+      (if-let [info (doc/state/info bid)]
         (if (info :needs-password)
           (do
-            (ui/set-headerline fid btitle "Locked")
-            (ui/set-progress fid 0.0)
-            (ui/set-progress-ticks fid @[])
+            (ui/headerline/set fid btitle "Locked")
+            (ui/progress/set fid 0.0)
+            (ui/progress/ticks-set fid @[])
             (def major-mk (string "<span foreground=\"" (c :base0A) "\" weight=\"bold\">locked</span>"))
             (set segs @{:left (string major-mk sep vim-mk minor-mk)
                         :center ""
@@ -139,7 +145,7 @@
                         (= (info :kind) :comic) "COMIC"
                         (info :reflowable) "EPUB"
                         true "PDF")
-                toc (doc/toc bid)
+                toc (doc/content/toc bid)
                 chap (ui/find-active-chapter toc p pages)
                 chap-title (if chap (chap :title) "")
                 title (let [t (or (info :title) "")] (if (empty? t) btitle t))
@@ -172,14 +178,14 @@
             (if (function? hfmt)
               (let [res (hfmt {:frame-id fid :buf-id bid :title title :chapter chap-title :page p :pages pages})]
                 (if (or (table? res) (struct? res))
-                  (ui/set-headerline fid (or (res :left) title) (or (res :right) chap-title))
-                  (ui/set-headerline fid (string res) "")))
-              (ui/set-headerline fid title chap-title))
+                  (ui/headerline/set fid (or (res :left) title) (or (res :right) chap-title))
+                  (ui/headerline/set fid (string res) "")))
+              (ui/headerline/set fid title chap-title))
 
-            (ui/set-progress fid (min 1.0 (max 0.0 prog)))
-            (ui/set-progress-ticks fid ticks)
+            (ui/progress/set fid (min 1.0 (max 0.0 prog)))
+            (ui/progress/ticks-set fid ticks)
             (when (get ui/sidebar-state fid false)
-              (ui/set-sidebar fid :toc toc (if chap (chap :idx) -1)))
+              (ui/sidebar/set fid :toc toc (if chap (chap :idx) -1)))
 
             (def major-mk (string "<span foreground=\"" (c :base04) "\" weight=\"bold\">" (pango-escape major) "</span>"))
             (set segs
@@ -188,33 +194,55 @@
                    :right (string/join right-spans sep)
                    :markup true})))
         (do
-          (ui/set-headerline fid btitle "")
-          (ui/set-progress fid 0.0)
-          (ui/set-progress-ticks fid @[])
+          (ui/headerline/set fid btitle "")
+          (ui/progress/set fid 0.0)
+          (ui/progress/ticks-set fid @[])
           (def major-mk (string "<span foreground=\"" (c :base04) "\" weight=\"bold\">doc</span>"))
           (set segs @{:left (string major-mk sep vim-mk minor-mk) :center "" :right "" :markup true})))
-      (let [major (cond
-                    (= btitle "*Welcome*") "welcome"
-                    (= btitle "*Analytics*") "analytics"
-                    (= btitle "*Calibre*") "calibre"
-                    (or (= btitle "*Logs*") (= btitle "*Log*")) "log"
-                    (= btype :repl) "repl"
-                    (or (= btype :grid) (= btype :list)) "library"
-                    (= btype :canvas) "canvas"
-                    true "text")
+      (let [lib-stats (or (library/stats) @{:books 0 :series 0})
+            num-span (fn [lbl n col]
+                       (string "<span foreground=\"" (c :base04) "\">" (pango-escape lbl) " </span>"
+                               "<span foreground=\"" col "\" weight=\"bold\">" (string n) "</span>"))
+            major (cond
+                    is-repl "REPL"
+                    is-logs "LOGS"
+                    is-library "LIBRARY"
+                    (= btitle "*Welcome*") "WELCOME"
+                    (= btitle "*Analytics*") "ANALYTICS"
+                    (= btitle "*Calibre*") "CALIBRE"
+                    (= btype :canvas) "CANVAS"
+                    true "TEXT")
             major-mk (string "<span foreground=\"" (c :base04) "\" weight=\"bold\">" (pango-escape major) "</span>")
-            right-mk (string "<span foreground=\"" (c :base04) "\">" (pango-escape btitle) "</span>")]
-        (if (function? hfmt)
-          (let [res (hfmt {:frame-id fid :buf-id bid :title btitle :chapter ""})]
-            (if (or (table? res) (struct? res))
-              (ui/set-headerline fid (or (res :left) btitle) (or (res :right) ""))
-              (ui/set-headerline fid (string res) "")))
-          (ui/set-headerline fid btitle ""))
-        (ui/set-progress fid 0.0)
-        (ui/set-progress-ticks fid @[])
+            right-mk
+            (cond
+              is-repl
+              (let [code (get (or (repl/status) @{}) :exit 0)]
+                (num-span "exit" code (if (zero? code) (c :base0B) (c :base0A))))
+              is-logs
+              (let [s (or (log/stats) @{:info 0 :errors 0 :total 0})]
+                (string/join [(num-span "info" (get s :info 0) (c :base05))
+                              (num-span "err" (get s :errors 0) (c :base0A))
+                              (num-span "all" (get s :total 0) (c :base04))] sep))
+              is-library
+              (string/join [(num-span "books" (get lib-stats :books 0) (c :base05))
+                            (num-span "series" (get lib-stats :series 0) (c :base0E))] sep)
+              true
+              (string "<span foreground=\"" (c :base04) "\">" (pango-escape btitle) "</span>"))]
+        (cond
+          is-repl (ui/headerline/set fid "" "")
+          is-logs (ui/headerline/set fid "" "")
+          is-library (ui/headerline/set fid "" "")
+          (if (function? hfmt)
+            (let [res (hfmt {:frame-id fid :buf-id bid :title btitle :chapter ""})]
+              (if (or (table? res) (struct? res))
+                (ui/headerline/set fid (or (res :left) btitle) (or (res :right) ""))
+                (ui/headerline/set fid (string res) "")))
+            (ui/headerline/set fid btitle "")))
+        (ui/progress/set fid 0.0)
+        (ui/progress/ticks-set fid @[])
         (when (get ui/sidebar-state fid false)
           (put ui/sidebar-state fid false)
-          (ui/set-sidebar fid :none nil))
+          (ui/sidebar/set fid :none nil))
         (set segs
              @{:left (string major-mk sep vim-mk minor-mk)
                :center ""
@@ -228,74 +256,70 @@
           (set segs (merge segs custom)))))
 
     (set segs (hook/run-filter :filter-modeline segs fid))
-    (ui/set-modeline fid
+    (ui/modeline/set fid
                      (or (segs :left) "")
                      (or (segs :center) "")
                      (or (segs :right) "")
                      (true? (get segs :markup true)))))
 
-(def ui/refresh-modeline ui/refresh-chrome)
-
 (defn ui/toggle-toc-sidebar [&opt frame-id]
-  (when-let [fid (or frame-id (frame/current))]
-    (def pid (frame/active-pane fid))
-    (def bid (when pid (pane/get-buf pid)))
+  (when-let [fid (or frame-id (frame/window/current))]
+    (def pid (frame/focus/pane fid))
+    (def bid (when pid (pane/buffer/get pid)))
     (def open? (get ui/sidebar-state fid false))
     (if open?
       (do
         (put ui/sidebar-state fid false)
-        (ui/set-sidebar fid :none nil))
-      (let [toc (if (and bid (= (buf/type bid) :document)) (doc/toc bid) @[])
-            info (when (and bid (= (buf/type bid) :document)) (doc/info bid))
+        (ui/sidebar/set fid :none nil))
+      (let [toc (if (and bid (= (buf/state/type bid) :document)) (doc/content/toc bid) @[])
+            info (when (and bid (= (buf/state/type bid) :document)) (doc/state/info bid))
             chap (when info (ui/find-active-chapter toc (info :page) (info :pages)))]
         (put ui/sidebar-state fid true)
-        (ui/set-sidebar fid :toc toc (if chap (chap :idx) -1))))))
+        (ui/sidebar/set fid :toc toc (if chap (chap :idx) -1))))))
 
 (defcmd ui/toggle-zen "Toggle Zen mode (hide or restore the bars and fullscreen)" [&opt frame-id]
-  (when-let [fid (or frame-id (frame/current))]
+  (when-let [fid (or frame-id (frame/window/current))]
     (if-let [saved (get ui/zen-state fid)]
       (do
         (put ui/zen-state fid nil)
-        (ui/toggle-topbar fid (true? (get saved :topbar true)))
-        (ui/toggle-modeline fid (true? (get saved :modeline true)))
-        (ui/toggle-repl fid (true? (get saved :repl false)))
+        (ui/topbar/toggle fid (true? (get saved :topbar true)))
+        (ui/modeline/toggle fid (true? (get saved :modeline true)))
         (if (true? (get saved :sidebar false))
-          (let [pid (frame/active-pane fid)
-                bid (when pid (pane/get-buf pid))]
-            (if (and bid (= (buf/type bid) :document))
-              (let [toc (doc/toc bid)
-                    info (doc/info bid)
+          (let [pid (frame/focus/pane fid)
+                bid (when pid (pane/buffer/get pid))]
+            (if (and bid (= (buf/state/type bid) :document))
+              (let [toc (doc/content/toc bid)
+                    info (doc/state/info bid)
                     chap (when info (ui/find-active-chapter toc (info :page) (info :pages)))]
                 (put ui/sidebar-state fid true)
-                (ui/set-sidebar fid :toc toc (if chap (chap :idx) -1)))
+                (ui/sidebar/set fid :toc toc (if chap (chap :idx) -1)))
               (do
                 (put ui/sidebar-state fid false)
-                (ui/set-sidebar fid :none nil))))
+                (ui/sidebar/set fid :none nil))))
           (do
             (put ui/sidebar-state fid false)
-            (ui/set-sidebar fid :none nil)))
-        (frame/set-fullscreen fid (true? (get saved :fullscreen false)))
+            (ui/sidebar/set fid :none nil)))
+        (frame/fullscreen/set fid (true? (get saved :fullscreen false)))
         (hook/run :on-zen-toggle fid false)
         (ui/refresh-chrome fid)
-        (ui/notify :info "Zen mode OFF" {:timeout-ms 1000}))
-      (let [cs (frame/chrome-state fid)]
-        (put ui/zen-state fid (or cs @{:topbar true :modeline true :sidebar false :repl false :fullscreen false}))
-        (ui/toggle-topbar fid false)
-        (ui/toggle-modeline fid false)
+        (ui/notification/send :info "Zen mode OFF" {:timeout-ms 1000}))
+      (let [cs (frame/chrome/state fid)]
+        (put ui/zen-state fid (or cs @{:topbar true :modeline true :sidebar false :fullscreen false}))
+        (ui/topbar/toggle fid false)
+        (ui/modeline/toggle fid false)
         (put ui/sidebar-state fid false)
-        (ui/set-sidebar fid :none nil)
-        (ui/toggle-repl fid false)
+        (ui/sidebar/set fid :none nil)
         (when (true? (get-opt :zen-fullscreen true))
-          (frame/set-fullscreen fid true))
+          (frame/fullscreen/set fid true))
         (hook/run :on-zen-toggle fid true)
         (ui/refresh-chrome fid)
-        (ui/notify :info "Zen mode ON" {:timeout-ms 1000})))))
+        (ui/notification/send :info "Zen mode ON" {:timeout-ms 1000})))))
 
 (hook/add :on-opt-change :ui-chrome-opts
   (fn [k _v]
     (cond
       (or (= k :show-headerline) (= k :show-modeline))
-      (each fid (frame/list)
+      (each fid (frame/window/list)
         (ui/refresh-chrome fid))
 
       (or (= k :header-progress-ticks) (= k :sidebar-width) (= k :header-progress-mode))
@@ -304,33 +328,15 @@
 
 (hook/add :on-page-turn :ui-chrome (fn [_buf-id _page] (ui/refresh-chrome)) {:priority 90})
 
-# View resize refit: the native view only reports its allocation; policy lives here.
-(hook/add :on-doc-resize :ui-view-refit
-  (fn [bid w _h old-w]
-    (when (and (> old-w 32) (true? (get-opt :auto-resize-on-window true)))
-      (def info (or (doc/info bid) @{}))
-      (def page (max 1 (or (get info :page) 1)))
-      (def frac (max 0 (min 0.99
-                  (/ (or (get info :y-offset) 0)
-                     (max 1 (get (or (doc/page-size bid page) @{}) :h 1))))))
-      # Preserve the user's zoom and position proportionally; re-fitting to a
-      # config default here would discard manual zoom/scroll on every resize.
-      (doc/set-zoom bid (max 0.25 (min 5.0
-                        (* (or (get info :zoom) 1) (/ w old-w)))))
-      (doc/goto bid page)
-      (doc/scroll bid 0 (* frac (get (or (doc/page-size bid page) @{}) :h 1))
-                  {:smooth false})
-      (ui/refresh-chrome)))
-  {:priority 60})
 (hook/add :on-buf-switch :ui-chrome
   (fn [buf-id]
-    (when-let [fid (frame/current)]
-      (when-let [t (buf/title buf-id)]
-        (frame/set-title fid t))
+    (when-let [fid (frame/window/current)]
+      (when-let [t (buf/state/title buf-id)]
+        (frame/title/set fid t))
       (ui/refresh-chrome fid))
     # A definition popup belongs to the document that produced it; leaving that
     # buffer must not leave a stale card floating over the next one.
-    (ui/popover-hide))
+    (ui/popover/hide))
   {:priority 90})
 (hook/add :on-doc-open :ui-chrome (fn [_buf-id _path] (ui/refresh-chrome)) {:priority 90})
 (hook/add :on-mode-change :ui-chrome (fn [_buf-id _m _on] (ui/refresh-chrome)) {:priority 90})

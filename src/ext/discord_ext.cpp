@@ -451,7 +451,7 @@ extern "C" Janet cfun_discord_set_activity(int32_t argc, Janet *argv) {
                        ? janet_wrap_function(janet_getfunction(argv, 1))
                        : janet_wrap_nil();
     if (!janet_checktype(opts, JANET_TABLE) && !janet_checktype(opts, JANET_STRUCT)) {
-        janet_panic("discord/set-activity expects an options table or struct");
+        janet_panic("discord/activity/set expects an options table or struct");
     }
 
     return jhelp::safe_cfun([&]() -> Janet {
@@ -513,11 +513,11 @@ extern "C" Janet cfun_discord_status(int32_t argc, Janet * /*argv*/) {
 }
 
 const JanetReg discord_cfuns[] = {
-    {"connect", cfun_discord_connect, "(discord/connect client-id &opt sock-path callback)\nConnect asynchronously to local Discord RPC Unix socket."},
-    {"set-activity", cfun_discord_set_activity, "(discord/set-activity opts &opt callback)\nSend SET_ACTIVITY Rich Presence update asynchronously."},
-    {"clear-activity", cfun_discord_clear_activity, "(discord/clear-activity &opt callback)\nClear current Discord Rich Presence activity."},
-    {"disconnect", cfun_discord_disconnect, "(discord/disconnect)\nClose the Discord RPC IPC socket."},
-    {"status", cfun_discord_status, "(discord/status)\nReturn {:connected :client-id :socket :last-error}."},
+    {"session/connect", cfun_discord_connect, "(discord/session/connect client-id &opt sock-path callback)\nConnect asynchronously to local Discord RPC Unix socket."},
+    {"activity/set", cfun_discord_set_activity, "(discord/activity/set opts &opt callback)\nSend SET_ACTIVITY Rich Presence update asynchronously."},
+    {"activity/clear", cfun_discord_clear_activity, "(discord/activity/clear &opt callback)\nClear current Discord Rich Presence activity."},
+    {"session/disconnect", cfun_discord_disconnect, "(discord/session/disconnect)\nClose the Discord RPC IPC socket."},
+    {"session/status", cfun_discord_status, "(discord/session/status)\nReturn {:connected :client-id :socket :last-error}."},
     {nullptr, nullptr, nullptr},
 };
 

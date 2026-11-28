@@ -3,11 +3,18 @@
 #include <glib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <utility>
 
 namespace lr {
 
+namespace {
+// Static post_main uses a process-wide stop flag to avoid scheduling on a dead loop.
+std::atomic<bool> s_main_stopping{false};
+} // namespace
+
 WorkerPool::WorkerPool(size_t num_threads) {
+    s_main_stopping.store(false, std::memory_order_release);
     if (num_threads == 0) {
         unsigned hw = std::thread::hardware_concurrency();
         num_threads = std::clamp<size_t>(hw > 0 ? hw / 2 : 2, 2, 8);
@@ -27,6 +34,7 @@ void WorkerPool::shutdown() {
         std::lock_guard lk(mu_);
         if (stopping_) return;
         stopping_ = true;
+        s_main_stopping.store(true, std::memory_order_release);
     }
     for (auto &w : workers_) {
         w.request_stop();
@@ -85,6 +93,7 @@ void destroy_main_cb(gpointer user_data) {
 } // namespace
 
 void WorkerPool::post_main(std::function<void()> ui_task) {
+    if (s_main_stopping.load(std::memory_order_acquire)) return;
     auto *cb = new MainCallback{std::move(ui_task)};
     g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, invoke_on_main, cb, destroy_main_cb);
 }

@@ -8,6 +8,14 @@
 
 namespace lr {
 
+// Layout values from Janet (ui/popover/show); C++ only applies them.
+struct PopoverLayoutOpts {
+    int min_card_w = 320;
+    int min_card_h = 48;
+    int width_limit_min = 420;
+    int width_limit_max = 960;
+};
+
 class AnchoredPopover {
 public:
     explicit AnchoredPopover(GtkOverlay *parent_overlay);
@@ -24,7 +32,8 @@ public:
               TexId tex_id = 0,
               int max_w = 640,
               bool is_markup = false,
-              bool center = false);
+              bool center = false,
+              const PopoverLayoutOpts &layout = {});
     void hide();
     void scroll_by(double dy);
     double scroll_value() const;
@@ -45,10 +54,6 @@ private:
 
     bool visible_ = false;
     bool center_ = false;
-    double follow_start_x_ = -1.0;
-    double follow_start_y_ = -1.0;
-    double mouse_x_ = 0.0;
-    double mouse_y_ = 0.0;
     double anchor_x_ = 24.0;
     double anchor_y_ = 24.0;
     double anchor_w_ = 0.0;
@@ -58,6 +63,7 @@ private:
     int rect_w_ = 0;
     int rect_h_ = 0;
     int max_w_ = 640;
+    PopoverLayoutOpts layout_;
 };
 
 } // namespace lr

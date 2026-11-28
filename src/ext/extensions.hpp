@@ -51,12 +51,15 @@ private:
 };
 
 void register_http_ext(JanetTable *env);
+void register_http_batch_ext(JanetTable *env);
 void register_json_ext(JanetTable *env);
 void register_fs_watch_ext(JanetTable *env);
 void register_fuzzy_ext(JanetTable *env);
 void register_img_ext(JanetTable *env);
 void register_zip_ext(JanetTable *env);
 void register_crypto_ext(JanetTable *env);
+void register_hash_ext(JanetTable *env);
+void register_zip_write_ext(JanetTable *env);
 void register_portal_ext(JanetTable *env);
 void register_ocr_ext(JanetTable *env);
 void register_discord_ext(JanetTable *env);

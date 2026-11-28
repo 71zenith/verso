@@ -139,7 +139,7 @@ private:
 
     bool load_metadata_and_pages_locked(std::string &err_out);
     void clear_doc_caches_locked();
-    fz_display_list *get_display_list_locked(fz_context *ctx, int page_0b);
+    fz_display_list *get_display_list_locked(int page_0b);
     const CachedStext *get_stext_locked(fz_context *ctx, int page_0b);
     void evict_tiles_if_needed();
 
@@ -168,6 +168,10 @@ private:
     std::list<TileEntry> tile_lru_;
     std::unordered_map<TileKey, std::list<TileEntry>::iterator, TileKeyHash> tile_map_;
     std::unordered_set<TileKey, TileKeyHash> in_flight_;
+    // Failed tiles stay failed per generation to avoid a redraw/re-request loop.
+    std::unordered_set<TileKey, TileKeyHash> failed_tiles_;
+    // Invalidated by clear_tiles() to make jobs from an older cache no-ops.
+    uint64_t tile_epoch_ = 0;
     size_t tile_bytes_used_ = 0;
 };
 

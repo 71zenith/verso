@@ -81,6 +81,10 @@ private:
     std::list<TileEntry> tile_lru_;
     std::unordered_map<TileKey, std::list<TileEntry>::iterator, TileKeyHash> tile_map_;
     std::unordered_set<TileKey, TileKeyHash> in_flight_;
+    // Failed tiles stay failed per generation to avoid a redraw/re-request loop.
+    std::unordered_set<TileKey, TileKeyHash> failed_tiles_;
+    // clear_tiles() bumps this so stale jobs cannot mutate the new cache.
+    uint64_t tile_epoch_ = 0;
     size_t tile_bytes_used_ = 0;
 };
 
