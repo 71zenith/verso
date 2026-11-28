@@ -8,6 +8,21 @@
 
 (var repl/root-env nil)
 (var repl/buf-id nil)
+(var repl/drawer-open? false)
+
+# `i` re-enters input after ESC while the drawer REPL is open. This is a minor
+# mode on the current buffer so no other buffer's `i` is affected.
+(defmode :repl-drawer-mode
+  {:keymap @{"i" "repl/focus-input"}
+   :modeline ""})
+
+(defn- repl/sync-drawer-mode [open?]
+  (when-let [fid (frame/current)
+             bid (pane/get-buf (pane/current))]
+    (if open?
+      (mode/enable bid :repl-drawer-mode)
+      (mode/disable bid :repl-drawer-mode)))
+  (set repl/drawer-open? open?))
 
 (defn repl/set-env [env]
   (set repl/root-env env))
@@ -256,6 +271,7 @@
   (when-let [f (or fid (frame/current))
              pid (frame/active-pane f)]
     (ui/toggle-repl f false)
+    (repl/sync-drawer-mode false)
     (def rbid (repl/ensure-buffer))
     (unless (mode/active? rbid :repl-mode)
       (mode/enable rbid :repl-mode))
@@ -294,15 +310,21 @@
   (when-let [fid (frame/current)]
     (ui/toggle-repl fid false)
     (repl/close-window fid)
-    (if (= nxt :window) (repl/open-window-impl fid) (ui/toggle-repl fid true)))
+    (repl/sync-drawer-mode false)
+    (if (= nxt :window)
+      (repl/open-window-impl fid)
+      (do (repl/sync-drawer-mode true) (ui/toggle-repl fid true))))
   (ui/notify :info (string "REPL display: " (string nxt)) {:timeout-ms 1200}))
 
 (defn repl/toggle [&opt fid]
   (when-let [f (or fid (frame/current))]
     (if (= (repl-display-mode) :window)
-      (if (find-repl-pane f) (repl/close-window f) (repl/open-window-impl f))
+      (do
+        (repl/sync-drawer-mode false)
+        (if (find-repl-pane f) (repl/close-window f) (repl/open-window-impl f)))
       (do
         (repl/close-window f)
+        (repl/sync-drawer-mode (not repl/drawer-open?))
         (ui/toggle-repl f)))))
 
 (defmode :repl-mode

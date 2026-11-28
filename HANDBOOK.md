@@ -1314,7 +1314,9 @@ The live REPL popup shows a compact **symbol-only** candidate list paired with a
 scrollable documentation popup. `C-n`/`C-p` scroll an open definition popover (global keymap →
 `ui/popover-scroll`) and the completion list when no doc popup is shown; `C-S-n`/`C-S-p` also work in
 the REPL entry. `ESC` (or `C-g`) dismisses only the suggestion — it never closes the REPL. The REPL is
-closed with `repl/toggle` (or `q` in the window-buffer mode). See `:repl-display` below.
+closed with `repl/toggle` (or `q` in the window-buffer mode). With the drawer open, `i`
+re-enters the input from normal mode via the `:repl-drawer-mode` minor mode (Janet), not
+C++. See `:repl-display` below.
 
 ### Which-key, short labels, and the "less text" pass
 

@@ -1621,13 +1621,6 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
     std::string key_str = normalize_key_event(keyval, state);
     if (key_str.empty()) return FALSE;
 
-    // `i` re-enters the REPL input from normal (post-ESC) mode in both drawer and
-    // window presentations.
-    if (self->repl_open_ && key_str == "i" && App::instance().is_capture_mode() &&
-        self->focus_repl_input()) {
-        return TRUE;
-    }
-
     if (!App::instance().is_capture_mode()) {
         if (key_str == "ESC" || key_str == "C-g") {
             if (self->popover_ && self->popover_->is_visible()) {
