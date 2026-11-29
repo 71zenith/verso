@@ -597,8 +597,10 @@ void App::notify_doc_unlocked(BufId bid) {
 bool App::destroy_buffer(BufId bid) {
     auto it = buffers_.find(bid);
     if (it == buffers_.end()) return false;
-
-    std::vector<PaneId> affected_panes = it->second->attached_panes;
+    auto owned = it->second;
+    std::vector<PaneId> affected_panes = owned->attached_panes;
+    buffers_.erase(it);
+    std::erase(buffer_order_, bid);
     if (!affected_panes.empty()) {
         std::vector<uint64_t> candidates;
         for (BufId b : buffer_order_) if (b != bid) candidates.push_back(b);
@@ -616,7 +618,7 @@ bool App::destroy_buffer(BufId bid) {
                 if (vm.pcall(janet_unwrap_function(fn), 1, &arg, &out) &&
                     janet_checktype(out, JANET_NUMBER)) {
                     BufId hook_bid = static_cast<BufId>(janet_unwrap_number(out));
-                    if (hook_bid != 0 && get_buffer(hook_bid)) replacement = hook_bid;
+                    if (hook_bid > 0 && get_buffer(hook_bid)) replacement = hook_bid;
                 }
             }
         }
@@ -631,12 +633,9 @@ bool App::destroy_buffer(BufId bid) {
         }
     }
 
-    auto owned = it->second;
     if (owned->type == BufType::Document && owned->doc) {
         call_hook_safe("on-doc-close", {jhelp::make_id(bid), jhelp::make_str(owned->doc->path())});
     }
-    buffers_.erase(bid);
-    std::erase(buffer_order_, bid);
     return true;
 }
 
@@ -683,7 +682,9 @@ uint64_t App::ask_janet_id(const char *fn_name, Janet arg, const std::vector<uin
         !janet_checktype(fn, JANET_FUNCTION)) return 0;
     Janet out = janet_wrap_nil();
     if (!vm.pcall(janet_unwrap_function(fn), 1, &arg, &out) || !janet_checktype(out, JANET_NUMBER)) return 0;
-    uint64_t id = static_cast<uint64_t>(janet_unwrap_number(out));
+    double n = janet_unwrap_number(out);
+    if (!std::isfinite(n) || n < 0 || n > (double)std::numeric_limits<uint64_t>::max()) return 0;
+    uint64_t id = static_cast<uint64_t>(n);
     for (uint64_t v : valid) if (v == id) return id;
     return 0;
 }

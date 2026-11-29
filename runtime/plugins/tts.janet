@@ -318,8 +318,8 @@ ch-row (find-chapter-in-db-for-page dh page)] (if (nil? ch-row)
 (defcmd tts/speed-down "Decrease TTS playback speed (-0.25x)" []
 (set-tts-speed (- (or (tts/state :speed) (get-opt :tts-default-speed) 1.0) 0.25)))
 (defn tts/cycle-speed [] (def cycle (or (get-opt :tts-speed-cycle) tts/speed-cycle))
-(when (> (length cycle) 0) (def cur (or (tts/state :speed) 1.0)) (var idx nil)
-(for i 0 (length cycle) (when (< (math/abs (- (cycle i) cur)) 0.03) (set idx i) (break)))
+(when (and (indexed? cycle) (> (length cycle) 0)) (def cur (or (tts/state :speed) 1.0)) (var idx nil)
+(for i 0 (length cycle) (when (and (number? (cycle i)) (< (math/abs (- (cycle i) cur)) 0.03)) (set idx i) (break)))
 (set-tts-speed (if idx (cycle (mod (+ idx 1) (length cycle))) (cycle 0)))))
 (defcmd tts/prev-chapter "Jump to previous baked chapter and play" []
 (when-let [dh (tts/state :doc-hash)] (def bid (tts/state :buf-id))

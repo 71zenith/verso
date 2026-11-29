@@ -104,10 +104,12 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     if (wc->file) {
         // Never write redirect bodies into the download file.
         if (redirect) return n;
-        if (std::fwrite(ptr, 1, n, wc->file) != n) {
+        constexpr int64_t kMaxDownloadBytes = int64_t{2} * 1024 * 1024 * 1024;
+        if (wc->bytes_written + static_cast<int64_t>(n) > kMaxDownloadBytes) {
             wc->write_failed = true;
             return 0;
         }
+        if (std::fwrite(ptr, 1, n, wc->file) != n) { wc->write_failed = true; return 0; }
         wc->bytes_written += static_cast<int64_t>(n);
     } else if (wc->body) {
         // Bound in-memory responses; downloads go straight to a file instead.
@@ -171,8 +173,8 @@ extern "C" Janet cfun_http_impersonate_request(int32_t argc, Janet *argv) {
             janet_dictionary_view(hv, &kvs, &len, &cap);
             for (int32_t i = 0; i < cap; ++i) {
                 if (janet_checktype(kvs[i].key, JANET_NIL)) continue;
-                std::string k = jhelp::to_std_string(kvs[i].key);
-                std::string v = jhelp::to_std_string(kvs[i].value);
+                std::string k = jhelp::sanitize_header_part(jhelp::to_std_string(kvs[i].key));
+                std::string v = jhelp::sanitize_header_part(jhelp::to_std_string(kvs[i].value));
                 if (!k.empty()) {
                     std::string &h = ctx.headers.emplace_back(k);
                     h += ": ";

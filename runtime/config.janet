@@ -45,6 +45,10 @@
       (spec :default)
       fallback)))
 
+(defn- numeric-opt [k fallback-value lo hi]
+  (let [v (get-opt k fallback-value)]
+    (if (number? v) (max lo (min hi v)) fallback-value)))
+
 (defn set-opt [name val]
   (def k (keyword name))
   (def eff-val (if (= k :theme) (theme/canonical-name val) val))
@@ -228,13 +232,13 @@
     ".lr-series-header { border-bottom: 1px solid " b2 "; padding-bottom: " (px (* 6 sc)) "; margin-top: " (px (* 6 sc)) "; }\n" ".lr-series-title { font-family: " sans "; font-size: " (+ sz-title 1.5) "px; font-weight: 700; color: " b6 "; }\n" ".lr-series-count { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n"
     ".lr-series-flow { background-color: " b0 "; }\n" ".lr-series-flow flowboxchild { padding: 0px; background-color: transparent; }\n" ".lr-list-card { background-color: " b1 "; border: 1px solid " b2 "; padding: " (px (* 8 sc)) " " (px (* 10 sc)) "; margin: " (px (* 4 sc)) "; }\n"
     ".lr-list-view row:selected .lr-list-card, .lr-grid-view child:selected .lr-list-card, .lr-series-flow flowboxchild:selected .lr-list-card { background-color: " b2 "; border-color: " b9 "; }\n" ".lr-list-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 600; color: " b6 "; }\n" ".lr-list-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-list-meta { font-family: " mono "; font-size: var(--fs-meta-sm); color: " b4 "; }\n" ".lr-audio-bar { background-color: var(--audio-bg); border: 1px solid var(--audio-border); border-radius: 0px; box-shadow: 0 10px 28px var(--shadow-audio); color: var(--audio-fg); min-height: var(--audio-min-h); padding: " (px (* 6 sc)) " " (px (* 14 sc)) "; }\n"
-    ".lr-audio-btn { background-color: transparent; background-image: none; border: none; border-radius: 0px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-audio-icon); min-width: var(--audio-btn-w); min-height: var(--audio-btn-h); padding: 3px 9px; }\n"
+    ".lr-list-meta { font-family: " mono "; font-size: var(--fs-meta-sm); color: " b4 "; }\n" ".lr-audio-bar { background-color: var(--audio-bg); border: 1px solid var(--audio-border); border-radius: 12px; box-shadow: 0 10px 28px var(--shadow-audio); color: var(--audio-fg); min-height: var(--audio-min-h); padding: " (px (* 6 sc)) " " (px (* 14 sc)) "; }\n"
+    ".lr-audio-btn { background-color: transparent; background-image: none; border: none; border-radius: 6px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-audio-icon); min-width: var(--audio-btn-w); min-height: var(--audio-btn-h); padding: 3px 9px; }\n"
     ".lr-audio-btn:hover { background-color: var(--audio-hover); color: var(--audio-hover-fg); }\n"
     ".lr-audio-btn.lr-audio-play { color: var(--audio-accent); font-weight: 700; min-width: var(--audio-play-w); }\n"
     ".lr-audio-time { color: var(--audio-muted); font-family: " mono "; font-size: var(--fs-row); }\n"
-    ".lr-audio-speaker { background-color: var(--audio-chip-bg); border: 1px solid var(--audio-border); border-radius: 0px; color: var(--audio-accent); font-family: " sans "; font-size: var(--fs-row); font-weight: 600; padding: 2px 7px; }\n"
-    ".lr-audio-speed { background-color: var(--audio-chip-bg); background-image: none; border: 1px solid var(--audio-border); border-radius: 0px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-row); min-height: var(--audio-speed-h); padding: 2px 9px; }\n"
+    ".lr-audio-speaker { background-color: var(--audio-chip-bg); border: 1px solid var(--audio-border); border-radius: 5px; color: var(--audio-accent); font-family: " sans "; font-size: var(--fs-row); font-weight: 600; padding: 2px 7px; }\n"
+    ".lr-audio-speed { background-color: var(--audio-chip-bg); background-image: none; border: 1px solid var(--audio-border); border-radius: 5px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-row); min-height: var(--audio-speed-h); padding: 2px 9px; }\n"
     ".lr-audio-speed:hover { background-color: var(--audio-hover); color: var(--audio-hover-fg); }\n"
     ".vr-hide-scrollbars scrollbar { min-width: 0px; min-height: 0px; opacity: 0; margin: 0px; padding: 0px; }\n"
     ".vr-hide-scrollbars scrollbar slider { min-width: 0px; min-height: 0px; }\n"))
@@ -275,7 +279,7 @@
       (each fid (frame/window/list)
         (ui/progress/colors-set fid (pal :base02) (pal :base0B) (pal :base07))
         (ui/sidebar/width-set fid (max 180 (or (get-opt :sidebar-width) 260))))
-      (overlay/width/set (max 480 (or (get-opt :overlay-width) 620)))
+      (overlay/width/set (numeric-opt :overlay-width 620 480 4096))
       (overlay/meta/style-set (keyword (or (get-opt :meta-style) :compact)))
       (each bid (buf/lifecycle/list)
         (theme/apply-to-buffer bid k))
@@ -566,50 +570,141 @@
 
 (def config/default-init-template
   ```
-# ~/.config/verso/init.janet — verso v0.4 configuration (reloaded via config/reload) # Call `(set-opt :key value)` to customize defaults cleanly.
-# (set-opt :theme :dark)                           # :dark | :light | :sepia # (set-opt :toggle-themes [:dark :light]) # (set-opt :dark-mode-contrast 1.0)                 # 0.5 .. 1.5
-# (set-opt :selection-color "")                     # Empty = default amber # (set-opt :hover-delay-ms 250) # (set-opt :ocr-min-drag 6) # (set-opt :ocr-fill-color "#ffaf0024")
-# (set-opt :ocr-border-color "#ffaf00f2") # (set-opt :base00 "#121212")                       # Viewport background (overrides default :theme)
-# (set-opt :base01 "#1c1c1c")                       # Bars, sidebar, cards, overlays # (set-opt :base02 "#2a2a2a")                       # Active rows, progress track, dividers
-# (set-opt :base03 "#3e3e3e")                       # Borders, muted icons, subtle rules # (set-opt :base04 "#9a9a9a")                       # Muted / secondary readable text
-# (set-opt :base05 "#e6e6e6")                       # Primary foreground text # (set-opt :base06 "#ffffff")                       # Bright emphasis / active titles
-# (set-opt :base07 "#00afaf")                       # Teal accent: active TOC, prefix key, toast # (set-opt :base08 "#5fd7d7")                       # Cyan accent: secondary counters
-# (set-opt :base09 "#ffaf00")                       # Amber accent: CARET, VISUAL, warnings # (set-opt :base0A "#ff5f87")                       # Red accent: error toasts
-# (set-opt :base0B "#5fafff")                       # Blue accent: progress bar, accents # (set-opt :base0C "#cfcfcf")                       # Soft light grey: minor chrome details
-# (set-opt :base0D "#5faf5f")                       # Green accent: subtle positive cues # (set-opt :base0E "#af87ff")                       # Purple accent: HINT
-# (set-opt :base0F "#b8b8b8")                       # Warm grey: secondary counters # (set-opt :ui-font-sans "Inter") # (set-opt :ui-font-mono "Helix Mono") # (set-opt :ui-font-size-title 14.5)
-# (set-opt :ui-font-size-body 13.5) # (set-opt :ui-font-size-meta 12) # (set-opt :ui-font-size-mono 12.5) # (set-opt :ui-log-font-size 16)
-# (set-opt :ui-font-size-small 11)                   # Section labels, group headers # (set-opt :ui-font-size-row 13)                     # Rows and popover text
-# (set-opt :ui-font-size-meta-small 11.5)            # Small metadata # (set-opt :ui-font-size-toast 14)                   # Toast text
-# (set-opt :ui-audio-icon-size 18)                   # Audio player button glyphs # (set-opt :ui-padding-scale 1.0) # (set-opt :ui-bar-height 28) # (set-opt :sidebar-width 260)
-# (set-opt :overlay-width 620) # (set-opt :show-headerline true) # (set-opt :show-modeline true) # (set-opt :header-progress-mode :book)             # :book | :chapter
-# (set-opt :header-progress-ticks true) # (set-opt :headerline-format :default) # (set-opt :modeline-format :default)
-# (set-opt :startup-view :welcome)                  # :welcome | :library | :calibre | :session # (set-opt :dashboard-username "")                  # Empty reads $USER from environment
-# (set-opt :dashboard-accent-color "")              # Empty uses theme :base0B (#5fafff) # (set-opt :smooth-scroll true) # (set-opt :scroll-step 96) # (set-opt :move-screen-ratio 0.5)
-# (set-opt :default-fit-mode :best-fit)             # :best-fit | :fit-width | :fit-height | :fit-content | :original # (set-opt :zoom-step 1.15) # (set-opt :zoom-min 0.25) # (set-opt :zoom-max 5.0)
-# (set-opt :wheel-zoom-on-cursor true) # (set-opt :repl-welcome-message "REPL ready.") # (set-opt :repl-height 260) # (set-opt :epub-page-width 680) # (set-opt :epub-page-height 900)
-# (set-opt :epub-font-size 16) # (set-opt :epub-font-family "serif") # (set-opt :epub-font-path "")                      # Path to .ttf / .otf font file # (set-opt :epub-line-height 1.5)
-# (set-opt :epub-margin-x "2rem") # (set-opt :epub-margin-y "1.5rem") # (set-opt :epub-text-align "left") # (set-opt :epub-ignore-publisher-css false) # (set-opt :epub-custom-css "")
-# (set-opt :comic-disable-recolor true) # (set-opt :comic-default-fit-mode :best-fit) # (set-opt :search-case-mode :smart)                # :smart | :insensitive | :sensitive
-# (set-opt :search-regex false) # (set-opt :search-wrap true) # (set-opt :search-debounce-ms 200) # (set-opt :search-highlight-all true)
-# (set-opt :meta-style :compact)              # :full | :compact | :hidden # (set-opt :key-hints-delay-ms 280) # (set-opt :session-auto-restore false) # (set-opt :session-save-debounce-ms 1500)
-# (set-opt :auto-reload true) # (set-opt :auto-reload-debounce-ms 300) # (set-opt :zen-fullscreen true) # (set-opt :calibre-library-path "~/docs/books/kindle")   # Directory containing metadata.db
-# (set-opt :yomitan-dict-dir "~/.local/share/verso/yomitan") # (set-opt :yomitan-auto-download true)
-# (set-opt :yomitan-default-dicts @[ #   {:id "jmdict-en" :name "JMdict (JA-EN)" :filename "JMdict_english_legacy.zip" #    :url "https://github.com/yomidevs/jmdict-yomitan/releases/latest/download/JMdict_english_legacy.zip"} #   {:id "kty-en-en" :name "Kaikki (EN-EN)" :filename "kty-en-en.zip" #    :url "https://pub-c3d38cca4dc2403b88934c56748f5144.r2.dev/releases/latest/kty-en-en.zip"}])
-# (set-opt :yomitan-auto-script-route true) # (set-opt :yomitan-max-results 8) # (set-opt :ocr-language "eng")
-# (set-opt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["「" "」"] ["『" "』"] ["«" "»"] ["‹" "›"]]) # (set-opt :dialogue-dim-narration false) # (set-opt :analytics-min-dwell-sec 5)
-# (set-opt :analytics-max-dwell-sec 120) # (set-opt :default-pages-per-min 1.0) # (set-opt :magnifier-radius 120)                   # Circular lens radius (px)
-# (set-opt :magnifier-zoom 2.5)                     # Circular lens zoom multiplier # (set-opt :magnifier-border-width 2.0)             # Circular lens ring width (px)
-# (set-opt :magnifier-border-color nil)             # Hex color or nil for theme accent # (set-opt :discord-rpc-enabled false)
-# (set-opt :discord-client-id "")                  # Discord Application Client ID # (set-opt :discord-show-title true) # (set-opt :discord-show-chapter true) # (set-opt :discord-show-page true)
-# (set-opt :discord-idle-text "On the dashboard") # (set-opt :tts-baker-cmd "verso-bake") # (set-opt :tts-audio-dir "")                      # Empty uses $XDG_CACHE_HOME/verso/tts
-# (set-opt :tts-db-path "")                        # Empty uses the default SQLite DB # (set-opt :tts-engine :pocket)                    # :pocket | :kitten # (set-opt :tts-model "")
-# (set-opt :tts-attribution-mode :llm)             # :llm | :heuristic | :narrator-only # (set-opt :tts-llm-endpoint "http://127.0.0.1:52625/v1") # (set-opt :tts-llm-model "")
+# ~/.config/verso/init.janet — verso v0.4 configuration (reloaded via config/reload)
+# Call `(set-opt :key value)` to customize defaults cleanly.
+# (set-opt :theme :dark)                           # :dark | :light | :sepia
+# (set-opt :toggle-themes [:dark :light])
+# (set-opt :dark-mode-contrast 1.0)                 # 0.5 .. 1.5
+# (set-opt :selection-color "")                     # Empty = default amber
+# (set-opt :hover-delay-ms 250)
+# (set-opt :ocr-min-drag 6)
+# (set-opt :ocr-fill-color "#ffaf0024")
+# (set-opt :ocr-border-color "#ffaf00f2")
+# (set-opt :base00 "#121212")                       # Viewport background (overrides default :theme)
+# (set-opt :base01 "#1c1c1c")                       # Bars, sidebar, cards, overlays
+# (set-opt :base02 "#2a2a2a")                       # Active rows, progress track, dividers
+# (set-opt :base03 "#3e3e3e")                       # Borders, muted icons, subtle rules
+# (set-opt :base04 "#9a9a9a")                       # Muted / secondary readable text
+# (set-opt :base05 "#e6e6e6")                       # Primary foreground text
+# (set-opt :base06 "#ffffff")                       # Bright emphasis / active titles
+# (set-opt :base07 "#00afaf")                       # Teal accent: active TOC, prefix key, toast
+# (set-opt :base08 "#5fd7d7")                       # Cyan accent: secondary counters
+# (set-opt :base09 "#ffaf00")                       # Amber accent: CARET, VISUAL, warnings
+# (set-opt :base0A "#ff5f87")                       # Red accent: error toasts
+# (set-opt :base0B "#5fafff")                       # Blue accent: progress bar, accents
+# (set-opt :base0C "#cfcfcf")                       # Soft light grey: minor chrome details
+# (set-opt :base0D "#5faf5f")                       # Green accent: subtle positive cues
+# (set-opt :base0E "#af87ff")                       # Purple accent: HINT
+# (set-opt :base0F "#b8b8b8")                       # Warm grey: secondary counters
+# (set-opt :ui-font-sans "Inter")
+# (set-opt :ui-font-mono "Helix Mono")
+# (set-opt :ui-font-size-title 14.5)
+# (set-opt :ui-font-size-body 13.5)
+# (set-opt :ui-font-size-meta 12)
+# (set-opt :ui-font-size-mono 12.5)
+# (set-opt :ui-log-font-size 16)
+# (set-opt :ui-font-size-small 11)                   # Section labels, group headers
+# (set-opt :ui-font-size-row 13)                     # Rows and popover text
+# (set-opt :ui-font-size-meta-small 11.5)            # Small metadata
+# (set-opt :ui-font-size-toast 14)                   # Toast text
+# (set-opt :ui-audio-icon-size 18)                   # Audio player button glyphs
+# (set-opt :ui-padding-scale 1.0)
+# (set-opt :ui-bar-height 28)
+# (set-opt :sidebar-width 260)
+# (set-opt :overlay-width 620)
+# (set-opt :show-headerline true)
+# (set-opt :show-modeline true)
+# (set-opt :header-progress-mode :book)             # :book | :chapter
+# (set-opt :header-progress-ticks true)
+# (set-opt :headerline-format :default)
+# (set-opt :modeline-format :default)
+# (set-opt :startup-view :welcome)                  # :welcome | :library | :calibre | :session
+# (set-opt :dashboard-username "")                  # Empty reads $USER from environment
+# (set-opt :dashboard-accent-color "")              # Empty uses theme :base0B (#5fafff)
+# (set-opt :smooth-scroll true)
+# (set-opt :scroll-step 96)
+# (set-opt :move-screen-ratio 0.5)
+# (set-opt :default-fit-mode :best-fit)             # :best-fit | :fit-width | :fit-height | :fit-content | :original
+# (set-opt :zoom-step 1.15)
+# (set-opt :zoom-min 0.25)
+# (set-opt :zoom-max 5.0)
+# (set-opt :wheel-zoom-on-cursor true)
+# (set-opt :repl-welcome-message "REPL ready.")
+# (set-opt :repl-height 260)
+# (set-opt :epub-page-width 680)
+# (set-opt :epub-page-height 900)
+# (set-opt :epub-font-size 16)
+# (set-opt :epub-font-family "serif")
+# (set-opt :epub-font-path "")                      # Path to .ttf / .otf font file
+# (set-opt :epub-line-height 1.5)
+# (set-opt :epub-margin-x "2rem")
+# (set-opt :epub-margin-y "1.5rem")
+# (set-opt :epub-text-align "left")
+# (set-opt :epub-ignore-publisher-css false)
+# (set-opt :epub-custom-css "")
+# (set-opt :comic-disable-recolor true)
+# (set-opt :comic-default-fit-mode :best-fit)
+# (set-opt :search-case-mode :smart)                # :smart | :insensitive | :sensitive
+# (set-opt :search-regex false)
+# (set-opt :search-wrap true)
+# (set-opt :search-debounce-ms 200)
+# (set-opt :search-highlight-all true)
+# (set-opt :meta-style :compact)              # :full | :compact | :hidden
+# (set-opt :key-hints-delay-ms 280)
+# (set-opt :session-auto-restore false)
+# (set-opt :session-save-debounce-ms 1500)
+# (set-opt :auto-reload true)
+# (set-opt :auto-reload-debounce-ms 300)
+# (set-opt :zen-fullscreen true)
+# (set-opt :calibre-library-path "~/docs/books/kindle")   # Directory containing metadata.db
+# (set-opt :yomitan-dict-dir "~/.local/share/verso/yomitan")
+# (set-opt :yomitan-auto-download true)
+# (set-opt :yomitan-default-dicts @[
+#   {:id "jmdict-en" :name "JMdict (JA-EN)" :filename "JMdict_english_legacy.zip"
+#    :url "https://github.com/yomidevs/jmdict-yomitan/releases/latest/download/JMdict_english_legacy.zip"}
+#   {:id "kty-en-en" :name "Kaikki (EN-EN)" :filename "kty-en-en.zip"
+#    :url "https://pub-c3d38cca4dc2403b88934c56748f5144.r2.dev/releases/latest/kty-en-en.zip"}])
+# (set-opt :yomitan-auto-script-route true)
+# (set-opt :yomitan-max-results 8)
+# (set-opt :ocr-language "eng")
+# (set-opt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["「" "」"] ["『" "』"] ["«" "»"] ["‹" "›"]])
+# (set-opt :dialogue-dim-narration false)
+# (set-opt :analytics-min-dwell-sec 5)
+# (set-opt :analytics-max-dwell-sec 120)
+# (set-opt :default-pages-per-min 1.0)
+# (set-opt :magnifier-radius 120)                   # Circular lens radius (px)
+# (set-opt :magnifier-zoom 2.5)                     # Circular lens zoom multiplier
+# (set-opt :magnifier-border-width 2.0)             # Circular lens ring width (px)
+# (set-opt :magnifier-border-color nil)             # Hex color or nil for theme accent
+# (set-opt :discord-rpc-enabled false)
+# (set-opt :discord-client-id "")                  # Discord Application Client ID
+# (set-opt :discord-show-title true)
+# (set-opt :discord-show-chapter true)
+# (set-opt :discord-show-page true)
+# (set-opt :discord-idle-text "On the dashboard")
+# (set-opt :tts-baker-cmd "verso-bake")
+# (set-opt :tts-audio-dir "")                      # Empty uses $XDG_CACHE_HOME/verso/tts
+# (set-opt :tts-db-path "")                        # Empty uses the default SQLite DB
+# (set-opt :tts-engine :pocket)                    # :pocket | :kitten
+# (set-opt :tts-model "")
+# (set-opt :tts-attribution-mode :llm)             # :llm | :heuristic | :narrator-only
+# (set-opt :tts-llm-endpoint "http://127.0.0.1:52625/v1")
+# (set-opt :tts-llm-model "")
 # (set-opt :tts-decision-model "")                 # Optional FLM decision model (e.g. "d3:mini")
-# (set-opt :tts-decision-endpoint "")              # Optional decision endpoint (empty uses :tts-llm-endpoint) # (set-opt :tts-narrator-voice "alba")
-# (set-opt :tts-default-speed 1.0)                 # 0.5 .. 3.0 # (set-opt :tts-pause-dialogue-ms 180) # (set-opt :tts-pause-paragraph-ms 350) # (set-opt :tts-strict-llm false)
-# (set-opt :tts-reuse-spans false) # (set-opt :tts-span-cache true) # (set-opt :tts-dry-run false) # (set-opt :tts-force false) # (set-opt :tts-keep-attribution false)
-# (set-opt :tts-fresh-audio false) # (set-opt :tts-voice-pools @{:pocket @["alba" "fantine"] :kitten @["Eleanor" "Serena"]}) # (set-opt :tts-speed-cycle @[1.0 1.25 1.5 1.75 2.0 0.75])
+# (set-opt :tts-decision-endpoint "")              # Optional decision endpoint (empty uses :tts-llm-endpoint)
+# (set-opt :tts-narrator-voice "alba")
+# (set-opt :tts-default-speed 1.0)                 # 0.5 .. 3.0
+# (set-opt :tts-pause-dialogue-ms 180)
+# (set-opt :tts-pause-paragraph-ms 350)
+# (set-opt :tts-strict-llm false)
+# (set-opt :tts-reuse-spans false)
+# (set-opt :tts-span-cache true)
+# (set-opt :tts-dry-run false)
+# (set-opt :tts-force false)
+# (set-opt :tts-keep-attribution false)
+# (set-opt :tts-fresh-audio false)
+# (set-opt :tts-voice-pools @{:pocket @["alba" "fantine"] :kitten @["Eleanor" "Serena"]})
+# (set-opt :tts-speed-cycle @[1.0 1.25 1.5 1.75 2.0 0.75])
 ```)
 
 (defn- mkdir-p [dir]
@@ -650,7 +745,7 @@
         (config/eval-user-init p)
         (theme/load (get-opt :theme :dark) true)
         (sync-view-opts nil)
-        (overlay/width/set (max 480 (or (get-opt :overlay-width) 620)))
+        (overlay/width/set (numeric-opt :overlay-width 620 480 4096))
         (overlay/meta/style-set (keyword (or (get-opt :meta-style) :compact)))
         (each fid (frame/window/list)
           (repl/display/height-set fid (max 140 (math/round (or (get-opt :repl-height) 260)))))

@@ -503,10 +503,12 @@ int IpcClient::run_client(const std::filesystem::path &sock_path,
     ::shutdown(fd, SHUT_WR);
 
     std::string reply;
+    constexpr size_t kMaxReplyBytes = size_t{64} * 1024 * 1024;
     char buf[4096];
     while (true) {
         ssize_t n = ::read(fd, buf, sizeof(buf));
         if (n > 0) {
+            if (reply.size() + static_cast<size_t>(n) > kMaxReplyBytes) { ::close(fd); return 1; }
             reply.append(buf, static_cast<size_t>(n));
         } else if (n == 0) {
             break;

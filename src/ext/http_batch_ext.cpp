@@ -13,6 +13,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <random>
+#include <fcntl.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -57,6 +61,15 @@ struct BatchItem {
     std::string part_path;
 };
 
+static std::string batch_random_hex() {
+    std::random_device rd;
+    unsigned long long bits = (static_cast<unsigned long long>(rd()) << 32) |
+                              static_cast<unsigned long long>(rd());
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", bits);
+    return buf;
+}
+
 static constexpr int kDefaultParallel = 4;
 static constexpr int kDefaultRetries = 3;
 static constexpr long kDefaultRetryDelayMs = 250;
@@ -64,6 +77,8 @@ static constexpr long kDefaultRetryDelayMs = 250;
 static size_t batch_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     auto *s = static_cast<std::string *>(userdata);
     size_t n = size * nmemb;
+    constexpr size_t kMaxBodyBytes = size_t{64} * 1024 * 1024;
+    if (s->size() + n > kMaxBodyBytes) return 0;
     s->append(ptr, n);
     return n;
 }
@@ -135,13 +150,16 @@ static bool prepare_easy(BatchItem &it, CURLM *multi, uint64_t job_id) {
         std::error_code ec;
         auto parent = std::filesystem::path(it.req.output_path).parent_path();
         if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-        it.part_path = it.req.output_path + ".part." + std::to_string(job_id);
-        it.out_file = std::fopen(it.part_path.c_str(), "wb");
-        if (!it.out_file) {
+        it.part_path = it.req.output_path + ".part." + std::to_string(job_id) + "." + batch_random_hex();
+        int fd = ::open(it.part_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
             curl_easy_cleanup(it.easy);
             it.easy = nullptr;
             return false;
         }
+        it.out_file = ::fdopen(fd, "wb");
+        if (!it.out_file) { ::close(fd); ::unlink(it.part_path.c_str());
+            curl_easy_cleanup(it.easy); it.easy = nullptr; return false; }
         curl_easy_setopt(it.easy, CURLOPT_WRITEDATA, it.out_file);
     } else {
         curl_easy_setopt(it.easy, CURLOPT_WRITEFUNCTION, batch_write_cb);
@@ -225,10 +243,10 @@ extern "C" Janet cfun_http_batch_request(int32_t argc, Janet *argv) {
         int retries = kDefaultRetries;
         long retry_delay = kDefaultRetryDelayMs;
         long start_delay = 0;
-        if (auto v = jhelp::opt_number_field(opts, "parallel")) parallel = std::max(1, (int)*v);
-        if (auto v = jhelp::opt_number_field(opts, "retries")) retries = std::max(0, (int)*v);
-        if (auto v = jhelp::opt_number_field(opts, "retry-delay-ms")) retry_delay = std::max(0L, (long)*v);
-        if (auto v = jhelp::opt_number_field(opts, "start-delay-ms")) start_delay = std::max(0L, (long)*v);
+        if (auto v = jhelp::opt_number_field(opts, "parallel")) parallel = (int)jhelp::bounded_number(*v, 1, 64, kDefaultParallel);
+        if (auto v = jhelp::opt_number_field(opts, "retries")) retries = (int)jhelp::bounded_number(*v, 0, 20, kDefaultRetries);
+        if (auto v = jhelp::opt_number_field(opts, "retry-delay-ms")) retry_delay = (long)jhelp::bounded_number(*v, 0, 60000, kDefaultRetryDelayMs);
+        if (auto v = jhelp::opt_number_field(opts, "start-delay-ms")) start_delay = (long)jhelp::bounded_number(*v, 0, 60000, 0);
 
         std::vector<BatchItem> items((size_t)count);
         for (int32_t i = 0; i < count; ++i) {
@@ -250,7 +268,7 @@ extern "C" Janet cfun_http_batch_request(int32_t argc, Janet *argv) {
             }
             if (auto b = jhelp::opt_string_field(spec, "body")) it.req.body = *b;
             if (auto tm = jhelp::opt_number_field(spec, "timeout-ms")) {
-                it.req.timeout_ms = static_cast<long>(std::max(100.0, *tm));
+                it.req.timeout_ms = (long)jhelp::bounded_number(*tm, 100, 604800000, 300000);
             } else if (!it.req.output_path.empty()) {
                 it.req.timeout_ms = 300000;
             }
@@ -261,8 +279,8 @@ extern "C" Janet cfun_http_batch_request(int32_t argc, Janet *argv) {
                 janet_dictionary_view(hv, &kvs, &len, &cap);
                 for (int32_t k = 0; k < cap; ++k) {
                     if (janet_checktype(kvs[k].key, JANET_NIL)) continue;
-                    std::string name = jhelp::to_std_string(kvs[k].key);
-                    std::string value = jhelp::to_std_string(kvs[k].value);
+                    std::string name = jhelp::sanitize_header_part(jhelp::to_std_string(kvs[k].key));
+                    std::string value = jhelp::sanitize_header_part(jhelp::to_std_string(kvs[k].value));
                     if (!name.empty()) {
                         std::string &h = it.req.headers.emplace_back(name);
                         h += ": ";
@@ -283,10 +301,10 @@ extern "C" Janet cfun_http_batch_request(int32_t argc, Janet *argv) {
              done_id, err_id, progress_id, job_id]() mutable {
                 CURLM *multi = curl_multi_init();
                 if (!multi) {
-                    JanetRoot cb = MainCallbackStore::instance().take(err_id);
-                    MainCallbackStore::instance().take(done_id);
-                    MainCallbackStore::instance().take(progress_id);
-                    WorkerPool::post_main([cb, job_id]() mutable {
+                    WorkerPool::post_main([err_id, done_id, progress_id, job_id]() mutable {
+                        JanetRoot cb = MainCallbackStore::instance().take(err_id);
+                        MainCallbackStore::instance().take(done_id);
+                        MainCallbackStore::instance().take(progress_id);
                         if (JanetFunction *fn = cb.as_function()) {
                             Janet arg = jhelp::make_str("curl_multi_init failed");
                             JanetVm::instance().pcall(fn, 1, &arg);

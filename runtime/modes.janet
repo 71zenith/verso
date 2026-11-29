@@ -101,7 +101,7 @@
   (when key-hints-timer
     (sys/timer/cancel key-hints-timer)
     (set key-hints-timer nil))
-  (when (overlay/state/open?)
+  (when (and (overlay/state/open?) (= :key-hints (get (overlay/state/get) :mode)))
     (overlay/session/close)))
 
 (defn- reset-key-state []
@@ -288,7 +288,7 @@
     (collect-from (buf/keymap/get bid)))
   (collect-from modes/global-map)
   (sort items (fn [a b] (< (a :hint) (b :hint))))
-  (when (> (length items) 0)
+  (when (and (> (length items) 0) (not (overlay/state/open?)))
     (overlay/session/open {:mode :key-hints
                    :preset :compact
                    :prompt (string/join prefix-path " ")
@@ -407,7 +407,7 @@
 
         true
         (let [has-count? (> (length key-count-str) 0)
-              cnt (if has-count? (scan-number key-count-str) 1)]
+              cnt (if has-count? (min 100 (max 1 (scan-number (string/slice key-count-str 0 (min 8 (length key-count-str)))))) 1)]
           (reset-key-state)
           (set modes/*explicit-count* (if has-count? cnt nil))
           (defer (set modes/*explicit-count* nil)

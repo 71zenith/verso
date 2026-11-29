@@ -55,7 +55,7 @@
       (mode/enable bid :log-mode))))
 
 (defn log/buffer-id []
-  (unless log/buf-id
+  (unless (and log/buf-id (find |(= $ log/buf-id) (buf/lifecycle/list)))
     (def bid (buf/lifecycle/create :text {:title "*Logs*"
                                 :internal true
                                 :content ""}))

@@ -77,7 +77,7 @@
                  "SELECT total_sec, filtered_pages FROM book_stats WHERE doc_hash = ?1;"
                  @[doc-hash])]
       (if (and (> (length rows) 0) (> (get (rows 0) :filtered_pages 0) 0))
-        (/ (get (rows 0) :total_sec) (get (rows 0) :filtered_pages))
+        (/ (get (rows 0) :total_sec 0) (max 1 (get (rows 0) :filtered_pages 0)))
         fallback))
     fallback))
 

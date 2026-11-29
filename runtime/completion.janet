@@ -453,6 +453,7 @@
                           (completion/jump-to-search-hit bid 0)))))
        :on-close (fn []
                    (cancel-search-timer)
+                   (+= seq-id 1)
                    (unless accepted
                      (put completion/search-state bid nil)
                      (doc/navigation/goto bid orig-page)

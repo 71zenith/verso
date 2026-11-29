@@ -251,7 +251,6 @@
       (do
         (pane/buffer/set npid buf-id)
         (pane/focus/id npid)
-        (hook/run :on-buf-switch buf-id)
         npid))))
 
 (defn repl/ensure-buffer []

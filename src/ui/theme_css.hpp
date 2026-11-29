@@ -150,19 +150,77 @@ inline constexpr const char *kDefaultThemeCss =
     LR_CSS_RULE(".lr-list-sub",LR_CSS_B6)
     LR_CSS_RULE(".lr-list-meta",LR_CSS_B4)
     "/* Floating audio player */\n"
-    LR_CSS_RULE(".lr-audio-bar",LR_CSS_B7 LR_CSS_D("box-shadow", "0 10px 28px rgba(0,0,0,0.6)")
-        LR_CSS_D("color", "#e6e6e6") LR_CSS_D("min-height", "48px") LR_CSS_D("padding", "6px 14px"))
-    LR_CSS_RULE(".lr-audio-btn",LR_CSS_D("background-color", "transparent") LR_CSS_D("background-image", "none")
-        LR_CSS_D("border", "none") LR_CSS_B3 LR_CSS_D("font-size", "18px")
-        LR_CSS_D("min-width", "36px") LR_CSS_D("min-height", "34px") LR_CSS_D("padding", "3px 9px"))
-    LR_CSS_RULE(".lr-audio-btn:hover",LR_CSS_B19)
-    LR_CSS_RULE(".lr-audio-btn.lr-audio-play",LR_CSS_D("color", "#5fafff") LR_CSS_D("font-weight", "700")
-        LR_CSS_D("min-width", "42px"))
-    LR_CSS_RULE(".lr-audio-time",LR_CSS_D("color", "#b0b0b0") LR_CSS_MONO LR_CSS_D("font-size", "13px"))
-    LR_CSS_RULE(".lr-audio-speaker",LR_CSS_B7 LR_CSS_D("color", "#5fafff") LR_CSS_B10
-        LR_CSS_D("font-weight", "600") LR_CSS_D("padding", "2px 7px"))
-    LR_CSS_RULE(".lr-audio-speed",LR_CSS_D("color", "#5fafff") LR_CSS_MONO LR_CSS_D("font-size", "13px")
-        LR_CSS_D("min-width", "22px"))
+    "/* Floating audio player */"
+    ".lr-audio-bar {"
+    "  background-color: #1c1c1c;"
+    "  border: 1px solid #444444;"
+    "  border-radius: 12px;"
+    "  box-shadow: 0 10px 28px rgba(0,0,0,0.6);"
+    "  color: #e6e6e6;"
+    "  min-height: 48px;"
+    "  padding: 6px 14px;"
+    "}"
+    ""
+    ".lr-audio-btn {"
+    "  background-color: transparent;"
+    "  background-image: none;"
+    "  border: none;"
+    "  border-radius: 6px;"
+    "  box-shadow: none;"
+    "  color: #e6e6e6;"
+    "  font-family: \"Helix Mono\", \"IBM Plex Mono\", monospace;"
+    "  font-size: 18px;"
+    "  min-width: 36px;"
+    "  min-height: 34px;"
+    "  padding: 3px 9px;"
+    "}"
+    ""
+    ".lr-audio-btn:hover {"
+    "  background-color: #3a3a3a;"
+    "  color: #ffffff;"
+    "}"
+    ""
+    ".lr-audio-btn.lr-audio-play {"
+    "  color: #5fafff;"
+    "  font-weight: 700;"
+    "  min-width: 42px;"
+    "}"
+    ""
+    ".lr-audio-time {"
+    "  color: #b0b0b0;"
+    "  font-family: \"Helix Mono\", \"IBM Plex Mono\", monospace;"
+    "  font-size: 13px;"
+    "}"
+    ""
+    ".lr-audio-speaker {"
+    "  background-color: #1c1c1c;"
+    "  border: 1px solid #444444;"
+    "  border-radius: 5px;"
+    "  color: #5fafff;"
+    "  font-family: \"Google Sans\", \"IBM Plex Sans\", sans-serif;"
+    "  font-size: 13px;"
+    "  font-weight: 600;"
+    "  padding: 2px 7px;"
+    "}"
+    ""
+    ".lr-audio-speed {"
+    "  background-color: #1c1c1c;"
+    "  background-image: none;"
+    "  border: 1px solid #444444;"
+    "  border-radius: 5px;"
+    "  box-shadow: none;"
+    "  color: #e6e6e6;"
+    "  font-family: \"Helix Mono\", \"IBM Plex Mono\", monospace;"
+    "  font-size: 13px;"
+    "  min-height: 26px;"
+    "  padding: 2px 9px;"
+    "}"
+    ""
+    ".lr-audio-speed:hover {"
+    "  background-color: #3a3a3a;"
+    "  color: #ffffff;"
+    "}"
+    ""
     "/* Monochrome-first scrollbars */\n"
     LR_CSS_RULE("scrollbar slider",LR_CSS_D("background-color", "#2c2c2c") LR_CSS_D("min-width", "5px")
         LR_CSS_D("min-height", "5px"))

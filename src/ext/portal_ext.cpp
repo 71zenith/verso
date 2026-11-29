@@ -1,4 +1,6 @@
 #include "ext/extensions.hpp"
+
+#include <deque>
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
 
@@ -107,6 +109,9 @@ PortalOpenSpec build_open_file_spec(const char *sender_unique_name, uint64_t seq
     return s;
 }
 
+static std::deque<PortalFileReq *> g_retired_reqs;
+constexpr size_t kMaxRetiredReqs = 64;
+
 void cleanup_portal_req(PortalFileReq *req) {
     if (!req) return;
     if (req->export_timeout_id != 0) {
@@ -135,7 +140,8 @@ void cleanup_portal_req(PortalFileReq *req) {
         g_object_unref(req->bus);
         req->bus = nullptr;
     }
-    delete req;
+    g_retired_reqs.push_back(req);
+    while (g_retired_reqs.size() > kMaxRetiredReqs) { delete g_retired_reqs.front(); g_retired_reqs.pop_front(); }
 }
 
 void finish_portal_req(PortalFileReq *req, Janet arg) {

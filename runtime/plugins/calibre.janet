@@ -11,7 +11,7 @@
 (var cur (if (string/has-prefix? "/" p) "/" (os/getenv "PWD" ".")))
 (each seg (filter |(not (or (empty? $) (= $ ".") (= $ "/"))) (string/split "/" p))
 (def exact (string (string/trimr cur "/") "/" seg))
-(if (= :directory (get (or (os/stat exact) {}) :mode)) (set cur exact) (each entry (os/dir cur)
+(if (= :directory (get (or (os/stat exact) {}) :mode)) (set cur exact) (each entry (try (os/dir cur) ([_] @[]))
 (def cand (string (string/trimr cur "/") "/" entry))
 (when (and (= (string/ascii-lower entry) (string/ascii-lower seg))
 (= :directory (get (or (os/stat cand) {}) :mode))) (set cur cand))))) cur)))

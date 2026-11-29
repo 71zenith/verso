@@ -360,6 +360,7 @@ audio_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         gtk_box_append(GTK_BOX(audio_btns), b);
         return b;
     };
+    make_audio_btn("|◀", "prev-chapter", "Previous chapter");
     make_audio_btn("«", "skip-back", "Skip back 10s");
     audio_play_btn_ = make_audio_btn("▶", "play-pause", "Play / Pause");
     gtk_widget_add_css_class(audio_play_btn_, "lr-audio-play");

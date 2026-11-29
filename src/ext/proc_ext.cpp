@@ -148,6 +148,7 @@ public:
                 std::string stdout_buf;
                 std::string stderr_buf;
                 constexpr size_t kMaxStderr = 256 * 1024;
+                constexpr size_t kMaxStdout = 1024 * 1024;
                 char chunk[4096];
 
                 auto emit_line = [&](std::string line) {
@@ -186,7 +187,7 @@ public:
                         for (;;) {
                             ssize_t n = read(out_pipe[0], chunk, sizeof(chunk));
                             if (n > 0) {
-                                stdout_buf.append(chunk, static_cast<size_t>(n));
+                                if (stdout_buf.size() + static_cast<size_t>(n) <= kMaxStdout) stdout_buf.append(chunk, static_cast<size_t>(n));
                                 size_t pos = 0;
                                 while (true) {
                                     size_t nl = stdout_buf.find('\n', pos);

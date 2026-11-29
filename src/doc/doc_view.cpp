@@ -230,6 +230,9 @@ void page_screen_origin(DocViewImpl *impl, const BufferModel *buf, int page_1b, 
         out_x = 16.0 - impl->scroll_x;
     }
 
+    if (page_1b < 1 || static_cast<size_t>(page_1b) > impl->page_y_offsets.size()) {
+        out_x = 0; out_y = -impl->scroll_y; return;
+    }
     double py = impl->page_y_offsets[static_cast<size_t>(page_1b - 1)];
     out_y = py - impl->scroll_y;
     if (!impl->animating && !impl->coasting) {
@@ -1374,9 +1377,9 @@ namespace lr {
 
 GtkWidget *lr_doc_view_new(BufId buf_id, PaneId pane_id) {
     auto *view = LR_DOC_VIEW(g_object_new(LR_TYPE_DOC_VIEW, nullptr));
-    g_live_doc_views.insert(view);
     view->impl->buf_id = buf_id;
     view->impl->pane_id = pane_id;
+    g_live_doc_views.insert(view);
     if (auto buf = App::instance().get_buffer(buf_id)) {
         view->impl->current_page = std::max(1, buf->default_page);
         view->impl->zoom = finite_clamp(buf->default_zoom, 0.25, 5.0);
@@ -1398,7 +1401,7 @@ void lr_doc_view_invalidate(LispReadDocView *view) {
 
 void lr_doc_view_invalidate_all() {
     for (auto *view : g_live_doc_views) {
-        if (GTK_IS_WIDGET(view)) gtk_widget_queue_draw(GTK_WIDGET(view));
+        if (GTK_IS_WIDGET(view) && view->impl) gtk_widget_queue_draw(GTK_WIDGET(view));
     }
 }
 

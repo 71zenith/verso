@@ -92,11 +92,11 @@ extern "C" Janet cfun_frame_new(int32_t argc, Janet *argv) {
     Janet opts = argc >= 1 ? argv[0] : janet_wrap_nil();
     return jhelp::safe_cfun([&]() -> Janet {
         std::string title = jhelp::opt_string_field(opts, "title").value_or("");
-        int w = static_cast<int>(jhelp::opt_number_field(opts, "width").value_or(1360.0));
-        int h = static_cast<int>(jhelp::opt_number_field(opts, "height").value_or(860.0));
+        int w = (int)jhelp::bounded_number(jhelp::opt_number_field(opts, "width").value_or(1360.0), 320, 7680, 1360);
+        int h = (int)jhelp::bounded_number(jhelp::opt_number_field(opts, "height").value_or(860.0), 240, 4320, 860);
         BufId bid = 0;
         if (auto b = jhelp::opt_number_field(opts, "buf")) {
-            bid = static_cast<BufId>(*b);
+            bid = (BufId)jhelp::bounded_number(*b, 0, (double)std::numeric_limits<BufId>::max(), 0);
         }
         FrameId fid = App::instance().create_frame(title, w, h, bid);
         if (fid == 0) throw std::runtime_error("frame/window/new failed");
@@ -1490,7 +1490,7 @@ extern "C" Janet cfun_doc_hover_delay_set(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
     double ms = janet_getnumber(argv, 0);
     return jhelp::safe_cfun([&]() -> Janet {
-        App::instance().set_hover_delay_ms(static_cast<int>(ms));
+        App::instance().set_hover_delay_ms((int)jhelp::bounded_number(ms, 0, 60000, 250));
         return janet_wrap_true();
     });
 }
@@ -1619,7 +1619,7 @@ extern "C" Janet cfun_list_set_items(int32_t argc, Janet *argv) {
             double progress = 0.0;
             if (janet_checktype(v, JANET_TABLE) || janet_checktype(v, JANET_STRUCT)) {
                 if (auto s = jhelp::opt_string_field(v, "id")) id = *s;
-                else if (auto n = jhelp::opt_number_field(v, "id")) id = std::to_string(static_cast<int64_t>(*n));
+                else if (auto n = jhelp::opt_number_field(v, "id")) id = std::to_string((int64_t)jhelp::bounded_number(*n, 0, (double)std::numeric_limits<int64_t>::max(), 0));
                 if (auto s = jhelp::opt_string_field(v, "section")) section = *s;
                 if (auto s = jhelp::opt_string_field(v, "title")) title = *s;
                 if (auto s = jhelp::opt_string_field(v, "sub")) sub = *s;
@@ -1665,8 +1665,8 @@ extern "C" Janet cfun_list_set_layout(int32_t argc, Janet *argv) {
             buf->type = BufType::List;
             buf->list_sectioned = false;
         }
-        if (auto c = jhelp::opt_number_field(opts, "cols")) buf->grid_cols = std::max(1, static_cast<int>(*c));
-        if (auto th = jhelp::opt_number_field(opts, "thumb-h")) buf->thumb_h = std::max(32, static_cast<int>(*th));
+        if (auto c = jhelp::opt_number_field(opts, "cols")) buf->grid_cols = std::max(1, (int)jhelp::bounded_number(*c, 1, 64, 4));
+        if (auto th = jhelp::opt_number_field(opts, "thumb-h")) buf->thumb_h = std::max(32, (int)jhelp::bounded_number(*th, 32, 4096, 220));
         App::instance().redraw_buffer_panes(bid);
         return janet_wrap_nil();
     });
@@ -1978,6 +1978,7 @@ extern "C" Janet cfun_ui_set_sidebar(int32_t argc, Janet *argv) {
         std::vector<SidebarItem> flat;
 
         auto flatten_toc = [&](auto &self, Janet arr_val, int depth) -> void {
+            if (depth > 128) throw std::runtime_error("TOC nesting too deep");
             const Janet *items = nullptr;
             int32_t len = 0;
             if (!janet_indexed_view(arr_val, &items, &len)) return;
@@ -2029,10 +2030,10 @@ extern "C" Janet cfun_ui_set_audio_bar(int32_t argc, Janet *argv) {
         if (auto v = jhelp::opt_bool_field(opts, "visible")) st.visible = *v;
         if (auto p = jhelp::opt_bool_field(opts, "playing")) st.playing = *p;
         if (auto pos = jhelp::opt_number_field(opts, "pos-ms")) {
-            st.pos_ms = std::max<int64_t>(0, static_cast<int64_t>(std::llround(*pos)));
+            st.pos_ms = (int64_t)jhelp::bounded_number(*pos, 0, 1e12, 0);
         }
         if (auto dur = jhelp::opt_number_field(opts, "duration-ms")) {
-            st.duration_ms = std::max<int64_t>(0, static_cast<int64_t>(std::llround(*dur)));
+            st.duration_ms = (int64_t)jhelp::bounded_number(*dur, 0, 1e12, 0);
         }
         if (auto sp = jhelp::opt_number_field(opts, "speed")) {
             st.speed = std::clamp(*sp, 0.5, 3.0);
@@ -2066,7 +2067,7 @@ extern "C" Janet cfun_ui_notify(int32_t argc, Janet *argv) {
     const char *msg = janet_getcstring(argv, 1);
     Janet opts = argc >= 3 ? argv[2] : janet_wrap_nil();
     return jhelp::safe_cfun([&]() -> Janet {
-        int timeout_ms = static_cast<int>(jhelp::opt_number_field(opts, "timeout-ms").value_or(3000.0));
+        int timeout_ms = (int)jhelp::bounded_number(jhelp::opt_number_field(opts, "timeout-ms").value_or(3000.0), 0, 600000, 3000);
         bool shown = App::instance().show_toast(level ? level : "info", msg ? msg : "", timeout_ms);
         return janet_wrap_boolean(shown ? 1 : 0);
     });
@@ -2078,7 +2079,7 @@ extern "C" Janet cfun_ui_notify_logged(int32_t argc, Janet *argv) {
     const char *msg = janet_getcstring(argv, 1);
     Janet opts = argc >= 3 ? argv[2] : janet_wrap_nil();
     return jhelp::safe_cfun([&]() -> Janet {
-        int timeout_ms = static_cast<int>(jhelp::opt_number_field(opts, "timeout-ms").value_or(3000.0));
+        int timeout_ms = (int)jhelp::bounded_number(jhelp::opt_number_field(opts, "timeout-ms").value_or(3000.0), 0, 600000, 3000);
         App::instance().log_to_janet(level ? level : "info", msg ? msg : "");
         bool shown = App::instance().show_toast(level ? level : "info", msg ? msg : "", timeout_ms);
         return janet_wrap_boolean(shown ? 1 : 0);
@@ -2123,7 +2124,7 @@ extern "C" Janet cfun_ui_popover_show(int32_t argc, Janet *argv) {
                 static_cast<float>(checked_bbox_coord(coords, 2, "ui/popover/show")),
                 static_cast<float>(checked_bbox_coord(coords, 3, "ui/popover/show")),
             };
-            int page = static_cast<int>(jhelp::opt_number_field(opts, "page").value_or(0.0));
+            int page = (int)jhelp::bounded_number(jhelp::opt_number_field(opts, "page").value_or(0.0), 0, 1000000, 0);
             if (auto buf = App::instance().get_buffer(bid); page <= 0 && buf) {
                 page = buf->default_page;
             }
@@ -2144,7 +2145,7 @@ extern "C" Janet cfun_ui_popover_show(int32_t argc, Janet *argv) {
         if (auto oah = jhelp::opt_number_field(opts, "anchor-h")) ah = *oah;
 
         std::string text = jhelp::opt_string_field(opts, "text").value_or("");
-        TexId tex_id = static_cast<TexId>(jhelp::opt_number_field(opts, "tex-id").value_or(0.0));
+        TexId tex_id = (TexId)jhelp::bounded_number(jhelp::opt_number_field(opts, "tex-id").value_or(0.0), 0, (double)std::numeric_limits<TexId>::max(), 0);
         int max_w = static_cast<int>(
             jhelp::opt_number_field(opts, "max-width")
                 .value_or(jhelp::opt_number_field(opts, "max-w").value_or(640.0)));
@@ -2834,7 +2835,7 @@ extern "C" Janet cfun_overlay_list_scroll(int32_t argc, Janet *argv) {
 
 extern "C" Janet cfun_overlay_selection_move(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
-    int delta = static_cast<int>(janet_getnumber(argv, 0));
+    int delta = (int)jhelp::bounded_number(janet_getnumber(argv, 0), -100000, 100000, 0);
     return jhelp::safe_cfun([&]() -> Janet {
         Frame *f = App::instance().current_frame();
         if (!f) return janet_wrap_false();
@@ -3142,7 +3143,7 @@ extern "C" Janet cfun_repl_display_clear(int32_t argc, Janet *argv) {
 
 extern "C" Janet cfun_repl_history_move(int32_t argc, Janet *argv) {
     janet_arity(argc, 1, 2);
-    int delta = static_cast<int>(janet_getnumber(argv, 0));
+    int delta = (int)jhelp::bounded_number(janet_getnumber(argv, 0), -100000, 100000, 0);
     return jhelp::safe_cfun([&]() -> Janet {
         Frame *f = (argc == 2 && !janet_checktype(argv[1], JANET_NIL))
             ? App::instance().get_frame(janet_getuinteger64(argv, 1)) : App::instance().current_frame();
@@ -3172,7 +3173,7 @@ extern "C" Janet cfun_completion_doc_visible(int32_t argc, Janet *argv) {
 
 extern "C" Janet cfun_completion_move(int32_t argc, Janet *argv) {
     janet_arity(argc, 1, 2);
-    int delta = static_cast<int>(janet_getnumber(argv, 0));
+    int delta = (int)jhelp::bounded_number(janet_getnumber(argv, 0), -100000, 100000, 0);
     return jhelp::safe_cfun([&]() -> Janet {
         Frame *f = (argc == 2 && !janet_checktype(argv[1], JANET_NIL))
             ? App::instance().get_frame(janet_getuinteger64(argv, 1)) : App::instance().current_frame();

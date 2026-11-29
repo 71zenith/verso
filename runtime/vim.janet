@@ -825,7 +825,7 @@
       (get selection/mouse-state bid)
       (let [ms (get selection/mouse-state bid)
             rng (get ms :range)
-            ch (when (and rng (> (length rng) 0)) (doc/stext/char bid (or (ms :page) p) (rng 0)))]
+            ch (when (and rng (> (length rng) 0)) (doc/stext/char bid (or (ms :page) p) (or (get rng :start) 0)))]
         (set pg (or (ms :page) p))
         (set word (ms :text))
         (set bbox (or (when ch (get ch :char-bbox))

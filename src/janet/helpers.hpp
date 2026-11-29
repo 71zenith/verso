@@ -2,12 +2,28 @@
 
 #include <janet.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <optional>
 #include <string>
 #include <string_view>
 
 namespace lr::jhelp {
+
+// Reject control bytes that would let a caller inject extra HTTP headers.
+inline std::string sanitize_header_part(std::string s) {
+    s.erase(std::remove_if(s.begin(), s.end(), [](unsigned char c) {
+        return c == '\r' || c == '\n' || c == '\0';
+    }), s.end());
+    return s;
+}
+
+// Clamp untrusted doubles before casting to integral types (casting NaN/1e300 is UB).
+inline double bounded_number(double v, double lo, double hi, double fallback) {
+    if (!std::isfinite(v)) return fallback;
+    return std::clamp(v, lo, hi);
+}
 
 // Escape a string for embedding in a Janet string literal. Shared by every
 // C++ -> Janet code path that builds source text (IPC payloads, runtime paths).
