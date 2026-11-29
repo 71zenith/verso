@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-project(verso VERSION 0.6.0 LANGUAGES C CXX)
+project(verso VERSION 0.7.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -9,6 +9,21 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(GNUInstallDirs)
+
+# Single-source stylesheet: generate the embedded C++ fallback from src/ui/theme.css.
+set(VERSO_THEME_CSS ${CMAKE_CURRENT_SOURCE_DIR}/src/ui/theme.css)
+set(VERSO_THEME_DEFAULTS ${CMAKE_CURRENT_SOURCE_DIR}/src/ui/theme_defaults.css)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${VERSO_THEME_CSS} ${VERSO_THEME_DEFAULTS})
+file(READ ${VERSO_THEME_CSS} VERSO_THEME_CSS_TEXT)
+file(READ ${VERSO_THEME_DEFAULTS} VERSO_THEME_DEFAULTS_TEXT)
+string(REPLACE "\\" "\\\\" VERSO_THEME_DEFAULTS_TEXT "${VERSO_THEME_DEFAULTS_TEXT}")
+string(REPLACE "\"" "\\\"" VERSO_THEME_DEFAULTS_TEXT "${VERSO_THEME_DEFAULTS_TEXT}")
+string(REPLACE "\n" "\\n" VERSO_THEME_DEFAULTS_TEXT "${VERSO_THEME_DEFAULTS_TEXT}")
+string(REPLACE "\\" "\\\\" VERSO_THEME_CSS_TEXT "${VERSO_THEME_CSS_TEXT}")
+string(REPLACE "\"" "\\\"" VERSO_THEME_CSS_TEXT "${VERSO_THEME_CSS_TEXT}")
+string(REPLACE "\n" "\\n" VERSO_THEME_CSS_TEXT "${VERSO_THEME_CSS_TEXT}")
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/ui/theme_css.hpp
+  "#pragma once\nnamespace lr {\ninline constexpr const char *kDefaultThemeCss = \"${VERSO_THEME_DEFAULTS_TEXT}${VERSO_THEME_CSS_TEXT}\";\n}\n")
 
 # Dependencies
 find_package(PkgConfig REQUIRED)
@@ -82,6 +97,7 @@ add_library(verso_core STATIC
 )
 
 target_include_directories(verso_core PUBLIC
+  ${CMAKE_CURRENT_BINARY_DIR}/generated
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party/janet
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio

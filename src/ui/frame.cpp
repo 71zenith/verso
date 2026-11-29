@@ -347,6 +347,7 @@ audio_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_add_css_class(audio_bar_, "lr-audio-bar");
     gtk_widget_set_halign(audio_bar_, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(audio_bar_, GTK_ALIGN_END);
+    gtk_widget_set_margin_bottom(audio_bar_, 52);
     gtk_widget_set_visible(audio_bar_, FALSE);
 
     GtkWidget *audio_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);

@@ -4,7 +4,7 @@
 > engine code. This handbook documents the language idioms, runtime modules, native subsystems,
 > configuration surfaces, and test suites that make up the application.
 >
-> **Scope:** verso 0.6 (`CMakeLists.txt`).
+> **Scope:** verso 0.7 (`CMakeLists.txt`).
 >
 > **Maintenance rule:** This document is the canonical technical reference for verso. Whenever
 > commands, options, APIs, or architecture change, update the matching section here directly.

@@ -121,8 +121,10 @@
     (when (not using-custom?)
       (config/ensure-default-init))
     (when (= :file ((or (os/stat user-init) {}) :mode))
-      # Abort startup on syntax/eval errors in user config instead of launching a broken zombie process.
-      (config/eval-user-init user-init)
+      # A broken user config must not prevent the daemon from starting.
+      (try (config/eval-user-init user-init)
+           ([err fib]
+             (eprintf "verso: ignoring invalid user config %s: %v\n" user-init err)))
       (do
         (try
           (fs/watch/set user-init

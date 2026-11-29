@@ -139,109 +139,45 @@
 (var config/last-css "")
 
 (defn config/build-theme-css [&opt theme-kw]
+  "Emit only CSS custom properties. Structural rules live in src/ui/theme.css."
   (def p (theme/palette theme-kw))
-  (def dark (theme/palette :dark))
-  (def fs-small (or (get-opt :ui-font-size-small) 11))
-  (def fs-row (or (get-opt :ui-font-size-row) 13))
-  (def fs-meta-sm (or (get-opt :ui-font-size-meta-small) 11.5))
-  (def fs-toast (or (get-opt :ui-font-size-toast) 14))
-  (def fs-audio-icon (or (get-opt :ui-audio-icon-size) 18))
-  (def sz-meta (or (get-opt :ui-font-size-meta) 12))
-  (def fs-counter (max 9 (min 13 (math/round (* sz-meta 0.72)))))
-
-  # All colors live in :root once; rules reference them with var().
-                 (def pal-keys [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
-                 :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F])
   (def root-props @{})
-  (each k pal-keys
+  (each k [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
+           :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F]
     (put root-props (string "--" k)
          (valid-css-color (get p k) (get config/default-base16 k))))
-  (put root-props "--audio-bg" (valid-css-color (get dark :base01) (get config/default-base16 :base01)))
-  (put root-props "--audio-chip-bg" "#1c1c1c")
-  (put root-props "--audio-border" "#444444")
-  (put root-props "--audio-fg" "#e6e6e6")
-  (put root-props "--audio-muted" "#b0b0b0")
-  (put root-props "--audio-accent" "#ffaf00")
-  (put root-props "--audio-hover" "#3a3a3a")
-  (put root-props "--audio-hover-fg" "#ffffff")
-  (put root-props "--audio-min-h" "48px")
-  (put root-props "--audio-btn-w" "36px")
-  (put root-props "--audio-btn-h" "34px")
-  (put root-props "--audio-play-w" "42px")
-  (put root-props "--audio-speed-h" "26px")
-  (put root-props "--shadow-popup" "rgba(0,0,0,0.72)")
-  (put root-props "--shadow-panel" "rgba(0,0,0,0.78)")
-  (put root-props "--shadow-toast" "rgba(0,0,0,0.65)")
-  (put root-props "--shadow-audio" "rgba(0,0,0,0.6)")
-  (put root-props "--fs-small" (string fs-small "px"))
-  (put root-props "--fs-row" (string fs-row "px"))
-  (put root-props "--fs-meta-sm" (string fs-meta-sm "px"))
-  (put root-props "--fs-toast" (string fs-toast "px"))
-  (put root-props "--fs-audio-icon" (string fs-audio-icon "px"))
-  (put root-props "--fs-counter" (string fs-counter "px"))
-                   (def root-order [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07 :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F :audio-bg :audio-chip-bg :audio-border :audio-fg :audio-muted :audio-accent :audio-hover :audio-hover-fg
-                   :audio-min-h :audio-btn-w :audio-btn-h :audio-play-w :audio-speed-h :shadow-popup :shadow-panel :shadow-toast :shadow-audio :fs-small :fs-row :fs-meta-sm :fs-toast :fs-audio-icon :fs-counter])
-  (def root-css
-    (string ":root { "
-            (string/join
-              (map |(string "--" $ ": " (get root-props (string "--" $)) ";") root-order)
-              " ")
-            " }\n"))
-
-  # Palette references become variable references; values are declared once above.
-  (def b0 "var(--base00)") (def b1 "var(--base01)") (def b2 "var(--base02)") (def b3 "var(--base03)")
-  (def b4 "var(--base04)") (def b5 "var(--base05)") (def b6 "var(--base06)") (def b7 "var(--base07)")
-  (def b8 "var(--base08)") (def b9 "var(--base09)") (def bA "var(--base0A)") (def bB "var(--base0B)")
-  (def bC "var(--base0C)") (def bD "var(--base0D)") (def bE "var(--base0E)") (def bF "var(--base0F)")
-
-  (def sans (css-font-stack (get-opt :ui-font-sans) "\"Inter\", \"Google Sans\", \"IBM Plex Sans\", sans-serif" "sans-serif"))
-  (def mono (css-font-stack (get-opt :ui-font-mono) "\"Helix Mono\", \"IBM Plex Mono\", monospace" "monospace"))
-  (def sc (max 0.7 (min 1.8 (or (get-opt :ui-padding-scale) 1.0))))
-  (def sz-title (or (get-opt :ui-font-size-title) 14.5))
-  (def sz-body (or (get-opt :ui-font-size-body) 13.5))
-  (def sz-mono (or (get-opt :ui-font-size-mono) 12.5))
-  (def sz-log (max 10 (min 36 (or (get-opt :ui-log-font-size) 16))))
-  (def bar-h (max 24 (or (get-opt :ui-bar-height) 28)))
-  (def sw (max 180 (or (get-opt :sidebar-width) 260)))
-
-  (string
-    root-css "* { border-radius: 0px; outline-width: 0px; outline-style: none; }\n" "entry:focus-within, entry:focus-visible, textview:focus-within, textview:focus-visible, button:focus-visible, row:focus-visible, flowboxchild:focus-visible { outline: none; box-shadow: none; }\n"
-    "entry selection, textview text selection, label selection { background-color: " b2 "; color: " b6 "; }\n" "window.lr-window { background-color: " b0 "; color: " b5 "; font-family: " sans "; font-size: " sz-body "px; }\n" ".lr-header-wrap { background-color: " b1 "; border-bottom: 1px solid " b2 "; }\n"
-    ".lr-topbar { background-color: " b1 "; padding: " (px (* 4 sc)) " " (px (* 12 sc)) "; min-height: " bar-h "px; }\n" ".lr-topbar-title { font-family: " sans "; font-size: " sz-title "px; font-weight: 600; color: " b6 "; }\n" ".lr-topbar-chapter { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; margin-left: 10px; }\n"
-    ".lr-sidebar { background-color: " b1 "; border-right: 1px solid " b2 "; min-width: " sw "px; padding: " (px (* 8 sc)) "; }\n" ".lr-sidebar scrolledwindow, .lr-sidebar viewport { background-color: " b1 "; }\n" ".lr-section-label { font-family: " sans "; font-size: var(--fs-small); font-weight: 600; letter-spacing: 0.08em; color: " b4 "; padding: 2px 4px 6px 4px; margin-bottom: 4px; border-bottom: 1px solid " b2 "; }\n"
-    ".lr-sidebar-list { background-color: " b1 "; color: " b5 "; }\n" ".lr-sidebar-list row { background-color: " b1 "; font-family: " sans "; padding: " (px (* 4 sc)) " " (px (* 8 sc)) "; color: " b4 "; font-size: var(--fs-row); margin-bottom: 1px; border-left: 2px solid transparent; }\n" ".lr-sidebar-list row:hover { background-color: " b2 "; color: " b6 "; }\n"
-    ".lr-sidebar-list row:selected { background-color: " b2 "; border-left: 2px solid " b7 "; color: " b6 "; font-weight: 500; }\n" ".lr-sidebar-meta { font-family: " mono "; font-size: var(--fs-meta-sm); color: " b4 "; margin-left: 8px; }\n" ".lr-pane-focused { border: 1px solid " b3 "; }\n"
-    ".lr-pane-unfocused { border: 1px solid " b1 "; }\n" "paned > separator { background-color: " b2 "; min-width: 1px; min-height: 1px; }\n" ".lr-modeline { background-color: " b1 "; border-top: 1px solid " b2 "; padding: " (px (* 4 sc)) " " (px (* 12 sc)) "; min-height: " (max 24 (- bar-h 2)) "px; }\n"
-    ".lr-modeline-label { font-family: " mono "; font-size: " sz-meta "px; color: " b5 "; }\n" ".lr-modeline-right { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n" ".lr-repl-pane { background-color: " b0 "; padding: " (px (* 14 sc)) " " (px (* 18 sc)) "; border-top: none; }\n"
-    ".lr-repl-pane scrolledwindow, .lr-repl-pane viewport { background-color: transparent; }\n" ".lr-repl-history { background-color: transparent; color: " b5 "; border: none; font-family: " mono "; font-size: " sz-mono "px; padding: 0px 0px " (px (* 10 sc)) " 0px; }\n" ".lr-repl-history text { background-color: transparent; color: " b5 "; }\n"
-    ".lr-repl-prompt-bar { background-color: transparent; border: none; padding: " (px (* 10 sc)) " 0px 2px 0px; margin-top: " (px (* 8 sc)) "; }\n" ".lr-repl-prompt-label { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b4 "; margin-right: 6px; }\n" ".lr-repl-entry { background-color: transparent; color: " b6 "; border: none; box-shadow: none; font-family: " mono "; font-size: " sz-mono "px; min-height: 24px; }\n"
-    ".lr-completion-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 20px var(--shadow-popup); padding: 4px; }\n" ".lr-completion-popup scrolledwindow, .lr-completion-popup viewport, .lr-completion-list { background-color: " b1 "; color: " b5 "; }\n" ".lr-completion-list row { background-color: " b1 "; color: " b6 "; padding: 5px 10px; margin-bottom: 1px; }\n"
-    ".lr-completion-list row:hover, .lr-completion-list row:selected { background-color: " b2 "; color: " b6 "; }\n" ".lr-completion-sym { font-family: " mono "; font-size: " sz-mono "px; font-weight: 500; color: " b6 "; }\n" ".lr-completion-meta { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-completion-doc-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 20px var(--shadow-popup); padding: 10px 14px; }\n" ".lr-completion-doc-popup scrolledwindow, .lr-completion-doc-popup viewport { background-color: transparent; }\n" ".lr-completion-doc-title { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b6 "; }\n"
-    ".lr-completion-doc-kind { font-family: " sans "; font-size: var(--fs-small); font-weight: 600; color: " b7 "; margin-left: 8px; }\n" ".lr-completion-doc-body { font-family: " sans "; font-size: " sz-meta "px; color: " b5 "; }\n" ".lr-overlay-panel { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 12px 32px var(--shadow-panel); padding: " (px (* 10 sc)) " " (px (* 12 sc)) "; min-width: 560px; }\n"
-    ".lr-overlay-panel scrolledwindow, .lr-overlay-panel viewport, .lr-overlay-list { background-color: " b1 "; color: " b5 "; }\n" ".lr-overlay-header { border-bottom: 1px solid " b2 "; padding-bottom: 6px; margin-bottom: 6px; }\n" ".lr-overlay-header-compact { border-bottom: none; padding-bottom: 0px; margin-bottom: 0px; }\n"
-    ".lr-overlay-prompt { font-family: " sans "; font-size: " sz-title "px; font-weight: 600; color: " b6 "; margin-right: 8px; }\n" ".lr-overlay-entry { background-color: " b0 "; color: " b6 "; border: 1px solid " b2 "; padding: " (px (* 6 sc)) " " (px (* 54 sc)) " " (px (* 6 sc)) " " (px (* 10 sc)) "; font-family: " mono "; font-size: var(--fs-row); }\n" ".lr-overlay-entry-no-counter { padding-right: " (px (* 10 sc)) "; }\n"
-    ".lr-overlay-entry placeholder { color: " b4 "; opacity: 0.78; }\n" ".lr-overlay-counter { font-family: " mono "; font-size: var(--fs-counter); color: " b4 "; margin-left: 6px; }\n" ".lr-overlay-list row { background-color: " b1 "; padding: " (px (* 5 sc)) " " (px (* 10 sc)) "; margin-bottom: 1px; border-left: 2px solid transparent; }\n"
-    ".lr-overlay-list row:hover, .lr-overlay-list row:selected, .lr-overlay-row-active { background-color: " b2 "; border-left: 2px solid " b6 "; }\n" ".lr-overlay-group { font-family: " sans "; font-size: var(--fs-small); font-weight: 600; color: " b4 "; letter-spacing: 0.08em; border-bottom: 1px solid " b2 "; padding: 6px 10px 2px 10px; margin-top: 2px; }\n" ".lr-overlay-item-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 500; color: " b6 "; }\n"
-    ".lr-overlay-item-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n" ".lr-overlay-item-hint { font-family: " mono "; font-size: 10.5px; color: " b4 "; margin-left: 12px; }\n" ".lr-wk-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b6 "; }\n"
-    ".lr-wk-prefix-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b7 "; }\n" ".lr-wk-group { font-family: " sans "; font-size: " sz-mono "px; font-weight: 600; color: " b9 "; }\n" ".lr-wk-desc { font-family: " sans "; font-size: " sz-mono "px; color: " b5 "; }\n"
-    ".lr-popover-card { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 10px 26px var(--shadow-panel); padding: " (px (* 14 sc)) " " (px (* 18 sc)) "; }\n" ".lr-popover-card scrolledwindow, .lr-popover-card viewport { background-color: transparent; }\n" ".lr-popover-text { font-family: " sans "; font-size: var(--fs-row); line-height: 1.45; color: " b5 "; }\n"
-    ".lr-toast { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 6px 18px var(--shadow-toast); padding: 8px 14px; color: " b5 "; font-family: " sans "; font-size: var(--fs-toast); }\n" ".lr-toast-info { border-left: 3px solid " b7 "; }\n" ".lr-toast-warn { border-left: 3px solid " b9 "; }\n"
-    ".lr-toast-error { border-left: 3px solid " bA "; }\n" ".lr-text-scroll, .lr-text-scroll viewport { background-color: " b0 "; color: " b5 "; }\n" ".lr-text-view { background-color: " b0 "; color: " b5 "; font-family: " mono "; font-size: " sz-log "px; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
-    ".lr-text-view text { background-color: " b0 "; color: " b5 "; }\n" ".lr-list-view, .lr-grid-view, .lr-sectioned-grid, .lr-sectioned-list { background-color: " b0 "; color: " b5 "; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n" ".lr-sectioned-grid, .lr-sectioned-list { padding-top: " (px (* 24 sc)) "; }\n"
-    ".lr-series-header { border-bottom: 1px solid " b2 "; padding-bottom: " (px (* 6 sc)) "; margin-top: " (px (* 6 sc)) "; }\n" ".lr-series-title { font-family: " sans "; font-size: " (+ sz-title 1.5) "px; font-weight: 700; color: " b6 "; }\n" ".lr-series-count { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-series-flow { background-color: " b0 "; }\n" ".lr-series-flow flowboxchild { padding: 0px; background-color: transparent; }\n" ".lr-list-card { background-color: " b1 "; border: 1px solid " b2 "; padding: " (px (* 8 sc)) " " (px (* 10 sc)) "; margin: " (px (* 4 sc)) "; }\n"
-    ".lr-list-view row:selected .lr-list-card, .lr-grid-view child:selected .lr-list-card, .lr-series-flow flowboxchild:selected .lr-list-card { background-color: " b2 "; border-color: " b9 "; }\n" ".lr-list-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 600; color: " b6 "; }\n" ".lr-list-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-list-meta { font-family: " mono "; font-size: var(--fs-meta-sm); color: " b4 "; }\n" ".lr-audio-bar { background-color: var(--audio-bg); border: 1px solid var(--audio-border); border-radius: 12px; box-shadow: 0 10px 28px var(--shadow-audio); color: var(--audio-fg); min-height: var(--audio-min-h); padding: " (px (* 6 sc)) " " (px (* 14 sc)) "; }\n"
-    ".lr-audio-btn { background-color: transparent; background-image: none; border: none; border-radius: 6px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-audio-icon); min-width: var(--audio-btn-w); min-height: var(--audio-btn-h); padding: 3px 9px; }\n"
-    ".lr-audio-btn:hover { background-color: var(--audio-hover); color: var(--audio-hover-fg); }\n"
-    ".lr-audio-btn.lr-audio-play { color: var(--audio-accent); font-weight: 700; min-width: var(--audio-play-w); }\n"
-    ".lr-audio-time { color: var(--audio-muted); font-family: " mono "; font-size: var(--fs-row); }\n"
-    ".lr-audio-speaker { background-color: var(--audio-chip-bg); border: 1px solid var(--audio-border); border-radius: 5px; color: var(--audio-accent); font-family: " sans "; font-size: var(--fs-row); font-weight: 600; padding: 2px 7px; }\n"
-    ".lr-audio-speed { background-color: var(--audio-chip-bg); background-image: none; border: 1px solid var(--audio-border); border-radius: 5px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-row); min-height: var(--audio-speed-h); padding: 2px 9px; }\n"
-    ".lr-audio-speed:hover { background-color: var(--audio-hover); color: var(--audio-hover-fg); }\n"
-    ".vr-hide-scrollbars scrollbar { min-width: 0px; min-height: 0px; opacity: 0; margin: 0px; padding: 0px; }\n"
-    ".vr-hide-scrollbars scrollbar slider { min-width: 0px; min-height: 0px; }\n"))
+  (each [k slot] @[["--audio-bg" :base01] ["--audio-chip-bg" :base01]
+                   ["--audio-border" :base03] ["--audio-fg" :base05]
+                   ["--audio-muted" :base04] ["--audio-accent" :base09]
+                   ["--audio-hover" :base02] ["--audio-hover-fg" :base06]]
+    (put root-props k (valid-css-color (get p slot) (get config/default-base16 slot))))
+  (each [k v] @[["--audio-min-h" "48px"] ["--audio-btn-w" "36px"]
+                 ["--audio-btn-h" "34px"] ["--audio-play-w" "42px"]
+                 ["--audio-speed-h" "26px"]
+                 ["--shadow-popup" "rgba(0,0,0,0.72)"] ["--shadow-panel" "rgba(0,0,0,0.78)"]
+                 ["--shadow-toast" "rgba(0,0,0,0.65)"] ["--shadow-audio" "rgba(0,0,0,0.6)"]]
+    (put root-props k v))
+  (each [k opt fallback] @[["--fs-small" :ui-font-size-small 11]
+                          ["--fs-row" :ui-font-size-row 13]
+                          ["--fs-meta-sm" :ui-font-size-meta-small 11.5]
+                          ["--fs-toast" :ui-font-size-toast 14]
+                          ["--fs-audio-icon" :ui-audio-icon-size 18]]
+    (put root-props k (string (or (get-opt opt) fallback) "px")))
+  (def sz-meta (or (get-opt :ui-font-size-meta) 12))
+  (put root-props "--fs-counter" (string (max 9 (min 13 (math/round (* sz-meta 0.72)))) "px"))
+  (put root-props "--font-sans" (css-font-stack (get-opt :ui-font-sans) "\"Inter\", \"Google Sans\", \"IBM Plex Sans\", sans-serif" "sans-serif"))
+  (put root-props "--font-mono" (css-font-stack (get-opt :ui-font-mono) "\"Helix Mono\", \"IBM Plex Mono\", monospace" "monospace"))
+  (string ":root { "
+          (string/join (map |(string "--" $ ": " (get root-props (string "--" $)) ";")
+                            [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
+                             :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F
+                             :audio-bg :audio-chip-bg :audio-border :audio-fg :audio-muted :audio-accent
+                             :audio-hover :audio-hover-fg :audio-min-h :audio-btn-w :audio-btn-h
+                             :audio-play-w :audio-speed-h :shadow-popup :shadow-panel :shadow-toast
+                             :shadow-audio :fs-small :fs-row :fs-meta-sm :fs-toast :fs-audio-icon
+                             :fs-counter :font-sans :font-mono])
+                       " ")
+          " }\n"))
 
 (defn theme/apply-to-buffer [buf-id &opt theme-kw]
   (when (= (buf/state/type buf-id) :document)

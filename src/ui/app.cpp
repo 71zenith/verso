@@ -33,18 +33,19 @@ void App::init_css() {
     }
     css_provider_ = gtk_css_provider_new();
     gtk_css_provider_load_from_string(css_provider_, kDefaultThemeCss);
+    css_vars_provider_ = gtk_css_provider_new();
     if (GdkDisplay *disp = gdk_display_get_default()) {
         gtk_style_context_add_provider_for_display(
-            disp,
-            GTK_STYLE_PROVIDER(css_provider_),
-            GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+            disp, GTK_STYLE_PROVIDER(css_provider_), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        gtk_style_context_add_provider_for_display(
+            disp, GTK_STYLE_PROVIDER(css_vars_provider_), GTK_STYLE_PROVIDER_PRIORITY_USER);
     }
 }
 
 void App::load_css(const std::string &css) {
     init_css();
-    if (css_provider_) {
-        gtk_css_provider_load_from_string(css_provider_, css.c_str());
+    if (css_vars_provider_) {
+        gtk_css_provider_load_from_string(css_vars_provider_, css.c_str());
     }
 }
 
@@ -220,6 +221,10 @@ int App::run_gtk_lifecycle(const std::filesystem::path &sock_path,
     if (css_provider_) {
         g_object_unref(css_provider_);
         css_provider_ = nullptr;
+    }
+    if (css_vars_provider_) {
+        g_object_unref(css_vars_provider_);
+        css_vars_provider_ = nullptr;
     }
     if (gtk_app_) {
         g_object_unref(gtk_app_);

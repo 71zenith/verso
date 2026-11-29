@@ -89,12 +89,12 @@ WELCOME_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (def google-at (string/find \"\\\"Google Sans\\\"\" css))
   (assert (and inter-at google-at (< inter-at google-at)))
   (assert (string/find \"Helix Mono\" css))
-  (assert (string/find \"border-radius: 0px\" css))
-  (assert (string/find \"#121212\" css))
-  (assert (string/find \"#00afaf\" css))
-  (assert (string/find \".lr-completion-doc-popup\" css))
-  (assert (string/find \".lr-text-view\" css))
-  (assert (string/find \"min-width: 560px\" css))
+  (assert (string/find \"--font-mono\" css))
+  (assert (string/find \"--base00: #121212\" css))
+  (assert (string/find \"--base07: #00afaf\" css))
+  (assert (nil? (string/find \".lr-\" css)))
+  (assert (string/find \"--shadow-panel\" css))
+  (assert (string/find \"--fs-row\" css))
   true)")
 test "$WELCOME_CHECKS" = "true"
 echo "[PASS] *Welcome* dashboard hidden chrome & Base16 Sans+Mono sharp UI CSS"
