@@ -46,6 +46,7 @@ public:
 
     void init_root(GtkWidget *workspace_box, FrameId frame_id, PaneId pane_id, BufId buf_id);
     PaneNode *find_pane(PaneId pane_id);
+    const PaneNode *find_pane(PaneId pane_id) const;
     PaneId first_pane_id() const;
     void collect_panes(std::vector<PaneId> &out) const;
 
@@ -70,6 +71,7 @@ public:
 
 private:
     PaneNode *find_pane_recursive(PaneNode *node, PaneId pane_id);
+    const PaneNode *find_pane_recursive(const PaneNode *node, PaneId pane_id) const;
     std::unique_ptr<PaneNode> create_leaf(FrameId frame_id, PaneId pane_id, BufId buf_id);
     void attach_view_to_leaf(PaneNode *leaf, BufId buf_id);
     void update_focus_recursive(PaneNode *node, PaneId focused_pane_id);

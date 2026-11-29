@@ -16,6 +16,11 @@ struct CanvasViewImpl {
     LispReadCanvasView *widget = nullptr;
     BufId buf_id = 0;
     PaneId pane_id = 0;
+
+    // Updated by the GtkEventControllerMotion on the main thread.
+    double pointer_x = 0.0;
+    double pointer_y = 0.0;
+    bool pointer_inside = false;
 };
 
 } // namespace lr
@@ -37,6 +42,19 @@ void on_canvas_click(GtkGestureClick * /*gesture*/, int /*n_press*/, double /*x*
     gtk_widget_grab_focus(GTK_WIDGET(impl->widget));
 }
 
+// Shared by the motion controller's "enter" and "motion" signals.
+void on_canvas_motion(GtkEventControllerMotion * /*controller*/, double x, double y, gpointer user_data) {
+    auto *impl = static_cast<CanvasViewImpl *>(user_data);
+    impl->pointer_x = x;
+    impl->pointer_y = y;
+    impl->pointer_inside = true;
+}
+
+void on_canvas_leave(GtkEventControllerMotion * /*controller*/, gpointer user_data) {
+    auto *impl = static_cast<CanvasViewImpl *>(user_data);
+    impl->pointer_inside = false;
+}
+
 } // namespace
 
 } // namespace lr
@@ -54,6 +72,9 @@ static void lr_canvas_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
     auto buf = lr::App::instance().get_buffer(impl->buf_id);
     if (!buf) return;
 
+    // Number of rounded clips pushed by [:circle-clip]. Each one is popped by
+    // an explicit [:pop] or, as a safety net, at the end of the op list.
+    int clip_depth = 0;
     for (const auto &op : buf->canvas_ops) {
         GdkRGBA rgba{op.color.r, op.color.g, op.color.b, op.color.a};
         switch (op.kind) {
@@ -136,7 +157,64 @@ static void lr_canvas_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
             }
             break;
         }
+        case lr::CanvasDrawOp::Kind::ImageRegion: {
+            if (op.w <= 0.0f || op.h <= 0.0f) break;
+            GdkTexture *tex = lr::App::instance().get_texture(op.tex_id);
+            if (!tex) break;
+            const float tex_w = static_cast<float>(gdk_texture_get_width(tex));
+            const float tex_h = static_cast<float>(gdk_texture_get_height(tex));
+            if (tex_w <= 0.0f || tex_h <= 0.0f) break;
+
+            // Resolve the source rectangle against real texture dimensions.
+            float sx = std::clamp(op.sx, 0.0f, tex_w);
+            float sy = std::clamp(op.sy, 0.0f, tex_h);
+            float sw = op.sw > 0.0f ? op.sw : tex_w - sx;
+            float sh = op.sh > 0.0f ? op.sh : tex_h - sy;
+            sw = std::min(sw, tex_w - sx);
+            sh = std::min(sh, tex_h - sy);
+            if (sw <= 0.0f || sh <= 0.0f) break;
+
+            const float scale_x = op.w / sw;
+            const float scale_y = op.h / sh;
+            gtk_snapshot_save(snapshot);
+            graphene_rect_t dest = GRAPHENE_RECT_INIT(op.x, op.y, op.w, op.h);
+            gtk_snapshot_push_clip(snapshot, &dest);
+            // Scale the full texture, then translate so the source sub-rect
+            // starts at the destination origin. The clip keeps the rest of the
+            // texture outside the destination rectangle.
+            graphene_point_t offset = GRAPHENE_POINT_INIT(op.x - sx * scale_x, op.y - sy * scale_y);
+            gtk_snapshot_translate(snapshot, &offset);
+            gtk_snapshot_scale(snapshot, scale_x, scale_y);
+            graphene_rect_t full = GRAPHENE_RECT_INIT(0.0f, 0.0f, tex_w, tex_h);
+            gtk_snapshot_append_texture(snapshot, tex, &full);
+            gtk_snapshot_pop(snapshot);
+            gtk_snapshot_restore(snapshot);
+            break;
         }
+        case lr::CanvasDrawOp::Kind::CircleClip: {
+            if (op.radius <= 0.0f) break;
+            // A square bounds rect with corner radius == half a side is a
+            // circle, so the rounded clip node clips to that circle.
+            graphene_rect_t bounds = GRAPHENE_RECT_INIT(op.x - op.radius, op.y - op.radius,
+                                                        2.0f * op.radius, 2.0f * op.radius);
+            GskRoundedRect rr;
+            gsk_rounded_rect_init_from_rect(&rr, &bounds, op.radius);
+            gtk_snapshot_push_rounded_clip(snapshot, &rr);
+            ++clip_depth;
+            break;
+        }
+        case lr::CanvasDrawOp::Kind::Pop: {
+            if (clip_depth > 0) {
+                gtk_snapshot_pop(snapshot);
+                --clip_depth;
+            }
+            break;
+        }
+        }
+    }
+    while (clip_depth > 0) {
+        gtk_snapshot_pop(snapshot);
+        --clip_depth;
     }
 }
 
@@ -192,6 +270,12 @@ static void lr_canvas_view_init(LispReadCanvasView *self) {
     GtkGesture *click = gtk_gesture_click_new();
     g_signal_connect(click, "pressed", G_CALLBACK(lr::on_canvas_click), self->impl);
     gtk_widget_add_controller(w, GTK_EVENT_CONTROLLER(click));
+
+    GtkEventController *motion = gtk_event_controller_motion_new();
+    g_signal_connect(motion, "enter", G_CALLBACK(lr::on_canvas_motion), self->impl);
+    g_signal_connect(motion, "motion", G_CALLBACK(lr::on_canvas_motion), self->impl);
+    g_signal_connect(motion, "leave", G_CALLBACK(lr::on_canvas_leave), self->impl);
+    gtk_widget_add_controller(w, motion);
 }
 
 namespace lr {
@@ -214,6 +298,15 @@ void lr_canvas_view_invalidate_all() {
     for (auto *view : g_live_canvas_views) {
         if (GTK_IS_WIDGET(view)) gtk_widget_queue_draw(GTK_WIDGET(view));
     }
+}
+
+CanvasPointerState lr_canvas_view_pointer(const LispReadCanvasView *view) {
+    if (!view || !view->impl) return {};
+    CanvasPointerState state;
+    state.x = view->impl->pointer_x;
+    state.y = view->impl->pointer_y;
+    state.inside = view->impl->pointer_inside;
+    return state;
 }
 
 } // namespace lr

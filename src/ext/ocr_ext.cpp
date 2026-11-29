@@ -1,6 +1,6 @@
+#include "ext/async_job.hpp"
 #include "ext/extensions.hpp"
 #include "core/database.hpp"
-#include "core/jobs.hpp"
 #include "core/worker_pool.hpp"
 #include "doc/doc_backend.hpp"
 #include "janet/helpers.hpp"
@@ -31,6 +31,11 @@ struct OcrResult {
     int page = 1;
     std::string text;
     std::vector<OcrWord> words;
+};
+
+struct OcrPageText {
+    int page = 1;
+    std::string text;
 };
 
 const char *resolve_tessdata_prefix() {
@@ -145,34 +150,29 @@ extern "C" Janet cfun_ocr_page(int32_t argc, Janet *argv) {
         auto buf = App::instance().get_buffer(bid);
         if (!buf || !buf->doc) throw std::runtime_error("ocr/page/run: invalid document buffer");
         std::string lang = lang_c ? lang_c : "eng";
-        uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-        JobId jid = JobRegistry::instance().create_job("ocr page " + std::to_string(page));
         auto doc = buf->doc;
 
-        App::instance().worker_pool().post_background([doc, page, lang, cb_id, jid]() {
-            std::vector<uint8_t> rgba;
-            int w = 0, h = 0;
-            RectF pr{};
-            OcrResult res;
-            if (!doc->render_page_rgba_sync(page, 250.0f, rgba, w, h, pr)) {
-                res.err = "failed rendering page for OCR";
-            } else {
-                res = run_tesseract_rgba(rgba.data(), w, h, pr, page, lang);
-            }
+        asyncjob::Options<OcrResult> opts;
+        opts.emit = asyncjob::Emit::Single;
+        opts.job_value = [](const OcrResult &res) { return jhelp::make_str(res.text); };
 
-            WorkerPool::post_main([cb_id, jid, res = std::move(res)]() {
-                JanetRoot cb = MainCallbackStore::instance().take(cb_id);
-                if (!res.ok) {
-                    JobRegistry::instance().fail(jid, res.err);
+        JobId jid = asyncjob::async_job<OcrResult>(
+            "ocr page " + std::to_string(page), cb_val,
+            [doc, page, lang](const asyncjob::Ctx &, std::string &err) {
+                std::vector<uint8_t> rgba;
+                int w = 0, h = 0;
+                RectF pr{};
+                OcrResult res;
+                if (!doc->render_page_rgba_sync(page, 250.0f, rgba, w, h, pr)) {
+                    res.err = "failed rendering page for OCR";
                 } else {
-                    JobRegistry::instance().complete(jid, jhelp::make_str(res.text));
+                    res = run_tesseract_rgba(rgba.data(), w, h, pr, page, lang);
                 }
-                if (JanetFunction *fn = cb.as_function()) {
-                    Janet arg = ocr_result_to_janet(res);
-                    JanetVm::instance().pcall(fn, 1, &arg);
-                }
-            });
-        });
+                if (!res.ok) err = res.err;
+                return res;
+            },
+            [](const OcrResult &res, std::string &) { return ocr_result_to_janet(res); },
+            opts);
 
         return jhelp::make_id(jid);
     });
@@ -251,35 +251,35 @@ extern "C" Janet cfun_ocr_document(int32_t argc, Janet *argv) {
         auto doc = buf->doc;
         int total = doc->page_count();
         std::string path = doc->path();
-        uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-        JobId jid = JobRegistry::instance().create_job("ocr: " + doc->title());
 
-        App::instance().worker_pool().post_background([doc, path, total, lang, cb_id, jid]() {
-            struct PageText {
-                int page = 1;
-                std::string text;
-            };
-            std::vector<PageText> pages_out;
-            for (int p = 1; p <= total; ++p) {
-                std::vector<uint8_t> rgba;
-                int w = 0, h = 0;
-                RectF pr{};
-                if (doc->render_page_rgba_sync(p, 200.0f, rgba, w, h, pr)) {
-                    OcrResult r = run_tesseract_rgba(rgba.data(), w, h, pr, p, lang);
-                    if (r.ok) {
-                        pages_out.push_back(PageText{p, std::move(r.text)});
+        asyncjob::Options<std::vector<OcrPageText>> opts;
+        opts.emit = asyncjob::Emit::Single;
+
+        JobId jid = asyncjob::async_job<std::vector<OcrPageText>>(
+            "ocr: " + doc->title(), cb_val,
+            [doc, total, lang](const asyncjob::Ctx &ctx, std::string &) {
+                std::vector<OcrPageText> pages_out;
+                for (int p = 1; p <= total; ++p) {
+                    std::vector<uint8_t> rgba;
+                    int w = 0, h = 0;
+                    RectF pr{};
+                    if (doc->render_page_rgba_sync(p, 200.0f, rgba, w, h, pr)) {
+                        OcrResult r = run_tesseract_rgba(rgba.data(), w, h, pr, p, lang);
+                        if (r.ok) {
+                            pages_out.push_back(OcrPageText{p, std::move(r.text)});
+                        }
                     }
+                    double frac = total > 0 ? static_cast<double>(p) / total : 1.0;
+                    WorkerPool::post_main([jid = ctx.job, frac]() {
+                        JobRegistry::instance().update_progress(jid, frac);
+                        if (Frame *f = App::instance().current_frame()) {
+                            f->set_progress(frac);
+                        }
+                    });
                 }
-                double frac = total > 0 ? static_cast<double>(p) / total : 1.0;
-                WorkerPool::post_main([jid, frac]() {
-                    JobRegistry::instance().update_progress(jid, frac);
-                    if (Frame *f = App::instance().current_frame()) {
-                        f->set_progress(frac);
-                    }
-                });
-            }
-
-            WorkerPool::post_main([path, pages_out = std::move(pages_out), cb_id, jid]() {
+                return pages_out;
+            },
+            [path](const std::vector<OcrPageText> &pages_out, std::string &err) {
                 std::string db_err;
                 bool stored = Database::instance().exec(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS ocr_pages_fts USING fts5(doc_path, page UNINDEXED, text);",
@@ -298,27 +298,13 @@ extern "C" Janet cfun_ocr_document(int32_t argc, Janet *argv) {
                         }
                     }
                 }
-
-                JanetRoot cb = MainCallbackStore::instance().take(cb_id);
                 if (!stored) {
-                    if (db_err.empty()) db_err = "failed to store OCR pages in database";
-                    JobRegistry::instance().fail(jid, db_err);
-                    JanetTable *t = janet_table(1);
-                    janet_table_put(t, janet_ckeywordv("error"), jhelp::make_str(db_err));
-                    Janet arg = janet_wrap_table(t);
-                    if (JanetFunction *fn = cb.as_function()) {
-                        JanetVm::instance().pcall(fn, 1, &arg);
-                    }
-                    return;
+                    err = db_err.empty() ? "failed to store OCR pages in database" : db_err;
+                    return janet_wrap_nil();
                 }
-
-                Janet count_v = janet_wrap_number(static_cast<double>(pages_out.size()));
-                JobRegistry::instance().complete(jid, count_v);
-                if (JanetFunction *fn = cb.as_function()) {
-                    JanetVm::instance().pcall(fn, 1, &count_v);
-                }
-            });
-        });
+                return janet_wrap_number(static_cast<double>(pages_out.size()));
+            },
+            opts);
 
         return jhelp::make_id(jid);
     });
@@ -339,68 +325,65 @@ extern "C" Janet cfun_ocr_file(int32_t argc, Janet *argv) {
     return jhelp::safe_cfun([&]() -> Janet {
         std::string path = path_c ? path_c : "";
         std::string lang = lang_c ? lang_c : "eng";
-        uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-        JobId jid = JobRegistry::instance().create_job("ocr file: " + path);
 
-        App::instance().worker_pool().post_background([path, lang, cb_id, jid]() {
-            OcrResult res;
-            res.page = 0; // file mode has no document page
+        asyncjob::Options<OcrResult> opts;
+        opts.emit = asyncjob::Emit::Single;
+        opts.job_value = [](const OcrResult &res) { return jhelp::make_str(res.text); };
+        opts.before_complete = [](JobId jid, const OcrResult &, const std::string &err) {
+            if (err.empty()) JobRegistry::instance().update_progress(jid, 1.0);
+        };
 
-            PIX *pix = pixRead(path.c_str());
-            if (!pix) {
-                res.err = "ocr/file/run: failed to decode image: " + path;
-            } else {
-                const int w = pixGetWidth(pix);
-                const int h = pixGetHeight(pix);
-                constexpr int kMaxDim = 16384;
-                constexpr size_t kMaxBytes = 512ULL * 1024 * 1024;
-                if (w <= 0 || h <= 0) {
-                    res.err = "ocr/file/run: invalid image dimensions";
-                } else if (w > kMaxDim || h > kMaxDim ||
-                           static_cast<size_t>(w) * static_cast<size_t>(h) > kMaxBytes / 4) {
-                    res.err = "ocr/file/run: image too large";
+        JobId jid = asyncjob::async_job<OcrResult>(
+            "ocr file: " + path, cb_val,
+            [path, lang](const asyncjob::Ctx &, std::string &err) {
+                OcrResult res;
+                res.page = 0; // file mode has no document page
+
+                PIX *pix = pixRead(path.c_str());
+                if (!pix) {
+                    res.err = "ocr/file/run: failed to decode image: " + path;
                 } else {
-                    // Normalize any depth (gray, palette, 1bpp) to 32bpp so the
-                    // pixel word is 0xRRGGBB before extracting RGBA bytes.
-                    PIX *pix32 = pixConvertTo32(pix);
-                    if (!pix32) {
-                        res.err = "ocr/file/run: failed to convert image to RGBA";
+                    const int w = pixGetWidth(pix);
+                    const int h = pixGetHeight(pix);
+                    constexpr int kMaxDim = 16384;
+                    constexpr size_t kMaxBytes = 512ULL * 1024 * 1024;
+                    if (w <= 0 || h <= 0) {
+                        res.err = "ocr/file/run: invalid image dimensions";
+                    } else if (w > kMaxDim || h > kMaxDim ||
+                               static_cast<size_t>(w) * static_cast<size_t>(h) > kMaxBytes / 4) {
+                        res.err = "ocr/file/run: image too large";
                     } else {
-                        std::vector<uint8_t> rgba(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
-                        for (int y = 0; y < h; ++y) {
-                            for (int x = 0; x < w; ++x) {
-                                l_uint32 pixel = 0;
-                                pixGetPixel(pix32, x, y, &pixel);
-                                const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4;
-                                rgba[o + 0] = static_cast<uint8_t>((pixel >> 24) & 0xff);
-                                rgba[o + 1] = static_cast<uint8_t>((pixel >> 16) & 0xff);
-                                rgba[o + 2] = static_cast<uint8_t>((pixel >> 8) & 0xff);
-                                rgba[o + 3] = 255;
+                        // Normalize any depth (gray, palette, 1bpp) to 32bpp so the
+                        // pixel word is 0xRRGGBB before extracting RGBA bytes.
+                        PIX *pix32 = pixConvertTo32(pix);
+                        if (!pix32) {
+                            res.err = "ocr/file/run: failed to convert image to RGBA";
+                        } else {
+                            std::vector<uint8_t> rgba(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+                            for (int y = 0; y < h; ++y) {
+                                for (int x = 0; x < w; ++x) {
+                                    l_uint32 pixel = 0;
+                                    pixGetPixel(pix32, x, y, &pixel);
+                                    const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4;
+                                    rgba[o + 0] = static_cast<uint8_t>((pixel >> 24) & 0xff);
+                                    rgba[o + 1] = static_cast<uint8_t>((pixel >> 16) & 0xff);
+                                    rgba[o + 2] = static_cast<uint8_t>((pixel >> 8) & 0xff);
+                                    rgba[o + 3] = 255;
+                                }
                             }
+                            pixDestroy(&pix32);
+                            // coord_rect in image pixels -> word bboxes are pixel coords.
+                            RectF pr{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+                            res = run_tesseract_rgba(rgba.data(), w, h, pr, 0, lang);
                         }
-                        pixDestroy(&pix32);
-                        // coord_rect in image pixels -> word bboxes are pixel coords.
-                        RectF pr{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
-                        res = run_tesseract_rgba(rgba.data(), w, h, pr, 0, lang);
                     }
+                    pixDestroy(&pix);
                 }
-                pixDestroy(&pix);
-            }
-
-            WorkerPool::post_main([cb_id, jid, res = std::move(res)]() {
-                JanetRoot cb = MainCallbackStore::instance().take(cb_id);
-                if (!res.ok) {
-                    JobRegistry::instance().fail(jid, res.err);
-                } else {
-                    JobRegistry::instance().update_progress(jid, 1.0);
-                    JobRegistry::instance().complete(jid, jhelp::make_str(res.text));
-                }
-                if (JanetFunction *fn = cb.as_function()) {
-                    Janet arg = ocr_result_to_janet(res);
-                    JanetVm::instance().pcall(fn, 1, &arg);
-                }
-            });
-        });
+                if (!res.ok) err = res.err;
+                return res;
+            },
+            [](const OcrResult &res, std::string &) { return ocr_result_to_janet(res); },
+            opts);
 
         return jhelp::make_id(jid);
     });

@@ -19,7 +19,7 @@
   (if (empty? raw) fallback raw))
 
 (defn welcome/resolve-username []
-  (def opt (get-opt :dashboard-username ""))
+  (def opt (get-opt :ui/startup/dashboard-username ""))
   (def clean-opt (if (string? opt) (string/trim opt) ""))
   (if (not (empty? clean-opt))
     clean-opt
@@ -30,7 +30,7 @@
 
 (defn welcome/pick-next-accent []
   (def pal (theme/palette))
-  (def custom (let [c (get-opt :dashboard-accent-color "")]
+  (def custom (let [c (get-opt :ui/startup/dashboard-accent-color "")]
                 (if (string? c) (string/trim c) "")))
   (if (not (empty? custom))
     (do
@@ -53,15 +53,15 @@
     (def ch (max 420 (get sz :h 760)))
     (def pal (theme/palette))
     (def uname (welcome/resolve-username))
-    (def custom-accent (let [c (get-opt :dashboard-accent-color "")]
+    (def custom-accent (let [c (get-opt :ui/startup/dashboard-accent-color "")]
                          (if (string? c) (string/trim c) "")))
     (def accent
       (cond
         (not (empty? custom-accent)) custom-accent
         (string? welcome/current-accent) welcome/current-accent
         true (welcome/pick-next-accent)))
-    (def sans (clean-font-name (get-opt :ui-font-sans) "Inter, IBM Plex Sans, sans-serif"))
-    (def mono (clean-font-name (get-opt :ui-font-mono) "Helix Mono, IBM Plex Mono, monospace"))
+    (def sans (clean-font-name (get-opt :ui/typography/font-sans) "Inter, IBM Plex Sans, sans-serif"))
+    (def mono (clean-font-name (get-opt :ui/typography/font-mono) "Helix Mono, IBM Plex Mono, monospace"))
 
     (def cx (* cw 0.5))
     (def cy (- (* ch 0.5) 32))
@@ -114,6 +114,6 @@
 
 (hook/add :on-opt-change :welcome-opts
   (fn [k _v]
-    (when (or (= k :dashboard-username) (= k :dashboard-accent-color) (= k :ui-font-sans) (= k :ui-font-mono))
+    (when (or (= k :ui/startup/dashboard-username) (= k :ui/startup/dashboard-accent-color) (= k :ui/typography/font-sans) (= k :ui/typography/font-mono))
       (welcome/draw)))
   {:priority 60})

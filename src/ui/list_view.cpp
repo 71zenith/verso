@@ -778,6 +778,33 @@ void lr_list_view_select_index(LispReadListView *view, int index) {
     }
 }
 
+int lr_list_view_current_selection(const LispReadListView *view) {
+    if (!view || !view->impl) return -1;
+    const auto *impl = view->impl;
+
+    if (impl->active_sectioned) {
+        // Query GTK directly so the getter does not depend on the async
+        // notify/selection callbacks having run.
+        for (const auto &sec : impl->sections) {
+            if (!sec.flow) continue;
+            GList *sel = gtk_flow_box_get_selected_children(GTK_FLOW_BOX(sec.flow));
+            if (!sel) continue;
+            GtkWidget *child = GTK_WIDGET(sel->data);
+            g_list_free(sel);
+            if (!child) continue;
+            guint idx = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(child), "lr-flat-idx"));
+            return static_cast<int>(idx);
+        }
+        if (impl->section_cards.empty()) return -1;
+        return static_cast<int>(std::min<guint>(impl->selected_flat_idx,
+                                                static_cast<guint>(impl->section_cards.size() - 1)));
+    }
+
+    if (!impl->selection) return -1;
+    guint pos = gtk_single_selection_get_selected(impl->selection);
+    return pos == GTK_INVALID_LIST_POSITION ? -1 : static_cast<int>(pos);
+}
+
 void lr_list_view_scroll_page(LispReadListView *view, double pages) {
     if (!view || !view->impl || !view->impl->scrolled) return;
     GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(view->impl->scrolled));

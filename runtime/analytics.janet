@@ -9,19 +9,17 @@
 (var analytics/buf-id nil)
 (var analytics/active-session nil)
 
-(defn analytics/init-schema []
-  (db/sql/exec
-    "CREATE TABLE IF NOT EXISTS page_events (
+(storage/register-schema :analytics
+  @["CREATE TABLE IF NOT EXISTS page_events (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        doc_hash TEXT NOT NULL,
        page INTEGER NOT NULL,
        ts_start INTEGER NOT NULL,
        duration_sec INTEGER NOT NULL,
        day_key TEXT NOT NULL
-     );")
-  (db/sql/exec "CREATE INDEX IF NOT EXISTS idx_pe_day ON page_events(day_key);")
-  (db/sql/exec "CREATE INDEX IF NOT EXISTS idx_pe_doc ON page_events(doc_hash);")
-  (db/sql/exec
+     );"
+    "CREATE INDEX IF NOT EXISTS idx_pe_day ON page_events(day_key);"
+    "CREATE INDEX IF NOT EXISTS idx_pe_doc ON page_events(doc_hash);"
     "CREATE TABLE IF NOT EXISTS book_stats (
        doc_hash TEXT PRIMARY KEY,
        title TEXT DEFAULT '',
@@ -30,7 +28,7 @@
        filtered_pages INTEGER DEFAULT 0,
        last_page INTEGER DEFAULT 1,
        last_read_ts INTEGER DEFAULT 0
-     );"))
+     );"])
 
 (defn analytics/day-key [&opt unix-ts]
   (def d (os/date (or unix-ts (os/time)) true))
@@ -42,8 +40,8 @@
 (defn analytics/filter-dwell
   "KOReader dwell filter: ignore <min dwell skim/flip noise; cap >max dwell idle time."
   [raw-sec]
-  (def dmin (max 1 (or (get-opt :analytics-min-dwell-sec) 5)))
-  (def dmax (max dmin (or (get-opt :analytics-max-dwell-sec) 120)))
+  (def dmin (max 1 (or (get-opt :analytics/min-dwell-sec) 5)))
+  (def dmax (max dmin (or (get-opt :analytics/max-dwell-sec) 120)))
   (when (and (number? raw-sec) (>= raw-sec dmin))
     (math/round (min dmax raw-sec))))
 
@@ -80,7 +78,7 @@
   (def pages (get r :p 0))
   (if (> pages 0)
     (/ total-sec pages)
-    (/ 60.0 (max 0.1 (or (get-opt :default-pages-per-min) 1.0)))))
+    (/ 60.0 (max 0.1 (or (get-opt :analytics/default-pages-per-min) 1.0)))))
 
 (defn analytics/format-eta [total-sec]
   (cond
@@ -147,8 +145,8 @@
   (def target (or bid analytics/buf-id))
   (when (and target (= (buf/state/type target) :canvas))
     (def pal (theme/palette))
-    (def sans (or (get-opt :ui-font-sans) "Inter, IBM Plex Sans, sans-serif"))
-    (def mono (or (get-opt :ui-font-mono) "Helix Mono, IBM Plex Mono, monospace"))
+    (def sans (or (get-opt :ui/typography/font-sans) "Inter, IBM Plex Sans, sans-serif"))
+    (def mono (or (get-opt :ui/typography/font-mono) "Helix Mono, IBM Plex Mono, monospace"))
     (def sz (canvas/view/size target))
     (def cw (max 760 (get sz :w 980)))
     (def pad 30)

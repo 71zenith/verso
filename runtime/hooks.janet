@@ -29,16 +29,38 @@
     (or (get hook/table name) @[])
     hook/table))
 
+(defn- hook/live-bufs []
+  (try (buf/lifecycle/list) ([_ _] @[])))
+
+(defn- hook/arg-buf-id [a live]
+  "Return a live buffer id described by argument A, if any. Buffer ids may be
+   passed directly, carried in a `:buf`/`:buf-id` field, or implied by a frame
+   id (the buffer in that frame's focused pane)."
+  (cond
+    (and (number? a) (find |(= $ a) live)) a
+    (or (table? a) (struct? a))
+    (let [b (or (get a :buf) (get a :buf-id))]
+      (when (and (number? b) (find |(= $ b) live)) b))
+    (number? a)
+    (try
+      (when-let [pid (frame/focus/pane a)
+                 bid (pane/buffer/get pid)]
+        (when (find |(= $ bid) live) bid))
+      ([_ _] nil))
+    true nil))
+
 (defn- matching-entries [name args]
-  "Return handlers for NAME that match the buffer scope of ARGS. A numeric
-   argument naming a live buffer selects buffer-scoped handlers; the buffer id
-   may appear at any position (e.g. `(segs fid bid)` for filter hooks). When no
-   live buffer is found, only globally-scoped handlers are returned."
+  "Return handlers for NAME that match the buffer scope of ARGS. Every argument
+   is inspected for a buffer-like id (a live buffer id, a `:buf`/`:buf-id`
+   field, or a frame id whose focused pane holds a live buffer), so a buffer id
+   at any position selects buffer-scoped handlers, including filter hooks such
+   as `(segs fid bid)`. When no live buffer is found, only globally-scoped
+   handlers are returned."
   (if-let [list (get hook/table name)]
     (if (not (some |(not (nil? ($ :buf))) list))
       list
-      (let [live (try (buf/lifecycle/list) ([_ _] @[]))
-            maybe-buf (first (filter (fn [a] (and (number? a) (find |(= $ a) live))) args))]
+      (let [live (hook/live-bufs)
+            maybe-buf (first (filter identity (map |(hook/arg-buf-id $ live) args)))]
         (filter (fn [e]
                   (or (nil? (e :buf))
                       (and (not (nil? maybe-buf)) (= (e :buf) maybe-buf))))
@@ -60,15 +82,24 @@
        (log-hook-error (string/format "hook %v (%v) error: %v" name (entry :id) err)))))
   nil)
 
+(defn- hook/acc-snapshot
+  "Shallow snapshot of a table accumulator so a filter that mutates it in place
+   before throwing can be rolled back to the last good value."
+  [acc]
+  (if (table? acc) (table/clone acc) acc))
+
 (defn hook/run-filter
   "Thread `value` through matching filter hooks for `name`, returning the final value.
    A filter that throws is skipped (the error is logged) and the accumulator is
-   passed through unchanged, so one broken filter cannot discard earlier results."
+   restored to the last good value, so one broken filter cannot discard or corrupt
+   earlier results."
   [name value & args]
   (var acc value)
   (each entry (matching-entries name args)
+    (def before (hook/acc-snapshot acc))
     (try
       (set acc ((entry :fn) acc ;args))
       ([err _fib]
+       (set acc before)
        (log-hook-error (string/format "filter hook %v (%v) error: %v" name (entry :id) err)))))
   acc)

@@ -16,6 +16,11 @@ struct PopoverLayoutOpts {
     int width_limit_max = 960;
 };
 
+// AnchoredPopover is a transient, non-interactive readout: its text label is
+// intentionally always non-selectable, and scrolling/keyboard handling is owned
+// by the engine (see scroll_by()). The ui/popover/show binding exposes no
+// ":selectable" option, and this class has no is_selectable() accessor — callers
+// must not assume the text can be selected or copied.
 class AnchoredPopover {
 public:
     explicit AnchoredPopover(GtkOverlay *parent_overlay);

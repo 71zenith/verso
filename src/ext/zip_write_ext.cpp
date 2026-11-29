@@ -1,9 +1,7 @@
 // zip/archive/create path entries &opt callback — entries are {:name :path|:data}; sync without callback, async otherwise.
 
-#include "ext/extensions.hpp"
-#include "core/worker_pool.hpp"
+#include "ext/async_job.hpp"
 #include "janet/helpers.hpp"
-#include "ui/app.hpp"
 
 #include <zip.h>
 
@@ -141,28 +139,18 @@ extern "C" Janet cfun_zip_create(int32_t argc, Janet *argv) {
             return janet_wrap_true();
         }
 
-        uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-        App::instance().worker_pool().post_background(
-            [path, entries = std::move(entries), cb_id]() mutable {
-                bool ok = false;
-                std::string err;
-                try {
-                    write_zip(path, entries);
-                    ok = true;
-                } catch (const std::exception &e) {
-                    err = e.what();
-                }
-                WorkerPool::post_main([cb_id, ok, err = std::move(err)]() {
-                    JanetRoot root = MainCallbackStore::instance().take(cb_id);
-                    if (JanetFunction *fn = root.as_function()) {
-                        Janet args[2] = {
-                            ok ? janet_wrap_true() : janet_wrap_nil(),
-                            err.empty() ? janet_wrap_nil() : jhelp::make_str(err),
-                        };
-                        JanetVm::instance().pcall(fn, 2, args);
-                    }
-                });
-            });
+        asyncjob::Options<bool> opts;
+        opts.emit = asyncjob::Emit::BoolOrNilAndError;
+        opts.use_job = false;
+
+        asyncjob::async_job<bool>(
+            "zip/archive/create", cb_val,
+            [path, entries = std::move(entries)](const asyncjob::Ctx &, std::string &) {
+                write_zip(path, entries);
+                return true;
+            },
+            [](const bool &, std::string &) { return janet_wrap_true(); },
+            opts);
         return janet_wrap_true();
     });
 }

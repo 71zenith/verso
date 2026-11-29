@@ -33,6 +33,9 @@ GtkWidget *lr_list_view_new(BufId buf_id, PaneId pane_id);
 void lr_list_view_move_selection(LispReadListView *view, int delta);
 void lr_list_view_move_selection_2d(LispReadListView *view, int dx, int dy);
 void lr_list_view_select_index(LispReadListView *view, int index);
+// Synchronous selected flat index, or -1 when nothing is selected. Works for
+// GtkListView, GtkGridView and the sectioned FlowBox layout.
+int lr_list_view_current_selection(const LispReadListView *view);
 void lr_list_view_scroll_page(LispReadListView *view, double pages);
 void lr_list_view_jump_section(LispReadListView *view, int delta);
 void lr_list_view_activate_selected(LispReadListView *view);

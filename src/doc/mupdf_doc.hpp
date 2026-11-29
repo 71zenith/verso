@@ -138,8 +138,8 @@ private:
     };
 
     // Result of preparing a fresh document off-thread. Either holds both ctx/doc
-    // (caller owns them) or nothing with err_out set; resources are released on
-    // failure inside prepare_reload().
+    // (RAII-owned; released on failure, supersession, or destruction) or nothing
+    // with err_out set. install_reload_locked() nulls the pointers when adopting.
     struct ReloadPrepared {
         fz_context *ctx = nullptr;
         fz_document *doc = nullptr;
@@ -147,7 +147,41 @@ private:
         std::string title;
         bool reflowable = false;
         int page_count = 0;
+
+        ReloadPrepared() = default;
+        ReloadPrepared(const ReloadPrepared &) = delete;
+        ReloadPrepared &operator=(const ReloadPrepared &) = delete;
+        ReloadPrepared(ReloadPrepared &&o) noexcept { take_from(o); }
+        ReloadPrepared &operator=(ReloadPrepared &&o) noexcept {
+            if (this != &o) {
+                release();
+                take_from(o);
+            }
+            return *this;
+        }
+        // A stale reload can be skipped by the sequence guard; release the
+        // prepared document/context here instead of leaking them.
+        ~ReloadPrepared() { release(); }
+
         explicit operator bool() const { return ctx != nullptr && doc != nullptr; }
+
+    private:
+        void release() {
+            if (doc && ctx) fz_drop_document(ctx, doc);
+            if (ctx) fz_drop_context(ctx);
+            ctx = nullptr;
+            doc = nullptr;
+        }
+        void take_from(ReloadPrepared &o) {
+            ctx = o.ctx;
+            doc = o.doc;
+            rects = std::move(o.rects);
+            title = std::move(o.title);
+            reflowable = o.reflowable;
+            page_count = o.page_count;
+            o.ctx = nullptr;
+            o.doc = nullptr;
+        }
     };
 
     ReloadPrepared prepare_reload(const std::string &path,
@@ -158,6 +192,12 @@ private:
                                   float epub_h,
                                   float epub_em,
                                   std::string &err_out);
+
+    // Snapshot the reload inputs under doc_mu_ so off-thread preparation never
+    // reads mutable backend state. Shared by reload() and reload_async().
+    void snapshot_reload_inputs(std::string &path, std::string &css,
+                                std::string &pw, bool &use_doc,
+                                float &w, float &h, float &em) const;
 
     bool load_metadata_and_pages_locked(std::string &err_out);
     void clear_doc_caches_locked();

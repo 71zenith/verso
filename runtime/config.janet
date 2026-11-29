@@ -1,4 +1,9 @@
-# runtime/config.janet — Options, Base16 :dark/:light/:sepia Themes, Fonts & init.janet
+# runtime/config.janet — Hierarchical option groups, Base16 themes, fonts & init.janet
+#
+# Options live in named groups. Canonical storage keys are compound keywords
+# such as :theme/palette/base0B, :ui/typography/size-text and
+# :image/viewer/zoom-step. `get-opt` / `set-opt` accept either a leaf key or a
+# group keyword (the latter for atomic snapshot reads and bulk updates).
 
 (import hooks :prefix "")
 (import commands :prefix "")
@@ -7,11 +12,10 @@
 
 (def config/options @{})
 (def config/values @{})
-(def theme/registry @{})
-(def config/color-keys
-  [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
-   :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F])
+(def config/groups @{})
+(def config/group-order @[])
 (def config/user-color-overrides @{})
+(def theme/registry @{})
 (def config/init-changed @{})
 (var config/default-theme :dark)
 (var config/loading-init false)
@@ -21,77 +25,290 @@
   [name]
   (keyword (or name :dark)))
 
-(defn config/register-opt [name default-val &opt spec]
-  (default spec {})
-  (def k (keyword name))
-  (put config/options k {:name k
-                         :default default-val
-                         :doc (or (spec :doc) "")
-                         :on-change (spec :on-change)})
-  (unless (has-key? config/values k)
-    (put config/values k default-val))
-  k)
+# ---------- Option group engine ----------
 
-(defmacro defopt
-  "Declare a user-configurable verso option with default value and optional metadata."
-  [name default-val &opt spec]
-  (default spec {})
-  ~(upscope
-     (config/register-opt ,(keyword name) ,default-val ,spec)))
+(defn- compound-key [group leaf]
+  (keyword (string group "/" leaf)))
 
-(defn get-opt [name &opt fallback]
-  (def k (keyword name))
+(defn- hex-digit? [ch]
+  (or (and (>= ch 48) (<= ch 57))
+      (and (>= ch 97) (<= ch 102))
+      (and (>= ch 65) (<= ch 70))))
+
+(defn- valid-color?
+  "Accept nil (unset), an empty string (use the default), or #RRGGBB/#RRGGBBAA."
+  [v]
+  (if (nil? v) true
+    (if (not (string? v)) false
+      (let [c (string/trim v)]
+        (if (empty? c) true
+          (if (and (= (c 0) 35)
+                   (or (= (length c) 7) (= (length c) 9)))
+            (do
+              (var ok true)
+              (for i 1 (length c)
+                (unless (hex-digit? (c i)) (set ok false)))
+              ok)
+            false))))))
+
+(defn- parse-bool
+  "Interpret common boolean spellings; :invalid means V is not a boolean-ish value."
+  [v]
+  (cond
+    (boolean? v) v
+    (= v 0) false
+    (= v 1) true
+    (string? v)
+    (case (string/ascii-lower (string/trim v))
+      "true" true
+      "false" false
+      "1" true
+      "0" false
+      "yes" true
+      "no" false
+      "on" true
+      "off" false
+      :invalid)
+    :invalid))
+
+(defn- parse-number
+  "Accept a number or a numeric string; nil means V is not numeric."
+  [v]
+  (cond
+    (number? v) v
+    (string? v) (let [s (string/trim v)]
+                  (if (empty? s) nil (scan-number s)))
+    nil))
+
+(defn- coerce-opt
+  "Apply the validation/coercion declared by an option spec. Bool/int/number
+   options also accept common string and numeric forms. Unparseable input falls
+   back to the declared default and raises a warning notification (never throws)."
+  [spec v fallback]
+  (var invalid false)
+  (var out
+       (case (or (spec :type) :any)
+         :bool (let [b (parse-bool v)]
+                 (if (= b :invalid)
+                   (do (set invalid true) fallback)
+                   b))
+         :int (let [n (parse-number v)]
+                (if (nil? n)
+                  (do (set invalid true) fallback)
+                  (math/round n)))
+         :number (let [n (parse-number v)]
+                   (if (nil? n)
+                     (do (set invalid true) fallback)
+                     n))
+         :string (if (nil? v) "" (string v))
+         :keyword (if (nil? v) nil (keyword v))
+         :color (if (valid-color? v) v (do (set invalid true) fallback))
+         v))
+  (when-let [lo (spec :min)]
+    (when (number? out) (set out (max lo out))))
+  (when-let [hi (spec :max)]
+    (when (number? out) (set out (min hi out))))
+  (when-let [co (spec :coerce)]
+    (set out (co out)))
+  (when-let [vf (spec :validate)]
+    (unless (vf out)
+      (set invalid true)
+      (set out fallback)))
+  (when invalid
+    (ui/notification/send :warn
+      (string "Invalid value for " (or (spec :key) "option") ": " (string v)
+              " (using default)")))
+  out)
+
+(defn config/defgroup
+  "Register an option group. SPEC is {:doc, :options {leaf {spec}}, :derive fn,
+   :css {css-var leaf-or-derived-key}}. Each option spec may declare :default,
+   :doc, :type, :min, :max, :validate, :coerce, :css-format and :on-change."
+  [group-name spec]
+  (def g (keyword group-name))
+  (def opts (or (spec :options) {}))
+  # An explicit group :css map wins; otherwise collect per-option :css names.
+  (def group-css
+    (or (spec :css)
+        (do
+          (def m @{})
+          (each [leaf ospec] (pairs opts)
+            (when-let [var (ospec :css)]
+              (put m var leaf)))
+          m)))
+  (put config/groups g
+       {:name g
+        :doc (or (spec :doc) "")
+        :options opts
+        :derive (spec :derive)
+        :css group-css})
+  (array/push config/group-order g)
+  (each [leaf ospec] (pairs opts)
+    (def k (compound-key g leaf))
+    (put config/options k
+         (merge {:doc "" :type :any} ospec
+                {:key k :group g :leaf leaf}))
+    (unless (has-key? config/values k)
+      (put config/values k (get ospec :default))))
+  g)
+
+(defn- opt-value [k &opt fallback]
   (if (has-key? config/values k)
     (get config/values k)
     (if-let [spec (get config/options k)]
-      (spec :default)
+      (get spec :default)
       fallback)))
 
-(defn- numeric-opt [k fallback-value lo hi]
-  (let [v (get-opt k fallback-value)]
-    (if (number? v) (max lo (min hi v)) fallback-value)))
+(defn- palette-leaf? [k]
+  (= (get-in config/options [k :group]) :theme/palette))
 
-(defn set-opt [name val]
-  (def k (keyword name))
-  (def eff-val (if (= k :theme) (theme/canonical-name val) val))
-  (put config/values k eff-val)
-  # Remember what the user init file touched so on-change callbacks can be
-  # fired exactly once after it finishes loading (see config/apply-init-opts).
-  (when config/loading-init
-    (put config/init-changed k true))
-  (when (= k :theme)
-    (when config/loading-init
-      (set config/default-theme eff-val)))
-  (when (find |(= $ k) config/color-keys)
-    (if (string? eff-val)
-      (put config/user-color-overrides k eff-val)
-      (put config/user-color-overrides k nil))
-    (unless config/loading-init
-      (set config/default-theme (theme/canonical-name (get-opt :theme :dark)))))
-  (when-let [spec (get config/options k)
-             cb (spec :on-change)]
-    (when (not config/loading-init)
-      (try
-        (cb eff-val)
-        ([err _fib] (ui/notification/send :error (string "Option " k " handler error: " err))))))
-  (unless config/loading-init
-    (hook/run :on-opt-change k eff-val))
-  eff-val)
+(defn get-opt
+  "Read a compound leaf key, or pass a group keyword to get a snapshot table."
+  [name &opt fallback]
+  (def k (if (keyword? name) name (keyword name)))
+  (if-let [gspec (get config/groups k)]
+    (let [snap @{}]
+      (each [leaf _] (pairs (gspec :options))
+        (put snap leaf (opt-value (compound-key k leaf))))
+      snap)
+    (opt-value k fallback)))
+
+(defn set-opt
+  "Set a compound leaf key, or bulk-update a group from a table of leaves.
+   Validation/coercion and on-change callbacks are applied once per changed leaf."
+  [name val]
+  (def k (if (keyword? name) name (keyword name)))
+  (if-let [gspec (get config/groups k)]
+    (do
+      (unless (table? val)
+        (error (string "set-opt group " k " expects a table of leaves")))
+      (each [leaf v] (pairs val)
+        (when (has-key? (gspec :options) leaf)
+          (set-opt (compound-key k leaf) v)))
+      (get-opt k))
+    (do
+      (when-let [spec (get config/options k)]
+        (def old (opt-value k))
+        (def eff (coerce-opt spec val (get spec :default)))
+        (put config/values k eff)
+        (when (not= old eff)
+          # Remember what user init touched so callbacks can be fired exactly
+          # once after it finishes loading (see config/apply-init-opts).
+          (when config/loading-init
+            (put config/init-changed k true))
+          (when (= k :theme/name)
+            (when config/loading-init
+              (set config/default-theme eff)))
+          (when (palette-leaf? k)
+            (put config/user-color-overrides (spec :leaf)
+                 (if (string? eff) eff nil))
+            (unless config/loading-init
+              (set config/default-theme
+                   (theme/canonical-name (get-opt :theme/name :dark)))))
+          (when-let [cb (spec :on-change)]
+            (unless config/loading-init
+              (try
+                (cb eff)
+                ([err _fib]
+                 (ui/notification/send :error
+                   (string "Option " k " handler error: " err))))))
+          (unless config/loading-init
+            (hook/run :on-opt-change k eff)))
+        eff))))
+
+(defn config/group-options
+  "Introspect the specs of GROUP (leaf key → option spec)."
+  [group]
+  (when-let [gspec (get config/groups (keyword group))]
+    (def out @{})
+    (each [leaf spec] (pairs (gspec :options))
+      (put out leaf (merge spec {:key (compound-key group leaf)})))
+    out))
+
+(defn config/reset-group
+  "Restore every leaf of GROUP to its declared default. Defaults are coerced,
+   user-init changes are tracked, and callbacks/hooks fire only for leaves that
+   actually change. Resetting :theme/palette also clears color overrides and
+   restores the default theme those overrides target."
+  [group]
+  (def g (keyword group))
+  (when-let [gspec (get config/groups g)]
+    (def palette? (= g :theme/palette))
+    (when palette?
+      (each [leaf _] (pairs (gspec :options))
+        (put config/user-color-overrides leaf nil))
+      (set config/default-theme :dark))
+    (each [leaf spec] (pairs (gspec :options))
+      (def k (compound-key g leaf))
+      (def eff (coerce-opt (merge spec {:key k})
+                           (get spec :default) (get spec :default)))
+      (def old (opt-value k))
+      (when (not= old eff)
+        (put config/values k eff)
+        (when config/loading-init
+          (put config/init-changed k true))
+        (when (and config/loading-init (= k :theme/name))
+          (set config/default-theme eff))
+        (when-let [cb (spec :on-change)]
+          (try
+            (cb eff)
+            ([err _fib]
+             (ui/notification/send :error
+               (string "Option " k " handler error: " err)))))
+        (hook/run :on-opt-change k eff)))
+    true))
 
 (defn config/list-options []
   (def out @[])
   (eachp [k spec] config/options
     (array/push out {:name k
-                     :value (get-opt k)
+                     :group (spec :group)
+                     :leaf (spec :leaf)
+                     :value (opt-value k)
                      :default (spec :default)
                      :doc (spec :doc)}))
   (sort out (fn [a b] (< (string (a :name)) (string (b :name)))))
   out)
 
+(defn- numeric-opt [k fallback-value lo hi]
+  (let [v (opt-value k fallback-value)]
+    (if (number? v) (max lo (min hi v)) fallback-value)))
+
+# ---------- CSS generation from group specs ----------
+
+(defn- px [val] (string (math/round val) "px"))
+
+(defn- css-font-stack [val default-stack generic]
+  (def raw (string/trim (string (or val ""))))
+  (cond
+    (empty? raw) default-stack
+    (or (string/find "," raw) (string/find "\"" raw) (string/find "'" raw)) raw
+    (or (= raw "monospace") (= raw "sans-serif") (= raw "serif")) raw
+    true (string "\"" raw "\", " generic)))
+
+(defn- css-format-for [g key derived?]
+  (if derived?
+    :raw
+    (let [spec (get config/options (compound-key g key))]
+      (or (spec :css-format)
+          (case (spec :type)
+            :color :color
+            :number :px
+            :int :px
+            :raw)))))
+
+(defn- format-css-value [fmt v fallback]
+  (case fmt
+    :color (util/valid-css-color v (or fallback "#000000"))
+    :px (if (number? v) (px v) (string (or v "")))
+    :font-sans (css-font-stack v "\"Inter\", \"Google Sans\", \"IBM Plex Sans\", sans-serif" "sans-serif")
+    :font-mono (css-font-stack v "\"Helix Mono\", \"IBM Plex Mono\", monospace" "monospace")
+    (string (or v ""))))
+
 # ---------- Base16 Themes ----------
 
 (def config/default-base16
-   {:base00 "#121212" :base01 "#1c1c1c" :base02 "#2a2a2a" :base03 "#3e3e3e"
+  {:base00 "#121212" :base01 "#1c1c1c" :base02 "#2a2a2a" :base03 "#3e3e3e"
    :base04 "#9a9a9a" :base05 "#e6e6e6" :base06 "#ffffff" :base07 "#00afaf"
    :base08 "#5fd7d7" :base09 "#ffaf00" :base0A "#ff5f87" :base0B "#5fafff"
    :base0C "#cfcfcf" :base0D "#5faf5f" :base0E "#af87ff" :base0F "#b8b8b8"})
@@ -108,11 +325,11 @@
      (theme/register ,(keyword name) ,spec)))
 
 (defn theme/palette [&opt theme-kw]
-  (def tname (theme/canonical-name (or theme-kw (get-opt :theme :dark))))
+  (def tname (theme/canonical-name (or theme-kw (get-opt :theme/name :dark))))
   (def base (merge config/default-base16 (or (get theme/registry tname) {})))
   (def pal @{})
   (def apply-user? (= tname config/default-theme))
-  (each k config/color-keys
+  (each [k _] (pairs (get-in config/groups [:theme/palette :options]))
     (def base-v (get base k))
     (def user-v (get config/user-color-overrides k nil))
     # User color overrides redefine whichever mode was configured as the default theme.
@@ -120,74 +337,44 @@
   (put pal :recolor (or (get base :recolor) :none))
   pal)
 
-(defn- px [val] (string (math/round val) "px"))
-
-(defn- css-font-stack [val default-stack generic]
-  (def raw (string/trim (string (or val ""))))
-  (cond
-    (empty? raw) default-stack
-    (or (string/find "," raw) (string/find "\"" raw) (string/find "'" raw)) raw
-    (or (= raw "monospace") (= raw "sans-serif") (= raw "serif")) raw
-    true (string "\"" raw "\", " generic)))
-
-(defn config/build-theme-css [&opt theme-kw]
-  "Emit only CSS custom properties. Structural rules live in src/ui/theme.css."
-  (def p (theme/palette theme-kw))
+(defn config/build-theme-css
+  "Emit :root custom properties by walking every registered group's :css map."
+  [&opt theme-kw]
+  (def pal (theme/palette theme-kw))
   (def root-props @{})
-  (each k [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
-           :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F]
-    (put root-props (string "--" k)
-         (util/valid-css-color (get p k) (get config/default-base16 k))))
-  (each [k slot] @[["--audio-bg" :base01] ["--audio-chip-bg" :base01]
-                   ["--audio-border" :base03] ["--audio-fg" :base05]
-                   ["--audio-muted" :base04] ["--audio-accent" :base09]
-                   ["--audio-hover" :base02] ["--audio-hover-fg" :base06]]
-    (put root-props k (util/valid-css-color (get p slot) (get config/default-base16 slot))))
-  (each [k v] @[["--audio-min-h" "40px"] ["--audio-btn-w" "36px"]
-                  ["--audio-btn-h" "34px"] ["--audio-play-w" "42px"]
-                  ["--audio-speed-h" "26px"]]
-    (put root-props k v))
-  (each [k v] @[["--shadow-popup" "rgba(0,0,0,0.72)"] ["--shadow-panel" "rgba(0,0,0,0.78)"]
-                  ["--shadow-toast" "rgba(0,0,0,0.65)"] ["--shadow-audio" "rgba(0,0,0,0.6)"]]
-    (put root-props k v))
-  (each [k opt fallback] @[["--fs-text" :ui-font-size-text 13.5]
-                          ["--fs-meta" :ui-font-size-meta 12]
-                          ["--fs-hint" :ui-font-size-hint 10.5]
-                          ["--icon-size" :ui-icon-size 18]]
-    (put root-props k (string (or (get-opt opt) fallback) "px")))
-  (def sz-hint (or (get-opt :ui-font-size-hint) 10.5))
-  (put root-props "--fs-counter" (string (max 9 (min 13 (math/round (* sz-hint 0.72)))) "px"))
-  (def pad-scale (max 0 (min 3 (or (get-opt :ui-padding-scale) 1.0))))
-  (def sp-bases [1 2 3 4 5 6 7 8 9 10 12 14 16 18 24 54])
-  (each n sp-bases
-    (put root-props (string "--sp-" n)
-         (string (math/round (* n pad-scale)) "px")))
-  (put root-props "--bar-h" (string (or (get-opt :ui-bar-height) 28) "px"))
-  (put root-props "--font-sans" (css-font-stack (get-opt :ui-font-sans) "\"Inter\", \"Google Sans\", \"IBM Plex Sans\", sans-serif" "sans-serif"))
-  (put root-props "--font-mono" (css-font-stack (get-opt :ui-font-mono) "\"Helix Mono\", \"IBM Plex Mono\", monospace" "monospace"))
-  (def order @[:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
-               :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F
-               :audio-bg :audio-chip-bg :audio-border :audio-fg :audio-muted :audio-accent
-               :audio-hover :audio-hover-fg :audio-min-h :audio-btn-w :audio-btn-h
-               :audio-play-w :audio-speed-h :shadow-popup :shadow-panel :shadow-toast
-               :shadow-audio :bar-h :fs-text :fs-meta :fs-hint
-               :icon-size :fs-counter :font-sans :font-mono])
-  (each n sp-bases (array/push order (keyword (string "sp-" n))))
+  (each g config/group-order
+    (when-let [gspec (get config/groups g)]
+      (when-let [css (gspec :css)]
+        # The palette group renders through the active theme plus user overrides.
+        (def group-vals (if (= g :theme/palette) pal (get-opt g)))
+        (def derived (if-let [df (gspec :derive)] (df group-vals) {}))
+        (each [var ref] (pairs css)
+          (def key (if (indexed? ref) (get ref 0) ref))
+          (def explicit (if (indexed? ref) (get ref 1) nil))
+          (def derived? (has-key? derived key))
+          (def raw (if derived? (get derived key) (get group-vals key)))
+          (when (not (nil? raw))
+            (def fmt (or explicit (css-format-for g key derived?)))
+            (def fb (get config/default-base16 key))
+            (put root-props var (format-css-value fmt raw fb)))))))
+  (def names (sort (keys root-props)))
   (string ":root { "
-          (string/join (map |(string "--" $ ": " (get root-props (string "--" $)) ";") order) " ")
+          (string/join (map |(string $ ": " (get root-props $) ";") names) " ")
           " }\n"))
+
 
 (defn theme/apply-to-buffer [buf-id &opt theme-kw]
   (when (= (buf/state/type buf-id) :document)
     (def info (doc/state/info buf-id))
-    (if (and info (= (info :kind) :comic) (true? (get-opt :comic-disable-recolor true)))
+    (if (and info (= (info :kind) :comic)
+             (true? (get-opt :comic/disable-recolor true)))
       (do
         (mode/disable buf-id :dark-mode)
         (mode/disable buf-id :sepia-mode)
         (doc/recolor/set buf-id :none))
       (let [pal (theme/palette theme-kw)
             rec (or (pal :recolor) :none)
-            contrast (or (get-opt :dark-mode-contrast) 1.0)]
+            contrast (or (get-opt :theme/dark-mode-contrast) 1.0)]
         (cond
           (= rec :dark)
           (do (mode/disable buf-id :sepia-mode) (mode/enable buf-id :dark-mode))
@@ -198,10 +385,10 @@
         (doc/recolor/set buf-id rec {:bg (pal :base00) :fg (pal :base05) :contrast contrast})))))
 
 (defn theme/load [&opt theme-kw quiet]
-  (def k (theme/canonical-name (or theme-kw (get-opt :theme :dark))))
+  (def k (theme/canonical-name (or theme-kw (get-opt :theme/name :dark))))
   (if (get theme/registry k)
     (do
-      (put config/values :theme k)
+      (put config/values :theme/name k)
       # A theme chosen from the user init file is the configured default: colour
       # overrides must then target this theme, not whichever one shipped as default.
       (when config/loading-init
@@ -211,9 +398,9 @@
       (def pal (theme/palette k))
       (each fid (frame/window/list)
         (ui/progress/colors-set fid (pal :base02) (pal :base0B) (pal :base07))
-        (ui/sidebar/width-set fid (max 180 (or (get-opt :sidebar-width) 260))))
-      (overlay/width/set (numeric-opt :overlay-width 620 480 4096))
-      (overlay/meta/style-set (keyword (or (get-opt :meta-style) :compact)))
+        (ui/sidebar/width-set fid (max 180 (or (get-opt :ui/chrome/sidebar-width) 260))))
+      (overlay/width/set (numeric-opt :ui/chrome/overlay-width 620 480 4096))
+      (overlay/meta/style-set (keyword (or (get-opt :ui/chrome/meta-style) :compact)))
       (each bid (buf/lifecycle/list)
         (theme/apply-to-buffer bid k))
       (hook/run :on-theme-change k)
@@ -227,14 +414,14 @@
 # ---------- EPUB Layout & @font-face Builder ----------
 
 (defn config/build-epub-css []
-  (def fpath (or (get-opt :epub-font-path) ""))
-  (def ffam (or (get-opt :epub-font-family) "serif"))
-  (def fsize (or (get-opt :epub-font-size) 16))
-  (def lh (or (get-opt :epub-line-height) 1.5))
-  (def mx (or (get-opt :epub-margin-x) "2rem"))
-  (def my (or (get-opt :epub-margin-y) "1.5rem"))
-  (def talign (or (get-opt :epub-text-align) "left"))
-  (def extra (or (get-opt :epub-custom-css) ""))
+  (def fpath (or (get-opt :epub/font-path) ""))
+  (def ffam (or (get-opt :epub/font-family) "serif"))
+  (def fsize (or (get-opt :epub/font-size) 16))
+  (def lh (or (get-opt :epub/line-height) 1.5))
+  (def mx (or (get-opt :epub/margin-x) "2rem"))
+  (def my (or (get-opt :epub/margin-y) "1.5rem"))
+  (def talign (or (get-opt :epub/text-align) "left"))
+  (def extra (or (get-opt :epub/custom-css) ""))
   (def buf @"")
   (var effective-fam ffam)
   (when (and (string? fpath) (not (empty? (string/trim fpath))))
@@ -252,10 +439,10 @@
 
 (defn config/apply-epub-layout [&opt target-bid cb]
   (def css (config/build-epub-css))
-  (def fsize (or (get-opt :epub-font-size) 16))
-  (def ignore-pub (true? (get-opt :epub-ignore-publisher-css)))
-  (def def-w (or (get-opt :epub-page-width) 680))
-  (def def-h (or (get-opt :epub-page-height) 900))
+  (def fsize (or (get-opt :epub/font-size) 16))
+  (def ignore-pub (true? (get-opt :epub/ignore-publisher-css)))
+  (def def-w (or (get-opt :epub/page-width) 680))
+  (def def-h (or (get-opt :epub/page-height) 900))
   (def targets
     (if target-bid
       @[target-bid]
@@ -282,329 +469,542 @@
   (merge config/default-base16 {:recolor :dark}))
 
 (define-theme :light
-   {:base00 "#F4F4F4" :base01 "#EAEAEA" :base02 "#D4D4D4" :base03 "#B0B0B0"
+  {:base00 "#F4F4F4" :base01 "#EAEAEA" :base02 "#D4D4D4" :base03 "#B0B0B0"
    :base04 "#4F4F4F" :base05 "#181818" :base06 "#000000" :base07 "#007A7A"
    :base08 "#006B8F" :base09 "#B25900" :base0A "#B02048" :base0B "#1D5FB8"
    :base0C "#9E2A6B" :base0D "#2E7D32" :base0E "#6A3FA0" :base0F "#0E6B8F"
    :recolor :none})
 
 (define-theme :sepia
-   {:base00 "#F4ECD8" :base01 "#EBE1C8" :base02 "#DDD0B0"
+  {:base00 "#F4ECD8" :base01 "#EBE1C8" :base02 "#DDD0B0"
    :base03 "#B5A584" :base04 "#5B4A38" :base05 "#3B2F23" :base06 "#241910"
    :base07 "#007878" :base08 "#286E75" :base09 "#A65E00" :base0A "#A8324C"
    :base0B "#2D5F9A" :base0C "#8F3A62" :base0D "#3D6E3D" :base0E "#6C458E"
    :base0F "#2B6A88" :recolor :sepia})
 
-# ---------- All Standard Options ----------
+# ---------- On-change helpers ----------
 
-(defn- refresh-theme-soon [_] (theme/load (get-opt :theme :dark) true))
+(defn- refresh-theme-soon [_] (theme/load (get-opt :theme/name :dark) true))
+
 (defn- sync-view-opts [_]
-  (doc/view/opts-set {:zoom-min (get-opt :zoom-min 0.25)
-                      :zoom-max (get-opt :zoom-max 5.0)
-                      :wheel-zoom-on-cursor (true? (get-opt :wheel-zoom-on-cursor true))
-                      :smooth-scroll (true? (get-opt :smooth-scroll true))
-}))
+  (doc/view/opts-set {:zoom-min (get-opt :ui/navigation/zoom-min 0.25)
+                      :zoom-max (get-opt :ui/navigation/zoom-max 5.0)
+                      :wheel-zoom-on-cursor (true? (get-opt :ui/navigation/wheel-zoom-on-cursor true))
+                      :smooth-scroll (true? (get-opt :ui/navigation/smooth-scroll true))}))
+
 (defn- refresh-epub [_] (config/apply-epub-layout))
+(defn- header-refresh [_] (hook/run :on-header-refresh))
+(defn- meta-style-change [v] (overlay/meta/style-set (keyword v)))
+(defn- overlay-width-change [v] (overlay/width/set (max 480 v)))
 
-# 1. Theme & Base16 Colors
+(defn- selection-color-change [v]
+  (def raw (string/trim (string (or v ""))))
+  (doc/selection/color-set (if (empty? raw) "#e0b85c47" raw)))
+
+(defn- hover-delay-change [v] (doc/hover/delay-set (max 1 (math/round v))))
+(defn- ocr-min-drag-change [v] (doc/ocr/opts-set {:min-drag (max 1 (math/round v))}))
+(defn- ocr-fill-change [v] (doc/ocr/opts-set {:fill-color v}))
+(defn- ocr-border-change [v] (doc/ocr/opts-set {:border-color v}))
+
+(defn- repl-height-change [v]
+  (when (number? v)
+    (each fid (frame/window/list)
+      (repl/display/height-set fid (math/round v)))))
+
+(defn- hints-delay-change [v] (set modes/key-hints-delay-ms (or v 280)))
+
+(defn- discord-change [k]
+  (fn [v] (hook/run :on-discord-opt-change k v)))
+
+# ---------- Registered option groups ----------
+
+# 1. Theme & Base16 palette
+(config/defgroup :theme
+  {:doc "Active theme and global appearance tuning."
+   :options
+   {:name {:default :dark :type :keyword :coerce theme/canonical-name
+           :doc "Active theme (:dark, :light, :sepia, or custom)"
+           :on-change (fn [v] (theme/load v true))}
+    :dark-mode-contrast {:default 1.0 :type :number :min 0.5 :max 1.5
+           :doc "GPU recolor contrast factor (0.5 to 1.5)"
+           :on-change refresh-theme-soon}
+    :selection-color {:default "" :type :color
+           :doc "Optional hex color for selection/caret highlights (empty uses default amber)"
+           :on-change selection-color-change}}})
+
+(def theme/palette-options @{})
 (eachp [k v] config/default-base16
-  (config/register-opt k v {:doc (string "Base16 color slot " k) :on-change refresh-theme-soon}))
-(defopt :theme :dark {:doc "Active theme (:dark, :light, :sepia, or custom)" :on-change (fn [v] (theme/load v true))})
-(defopt :dark-mode-contrast 1.0 {:doc "GPU recolor contrast factor (0.5 to 1.5)" :on-change refresh-theme-soon})
-(defopt :selection-color "" {:doc "Optional hex color for selection/caret highlights (empty uses default amber)"
-                             :on-change (fn [v]
-                                          (def raw (string/trim (string (or v ""))))
-                                          (doc/selection/color-set (if (empty? raw) "#e0b85c47" raw)))})
-(defopt :hover-delay-ms 250 {:doc "Word-hover delay before lookup popups (ms)"
-                             :on-change (fn [v] (doc/hover/delay-set (max 1 (math/round v))))})
-(defopt :ocr-min-drag 6 {:doc "Minimum drag size in pixels for OCR region selection"
-                         :on-change (fn [v] (doc/ocr/opts-set {:min-drag (max 1 (math/round v))}))})
-(defopt :ocr-fill-color "#ffaf0024" {:doc "OCR region fill color"
-                                     :on-change (fn [v] (doc/ocr/opts-set {:fill-color v}))})
-(defopt :ocr-border-color "#ffaf00f2" {:doc "OCR region border color"
-                                       :on-change (fn [v] (doc/ocr/opts-set {:border-color v}))})
+  (put theme/palette-options k
+       {:default v :type :color
+        :doc (string "Base16 color slot " k)
+        :on-change refresh-theme-soon}))
 
-# 2. Typography & Spacing
-(defopt :ui-font-sans "\"Inter\", \"Google Sans\", \"IBM Plex Sans\", sans-serif" {:doc "Sans-serif font stack for UI content" :on-change refresh-theme-soon})
-(defopt :ui-font-mono "\"Helix Mono\", \"IBM Plex Mono\", monospace" {:doc "Monospace font stack for technical chrome" :on-change refresh-theme-soon})
-(defopt :ui-font-size-text 13.5 {:doc "Primary text: titles, rows, REPL, log, series headings (px)" :on-change refresh-theme-soon})
-(defopt :ui-font-size-meta 12 {:doc "Secondary / metadata text size (px)" :on-change refresh-theme-soon})
-(defopt :ui-font-size-hint 10.5 {:doc "Hints, small labels and counters (px)" :on-change refresh-theme-soon})
-(defopt :ui-icon-size 18 {:doc "Icon and glyph size (px)" :on-change refresh-theme-soon})
-(defopt :ui-bar-height 28 {:doc "Headerline and modeline minimum height (px)" :on-change refresh-theme-soon})
-(defopt :ui-padding-scale 1.0 {:doc "Global multiplier for UI padding and spacing" :on-change refresh-theme-soon})
+(def theme/palette-css @{})
+(each k (keys config/default-base16)
+  (put theme/palette-css (string "--" k) k))
+(each [k v] (pairs
+              {"--audio-bg" [:audio-bg :color]
+               "--audio-chip-bg" [:audio-chip-bg :color]
+               "--audio-border" [:audio-border :color]
+               "--audio-fg" [:audio-fg :color]
+               "--audio-muted" [:audio-muted :color]
+               "--audio-accent" [:audio-accent :color]
+               "--audio-hover" [:audio-hover :color]
+               "--audio-hover-fg" [:audio-hover-fg :color]
+               "--audio-min-h" [:audio-min-h :raw]
+               "--audio-btn-w" [:audio-btn-w :raw]
+               "--audio-btn-h" [:audio-btn-h :raw]
+               "--audio-play-w" [:audio-play-w :raw]
+               "--audio-speed-h" [:audio-speed-h :raw]
+               "--shadow-popup" [:shadow-popup :raw]
+               "--shadow-panel" [:shadow-panel :raw]
+               "--shadow-toast" [:shadow-toast :raw]
+               "--shadow-audio" [:shadow-audio :raw]})
+  (put theme/palette-css k v))
 
-(defopt :sidebar-width 260 {:doc "TOC sidebar width in pixels" :on-change refresh-theme-soon})
-(defopt :overlay-width 620 {:doc "Default overlay picker width in pixels" :on-change (fn [v] (overlay/width/set (max 480 v)))})
+(defn- palette-derive [pal]
+  (def d @{})
+  (each [k slot] (pairs
+                   {:audio-bg :base01 :audio-chip-bg :base01 :audio-border :base03
+                    :audio-fg :base05 :audio-muted :base04 :audio-accent :base09
+                    :audio-hover :base02 :audio-hover-fg :base06})
+    (put d k (get pal slot)))
+  (each [k v] (pairs
+                {:audio-min-h "40px" :audio-btn-w "36px" :audio-btn-h "34px"
+                 :audio-play-w "42px" :audio-speed-h "26px"
+                 :shadow-popup "rgba(0,0,0,0.72)" :shadow-panel "rgba(0,0,0,0.78)"
+                 :shadow-toast "rgba(0,0,0,0.65)" :shadow-audio "rgba(0,0,0,0.6)"})
+    (put d k v))
+  d)
 
-# 3. Chrome & Dashboard
-(defopt :show-headerline true {:doc "Show top headerline bar by default" :on-change (fn [_] (hook/run :on-header-refresh))})
-(defopt :show-modeline true {:doc "Show bottom modeline bar by default" :on-change (fn [_] (hook/run :on-header-refresh))})
-(defopt :header-progress-mode :book {:doc "Header progress bar mode (:book or :chapter)" :on-change (fn [_] (hook/run :on-header-refresh))})
-(defopt :header-progress-ticks true {:doc "Show chapter boundary tick marks on progress bar" :on-change (fn [_] (hook/run :on-header-refresh))})
-(defopt :headerline-format :default {:doc "Headerline layout preset (:default or custom fn)"})
-(defopt :modeline-format :default {:doc "Modeline layout preset (:default or custom fn)"})
-(defopt :startup-view :welcome {:doc "Initial buffer on bare startup (:welcome, :library, or :session)"})
-(defopt :dashboard-username "" {:doc "Override username in *Welcome* dashboard (empty reads $USER)"})
-(defopt :dashboard-accent-color "" {:doc "Optional fixed hex accent color for welcome dashboard (empty uses theme :base0B)"})
+(config/defgroup :theme/palette
+  {:doc "Base16 palette slots. Setting a slot overrides it on the configured default theme."
+   :options theme/palette-options
+   :derive palette-derive
+   :css theme/palette-css})
 
-# 4. Scrolling, Zoom & Page Layout
-(defopt :smooth-scroll true {:doc "Enable smooth animated scrolling" :on-change sync-view-opts})
-(defopt :scroll-step 96 {:doc "Pixels scrolled per j/k/arrow keypress"})
-(defopt :move-screen-ratio 0.5 {:doc "Fraction of viewport scrolled by C-d/C-u"})
-(defopt :default-fit-mode :best-fit {:doc "Initial zoom/fit mode (:best-fit, :fit-width, :fit-height, :fit-content, :original)"})
-(defopt :zoom-step 1.15 {:doc "Multiplicative factor per zoom-in step"})
-(defopt :zoom-min 0.25 {:doc "Minimum zoom scale factor" :on-change sync-view-opts})
-(defopt :zoom-max 5.0 {:doc "Maximum zoom scale factor" :on-change sync-view-opts})
-(defopt :wheel-zoom-on-cursor true {:doc "Anchor Ctrl+wheel zoom on pointer cursor" :on-change sync-view-opts})
+# 2. Typography (counter size is derived from the hint size)
+(defn- typography-derive [t]
+  (def hint (or (t :size-hint) 10.5))
+  @{ :counter (string (max 9 (min 13 (math/round (* hint 0.72)))) "px") })
 
-# 4b. REPL & Live Config
-(defopt :repl-welcome-message "REPL ready." {:doc "Greeting line displayed when a REPL session starts (empty disables banner)"})
-(defopt :repl-popup-ratio 0.7 {:doc "Fraction of the viewport kept for the document when REPL popup opens" :on-change nil})
-(defopt :repl-height 260 {:doc "Reserved height in pixels of the REPL popup pane" :on-change (fn [v] (when (number? v) (each fid (frame/window/list) (repl/display/height-set fid (math/round v)))))})
+(config/defgroup :ui/typography
+  {:doc "UI font stacks and text sizes."
+   :options
+   {:font-sans {:default "\"Inter\", \"Google Sans\", \"IBM Plex Sans\", sans-serif"
+               :type :string :doc "Sans-serif font stack for UI content"
+               :on-change refresh-theme-soon}
+    :font-mono {:default "\"Helix Mono\", \"IBM Plex Mono\", monospace"
+               :type :string :doc "Monospace font stack for technical chrome"
+               :on-change refresh-theme-soon}
+    :size-text {:default 13.5 :type :number :min 8 :max 40
+               :doc "Primary text: titles, rows, REPL, log, series headings (px)"
+               :on-change refresh-theme-soon}
+    :size-meta {:default 12 :type :number :min 8 :max 40
+               :doc "Secondary / metadata text size (px)"
+               :on-change refresh-theme-soon}
+    :size-hint {:default 10.5 :type :number :min 8 :max 40
+               :doc "Hints, small labels and counters (px)"
+               :on-change refresh-theme-soon}}
+   :derive typography-derive
+   :css {"--font-sans" [:font-sans :font-sans]
+         "--font-mono" [:font-mono :font-mono]
+         "--fs-text" :size-text
+         "--fs-meta" :size-meta
+         "--fs-hint" :size-hint
+         "--fs-counter" :counter}})
 
-# 5. EPUB Reflow & Typography
-(defopt :epub-page-width 680 {:doc "Fallback EPUB reflow width (px)" :on-change refresh-epub})
-(defopt :epub-page-height 900 {:doc "Fallback EPUB reflow height (px)" :on-change refresh-epub})
-(defopt :epub-font-size 16 {:doc "EPUB base font size (px)" :on-change refresh-epub})
-(defopt :epub-font-family "serif" {:doc "EPUB CSS font-family" :on-change refresh-epub})
-(defopt :epub-font-path "" {:doc "Path to custom .ttf/.otf font for EPUB @font-face" :on-change refresh-epub})
-(defopt :epub-line-height 1.5 {:doc "EPUB CSS line-height" :on-change refresh-epub})
-(defopt :epub-margin-x "2rem" {:doc "EPUB CSS horizontal body margin" :on-change refresh-epub})
-(defopt :epub-margin-y "1.5rem" {:doc "EPUB CSS vertical body margin" :on-change refresh-epub})
-(defopt :epub-text-align "left" {:doc "EPUB CSS text-align (left, justify)" :on-change refresh-epub})
-(defopt :epub-ignore-publisher-css false {:doc "Ignore publisher stylesheets in EPUB" :on-change refresh-epub})
-(defopt :epub-custom-css "" {:doc "Extra CSS injected into EPUB layout" :on-change refresh-epub})
+# 3. Chrome sizing, overlays and spacing (spacing scale is derived)
+(defn- chrome-derive [c]
+  (def scale (max 0 (min 3 (or (c :padding-scale) 1.0))))
+  (def out @{})
+  (each n [1 2 3 4 5 6 7 8 9 10 12 14 16 18 24 54]
+    (put out (keyword (string "sp-" n)) (string (math/round (* n scale)) "px")))
+  out)
 
-# 6. Comics (CBZ)
-(defopt :comic-disable-recolor true {:doc "Skip dark/sepia GPU recolor for CBZ comic pages"})
-(defopt :comic-default-fit-mode :best-fit {:doc "Default fit mode for CBZ comics"})
+(def chrome/css @{})
+(each n [1 2 3 4 5 6 7 8 9 10 12 14 16 18 24 54]
+  (put chrome/css (string "--sp-" n) (keyword (string "sp-" n))))
+(put chrome/css "--icon-size" :icon-size)
+(put chrome/css "--bar-h" :bar-height)
 
-# 7. Search & Completion
-(defopt :search-case-mode :smart {:doc "Search case matching (:smart, :insensitive, :sensitive)"})
-(defopt :search-regex false {:doc "Use ECMAScript regex syntax in search queries"})
-(defopt :search-wrap true {:doc "Wrap next/prev search navigation around document ends"})
-(defopt :search-debounce-ms 200 {:doc "Debounced live search delay (ms)"})
-(defopt :search-highlight-all true {:doc "Render all search matches on page"})
-(defopt :meta-style :compact {:doc "Initial Detail density (:full, :compact, :hidden)" :on-change (fn [v] (overlay/meta/style-set (keyword v)))})
-(defopt :key-hints-delay-ms 280 {:doc "Delay before key-hints popup appears (ms)" :on-change (fn [v] (set modes/key-hints-delay-ms (or v 280)))})
+(config/defgroup :ui/chrome
+  {:doc "UI chrome sizing, overlay defaults and detail density."
+   :options
+   {:icon-size {:default 18 :type :number :min 8 :max 64
+                :doc "Icon and glyph size (px)" :on-change refresh-theme-soon}
+    :bar-height {:default 28 :type :number :min 16 :max 96
+                 :doc "Headerline and modeline minimum height (px)"
+                 :on-change refresh-theme-soon}
+    :padding-scale {:default 1.0 :type :number :min 0 :max 3
+                    :doc "Global multiplier for UI padding and spacing"
+                    :on-change refresh-theme-soon}
+    :sidebar-width {:default 260 :type :int :min 180 :max 4096
+                    :doc "TOC sidebar width in pixels" :on-change refresh-theme-soon}
+    :overlay-width {:default 620 :type :int :min 480 :max 4096
+                    :doc "Default overlay picker width in pixels"
+                    :on-change overlay-width-change}
+    :meta-style {:default :compact :type :keyword
+                 :doc "Initial Detail density (:full, :compact, :hidden)"
+                 :on-change meta-style-change}}
+   :derive chrome-derive
+   :css chrome/css})
 
-# 8. Session, Reload & Zen
-(defopt :session-auto-restore false {:doc "Auto-restore saved workspace session on daemon start"})
-(defopt :session-save-debounce-ms 1500 {:doc "Debounce delay before auto-saving workspace session (ms)"})
-(defopt :auto-reload true {:doc "Watch open files and auto-reload on external writes"})
-(defopt :auto-reload-debounce-ms 300 {:doc "Debounce delay for file auto-reload (ms)"})
-(defopt :zen-fullscreen true {:doc "Toggle OS window fullscreen when entering zen-mode"})
+(config/defgroup :ui/header
+  {:doc "Headerline, modeline and progress bar chrome."
+   :options
+   {:show-headerline {:default true :type :bool
+                      :doc "Show top headerline bar by default" :on-change header-refresh}
+    :show-modeline {:default true :type :bool
+                    :doc "Show bottom modeline bar by default" :on-change header-refresh}
+    :progress-mode {:default :book :type :keyword
+                    :doc "Header progress bar mode (:book or :chapter)"
+                    :on-change header-refresh}
+    :progress-ticks {:default true :type :bool
+                     :doc "Show chapter boundary tick marks on progress bar"
+                     :on-change header-refresh}
+    :line-format {:default :default :type :any
+                  :doc "Headerline layout preset (:default or custom fn)"}
+    :modeline-format {:default :default :type :any
+                      :doc "Modeline layout preset (:default or custom fn)"}}})
 
-# 9. Plugins & Paths
-(defopt :calibre-library-path "~/docs/books/kindle" {:doc "Directory containing Calibre metadata.db"})
-(defopt :yomitan-dict-dir
-  (string (or (os/getenv "XDG_DATA_HOME") (string (or (os/getenv "HOME") "") "/.local/share")) "/verso/yomitan")
-  {:doc "Directory for downloaded/imported Yomitan zip dictionaries"})
-(defopt :yomitan-auto-download true {:doc "Auto-download default EN + JP Yomitan dictionaries on startup"})
-(defopt :yomitan-default-dicts
-  @[{:id "jmdict-en"
-     :name "JMdict (JA-EN)"
-     :filename "JMdict_english_legacy.zip"
-     :url "https://github.com/yomidevs/jmdict-yomitan/releases/latest/download/JMdict_english_legacy.zip"}
-    {:id "kty-en-en"
-     :name "Kaikki (EN-EN)"
-     :filename "kty-en-en.zip"
-     :url "https://pub-c3d38cca4dc2403b88934c56748f5144.r2.dev/releases/latest/kty-en-en.zip"}]
-  {:doc "Default Yomitan dictionaries for automatic startup download"})
-(defopt :yomitan-auto-script-route true {:doc "Route Latin vs CJK lookups automatically in Yomitan"})
-(defopt :yomitan-max-results 8 {:doc "Maximum dictionary results displayed in popover"})
-(defopt :ocr-language "eng" {:doc "Tesseract OCR language code"})
-(defopt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["「" "」"] ["『" "』"] ["«" "»"] ["‹" "›"]] {:doc "Quote delimiter pairs for dialogue-highlight-mode"})
-(defopt :dialogue-dim-narration false {:doc "Dim non-dialogue narration text in dialogue-highlight-mode"})
-(defopt :analytics-min-dwell-sec 5 {:doc "Minimum page dwell time (sec) counted by analytics"})
-(defopt :analytics-max-dwell-sec 120 {:doc "Maximum capped page dwell time (sec) in analytics"})
-(defopt :default-pages-per-min 1.0 {:doc "Default reading pace before analytics history builds"})
-(defopt :magnifier-radius 120 {:doc "Circular magnifier lens radius (px)"})
-(defopt :magnifier-zoom 2.5 {:doc "Circular magnifier magnification multiplier"})
-(defopt :magnifier-border-width 2.0 {:doc "Circular magnifier outline border width (px)"})
-(defopt :magnifier-border-color nil {:doc "Optional fixed hex outline color for circular magnifier (nil uses theme accent)"})
-(defopt :image-default-dir "" {:doc "Default directory/file opened by image/open when no path is given"})
-(defopt :image-zoom-step 1.25 {:doc "Multiplicative zoom step for image/zoom-in and image/zoom-out"})
-(defopt :image-pan-step 80 {:doc "Pixels pans move per image/pan-* command"})
-(defopt :image-cache-limit 24 {:doc "Maximum number of cached image textures before LRU eviction"})
+(config/defgroup :ui/startup
+  {:doc "Startup buffer and welcome dashboard identity."
+   :options
+   {:view {:default :welcome :type :keyword
+           :doc "Initial buffer on bare startup (:welcome, :library, or :session)"}
+    :dashboard-username {:default "" :type :string
+                         :doc "Override username in *Welcome* dashboard (empty reads $USER)"}
+    :dashboard-accent-color {:default "" :type :color
+                             :doc "Optional fixed hex accent color for welcome dashboard (empty uses theme :base0B)"}}})
 
-# 10. Discord Rich Presence
-(defopt :discord-rpc-enabled false {:doc "Enable Discord Rich Presence IPC client" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-rpc-enabled v))})
-(defopt :discord-client-id "" {:doc "Discord Application Client ID for Rich Presence" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-client-id v))})
-(defopt :discord-show-title true {:doc "Include document title in Discord Rich Presence" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-show-title v))})
-(defopt :discord-show-chapter true {:doc "Include active chapter title in Discord Rich Presence" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-show-chapter v))})
-(defopt :discord-show-page true {:doc "Include current page / total in Discord Rich Presence" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-show-page v))})
-(defopt :discord-idle-text "On the dashboard" {:doc "Activity status text when no document is open" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-idle-text v))})
+(config/defgroup :ui/hover
+  {:doc "Word-hover lookup timing."
+   :options
+   {:delay-ms {:default 250 :type :int :min 1 :max 5000
+               :doc "Word-hover delay before lookup popups (ms)"
+               :on-change hover-delay-change}}})
 
-# 11. Offline Multi-Voice TTS
-(defopt :tts-baker-cmd "verso-bake" {:doc "External CLI command for TTS baking (source checkouts can set uv run --project tools/verso_tts_baker verso-bake)"})
-(defopt :tts-audio-dir "" {:doc "Cache directory for baked TTS audio/manifests (empty uses $XDG_CACHE_HOME/verso/tts)"})
-(defopt :tts-db-path "" {:doc "Path to the SQLite DB used by the TTS baker (empty uses the default)"})
-(defopt :tts-engine :pocket {:doc "TTS synthesis engine (:pocket or :kitten)"})
-(defopt :tts-model "" {:doc "Optional TTS engine model override"})
-(defopt :tts-attribution-mode :llm {:doc "Speaker attribution mode (:llm, :heuristic, or :narrator-only)"})
-(defopt :tts-llm-endpoint "http://127.0.0.1:52625/v1" {:doc "OpenAI-compatible FastFlowLM endpoint for speaker attribution"})
-(defopt :tts-llm-model "" {:doc "FastFlowLM model ID override (blank auto-detects)"})
-(defopt :tts-decision-model "" {:doc "Optional FLM decision model for second-pass attribution (e.g. d3:mini)"})
-(defopt :tts-decision-endpoint "" {:doc "Optional decision endpoint override (empty reuses :tts-llm-endpoint)"})
-(defopt :tts-narrator-voice "alba" {:doc "Default narrator voice ID"})
-(defopt :tts-default-speed 1.0 {:doc "Default TTS playback speed factor (0.5 .. 3.0)"})
-(defopt :tts-pause-dialogue-ms 180 {:doc "Pause duration before/after dialogue turns (ms)"})
-(defopt :tts-pause-paragraph-ms 350 {:doc "Pause duration between paragraphs (ms)"})
-(defopt :tts-reuse-spans false {:doc "Reuse saved FLM attribution spans instead of re-attributing"})
-(defopt :tts-span-cache true {:doc "Cache synthesized per-sentence span audio"})
-(defopt :tts-dry-run false {:doc "Segment and attribute only; do not synthesize audio"})
-(defopt :tts-force false {:doc "Include chapters that are already baked"})
-(defopt :tts-keep-attribution false {:doc "On rebake, keep saved speaker attribution"})
-(defopt :tts-fresh-audio false {:doc "On rebake, ignore cached span audio"})
-(defopt :tts-voice-pools
-  @{:pocket @["alba" "fantine" "cosette" "eponine" "azelma" "marius" "javert" "jean"]
-    :kitten @["Eleanor" "Martha" "Serena" "Iris" "Grace" "Edith" "Otis" "Vincent" "Max" "Danny"]}
-  {:doc "Voice IDs offered by the cast editor for each engine"})
-(defopt :tts-speed-cycle @[1.0 1.25 1.5 1.75 2.0 0.75] {:doc "Playback speeds cycled by SPC a + / SPC a -"})
+(config/defgroup :ui/navigation
+  {:doc "Scrolling, zoom and page-fitting behaviour."
+   :options
+   {:smooth-scroll {:default true :type :bool
+                    :doc "Enable smooth animated scrolling" :on-change sync-view-opts}
+    :scroll-step {:default 96 :type :int :min 16 :max 1024
+                  :doc "Pixels scrolled per j/k/arrow keypress"}
+    :move-screen-ratio {:default 0.5 :type :number :min 0.1 :max 1.0
+                        :doc "Fraction of viewport scrolled by C-d/C-u"}
+    :default-fit-mode {:default :best-fit :type :keyword
+                       :doc "Initial zoom/fit mode (:best-fit, :fit-width, :fit-height, :fit-content, :original)"}
+    :zoom-step {:default 1.15 :type :number :min 1.01 :max 4.0
+                :doc "Multiplicative factor per zoom-in step"}
+    :zoom-min {:default 0.25 :type :number :min 0.01 :max 1.0
+               :doc "Minimum zoom scale factor" :on-change sync-view-opts}
+    :zoom-max {:default 5.0 :type :number :min 1.0 :max 32.0
+               :doc "Maximum zoom scale factor" :on-change sync-view-opts}
+    :wheel-zoom-on-cursor {:default true :type :bool
+                           :doc "Anchor Ctrl+wheel zoom on pointer cursor"
+                           :on-change sync-view-opts}
+    :zen-fullscreen {:default true :type :bool
+                     :doc "Toggle OS window fullscreen when entering zen-mode"}}})
 
-# ---------- Exhaustive ~/.config/verso/init.janet Template ----------
+(config/defgroup :keys
+  {:doc "Key-hint popup timing."
+   :options
+   {:hints-delay-ms {:default 280 :type :int :min 0 :max 10000
+                     :doc "Delay before key-hints popup appears (ms)"
+                     :on-change hints-delay-change}}})
+
+(config/defgroup :session
+  {:doc "Workspace session persistence."
+   :options
+   {:auto-restore {:default false :type :bool
+                   :doc "Auto-restore saved workspace session on daemon start"}
+    :save-debounce-ms {:default 1500 :type :int :min 250 :max 60000
+                       :doc "Debounce delay before auto-saving workspace session (ms)"}}})
+
+(config/defgroup :file
+  {:doc "External file-change watching."
+   :options
+   {:auto-reload {:default true :type :bool
+                  :doc "Watch open files and auto-reload on external writes"}
+    :auto-reload-debounce-ms {:default 300 :type :int :min 50 :max 60000
+                              :doc "Debounce delay for file auto-reload (ms)"}}})
+
+(config/defgroup :repl
+  {:doc "REPL pane behaviour."
+   :options
+   {:welcome-message {:default "REPL ready." :type :string
+                      :doc "Greeting line displayed when a REPL session starts (empty disables banner)"}
+    :popup-ratio {:default 0.7 :type :number :min 0.1 :max 0.95
+                  :doc "Fraction of the viewport kept for the document when REPL popup opens"}
+    :height {:default 260 :type :int :min 140 :max 2000
+             :doc "Reserved height in pixels of the REPL popup pane"
+             :on-change repl-height-change}}})
+
+(config/defgroup :library
+  {:doc "Calibre library integration."
+   :options
+   {:path {:default "~/docs/books/kindle" :type :string
+           :doc "Directory containing Calibre metadata.db"}}})
+
+(config/defgroup :yomitan
+  {:doc "Yomitan dictionary import and lookup."
+   :options
+   {:dict-dir {:default (string (or (os/getenv "XDG_DATA_HOME")
+                                    (string (or (os/getenv "HOME") "") "/.local/share"))
+                                "/verso/yomitan")
+               :type :string
+               :doc "Directory for downloaded/imported Yomitan zip dictionaries"}
+    :auto-download {:default true :type :bool
+                    :doc "Auto-download default EN + JP Yomitan dictionaries on startup"}
+    :default-dicts {:default
+                    @[{:id "jmdict-en"
+                       :name "JMdict (JA-EN)"
+                       :filename "JMdict_english_legacy.zip"
+                       :url "https://github.com/yomidevs/jmdict-yomitan/releases/latest/download/JMdict_english_legacy.zip"}
+                      {:id "kty-en-en"
+                       :name "Kaikki (EN-EN)"
+                       :filename "kty-en-en.zip"
+                       :url "https://pub-c3d38cca4dc2403b88934c56748f5144.r2.dev/releases/latest/kty-en-en.zip"}]
+                    :type :any
+                    :doc "Default Yomitan dictionaries for automatic startup download"}
+    :auto-script-route {:default true :type :bool
+                        :doc "Route Latin vs CJK lookups automatically in Yomitan"}
+    :max-results {:default 8 :type :int :min 1 :max 100
+                  :doc "Maximum dictionary results displayed in popover"}}})
+
+(config/defgroup :ocr
+  {:doc "Tesseract OCR region selection."
+   :options
+   {:language {:default "eng" :type :string :doc "Tesseract OCR language code"}
+    :min-drag {:default 6 :type :int :min 1 :max 200
+               :doc "Minimum drag size in pixels for OCR region selection"
+               :on-change ocr-min-drag-change}
+    :fill-color {:default "#ffaf0024" :type :color
+                 :doc "OCR region fill color" :on-change ocr-fill-change}
+    :border-color {:default "#ffaf00f2" :type :color
+                   :doc "OCR region border color" :on-change ocr-border-change}}})
+
+(config/defgroup :dialogue
+  {:doc "Dialogue-highlight-mode behaviour."
+   :options
+   {:quote-pairs {:default @[["\"" "\""] ["“" "”"] ["「" "」"] ["『" "』"] ["«" "»"] ["‹" "›"]]
+                  :type :any
+                  :doc "Quote delimiter pairs for dialogue-highlight-mode"}
+    :dim-narration {:default false :type :bool
+                    :doc "Dim non-dialogue narration text in dialogue-highlight-mode"}}})
+
+(config/defgroup :analytics
+  {:doc "Reading-speed analytics tuning."
+   :options
+   {:min-dwell-sec {:default 5 :type :int :min 1 :max 3600
+                    :doc "Minimum page dwell time (sec) counted by analytics"}
+    :max-dwell-sec {:default 120 :type :int :min 1 :max 86400
+                    :doc "Maximum capped page dwell time (sec) in analytics"}
+    :default-pages-per-min {:default 1.0 :type :number :min 0.1 :max 60.0
+                            :doc "Default reading pace before analytics history builds"}}})
+
+(config/defgroup :magnifier
+  {:doc "Circular magnifier mode."
+   :options
+   {:radius {:default 120 :type :number :min 48 :max 320
+             :doc "Circular magnifier lens radius (px)"}
+    :zoom {:default 2.5 :type :number :min 1.25 :max 6.0
+           :doc "Circular magnifier magnification multiplier"}
+    :border-width {:default 2.0 :type :number :min 1.0 :max 6.0
+                   :doc "Circular magnifier outline border width (px)"}
+    :border-color {:default nil :type :color
+                   :doc "Optional fixed hex outline color for circular magnifier (nil uses theme accent)"}}})
+
+(config/defgroup :discord
+  {:doc "Discord Rich Presence client."
+   :options
+   {:rpc-enabled {:default false :type :bool
+                  :doc "Enable Discord Rich Presence IPC client"
+                  :on-change (discord-change :discord/rpc-enabled)}
+    :client-id {:default "" :type :string
+                :doc "Discord Application Client ID for Rich Presence"
+                :on-change (discord-change :discord/client-id)}
+    :show-title {:default true :type :bool
+                 :doc "Include document title in Discord Rich Presence"
+                 :on-change (discord-change :discord/show-title)}
+    :show-chapter {:default true :type :bool
+                   :doc "Include active chapter title in Discord Rich Presence"
+                   :on-change (discord-change :discord/show-chapter)}
+    :show-page {:default true :type :bool
+                :doc "Include current page / total in Discord Rich Presence"
+                :on-change (discord-change :discord/show-page)}
+    :idle-text {:default "On the dashboard" :type :string
+                :doc "Activity status text when no document is open"
+                :on-change (discord-change :discord/idle-text)}}})
+
+(config/defgroup :tts
+  {:doc "Offline multi-voice TTS baking and playback."
+   :options
+   {:baker-cmd {:default "verso-bake" :type :string
+                :doc "External CLI command for TTS baking (source checkouts can set uv run --project tools/verso_tts_baker verso-bake)"}
+    :audio-dir {:default "" :type :string
+                :doc "Cache directory for baked TTS audio/manifests (empty uses $XDG_CACHE_HOME/verso/tts)"}
+    :db-path {:default "" :type :string
+              :doc "Path to the SQLite DB used by the TTS baker (empty uses the default)"}
+    :engine {:default :pocket :type :keyword
+             :doc "TTS synthesis engine (:pocket or :kitten)"}
+    :model {:default "" :type :string :doc "Optional TTS engine model override"}
+    :attribution-mode {:default :llm :type :keyword
+                       :doc "Speaker attribution mode (:llm, :heuristic, or :narrator-only)"}
+    :llm-endpoint {:default "http://127.0.0.1:52625/v1" :type :string
+                   :doc "OpenAI-compatible FastFlowLM endpoint for speaker attribution"}
+    :llm-model {:default "" :type :string
+                :doc "FastFlowLM model ID override (blank auto-detects)"}
+    :decision-model {:default "" :type :string
+                     :doc "Optional FLM decision model for second-pass attribution (e.g. d3:mini)"}
+    :decision-endpoint {:default "" :type :string
+                        :doc "Optional decision endpoint override (empty reuses :tts/llm-endpoint)"}
+    :narrator-voice {:default "alba" :type :string :doc "Default narrator voice ID"}
+    :default-speed {:default 1.0 :type :number :min 0.5 :max 3.0
+                    :doc "Default TTS playback speed factor (0.5 .. 3.0)"}
+    :pause-dialogue-ms {:default 180 :type :int :min 0 :max 60000
+                        :doc "Pause duration before/after dialogue turns (ms)"}
+    :pause-paragraph-ms {:default 350 :type :int :min 0 :max 60000
+                         :doc "Pause duration between paragraphs (ms)"}
+    :reuse-spans {:default false :type :bool
+                  :doc "Reuse saved FLM attribution spans instead of re-attributing"}
+    :span-cache {:default true :type :bool
+                 :doc "Cache synthesized per-sentence span audio"}
+    :dry-run {:default false :type :bool
+              :doc "Segment and attribute only; do not synthesize audio"}
+    :force {:default false :type :bool
+            :doc "Include chapters that are already baked"}
+    :keep-attribution {:default false :type :bool
+                       :doc "On rebake, keep saved speaker attribution"}
+    :fresh-audio {:default false :type :bool
+                  :doc "On rebake, ignore cached span audio"}
+    :voice-pools {:default
+                  @{:pocket @["alba" "fantine" "cosette" "eponine" "azelma" "marius" "javert" "jean"]
+                    :kitten @["Eleanor" "Martha" "Serena" "Iris" "Grace" "Edith" "Otis" "Vincent" "Max" "Danny"]}
+                  :type :any
+                  :doc "Voice IDs offered by the cast editor for each engine"}
+    :speed-cycle {:default @[1.0 1.25 1.5 1.75 2.0 0.75] :type :any
+                  :doc "Playback speeds cycled by SPC a + / SPC a -"}}})
+
+(config/defgroup :epub
+  {:doc "EPUB reflow layout and typography."
+   :options
+   {:page-width {:default 680 :type :int :min 360 :max 4096
+                 :doc "Fallback EPUB reflow width (px)" :on-change refresh-epub}
+    :page-height {:default 900 :type :int :min 480 :max 8192
+                  :doc "Fallback EPUB reflow height (px)" :on-change refresh-epub}
+    :font-size {:default 16 :type :number :min 8 :max 72
+                :doc "EPUB base font size (px)" :on-change refresh-epub}
+    :font-family {:default "serif" :type :string
+                  :doc "EPUB CSS font-family" :on-change refresh-epub}
+    :font-path {:default "" :type :string
+                :doc "Path to custom .ttf/.otf font for EPUB @font-face" :on-change refresh-epub}
+    :line-height {:default 1.5 :type :number :min 0.8 :max 4.0
+                  :doc "EPUB CSS line-height" :on-change refresh-epub}
+    :margin-x {:default "2rem" :type :string
+               :doc "EPUB CSS horizontal body margin" :on-change refresh-epub}
+    :margin-y {:default "1.5rem" :type :string
+               :doc "EPUB CSS vertical body margin" :on-change refresh-epub}
+    :text-align {:default "left" :type :string
+                 :doc "EPUB CSS text-align (left, justify)" :on-change refresh-epub}
+    :ignore-publisher-css {:default false :type :bool
+                           :doc "Ignore publisher stylesheets in EPUB" :on-change refresh-epub}
+    :custom-css {:default "" :type :string
+                 :doc "Extra CSS injected into EPUB layout" :on-change refresh-epub}}})
+
+(config/defgroup :comic
+  {:doc "CBZ comic rendering."
+   :options
+   {:disable-recolor {:default true :type :bool
+                      :doc "Skip dark/sepia GPU recolor for CBZ comic pages"}
+    :default-fit-mode {:default :best-fit :type :keyword
+                       :doc "Default fit mode for CBZ comics"}}})
+
+(config/defgroup :search
+  {:doc "Live search and completion behaviour."
+   :options
+   {:case-mode {:default :smart :type :keyword
+                :doc "Search case matching (:smart, :insensitive, :sensitive)"}
+    :regex {:default false :type :bool
+            :doc "Use ECMAScript regex syntax in search queries"}
+    :wrap {:default true :type :bool
+           :doc "Wrap next/prev search navigation around document ends"}
+    :debounce-ms {:default 200 :type :int :min 0 :max 10000
+                  :doc "Debounced live search delay (ms)"}
+    :highlight-all {:default true :type :bool
+                    :doc "Render all search matches on page"}}})
+
+(config/defgroup :comix
+  {:doc "comix.to reader plugin."
+   :options
+   {:cache-dir {:default "~/.cache/verso/comix" :type :string
+                :doc "Cache directory for downloaded comix.to CBZ chapters"}
+    :search-limit {:default 20 :type :int :min 1 :max 200
+                   :doc "Maximum number of comix.to search results to show"}
+    :chapter-limit {:default 100 :type :int :min 1 :max 2000
+                    :doc "Maximum number of comix.to chapters fetched per title"}
+    :parallelism {:default 8 :type :int :min 1 :max 64
+                  :doc "Number of comix.to page images downloaded concurrently"}
+    :retries {:default 3 :type :int :min 0 :max 20
+              :doc "Retries per failed comix.to page image before giving up"}
+    :download-dir {:default "~/Downloads/comix" :type :string
+                   :doc "Directory for comix.to chapters saved without opening"}}})
+
+(config/defgroup :image/viewer
+  {:doc "Image viewer defaults."
+   :options
+   {:default-dir {:default "" :type :string
+                  :doc "Default directory/file opened by image/open when no path is given"}
+    :zoom-step {:default 1.25 :type :number :min 1.01 :max 4.0
+                :doc "Multiplicative zoom step for image/zoom-in and image/zoom-out"}
+    :pan-step {:default 80 :type :int :min 1 :max 1024
+               :doc "Pixels pans move per image/pan-* command"}
+    :cache-limit {:default 24 :type :int :min 1 :max 512
+                  :doc "Maximum number of cached image textures before LRU eviction"}}})
+
+# ---------- First-launch ~/.config/verso/init.janet template ----------
 
 (defn config/user-init-path []
   (def cfg-home (or (os/getenv "XDG_CONFIG_HOME")
                     (string (or (os/getenv "HOME") "") "/.config")))
   (string cfg-home "/verso/init.janet"))
 
-(def config/default-init-template
-  ```
-# ~/.config/verso/init.janet — verso configuration (reloaded via config/reload)
-# Call `(set-opt :key value)` to customize defaults cleanly.
-# (set-opt :theme :dark)                           # :dark | :light | :sepia
-# (set-opt :dark-mode-contrast 1.0)                 # 0.5 .. 1.5
-# (set-opt :selection-color "")                     # Empty = default amber
-# (set-opt :hover-delay-ms 250)
-# (set-opt :ocr-min-drag 6)
-# (set-opt :ocr-fill-color "#ffaf0024")
-# (set-opt :ocr-border-color "#ffaf00f2")
-# (set-opt :base00 "#121212")                       # Viewport background (overrides default :theme)
-# (set-opt :base01 "#1c1c1c")                       # Bars, sidebar, cards, overlays
-# (set-opt :base02 "#2a2a2a")                       # Active rows, progress track, dividers
-# (set-opt :base03 "#3e3e3e")                       # Borders, muted icons, subtle rules
-# (set-opt :base04 "#9a9a9a")                       # Muted / secondary readable text
-# (set-opt :base05 "#e6e6e6")                       # Primary foreground text
-# (set-opt :base06 "#ffffff")                       # Bright emphasis / active titles
-# (set-opt :base07 "#00afaf")                       # Teal accent: active TOC, prefix key, toast
-# (set-opt :base08 "#5fd7d7")                       # Cyan accent: secondary counters
-# (set-opt :base09 "#ffaf00")                       # Amber accent: CARET, VISUAL, warnings
-# (set-opt :base0A "#ff5f87")                       # Red accent: error toasts
-# (set-opt :base0B "#5fafff")                       # Blue accent: progress bar, accents
-# (set-opt :base0C "#cfcfcf")                       # Soft light grey: minor chrome details
-# (set-opt :base0D "#5faf5f")                       # Green accent: subtle positive cues
-# (set-opt :base0E "#af87ff")                       # Purple accent: HINT
-# (set-opt :base0F "#b8b8b8")                       # Warm grey: secondary counters
-# (set-opt :ui-font-sans "Inter")
-# (set-opt :ui-font-mono "Helix Mono")
-# (set-opt :ui-font-size-text 13.5)                  # Titles, rows, REPL, log, series
-# (set-opt :ui-font-size-meta 12)                    # Metadata & secondary text
-# (set-opt :ui-font-size-hint 10.5)                  # Hints, small labels, counters
-# (set-opt :ui-icon-size 18)                         # Icons and glyphs
-# (set-opt :ui-bar-height 28)                        # Headerline & modeline height
-# (set-opt :ui-padding-scale 1.0)                    # Global padding / spacing multiplier
-# (set-opt :sidebar-width 260)
-# (set-opt :overlay-width 620)
-# (set-opt :show-headerline true)
-# (set-opt :show-modeline true)
-# (set-opt :header-progress-mode :book)             # :book | :chapter
-# (set-opt :header-progress-ticks true)
-# (set-opt :headerline-format :default)
-# (set-opt :modeline-format :default)
-# (set-opt :startup-view :welcome)                  # :welcome | :library | :session
-# (set-opt :dashboard-username "")                  # Empty reads $USER from environment
-# (set-opt :dashboard-accent-color "")              # Empty uses theme :base0B (#5fafff)
-# (set-opt :smooth-scroll true)
-# (set-opt :scroll-step 96)
-# (set-opt :move-screen-ratio 0.5)
-# (set-opt :default-fit-mode :best-fit)             # :best-fit | :fit-width | :fit-height | :fit-content | :original
-# (set-opt :zoom-step 1.15)
-# (set-opt :zoom-min 0.25)
-# (set-opt :zoom-max 5.0)
-# (set-opt :wheel-zoom-on-cursor true)
-# (set-opt :repl-welcome-message "REPL ready.")
-# (set-opt :repl-height 260)
-# (set-opt :epub-page-width 680)
-# (set-opt :epub-page-height 900)
-# (set-opt :epub-font-size 16)
-# (set-opt :epub-font-family "serif")
-# (set-opt :epub-font-path "")                      # Path to .ttf / .otf font file
-# (set-opt :epub-line-height 1.5)
-# (set-opt :epub-margin-x "2rem")
-# (set-opt :epub-margin-y "1.5rem")
-# (set-opt :epub-text-align "left")
-# (set-opt :epub-ignore-publisher-css false)
-# (set-opt :epub-custom-css "")
-# (set-opt :comic-disable-recolor true)
-# (set-opt :comic-default-fit-mode :best-fit)
-# (set-opt :search-case-mode :smart)                # :smart | :insensitive | :sensitive
-# (set-opt :search-regex false)
-# (set-opt :search-wrap true)
-# (set-opt :search-debounce-ms 200)
-# (set-opt :search-highlight-all true)
-# (set-opt :meta-style :compact)              # :full | :compact | :hidden
-# (set-opt :key-hints-delay-ms 280)
-# (set-opt :session-auto-restore false)
-# (set-opt :session-save-debounce-ms 1500)
-# (set-opt :auto-reload true)
-# (set-opt :auto-reload-debounce-ms 300)
-# (set-opt :zen-fullscreen true)
-# (set-opt :calibre-library-path "~/docs/books/kindle")   # Directory containing metadata.db
-# (set-opt :yomitan-dict-dir "~/.local/share/verso/yomitan")
-# (set-opt :yomitan-auto-download true)
-# (set-opt :yomitan-default-dicts @[
-#   {:id "jmdict-en" :name "JMdict (JA-EN)" :filename "JMdict_english_legacy.zip"
-#    :url "https://github.com/yomidevs/jmdict-yomitan/releases/latest/download/JMdict_english_legacy.zip"}
-#   {:id "kty-en-en" :name "Kaikki (EN-EN)" :filename "kty-en-en.zip"
-#    :url "https://pub-c3d38cca4dc2403b88934c56748f5144.r2.dev/releases/latest/kty-en-en.zip"}])
-# (set-opt :yomitan-auto-script-route true)
-# (set-opt :yomitan-max-results 8)
-# (set-opt :ocr-language "eng")
-# (set-opt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["「" "」"] ["『" "』"] ["«" "»"] ["‹" "›"]])
-# (set-opt :dialogue-dim-narration false)
-# (set-opt :analytics-min-dwell-sec 5)
-# (set-opt :analytics-max-dwell-sec 120)
-# (set-opt :default-pages-per-min 1.0)
-# (set-opt :magnifier-radius 120)                   # Circular lens radius (px)
-# (set-opt :magnifier-zoom 2.5)                     # Circular lens zoom multiplier
-# (set-opt :magnifier-border-width 2.0)             # Circular lens ring width (px)
-# (set-opt :magnifier-border-color nil)             # Hex color or nil for theme accent
-# (set-opt :image-default-dir "")                   # Default dir/file for image/open
-# (set-opt :image-zoom-step 1.25)                   # Multiplicative zoom step
-# (set-opt :image-pan-step 80)                      # Pan distance in pixels
-# (set-opt :image-cache-limit 24)                   # Max cached textures (LRU eviction)
-# (set-opt :discord-rpc-enabled false)
-# (set-opt :discord-client-id "")                  # Discord Application Client ID
-# (set-opt :discord-show-title true)
-# (set-opt :discord-show-chapter true)
-# (set-opt :discord-show-page true)
-# (set-opt :discord-idle-text "On the dashboard")
-# (set-opt :tts-baker-cmd "verso-bake")
-# (set-opt :tts-audio-dir "")                      # Empty uses $XDG_CACHE_HOME/verso/tts
-# (set-opt :tts-db-path "")                        # Empty uses the default SQLite DB
-# (set-opt :tts-engine :pocket)                    # :pocket | :kitten
-# (set-opt :tts-model "")
-# (set-opt :tts-attribution-mode :llm)             # :llm | :heuristic | :narrator-only
-# (set-opt :tts-llm-endpoint "http://127.0.0.1:52625/v1")
-# (set-opt :tts-llm-model "")
-# (set-opt :tts-decision-model "")                 # Optional FLM decision model (e.g. "d3:mini")
-# (set-opt :tts-decision-endpoint "")              # Optional decision endpoint (empty uses :tts-llm-endpoint)
-# (set-opt :tts-narrator-voice "alba")
-# (set-opt :tts-default-speed 1.0)                 # 0.5 .. 3.0
-# (set-opt :tts-pause-dialogue-ms 180)
-# (set-opt :tts-pause-paragraph-ms 350)
-# (set-opt :tts-reuse-spans false)
-# (set-opt :tts-span-cache true)
-# (set-opt :tts-dry-run false)
-# (set-opt :tts-force false)
-# (set-opt :tts-keep-attribution false)
-# (set-opt :tts-fresh-audio false)
-# (set-opt :tts-voice-pools @{:pocket @["alba" "fantine"] :kitten @["Eleanor" "Serena"]})
-# (set-opt :tts-speed-cycle @[1.0 1.25 1.5 1.75 2.0 0.75])
-```)
+# The generated template is derived from the live option registry, so it never
+# drifts from `config/list-options` or the registered groups. Every line is a
+# commented `set-opt` example using the option's declared default.
+(defn- janet-literal [v]
+  (def buf @"")
+  (with-dyns [:out buf] (pp v))
+  (string/trimr (string buf) "\n"))
+
+(defn- generate-init-template []
+  (def out @[])
+  (array/push out
+              "# ~/.config/verso/init.janet — verso configuration (reloaded via config/reload)\n"
+              "# Call `(set-opt :group/leaf value)` to customize defaults cleanly.\n"
+              "# A whole group can be set at once, e.g.\n"
+              "#   (set-opt :ui/typography {:size-text 18 :size-meta 18})\n"
+              "# (get-opt :ui/typography)      # snapshot table\n"
+              "# (config/group-options :ui/typography)  # introspection\n"
+              "# (config/reset-group :ui/typography)    # restore defaults\n"
+              "# (config/list-options)          # all options with current values\n\n")
+  (each g config/group-order
+    (when-let [gspec (get config/groups g)]
+      (array/push out "# ---- :" (string g) " ----\n")
+      (each [leaf spec] (pairs (gspec :options))
+        (def k (compound-key g leaf))
+        (def option-doc (string/trim (string (or (spec :doc) ""))))
+        (array/push out
+                    "# (set-opt :" (string k) " "
+                    (string/replace-all "\n" " " (janet-literal (get spec :default))) ") "
+                    (if (empty? option-doc) "" (string "# " option-doc))
+                    "\n"))
+      (array/push out "\n")))
+  (string ;out))
+
+(def config/default-init-template (generate-init-template))
 
 (defn config/ensure-default-init [&opt target-path]
   (def path (or target-path (config/user-init-path)))
@@ -618,7 +1018,24 @@
       (spit path body))
     true))
 
+(defn- copy-table [t]
+  (def out @{})
+  (each [k v] (pairs t) (put out k v))
+  out)
+
+(defn- restore-table [dst src]
+  (table/clear dst)
+  (each [k v] (pairs src) (put dst k v))
+  dst)
+
 (defn config/eval-user-init [path]
+  # Snapshot option state so a throwing init file is rolled back rather than
+  # leaving partially applied values with no on-change callbacks.
+  (def snapshot {:values (copy-table config/values)
+                 :overrides (copy-table config/user-color-overrides)
+                 :init-changed (copy-table config/init-changed)
+                 :default-theme config/default-theme
+                 :themes (copy-table theme/registry)})
   (table/clear config/user-color-overrides)
   (table/clear config/init-changed)
   (table/clear config/values)
@@ -627,20 +1044,40 @@
   (set config/default-theme :dark)
   (set config/loading-init true)
   (defer (set config/loading-init false)
-    (dofile path)))
+    (try
+      (dofile path)
+      ([err _fib]
+       (restore-table config/values (snapshot :values))
+       (restore-table config/user-color-overrides (snapshot :overrides))
+       (restore-table config/init-changed (snapshot :init-changed))
+       (restore-table theme/registry (snapshot :themes))
+       (set config/default-theme (snapshot :default-theme))
+       (error err)))))
+
+(defn- batch-applied-opt?
+  "True for options whose effect config/reload applies once as a batch after
+   loading user init, so their per-leaf callbacks must not fire a second time."
+  [k cb]
+  (or (= k :theme/name)
+      (= cb refresh-theme-soon)
+      (= cb sync-view-opts)
+      (= cb overlay-width-change)
+      (= cb meta-style-change)
+      (= cb repl-height-change)
+      (= cb refresh-epub)
+      (= cb header-refresh)))
 
 (defn config/apply-init-opts
-  "Fire on-change callbacks for options set by the user init file. Callbacks are
-   suppressed while `loading-init` is true, so native setters would otherwise
-   never see those values. Theme/CSS options are skipped here because the caller
-   reloads the theme once, after all options have been applied."
-  []
+  "Fire on-change callbacks for leaves set by user init, once per changed leaf.
+   Callbacks are suppressed while loading-init is true. Pass SKIP-BATCH from
+   config/reload to omit the options it applies once in a batch after loading."
+  [&opt skip-batch]
   (each [k _] (pairs config/init-changed)
     (when-let [spec (get config/options k)
                cb (spec :on-change)]
-      (unless (= cb refresh-theme-soon)
+      (unless (and skip-batch (batch-applied-opt? k cb))
         (try
-          (cb (get-opt k))
+          (cb (opt-value k))
           ([err _fib]
            (ui/notification/send :error (string "Option " k " handler error: " err)))))))
   (table/clear config/init-changed))
@@ -651,13 +1088,13 @@
     (try
       (do
         (config/eval-user-init p)
-        (config/apply-init-opts)
-        (theme/load (get-opt :theme :dark) true)
+        (config/apply-init-opts true)
+        (theme/load (get-opt :theme/name :dark) true)
         (sync-view-opts nil)
-        (overlay/width/set (numeric-opt :overlay-width 620 480 4096))
-        (overlay/meta/style-set (keyword (or (get-opt :meta-style) :compact)))
+        (overlay/width/set (numeric-opt :ui/chrome/overlay-width 620 480 4096))
+        (overlay/meta/style-set (keyword (or (get-opt :ui/chrome/meta-style) :compact)))
         (each fid (frame/window/list)
-          (repl/display/height-set fid (max 140 (math/round (or (get-opt :repl-height) 260)))))
+          (repl/display/height-set fid (max 140 (math/round (or (get-opt :repl/height) 260)))))
         (config/apply-epub-layout)
         (hook/run :on-header-refresh)
         (ui/notification/send :info "Reloaded init.janet"))

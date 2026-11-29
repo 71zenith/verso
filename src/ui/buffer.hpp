@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "doc/doc_backend.hpp"
 #include "janet/vm.hpp"
+#include "ui/editor.hpp"
 
 #include <gtk/gtk.h>
 
@@ -43,11 +44,19 @@ struct PageLayerOp {
 };
 
 struct CanvasDrawOp {
-    enum class Kind { Clear, Rect, RoundedRect, Border, Line, Text, Image };
+    enum class Kind {
+        Clear, Rect, RoundedRect, Border, Line, Text, Image,
+        ImageRegion, // sub-rectangle of a texture -> destination rectangle
+        CircleClip,  // push a circular clip for subsequent ops
+        Pop,         // pop the most recent circle clip (implicit pops at end)
+    };
     Kind kind = Kind::Rect;
     float x = 0, y = 0, w = 0, h = 0;
     float x2 = 0, y2 = 0;
     float radius = 0.0f;
+    // Source rectangle in texture coordinates for ImageRegion. Zero w/h means
+    // "use the whole texture" (resolved against the texture at draw time).
+    float sx = 0, sy = 0, sw = 0, sh = 0;
     float width = 1.0f;
     RgbaColor color{};
     std::string text;
@@ -87,6 +96,11 @@ struct BufferModel {
     JanetRoot list_on_select;
 
     GtkTextBuffer *text_buffer = nullptr;
+
+    // :repl buffers own their transcript and their input editor. Both are
+    // created lazily; a buffer can exist before its pane is built.
+    GtkTextBuffer *repl_output = nullptr;
+    EditorModel editor;
 
     std::vector<PaneId> attached_panes;
 

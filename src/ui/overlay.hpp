@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 #include "janet/vm.hpp"
+#include "ui/editor.hpp"
 
 #include <gtk/gtk.h>
 
@@ -41,6 +42,9 @@ public:
     ~OverlayPanel() = default;
 
     GtkWidget *widget() const { return root_; }
+    // The overlay prompt is an input surface backed by a generic EditorModel,
+    // so the editor/* cfuns work here as well as in a REPL pane.
+    EditorModel &editor() { return editor_; }
     bool is_open() const { return mode_ != OverlayMode::None; }
     OverlayMode mode() const { return mode_; }
     // Stable keyword form of the mode, passed verbatim to Janet hooks.
@@ -50,20 +54,20 @@ public:
     void close(bool invoke_callback = true);
     void set_items(Janet items_val, const std::string &counter_override = {});
     void set_query(const std::string &query);
+    // Replace the prompt text without firing "changed"; history navigation in
+    // Janet owns the refresh policy for its own steps.
+    void set_query_silent(const std::string &query);
     void move_selection(int delta);
     void scroll_list_by(double dy);
     double list_scroll_value() const;
     bool accept_eval_completion();
     void activate_selected();
     // Narrow primitives invoked by Janet cfuns; they contain no key policy.
-    bool history_prev();
-    bool history_next();
     void refresh_completions();
     void focus_entry();
     void cycle_meta();
     void set_meta_mode(MetaMode mode);
     void set_default_width(int px);
-    bool handle_key(guint keyval, GdkModifierType state);
     std::string current_query() const;
     const std::string &placeholder() const { return placeholder_; }
     bool prompt_visible() const;
@@ -84,7 +88,6 @@ private:
 
     static void on_entry_changed(GtkEditable *editable, gpointer user_data);
     static void on_entry_activate(GtkEntry *entry, gpointer user_data);
-    static gboolean on_entry_key(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer user_data);
     static void on_row_selected(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
     static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
 
@@ -93,6 +96,8 @@ private:
     MetaMode meta_ = MetaMode::Compact;
     int default_width_ = 640;
     bool prev_capture_mode_ = true;
+    // Suppresses the entry's "changed" callback for purely internal resets
+    // (open/close), not for editor/* edits driven by Janet.
     bool updating_text_ = false;
     bool is_text_prompt_ = false;
     std::string placeholder_;
@@ -112,13 +117,10 @@ private:
     JanetRoot on_select_;
     JanetRoot on_close_;
 
+    EditorModel editor_;
     std::vector<OverlayItem> items_;
     int selected_idx_ = -1;
     std::string counter_override_;
-    std::vector<std::string> history_;
-    int history_cursor_ = -1;
-    std::string history_draft_;
-    std::string kill_ring_;
 };
 
 } // namespace lr

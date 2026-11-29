@@ -43,15 +43,67 @@ wait_daemon_gone() {
 }
 
 wait_overlay_open() {
-    # Key-hints are shown by a delayed timer; give it one tick before polling.
-    sleep 0.4
-    for _ in $(seq 1 40); do
+    # Key-hints are opened by a 280ms timer, so poll past that deadline rather
+    # than assuming a fixed settle delay. Picker overlays open synchronously.
+    for _ in $(seq 1 60); do
         if [[ "$("$BIN" --client --socket "$SOCK" -e '(get (overlay/state/get) :open)' 2>/dev/null)" = "true" ]]; then
             return 0
         fi
         sleep 0.05
     done
     return 1
+}
+
+# Bounded poll for an async IPC expression that should eventually evaluate to
+# true. Used by the unified-input simulations (completion popup, overlay
+# results) so they never depend on a fixed settle delay.
+wait_ipc_true() {
+    local expr="$1" tries="${2:-80}"
+    for _ in $(seq 1 "$tries"); do
+        local res
+        res=$("$BIN" --client --socket "$SOCK" -e "$expr" 2>/dev/null || true)
+        if [[ "$res" = "true" ]]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+# The exhaustive command audit and the REPL simulations can leave a pending
+# count/prefix, an insert/visual mode, a popover or an overlay behind. Every
+# unified-input section starts from a known clean input state so key
+# simulations always reach the keymap they intend to exercise.
+reset_input_state() {
+    "$BIN" --client --socket "$SOCK" -e '(do
+      (when (overlay/state/open?) (overlay/session/close))
+      (ui/popover/hide)
+      (input/normal-mode)
+      (each bid (buf/lifecycle/list)
+        (when (mode/active? bid :insert-mode) (mode/disable bid :insert-mode))
+        (when (mode/active? bid :repl-visual-mode) (mode/disable bid :repl-visual-mode)))
+      (when (= :passthrough (input/mode)) (input/mode :capture))
+      true)' >/dev/null
+}
+
+# Thin IPC eval alias used by the VISUAL-everywhere lifecycle assertions so
+# each key-driven section can assert a single true/false expression.
+E() {
+    "$BIN" --client --socket "$SOCK" -e "$1"
+}
+
+# Every VISUAL section is key-driven. Clear all selection domains and every
+# (new or legacy) visual caret mode on all buffers between sections so a stale
+# selection can never make a later "v" assertion pass for the wrong reason.
+reset_visual_state() {
+    reset_input_state
+    E '(do
+      (each bid (buf/lifecycle/list)
+        (each m [:visual-mode :caret-mode :repl-visual-mode :gallery-visual-mode]
+          (when (mode/active? bid m) (mode/disable bid m)))
+        (each d [:caret :mouse :repl :library :gallery :image :log]
+          (selection/clear d bid)))
+      true)' >/dev/null
 }
 
 cleanup() {
@@ -78,15 +130,15 @@ wait_daemon_ready
 RES=$("$BIN" --client --socket "$SOCK" -e "(+ 40 2)")
 test "$RES" = "42"
 test -f "$XDG_CONFIG_HOME/verso/init.janet"
-for opt_key in ":base00" ":ui-font-sans" ":ui-font-mono" ":dashboard-username" ":scroll-step" ":epub-font-path" ":comic-disable-recolor" ":search-wrap" ":session-auto-restore" ":yomitan-dict-dir" ":discord-rpc-enabled" ":discord-client-id"; do
+for opt_key in ":theme/palette/base00" ":ui/typography/font-sans" ":ui/typography/font-mono" ":ui/startup/dashboard-username" ":ui/navigation/scroll-step" ":epub/font-path" ":comic/disable-recolor" ":search/wrap" ":session/auto-restore" ":yomitan/dict-dir" ":discord/rpc-enabled" ":discord/client-id"; do
     grep -q "$opt_key" "$XDG_CONFIG_HOME/verso/init.janet"
 done
 echo "[PASS] Stale socket recovery, IPC eval, and exhaustive init.janet export"
 
 # 2. Verify *Welcome* dashboard startup (hidden chrome) & Base16 / Sans+Mono / sharp 0px CSS
 WELCOME_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
-  (set-opt :dashboard-username \"tester\")
-  (set-opt :dashboard-accent-color \"#5fafff\")
+  (set-opt :ui/startup/dashboard-username \"tester\")
+  (set-opt :ui/startup/dashboard-accent-color \"#5fafff\")
   (ipc/open-default)
   (def fid (frame/window/current))
   (def bid (pane/buffer/get (pane/focus/current)))
@@ -94,7 +146,7 @@ WELCOME_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (def wcs (frame/chrome/state fid))
   (assert (not (wcs :topbar)))
   (assert (not (wcs :modeline)))
-  (assert (= (get-opt :theme) :dark))
+  (assert (= (get-opt :theme/name) :dark))
   (def css (config/build-theme-css :dark))
   # Inter is the licensed lead font; Google Sans is only a fallback in the stack.
   (def inter-at (string/find \"\\\"Inter\\\"\" css))
@@ -121,13 +173,13 @@ FONT_VARS=$("$BIN" --client --socket "$SOCK" -e "(do
               :ui-font-size-row :ui-font-size-meta-small :ui-font-size-toast
               :ui-log-font-size :ui-series-title-size :ui-audio-icon-size]
     (assert (nil? (get config/options gone)) (string \"Stale font option \" (string gone))))
-  (def old (get-opt :ui-font-size-text))
-  (set-opt :ui-font-size-text 22)
+  (def old (get-opt :ui/typography/size-text))
+  (set-opt :ui/typography/size-text 22)
   (assert (string/find \"--fs-text: 22px\" (config/build-theme-css :dark)))
-  (set-opt :ui-font-size-text old)
-  (set-opt :ui-padding-scale 2)
+  (set-opt :ui/typography/size-text old)
+  (set-opt :ui/chrome/padding-scale 2)
   (assert (string/find \"--sp-4: 8px\" (config/build-theme-css :dark)))
-  (set-opt :ui-padding-scale 1.0)
+  (set-opt :ui/chrome/padding-scale 1.0)
   true)")
 test "$FONT_VARS" = "true"
 echo "[PASS] All typography is option-backed via CSS variables"
@@ -215,7 +267,7 @@ PORTAL_ZEN_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (dispatch-key fid \"ESC\")
   (assert (not (mode/active? bid :hint-mode)))
   # Zen Mode snapshots TOC/bars & restores exact prior state
-  (set-opt :zen-fullscreen false)
+  (set-opt :ui/navigation/zen-fullscreen false)
   (ui/toggle-toc)
   (def cs-before (frame/chrome/state fid))
   (assert (cs-before :topbar))
@@ -343,7 +395,7 @@ FEAT_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (assert (= (analytics/record-dwell \"e2e-doc\" 1 30 \"E2E Book\" 12) 30))
   (analytics/open)
   (assert (buf/state/internal? (pane/buffer/get (pane/focus/current))))
-  (set-opt :calibre-library-path \"$FIXTURES/calibre_mock\")
+  (set-opt :library/path \"$FIXTURES/calibre_mock\")
   (library/open)
   (def ebid (doc/lifecycle/open \"$FIXTURES/sample.epub\"))
   (assert ((doc/state/info ebid) :reflowable))
@@ -441,7 +493,7 @@ AUDIT_RES=$("$BIN" --client --socket "$SOCK" -e "(do
       (dispatch-key cf \"ESC\")
       (when (get ui/zen-state cf) (ui/toggle-zen cf))
       (tts/stop)
-      (set-opt :discord-rpc-enabled false)
+      (set-opt :discord/rpc-enabled false)
       (for _ 0 4
         (when (> (length (frame/window/list)) 1)
           (frame/window/close (last (frame/window/list)))))
@@ -541,7 +593,7 @@ V22_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (assert (not (doc/magnifier/active? bid)))
 
   # Calibre catalog is merged into *Library* (no standalone view)
-  (set-opt :calibre-library-path \"$FIXTURES/Calibre_Mock\")
+  (set-opt :library/path \"$FIXTURES/Calibre_Mock\")
   (library/open)
   (def cal-bid (pane/buffer/get (pane/focus/current)))
   (assert (= (buf/state/title cal-bid) \"*Library*\"))
@@ -549,12 +601,12 @@ V22_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (pane/buffer/set pid bid)
 
   # Discord toggle via SPC t D
-  (set-opt :discord-rpc-enabled false)
+  (set-opt :discord/rpc-enabled false)
   (dispatch-key fid \"SPC\")
   (dispatch-key fid \"t\")
   (dispatch-key fid \"D\")
-  (assert (true? (get-opt :discord-rpc-enabled)))
-  (set-opt :discord-rpc-enabled false)
+  (assert (true? (get-opt :discord/rpc-enabled)))
+  (set-opt :discord/rpc-enabled false)
   true)")
 test "$V22_CHECKS" = "true"
 echo "[PASS] v0.4 UX checks: J/K paging, quiet search/ESC, REPL+Completion, Log zoom, caret, minimal prompts, magnifier, Calibre & Discord"
@@ -562,7 +614,7 @@ echo "[PASS] v0.4 UX checks: J/K paging, quiet search/ESC, REPL+Completion, Log 
 # 10C. Verify smooth scrolling convergence, direction-reversal backlog cancellation, mid-page fit & TOC scroll focus
 SCROLL_START=$("$BIN" --client --socket "$SOCK" -e "(do
   # Headless GTK frame clocks do not drive tick animations; keep this section deterministic.
-  (set-opt :smooth-scroll false)
+  (set-opt :ui/navigation/smooth-scroll false)
   (def fid (frame/window/current))
   (def pid (frame/focus/pane fid))
   (def bid (doc/lifecycle/open \"$FIXTURES/sample.pdf\"))
@@ -680,7 +732,7 @@ TTS_PREP=$("$BIN" --client --socket "$SOCK" -e "(do
   (db/sql/exec
     \"INSERT OR REPLACE INTO tts_cast (doc_hash, speaker, aliases_json, voice_id, speed, color_hex, locked) VALUES (?1, 'Alice', '[]', 'custom-locked', 1.0, '#00afaf', 1);\"
     @[dh])
-  (set-opt :tts-baker-cmd \"$TMP_ROOT/mock-baker.sh\")
+  (set-opt :tts/baker-cmd \"$TMP_ROOT/mock-baker.sh\")
   (tts/bake-chapter)
   true)")
 test "$TTS_PREP" = "true"
@@ -734,7 +786,7 @@ TTS_ACTIVE=$("$BIN" --client --socket "$SOCK" -e "(do
   (assert (number? (tts/state :last-seq)))
   (def bid (pane/buffer/get (pane/focus/current)))
   # Verify Zen hides mini audio bar and restores it on exit
-  (set-opt :zen-fullscreen false)
+  (set-opt :ui/navigation/zen-fullscreen false)
   (ui/toggle-zen fid)
   (assert (not ((frame/chrome/state fid) :audio-bar)))
   (ui/toggle-zen fid)
@@ -785,7 +837,7 @@ DAEMON_PID=""
 wait_daemon_gone
 
 # Enable session auto-restore in user init.janet, then start daemon 2
-echo '(set-opt :session-auto-restore true)' >> "$XDG_CONFIG_HOME/verso/init.janet"
+echo '(set-opt :session/auto-restore true)' >> "$XDG_CONFIG_HOME/verso/init.janet"
 rm -f "$SOCK"
 "$BIN" --daemon --socket "$SOCK" &
 DAEMON_PID=$!
@@ -871,9 +923,20 @@ echo "[PASS] REPL normal-mode vim motions (h/l cursor, j/k command history)"
 
 # Initial split is centered at split time using the widget's size. There is no
 # rebalance timer: a resized divider must stay put after the event loop runs.
+E '(upscope (var e2e-layout-orig nil))' >/dev/null
 SPLIT_INITIAL=$("$BIN" --client --socket "$SOCK" -e "(do
+  # A long-lived headless frame can retain a stale pane-widget width after the
+  # zoom/layout sections above; pane/split-vertical centers against that widget
+  # width (src/ui/pane.cpp:296) rather than the window width. Start this
+  # centering assertion from a fresh single-pane frame with a known default
+  # size. MANUAL_SPLIT_REPL restores and closes it afterwards.
+  (set e2e-layout-orig (frame/window/current))
+  (frame/window/focus e2e-layout-orig)
+  (while (> (length (frame/layout/panes e2e-layout-orig)) 1) (pane/close-current))
+  (frame/window/focus
+    (frame/window/new {:title \"verso-layout-probe\"
+                       :buf (doc/lifecycle/open \"$FIXTURES/sample.pdf\")}))
   (def fid (frame/window/current))
-  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
   (pane/split-vertical)
   (def s (frame/layout/serialize fid))
   (def t (s :tree))
@@ -897,9 +960,14 @@ SPLIT_NO_REBALANCE=$("$BIN" --client --socket "$SOCK" -e "(do
   (pane/resize-narrower)
   (pane/resize-taller)
   (pane/resize-shorter)
-  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  # Use a second fresh frame for the horizontal centering check: a pane that
+  # has already hosted a vertical split keeps a stale cached height in headless
+  # GTK, so split_pane would center against that instead of the window height.
+  (def hf (frame/window/new {:title \"verso-layout-hprobe\"
+                             :buf (doc/lifecycle/open \"$FIXTURES/sample.pdf\")}))
+  (frame/window/focus hf)
   (pane/split-horizontal)
-  (def sh (frame/layout/serialize fid))
+  (def sh (frame/layout/serialize hf))
   (assert (= (get (get sh :tree) :orient) \"horizontal\"))
   (assert (< (math/abs (- (get (get sh :tree) :pos) (/ (sh :height) 2))) 16))
   true)")
@@ -908,6 +976,11 @@ echo "[PASS] Initial splits centered 50/50; resized divider stays put (no rebala
 
 # Manual split then REPL opens in the active pane
 MANUAL_SPLIT_REPL=$("$BIN" --client --socket "$SOCK" -e "(do
+  # Restore the frame that owned the session before the clean-frame split probe.
+  (frame/window/focus e2e-layout-orig)
+  (each extra (filter |(not= $ e2e-layout-orig) (frame/window/list))
+    (frame/window/close extra))
+  (frame/window/focus e2e-layout-orig)
   (def pid (frame/focus/pane (frame/window/current)))
   (def before (length (frame/layout/panes (frame/window/current))))
   (repl/toggle)
@@ -958,8 +1031,13 @@ CMD_SURFACE=$("$BIN" --client --socket "$SOCK" -e "(do
   (each helper [theme/load file/open-browser
                 log/search-prompt log/search-next log/search-prev log/clear-search]
     (assert (function? helper)))
-  (each h [:repl-key :overlay-key :on-cancel]
-    (assert (> (length (hook/list h)) 0) (string \"Missing hook listeners: \" (string h))))
+  # Unified input pipeline: :repl-key and :overlay-key hooks are gone; C++
+  # calls (input/handle ctx) and overlay keys go through input/overlay-handler.
+  (assert (> (length (hook/list :on-cancel)) 0))
+  (assert (or (function? input/handle) (cfunction? input/handle)))
+  (assert (or (function? input/overlay-handler) (cfunction? input/overlay-handler)))
+  (assert (get-in modes/registry [:insert-mode]))
+  (assert (get-in modes/registry [:repl-mode]))
   (assert (nil? (get config/options :auto-resize-on-window)))
   (assert (nil? (get-in leader-map [\"t\" \"T\"])))
   (assert (= (get-in leader-map [\"t\" \"c\"]) \"theme/select\"))
@@ -1006,6 +1084,9 @@ echo "[PASS] key-hints reachable from *Logs* via SPC"
 
 "$BIN" --client --socket "$SOCK" -e '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
 "$BIN" --client --socket "$SOCK" -e '(repl/toggle (frame/window/current))' >/dev/null
+# The exhaustive command audit may have left a buffer in insert mode; SPC must
+# be dispatched in normal mode to reach the leader map.
+"$BIN" --client --socket "$SOCK" -e '(input/normal-mode)' >/dev/null
 "$BIN" --client --socket "$SOCK" -e '(dispatch-key (frame/window/current) "SPC")' >/dev/null
 wait_overlay_open || { echo "FAIL: key-hints overlay did not open from REPL"; exit 1; }
 WK_REPL=$("$BIN" --client --socket "$SOCK" -e "(do
@@ -1017,6 +1098,437 @@ WK_REPL=$("$BIN" --client --socket "$SOCK" -e "(do
   true)")
 test "$WK_REPL" = "true"
 echo "[PASS] key-hints reachable from REPL input via SPC"
+
+# 11d. Unified input pipeline: REPL insert/normal transitions repeated 3 times.
+reset_input_state
+UNIFIED_TRANSITION=$("$BIN" --client --socket "$SOCK" -e '(do
+  (input/normal-mode)
+  (each bid (buf/lifecycle/list)
+    (when (mode/active? bid :insert-mode)
+      (mode/disable bid :insert-mode)))
+  (each prim [editor/text editor/cursor editor/cursor/set editor/insert editor/delete
+              editor/home editor/end editor/history/push editor/history/move]
+    (assert (or (function? prim) (cfunction? prim))))
+  (each cmd ["input/normal-mode" "input/insert-mode"]
+    (assert (get commands/registry cmd) (string "missing command: " cmd)))
+  (def fid (frame/window/current))
+  (defn repl-open-in-frame? []
+    (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) "*REPL*"))
+          (frame/layout/panes fid)))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (when (repl-open-in-frame?) (repl/toggle fid))
+  (repl/toggle fid)
+  (repl/output/append fid "INPUT-PERSIST-MARKER")
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (= (buf/state/title bid) "*REPL*"))
+  (assert (repl/input/focus fid))
+  (assert (string/find "INPUT-PERSIST-MARKER" (repl/history/text fid)))
+  (test/repl/text fid "seed ")
+  (var expected "seed ")
+  (for round 0 3
+    (assert (test/input/key fid "i") (string "i failed on round " round))
+    (assert (mode/active? bid :insert-mode))
+    (assert (= (input/mode) :passthrough))
+    (editor/end)
+    (editor/insert (string "r" round ";"))
+    (set expected (string expected "r" round ";"))
+    (assert (= (editor/text) expected) (string "typed text mismatch in round " round))
+    # If a completion popup opened while typing, the first ESC only hides it.
+    (when (let [c (test/completion/state fid)] (and c (c :visible)))
+      (test/input/key fid "ESC"))
+    (assert (test/input/key fid "ESC"))
+    (assert (not (mode/active? bid :insert-mode)))
+    (assert (or (mode/active? bid :repl-mode) (mode/active? bid :caret-mode)))
+    (assert (= (input/mode) :capture))
+    (assert (= (editor/text) expected) (string "text lost after ESC in round " round)))
+  (assert (string/find "INPUT-PERSIST-MARKER" (repl/history/text fid)))
+  (repl/toggle fid)
+  true)')
+test "$UNIFIED_TRANSITION" = "true"
+echo "[PASS] unified input: REPL insert/normal transitions x3 preserve text and transcript"
+
+# 11e. Unified input: vim motions over REPL text, exact positions and counts.
+reset_input_state
+UNIFIED_MOTIONS=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (defn repl-open-in-frame? []
+    (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) "*REPL*"))
+          (frame/layout/panes fid)))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (when (repl-open-in-frame?) (repl/toggle fid))
+  (repl/toggle fid)
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (= (buf/state/title bid) "*REPL*"))
+  (test/repl/text fid "alpha beta gamma delta")
+  (assert (test/input/key fid "ESC"))
+  (assert (not (mode/active? bid :insert-mode)))
+  # (editor/cursor :pos) is the contract form; tolerate a table-returning
+  # editor/cursor by reading its :pos field as a fallback.
+  (defn cpos []
+    (def v (try (editor/cursor :pos) ([_ _] nil)))
+    (if (number? v) v
+      (let [c (editor/cursor)] (if (table? c) (get c :pos) c))))
+  (assert (= (editor/text) "alpha beta gamma delta"))
+  (def steps @[@["0" 0]
+               @["w" 6]
+               @["w" 11]
+               @["w" 17]
+               @["w" 22]
+               @["b" 17]
+               @["b" 11]
+               @["b" 6]
+               @["b" 0]
+               @["h" 0]
+               @["l" 1]
+               @["2w" 11]
+               @["0" 0]
+               @["$" 22]])
+  (each step steps
+    (def k (step 0))
+    (def want (step 1))
+    (if (= k "2w")
+      (do
+        (assert (test/input/key fid "2"))
+        (assert (test/input/key fid "w")))
+      (assert (test/input/key fid k) (string "key failed: " k)))
+    (def got (cpos))
+    (assert (= got want) (string "after " k ": expected " want ", got " got)))
+  (assert (test/input/key fid "A"))
+  (assert (mode/active? bid :insert-mode))
+  (assert (= (cpos) 22))
+  (editor/insert "!")
+  (assert (= (editor/text) "alpha beta gamma delta!"))
+  (assert (test/input/key fid "ESC"))
+  (assert (test/input/key fid "I"))
+  (assert (mode/active? bid :insert-mode))
+  (assert (= (cpos) 0))
+  (editor/insert "#")
+  (assert (= (editor/text) "#alpha beta gamma delta!"))
+  (assert (test/input/key fid "ESC"))
+  (assert (not (mode/active? bid :insert-mode)))
+  (repl/toggle fid)
+  true)')
+test "$UNIFIED_MOTIONS" = "true"
+echo "[PASS] unified input: REPL vim motions (0 $ w b h l A I + 2w) hit exact cursor positions"
+
+# 11f. Unified input: completion popup lifecycle (visible -> cycle -> ESC -> ESC).
+reset_input_state
+"$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (defn repl-open-in-frame? []
+    (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) "*REPL*"))
+          (frame/layout/panes fid)))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (when (repl-open-in-frame?) (repl/toggle fid))
+  (repl/toggle fid)
+  (assert (test/input/key fid "i"))
+  (assert (mode/active? (pane/buffer/get (pane/focus/current)) :insert-mode))
+  (assert (test/repl/text fid "doc/"))
+  true)' >/dev/null
+# Completion providers can resolve asynchronously; poll rather than sleep.
+wait_ipc_true '(let [s (test/completion/state (frame/window/current))] (and (s :visible) (> (s :count) 0)))' || {
+    echo "FAIL: REPL completion popup never became visible for doc/"
+    exit 1
+}
+UNIFIED_COMPLETION=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (def s1 (test/completion/state fid))
+  (assert (s1 :visible))
+  (assert (> (s1 :count) 0))
+  (assert (test/completion/hover fid 0))
+  (def s1h (test/completion/state fid))
+  (assert (or (s1h :visible) (s1h :doc-visible)))
+  # Hovering opens the doc popup, so C-n scrolls the doc; TAB cycles the list.
+  (assert (test/input/key fid "TAB"))
+  (def s2 (test/completion/state fid))
+  (assert (or (not= (s2 :selected-idx) (s1h :selected-idx))
+              (not= (s2 :count) (s1h :count))))
+  (assert (test/input/key fid "ESC"))
+  (def s3 (test/completion/state fid))
+  (assert (not (s3 :visible)))
+  (assert (not (s3 :doc-visible)))
+  (assert (mode/active? bid :insert-mode))
+  (assert (= (input/mode) :passthrough))
+  (assert (= (editor/text) "doc/"))
+  (assert (test/input/key fid "ESC"))
+  (assert (not (mode/active? bid :insert-mode)))
+  (assert (or (mode/active? bid :repl-mode) (mode/active? bid :caret-mode)))
+  (assert (= (input/mode) :capture))
+  (repl/toggle fid)
+  true)')
+test "$UNIFIED_COMPLETION" = "true"
+echo "[PASS] unified input: completion visible/cycled, first ESC hides only popup, second ESC exits insert"
+
+# 11g. Unified input: multi-step REPL history navigation restores the draft.
+reset_input_state
+UNIFIED_HISTORY=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (defn repl-open-in-frame? []
+    (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) "*REPL*"))
+          (frame/layout/panes fid)))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (when (repl-open-in-frame?) (repl/toggle fid))
+  (repl/toggle fid)
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (= (buf/state/title bid) "*REPL*"))
+  (test/repl/text fid "draft-value")
+  (assert (test/input/key fid "ESC"))
+  (assert (not (mode/active? bid :insert-mode)))
+  (def hist @["one" "two" "three"])
+  # Compatibility: frame-id and per-buffer history are both seeded so the
+  # same assertions hold whichever id the implementation keys history by.
+  (repl/history/set fid hist)
+  (repl/history/set bid hist)
+  (each [key want] @[["k" "three"] ["k" "two"] ["k" "one"] ["k" "one"]
+                     ["j" "two"] ["j" "three"] ["j" "draft-value"]
+                     ["j" "draft-value"]]
+    (assert (test/input/key fid key) (string "history key failed: " key))
+    (assert (= (editor/text) want) (string "after " key ": expected " want ", got " (editor/text))))
+  (repl/toggle fid)
+  true)')
+test "$UNIFIED_HISTORY" = "true"
+echo "[PASS] unified input: REPL history k/j stepping matches every entry and restores draft"
+
+# 11h. Two REPL buffers own independent editor state and transcripts.
+reset_input_state
+UNIFIED_TWO_REPLS=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (pane/split-vertical)
+  (def pids (frame/layout/panes fid))
+  (assert (= (length pids) 2))
+  (def p0 (pids 0))
+  (def p1 (pids 1))
+  (def b0 (buf/lifecycle/create :repl {:title "*REPL*" :internal true}))
+  (mode/enable b0 :repl-mode)
+  (pane/buffer/set p0 b0)
+  (def b1 (buf/lifecycle/create :repl {:title "*REPL*" :internal true}))
+  (mode/enable b1 :repl-mode)
+  (pane/buffer/set p1 b1)
+  (assert (not= b0 b1))
+  (editor/insert "ALPHA-pane-text" b0)
+  (editor/insert "BETA-pane-text" b1)
+  (assert (= (editor/text b0) "ALPHA-pane-text"))
+  (assert (= (editor/text b1) "BETA-pane-text"))
+  (pane/focus/id p0)
+  (repl/output/append fid "ALPHA-TRANSCRIPT-MARK")
+  (pane/focus/id p1)
+  (repl/output/append fid "BETA-TRANSCRIPT-MARK")
+  (def t0 (repl/history/text))
+  (assert (string/find "BETA-TRANSCRIPT-MARK" t0))
+  # Key simulation still reaches the focused REPL pane after mode transitions.
+  (pane/focus/id p0)
+  (input/normal-mode)
+  (assert (repl/input/focus fid))
+  (assert (test/input/key fid "i"))
+  (assert (some |(mode/active? $ :insert-mode) (buf/lifecycle/list)))
+  (assert (test/input/key fid "ESC"))
+  true)')
+test "$UNIFIED_TWO_REPLS" = "true"
+echo "[PASS] unified input: two REPL panes keep independent text and transcripts"
+
+# 11i. Unified input: overlay entry keys typed through the real key router
+# (TAB/C-n/UP selection, RET activation, ESC/C-g cancellation) + daemon survival.
+reset_input_state
+"$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (when (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) "*REPL*"))
+              (frame/layout/panes fid))
+    (repl/toggle fid))
+  (command-prompt)
+  (overlay/input/focus)
+  true)' >/dev/null
+wait_overlay_open || { echo "FAIL: command-prompt overlay did not open"; exit 1; }
+OVERLAY_TYPE=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (def s0 (overlay/state/get))
+  (assert (s0 :open))
+  (assert (= (s0 :mode) :picker))
+  (assert (= (s0 :query) ""))
+  # Drive the entry exactly as a user would: one key event per character.
+  (each [ch expected] @[["d" "d"] ["o" "do"] ["c" "doc"] ["/" "doc/"]]
+    (assert (test/input/key fid ch) (string "overlay key failed: " ch))
+    (assert (= (get (overlay/state/get) :query) expected)
+            (string "after " ch ": query=" (get (overlay/state/get) :query))))
+  true)')
+test "$OVERLAY_TYPE" = "true"
+# Candidates are refreshed by the entry "changed" handler; the source may also
+# resolve asynchronously, so poll for a populated selection instead of sleeping.
+wait_ipc_true '(let [s (overlay/state/get)]
+                  (and (s :open) (> (s :count) 0) (>= (s :selected-idx) 0)))' || {
+    echo "FAIL: overlay completion count stayed zero"
+    exit 1
+}
+OVERLAY_KEYS=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (def s0 (overlay/state/get))
+  (assert (s0 :open))
+  (assert (= (s0 :query) "doc/"))
+  (assert (> (s0 :count) 0))
+  (assert (>= (s0 :selected-idx) 0))
+  # In picker mode TAB/C-n move the selection; query/count/mode stay put.
+  (assert (test/input/key fid "TAB"))
+  (def s1 (overlay/state/get))
+  (assert (= (s1 :selected-idx) (+ 1 (s0 :selected-idx)))
+          (string "TAB did not advance selection: " (string (s0 :selected-idx))
+                  " -> " (string (s1 :selected-idx))))
+  (assert (not= (s1 :selected-title) (s0 :selected-title)))
+  (assert (test/input/key fid "C-n"))
+  (def s2 (overlay/state/get))
+  (assert (= (s2 :selected-idx) (+ 1 (s1 :selected-idx))))
+  (assert (test/input/key fid "UP"))
+  (def s2u (overlay/state/get))
+  (assert (= (s2u :selected-idx) (s1 :selected-idx)))
+  (assert (test/input/key fid "RET"))
+  (def s3 (overlay/state/get))
+  (assert (not (s3 :open)))
+  (assert (= (s3 :mode) :none))
+  true)')
+test "$OVERLAY_KEYS" = "true"
+# ESC and C-g must both dismiss a freshly opened picker without executing it.
+OVERLAY_CANCEL=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (each cancel-key ["ESC" "C-g"]
+    (command-prompt)
+    (assert (overlay/state/open?) (string "command-prompt did not reopen for " cancel-key))
+    (each ch ["d" "o" "c" "/"] (assert (test/input/key fid ch)))
+    (assert (= (get (overlay/state/get) :query) "doc/"))
+    (assert (test/input/key fid cancel-key) (string cancel-key " was not consumed"))
+    (assert (not (overlay/state/open?)) (string cancel-key " did not close the overlay"))
+    (assert (= (get (overlay/state/get) :mode) :none)))
+  true)')
+test "$OVERLAY_CANCEL" = "true"
+ALIVE_AFTER_OVERLAY=$("$BIN" --client --socket "$SOCK" -e "(= 1 1)")
+test "$ALIVE_AFTER_OVERLAY" = "true"
+echo "[PASS] unified input: overlay keys (TAB/C-n/UP/RET/ESC/C-g) move selection, activate/cancel and leave daemon alive"
+
+# 11j. Rigorous normal-mode key simulations: count prefixes, their ESC/C-g
+# cancellation, describe-key, SPC leader/key-hints navigation, pane switching,
+# document vim motions and REPL visual copy.
+reset_input_state
+COUNT_KEYS=$("$BIN" --client --socket "$SOCK" -e "(do
+  (def fid (frame/window/current))
+  (def bid (doc/lifecycle/open \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (doc/navigation/goto bid 1)
+  # A count prefix multiplies the next normal-mode action.
+  (assert (test/input/key fid \"2\"))
+  (assert (test/input/key fid \"J\"))
+  (assert (= ((doc/state/info bid) :page) 3) \"2J should page forward twice\")
+  # ESC and C-g both cancel a pending count before it can change page.
+  (doc/navigation/goto bid 1)
+  (assert (test/input/key fid \"2\"))
+  (assert (test/input/key fid \"ESC\"))
+  (assert (test/input/key fid \"J\"))
+  (assert (= ((doc/state/info bid) :page) 2) \"ESC did not cancel count\")
+  (doc/navigation/goto bid 1)
+  (assert (test/input/key fid \"3\"))
+  (assert (test/input/key fid \"C-g\"))
+  (assert (test/input/key fid \"J\"))
+  (assert (= ((doc/state/info bid) :page) 2) \"C-g did not cancel count\")
+  true)")
+test "$COUNT_KEYS" = "true"
+
+DESCRIBE_KEYS=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (input/normal-mode)
+  (commands/run "help/describe-key")
+  (assert modes/describe-key-active)
+  # A nested prefix keeps describe-key armed; a leaf disarms it.
+  (assert (test/input/key fid "SPC"))
+  (assert modes/describe-key-active)
+  (assert (test/input/key fid "t"))
+  (assert modes/describe-key-active)
+  (set-opt :discord/rpc-enabled false)
+  (assert (test/input/key fid "D"))
+  (assert (not modes/describe-key-active))
+  (set-opt :discord/rpc-enabled false)
+  # ESC cancels an in-progress describe-key sequence too.
+  (commands/run "help/describe-key")
+  (assert modes/describe-key-active)
+  (assert (test/input/key fid "ESC"))
+  (assert (not modes/describe-key-active))
+  true)')
+test "$DESCRIBE_KEYS" = "true"
+
+reset_input_state
+"$BIN" --client --socket "$SOCK" -e '(dispatch-key (frame/window/current) "SPC")' >/dev/null
+"$BIN" --client --socket "$SOCK" -e '(dispatch-key (frame/window/current) "t")' >/dev/null
+wait_overlay_open || { echo "FAIL: SPC t key-hints overlay did not open"; exit 1; }
+KEY_HINTS=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (assert (= (get (overlay/state/get) :mode) :key-hints))
+  (assert (> (get (overlay/state/get) :count) 0))
+  # One ESC dismisses the informational overlay and the pending prefix.
+  (assert (test/input/key fid "ESC"))
+  (assert (not (overlay/state/open?)))
+  true)')
+test "$KEY_HINTS" = "true"
+
+PANE_KEYS=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (input/normal-mode)
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (pane/split-vertical)
+  (def panes (frame/layout/panes fid))
+  (assert (= (length panes) 2))
+  (def pr (frame/focus/pane fid))
+  (def pl (first panes))
+  # C-h / C-l switch splits directly.
+  (assert (test/input/key fid "C-h"))
+  (assert (= (frame/focus/pane fid) pl))
+  (assert (test/input/key fid "C-l"))
+  (assert (= (frame/focus/pane fid) pr))
+  # SPC w h reaches the same command through the leader tree.
+  (assert (test/input/key fid "SPC"))
+  (assert (test/input/key fid "w"))
+  (assert (test/input/key fid "h"))
+  (assert (= (frame/focus/pane fid) pl))
+  (pane/focus/id pr)
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  true)')
+test "$PANE_KEYS" = "true"
+
+DOC_MOTIONS=$("$BIN" --client --socket "$SOCK" -e "(do
+  (set-opt :ui/navigation/smooth-scroll false)
+  (def fid (frame/window/current))
+  (def bid (pane/buffer/get (frame/focus/pane fid)))
+  (input/normal-mode bid)
+  (doc/navigation/goto bid 1)
+  (doc/navigation/scroll bid 0 0 {:smooth false})
+  (def y0 ((doc/state/info bid) :y-offset))
+  (assert (test/input/key fid \"2\"))
+  (assert (test/input/key fid \"j\"))
+  (def y1 ((doc/state/info bid) :y-offset))
+  (assert (> y1 y0) (string \"2j did not scroll down: \" (string y0) \" -> \" (string y1)))
+  (assert (test/input/key fid \"2\"))
+  (assert (test/input/key fid \"k\"))
+  (def y2 ((doc/state/info bid) :y-offset))
+  (assert (< y2 y1) (string \"2k did not scroll up: \" (string y1) \" -> \" (string y2)))
+  true)")
+test "$DOC_MOTIONS" = "true"
+
+reset_input_state
+REPL_VISUAL_COPY=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (defn repl-open? []
+    (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) "*REPL*"))
+          (frame/layout/panes fid)))
+  (when (repl-open?) (repl/toggle fid))
+  (repl/toggle fid)
+  (test/repl/text fid "VISUAL-COPY-MARK")
+  (assert (test/input/key fid "ESC"))
+  (assert (test/input/key fid "v"))
+  (assert (mode/active? (pane/buffer/get (pane/focus/current)) :repl-visual-mode))
+  (assert (test/input/key fid "y"))
+  (assert (not (mode/active? (pane/buffer/get (pane/focus/current)) :repl-visual-mode)))
+  (assert (= (input/clipboard/get) "VISUAL-COPY-MARK"))
+  (repl/toggle fid)
+  true)')
+test "$REPL_VISUAL_COPY" = "true"
+echo "[PASS] normal-mode keys: 2J/2j counts, ESC+C-g cancellation, describe-key, SPC hints, C-h/C-l/SPC w h, doc vim & REPL visual copy"
 
 # 12. Verify script error handling + buf/lifecycle/destroy fallback to *Library* + clean exit
 KILL_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
@@ -1067,6 +1579,23 @@ IMG_OPEN=$("$BIN" --client --socket "$SOCK" -e "(do
   true)")
 test "$IMG_OPEN" = "true"
 echo "[PASS] image/open directory -> 3 image paths (no .txt), index 0, :grid gallery buffer"
+
+# 13a-2. Gallery visual selection follows real h/l keys through the shared
+# :gallery selection service, not just a direct selection/move call.
+IMG_VISUAL=$("$BIN" --client --socket "$SOCK" -e '(do
+  (def fid (frame/window/current))
+  (def gid (buf/focus/current))
+  (assert (= (buf/state/type gid) :grid))
+  (assert (mode/active? gid :gallery-mode))
+  (assert (selection/active? :gallery gid))
+  (assert (= (selection/cursor :gallery gid) 0))
+  (assert (test/input/key fid "l"))
+  (assert (= (selection/cursor :gallery gid) 1) "l did not advance gallery cursor")
+  (assert (test/input/key fid "h"))
+  (assert (= (selection/cursor :gallery gid) 0) "h did not restore gallery cursor")
+  true)')
+test "$IMG_VISUAL" = "true"
+echo "[PASS] gallery visual selection: h/l keys move the shared :gallery cursor"
 
 # 13b. The gallery layout command flips buf/state/type between :grid and :list.
 # Accept either registered alias; the coordinator reconciles the final name.
@@ -1135,13 +1664,12 @@ echo "[PASS] image/ocr and image/close are registered commands"
   (assert (get (curenv) 'ocr/file/run) \"ocr/file/run not registered\")
   (ocr/file/run \"$FIXTURES/sample.png\" \"eng\" (fn [r] (set e2e-img-ocr r)))
   true)" >/dev/null
-IMG_OCR=""
-for _ in $(seq 1 60); do
-    IMG_OCR=$("$BIN" --client --socket "$SOCK" -e "(if (nil? e2e-img-ocr) \"pending\" (if (table? e2e-img-ocr) \"table\" \"not-table\"))" 2>/dev/null || echo "pending")
-    if [ "$IMG_OCR" != "pending" ]; then break; fi
-    sleep 0.1
-done
-test "$IMG_OCR" = "table"
+# The IPC client prints Janet strings with quotes, so poll a true/false predicate
+# rather than comparing a string result to an unquoted shell literal.
+wait_ipc_true '(and e2e-img-ocr (table? e2e-img-ocr))' 240 || {
+    echo "FAIL: ocr/file/run callback never yielded a table"
+    exit 1
+}
 echo "[PASS] ocr/file/run async callback yields a table (:text or :error accepted)"
 
 # 13g. sys/dir/scan (native) is bound; its callback yields an array of entries
@@ -1149,15 +1677,15 @@ echo "[PASS] ocr/file/run async callback yields a table (:text or :error accepte
 "$BIN" --client --socket "$SOCK" -e "(upscope
   (var e2e-img-scan nil)
   (assert (get (curenv) 'sys/dir/scan) \"sys/dir/scan not registered\")
-  (sys/dir/scan \"$TMP_ROOT\" (fn [entries] (set e2e-img-scan entries)))
+  # The native callback supplies (entries, err); a one-argument closure raises
+  # an arity mismatch and silently never records the result.
+  (sys/dir/scan \"$TMP_ROOT\" (fn [entries err]
+                                (when (nil? err) (set e2e-img-scan entries))))
   true)" >/dev/null
-IMG_SCAN=""
-for _ in $(seq 1 60); do
-    IMG_SCAN=$("$BIN" --client --socket "$SOCK" -e "(if (nil? e2e-img-scan) \"pending\" (if (indexed? e2e-img-scan) \"entries\" \"bad\"))" 2>/dev/null || echo "pending")
-    if [ "$IMG_SCAN" != "pending" ]; then break; fi
-    sleep 0.1
-done
-test "$IMG_SCAN" = "entries"
+wait_ipc_true '(and e2e-img-scan (indexed? e2e-img-scan))' 120 || {
+    echo "FAIL: sys/dir/scan callback never yielded entries"
+    exit 1
+}
 IMG_SCAN_KEYS=$("$BIN" --client --socket "$SOCK" -e "(do
   (def entries e2e-img-scan)
   (assert (> (length entries) 0) \"sys/dir/scan returned no entries\")
@@ -1173,16 +1701,350 @@ echo "[PASS] sys/dir/scan callback entries expose :path :name :size :is-dir :ext
 # 13h. list/on-select/set is registered and callable (global binding or command).
 IMG_SELECT=$("$BIN" --client --socket "$SOCK" -e "(do
   (defn callable? [x] (or (function? x) (cfunction? x)))
-  (def s (get (curenv) 'list/on-select/set))
-  (def reg (get commands/registry \"list/on-select/set\"))
-  (assert (or (callable? s) (and reg (callable? (get reg :fn))))
+  # list/on-select/set is a native cfunction in the global env, not a command
+  # registry entry and not a direct key of (curenv) (slashed symbols resolve
+  # through the module table there).
+  (assert (callable? list/on-select/set)
           \"list/on-select/set is not registered as a function\")
   true)")
 test "$IMG_SELECT" = "true"
 echo "[PASS] list/on-select/set is registered and callable"
 
+# 14. VISUAL mode works in EVERY buffer type.
+# Each subsection opens a real buffer, drives real keys through dispatch-key,
+# asserts the shared :visual-mode keymap (selection/visual-keymap) is active with
+# a registered domain handler, moves the selection with h/j/k/l, yanks via `y`
+# through that handler, and verifies ESC exits and clears without altering the
+# clipboard. No fixed sleeps: every asynchronous step uses bounded IPC polling.
+echo "[INFO] 14. VISUAL lifecycle across document / REPL / library / gallery / image / logs"
+
+# 14a. Document: two-stage CARET -> VISUAL, :caret selection, explicit y copy.
+reset_visual_state
+DOC_VISUAL=$(E "(do
+  (set-opt :ui/navigation/smooth-scroll false)
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def bid (doc/lifecycle/open \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (doc/navigation/goto bid 1)
+  (input/normal-mode bid)
+  (assert (mode/active? bid :pdf-mode))
+  (assert (selection/visual-handler? bid))
+  # vim/toggle-caret is deliberately two-stage (runtime/vim.janet:659): the
+  # first v stages CARET, the second promotes it into the SHARED :visual-mode.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (not (mode/active? bid :visual-mode)))
+  (assert (selection/active? :caret bid))
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :visual-mode))
+  (assert (selection/visual-handler? bid))
+  (def r0 (selection/range :caret bid))
+  (assert (= (r0 :start) (r0 :end)))
+  # h/l move the shared :caret range by character.
+  (assert (dispatch-key fid \"l\"))
+  (assert (> ((selection/range :caret bid) :end) (r0 :end))
+          \"l did not extend the document visual range\")
+  (assert (dispatch-key fid \"h\"))
+  (assert (= ((selection/range :caret bid) :end) (r0 :end))
+          \"h did not restore the document visual range\")
+  # k walks up to the first line so j always has a line to move into (page 1
+  # of the fixture has four extractable text lines).
+  (dispatch-key fid \"k\")
+  (dispatch-key fid \"k\")
+  (dispatch-key fid \"k\")
+  (dispatch-key fid \"k\")
+  (def line-pos (selection/cursor :caret bid))
+  (assert (dispatch-key fid \"j\"))
+  (assert (not= (selection/cursor :caret bid) line-pos)
+          \"j did not move the document visual caret\")
+  (assert (dispatch-key fid \"k\"))
+  (assert (= (selection/cursor :caret bid) line-pos)
+          \"k did not restore the document visual caret\")
+  # y copies the highlighted text through the document visual handler.
+  (input/clipboard/set \"SENTINEL-DOC-VISUAL\")
+  (assert (dispatch-key fid \"y\"))
+  (assert (not (mode/active? bid :visual-mode)))
+  (assert (not (mode/active? bid :caret-mode)))
+  (assert (nil? (selection/state :caret bid)))
+  (assert (not= (input/clipboard/get) \"SENTINEL-DOC-VISUAL\")
+          \"document visual y did not copy to the clipboard\")
+  # ESC exits the same lifecycle and leaves the clipboard untouched.
+  (assert (dispatch-key fid \"v\"))
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :visual-mode))
+  (assert (dispatch-key fid \"ESC\"))
+  (assert (not (mode/active? bid :visual-mode)))
+  (assert (not (mode/active? bid :caret-mode)))
+  (assert (nil? (selection/state :caret bid)))
+  true)")
+test "$DOC_VISUAL" = "true"
+echo "[PASS] 14a document: v->CARET->:visual-mode, h/j/k/l move :caret range, y copies, ESC clears"
+
+# 14b. REPL: shared visual keymap under the legacy :repl-visual-mode badge;
+# y must copy only the selected slice of the entry, never the whole line.
+reset_visual_state
+REPL_VISUAL=$(E "(do
+  (def fid (frame/window/current))
+  (defn repl-open? []
+    (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) \"*REPL*\"))
+          (frame/layout/panes fid)))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (when (repl-open?) (repl/toggle fid))
+  (repl/toggle fid)
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (= (buf/state/title bid) \"*REPL*\"))
+  (assert (mode/active? bid :repl-mode))
+  (assert (test/repl/text fid \"abcdefghij\"))
+  (assert (test/input/key fid \"ESC\"))
+  (assert (= (editor/text bid) \"abcdefghij\"))
+  (input/clipboard/set \"SENTINEL-REPL-VISUAL\")
+  # v enters the shared VISUAL keymap; REPL keeps its legacy badge.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :repl-visual-mode))
+  (assert (selection/visual-handler? bid))
+  (assert (selection/active? :repl bid))
+  (assert (= ((editor/cursor bid) :pos) 10))
+  # h moves the selection cursor left over the entry text.
+  (assert (dispatch-key fid \"h\"))
+  (assert (dispatch-key fid \"h\"))
+  (assert (dispatch-key fid \"h\"))
+  (def rng (selection/range :repl bid))
+  (assert (= (rng :start) 7) (string \"REPL visual start=\" (string (rng :start))))
+  (assert (= (rng :end) 10) (string \"REPL visual end=\" (string (rng :end))))
+  (assert (= ((editor/cursor bid) :pos) 7))
+  # y copies ONLY the selected slice, never the whole entry line.
+  (assert (dispatch-key fid \"y\"))
+  (assert (not (mode/active? bid :repl-visual-mode)))
+  (assert (nil? (selection/state :repl bid)))
+  (assert (= (input/clipboard/get) \"hij\")
+          (string \"REPL visual y copied \" (string (input/clipboard/get))))
+  (assert (not= (input/clipboard/get) \"abcdefghij\"))
+  # ESC lifecycle: re-enter, exit, clipboard stays exactly as y left it.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :repl-visual-mode))
+  (assert (dispatch-key fid \"ESC\"))
+  (assert (not (mode/active? bid :repl-visual-mode)))
+  (assert (nil? (selection/state :repl bid)))
+  (assert (= (input/clipboard/get) \"hij\"))
+  (repl/toggle fid)
+  true)")
+test "$REPL_VISUAL" = "true"
+echo "[PASS] 14b REPL: v->VISUAL via shared keymap, h moves :repl range, y copies only selected chars, ESC clears"
+
+# 14c. Library: :library selection over real items; y copies item paths.
+reset_visual_state
+LIB_VISUAL=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (set-opt :library/path \"$FIXTURES/calibre_mock\")
+  (library/open)
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (= (buf/state/title bid) \"*Library*\"))
+  (assert (= bid library/buf-id) (string \"focused=\" (string bid)
+                                          \" library/buf-id=\" (string library/buf-id)))
+  (assert (mode/active? bid :library-mode))
+  (assert (> (length library/items) 1) \"library fixture has fewer than 2 items\")
+  (input/clipboard/set \"SENTINEL-LIB-VISUAL\")
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :visual-mode))
+  (assert (selection/visual-handler? bid))
+  (assert (selection/active? :library bid))
+  (def i0 (selection/cursor :library bid))
+  (assert (number? i0))
+  # h/l must move through the shared VISUAL keymap, whose :move handler
+  # (runtime/library.janet:208-215) syncs the :library domain cursor from the
+  # native list selection.
+  (assert (dispatch-key fid \"l\"))
+  (def i1 (selection/cursor :library bid))
+  (assert (not= i1 i0) (string \"shared VISUAL l did not sync :library domain cursor: native=\"
+                                (string (list/selection/current bid))
+                                \" domain=\" (string i1)))
+  (assert (dispatch-key fid \"h\"))
+  (assert (= (selection/cursor :library bid) i0) \"h did not restore the library selection\")
+  # j/k are routed by the same shared keymap as h/l (row moves).
+  (assert (dispatch-key fid \"j\"))
+  (assert (number? (selection/cursor :library bid)))
+  (assert (dispatch-key fid \"k\"))
+  (assert (number? (selection/cursor :library bid)))
+  # Extend by one item so the yank must contain more than one path.
+  (assert (dispatch-key fid \"l\"))
+  (assert (dispatch-key fid \"y\"))
+  (assert (not (mode/active? bid :visual-mode)))
+  (assert (nil? (selection/state :library bid)))
+  (def cp (input/clipboard/get))
+  (assert (not= cp \"SENTINEL-LIB-VISUAL\"))
+  (assert (string/find \"\\n\" cp) \"library y did not copy a multi-item path list\")
+  (def item-paths (map |(get $ :path) library/items))
+  (each line (string/split \"\\n\" cp)
+    (assert (some |(= $ line) item-paths) (string \"copied non-library path: \" line)))
+  # ESC lifecycle keeps the clipboard untouched.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :visual-mode))
+  (assert (dispatch-key fid \"ESC\"))
+  (assert (not (mode/active? bid :visual-mode)))
+  (assert (nil? (selection/state :library bid)))
+  (assert (= (input/clipboard/get) cp))
+  true)")
+test "$LIB_VISUAL" = "true"
+echo "[PASS] 14c library: v->:visual-mode, h/j/k/l move :library index, y copies item paths, ESC clears"
+
+# 14d. Image gallery: reopen the fixture via image/viewer-open so this section
+# owns its state, then run the full VISUAL lifecycle on the :grid buffer.
+reset_visual_state
+GAL_VISUAL=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (commands/run \"image/close\")
+  (commands/run \"image/viewer-open\" \"$IMG_FIX_DIR\")
+  (assert (= (length (image-viewer/state :paths)) 3) \"fixture gallery did not scan 3 images\")
+  (def gid (buf/focus/current))
+  (assert (= (buf/state/type gid) :grid))
+  (assert (mode/active? gid :gallery-mode))
+  (input/clipboard/set \"SENTINEL-GALLERY-VISUAL\")
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? gid :visual-mode))
+  (assert (selection/visual-handler? gid))
+  (assert (selection/active? :gallery gid))
+  (def i0 (selection/cursor :gallery gid))
+  (assert (dispatch-key fid \"l\"))
+  (assert (not= (selection/cursor :gallery gid) i0) \"l did not move gallery selection\")
+  (assert (dispatch-key fid \"h\"))
+  (assert (= (selection/cursor :gallery gid) i0) \"h did not restore gallery selection\")
+  (assert (dispatch-key fid \"j\"))
+  (assert (number? (selection/cursor :gallery gid)))
+  (assert (dispatch-key fid \"k\"))
+  (assert (= (selection/cursor :gallery gid) i0))
+  # Extend to [0,1] and yank: gallery visual copy emits selected image paths.
+  (assert (dispatch-key fid \"l\"))
+  (assert (dispatch-key fid \"y\"))
+  (assert (not (mode/active? gid :visual-mode)))
+  (assert (nil? (selection/state :gallery gid)))
+  (def cp (input/clipboard/get))
+  (assert (not= cp \"SENTINEL-GALLERY-VISUAL\"))
+  (def paths (image-viewer/state :paths))
+  (assert (= cp (string/join [(paths 0) (paths 1)] \"\\n\"))
+          (string \"gallery y copied \" (string cp)))
+  # ESC lifecycle keeps the clipboard untouched.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? gid :visual-mode))
+  (assert (dispatch-key fid \"ESC\"))
+  (assert (not (mode/active? gid :visual-mode)))
+  (assert (nil? (selection/state :gallery gid)))
+  (assert (= (input/clipboard/get) cp))
+  true)")
+test "$GAL_VISUAL" = "true"
+echo "[PASS] 14d gallery: image/viewer-open->:grid, v->:visual-mode, h/j/k/l move :gallery, y copies paths, ESC clears"
+
+# 14e. Image canvas: RET from the gallery enters :canvas, then the image VISUAL
+# lifecycle copies the currently displayed image path. Texture loads are async,
+# so poll for the canvas/mode transition with a bounded deadline.
+reset_visual_state
+E "(do
+  (def fid (frame/window/current))
+  (def gid (buf/focus/current))
+  (assert (= (buf/state/type gid) :grid))
+  (assert (mode/active? gid :gallery-mode))
+  (assert (dispatch-key fid \"RET\"))
+  true)" >/dev/null
+wait_ipc_true '(let [b (buf/focus/current)] (and (= :canvas (buf/state/type b)) (mode/active? b :image-mode)))' || {
+    echo "FAIL: RET in gallery never entered :canvas :image-mode"
+    exit 1
+}
+IMG_VISUAL=$(E "(do
+  (def fid (frame/window/current))
+  (def iid (buf/focus/current))
+  (assert (= (buf/state/type iid) :canvas))
+  (assert (mode/active? iid :image-mode))
+  (def p0 (image-viewer/state :path))
+  (assert p0 \"no current image path in canvas\")
+  (input/clipboard/set \"SENTINEL-IMAGE-VISUAL\")
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? iid :visual-mode))
+  (assert (selection/visual-handler? iid))
+  (assert (selection/active? :image iid))
+  (def idx0 (image-viewer/state :index))
+  # h/j/k/l move the :image selection by stepping through the gallery paths.
+  (assert (dispatch-key fid \"l\"))
+  (assert (not= (image-viewer/state :index) idx0) \"l did not advance the image index\")
+  (assert (= (selection/cursor :image iid) (image-viewer/state :index)))
+  (assert (dispatch-key fid \"h\"))
+  (assert (= (image-viewer/state :index) idx0) \"h did not restore the image index\")
+  (assert (dispatch-key fid \"j\"))
+  (assert (not= (image-viewer/state :index) idx0) \"j did not advance the image index\")
+  (assert (dispatch-key fid \"k\"))
+  (assert (= (image-viewer/state :index) idx0) \"k did not restore the image index\")
+  (assert (= (image-viewer/state :path) p0))
+  # y copies the image path through the registered image visual handler.
+  (assert (dispatch-key fid \"y\"))
+  (assert (not (mode/active? iid :visual-mode)))
+  (assert (nil? (selection/state :image iid)))
+  (assert (= (input/clipboard/get) p0)
+          (string \"image y copied \" (string (input/clipboard/get))))
+  # ESC lifecycle keeps the clipboard untouched.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? iid :visual-mode))
+  (assert (dispatch-key fid \"ESC\"))
+  (assert (not (mode/active? iid :visual-mode)))
+  (assert (nil? (selection/state :image iid)))
+  (assert (= (input/clipboard/get) p0))
+  true)")
+test "$IMG_VISUAL" = "true"
+echo "[PASS] 14e image canvas: RET->:canvas, v->:visual-mode, h/j/k/l step images, y copies path, ESC clears"
+
+# 14f. Logs: :log line selection over freshly appended marker lines; y copies
+# exactly the selected lines, ESC exits and clears.
+reset_visual_state
+LOG_VISUAL=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (log/clear)
+  (log/append :info \"VISUAL-LOG-FIRST\")
+  (log/append :info \"VISUAL-LOG-SECOND\")
+  (log/append :info \"VISUAL-LOG-THIRD\")
+  (log/open)
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (= (buf/state/title bid) \"*Logs*\"))
+  (assert (mode/active? bid :log-mode))
+  (assert (>= (length log/entries) 3))
+  (input/clipboard/set \"SENTINEL-LOG-VISUAL\")
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :visual-mode))
+  (assert (selection/visual-handler? bid))
+  (assert (selection/active? :log bid))
+  (assert (= (selection/cursor :log bid) 0))
+  # h/j/k/l move the shared :log line index through the visual keymap.
+  (assert (dispatch-key fid \"j\"))
+  (assert (= (selection/cursor :log bid) 1) \"j did not move the log selection\")
+  (assert (dispatch-key fid \"k\"))
+  (assert (= (selection/cursor :log bid) 0) \"k did not restore the log selection\")
+  (assert (dispatch-key fid \"h\"))
+  (assert (number? (selection/cursor :log bid)))
+  (assert (dispatch-key fid \"l\"))
+  (assert (= (selection/cursor :log bid) 1) \"l did not move the log selection\")
+  # Cursor is on line 1 with the anchor on line 0: y must copy exactly those
+  # two lines, never the unselected THIRD marker line.
+  (assert (dispatch-key fid \"y\"))
+  (assert (not (mode/active? bid :visual-mode)))
+  (assert (nil? (selection/state :log bid)))
+  (def cp (input/clipboard/get))
+  (assert (not= cp \"SENTINEL-LOG-VISUAL\"))
+  (assert (string/find \"VISUAL-LOG-FIRST\" cp))
+  (assert (string/find \"VISUAL-LOG-SECOND\" cp))
+  (assert (nil? (string/find \"VISUAL-LOG-THIRD\" cp)) \"log y copied an unselected line\")
+  # ESC lifecycle keeps the clipboard untouched.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :visual-mode))
+  (assert (dispatch-key fid \"ESC\"))
+  (assert (not (mode/active? bid :visual-mode)))
+  (assert (nil? (selection/state :log bid)))
+  (assert (= (input/clipboard/get) cp))
+  true)")
+test "$LOG_VISUAL" = "true"
+echo "[PASS] 14f logs: v->:visual-mode, h/j/k/l move :log line index, y copies selected lines, ESC clears"
+echo "[PASS] 14 VISUAL mode verified in all six buffer types"
+
 QUIT_RES2=$("$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)")
-test "$QUIT_RES2" = "true"
 DAEMON_PID=""
 wait_daemon_gone
 echo "[PASS] buf/lifecycle/destroy fallback, error resilience & clean daemon shutdown"

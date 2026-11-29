@@ -3,17 +3,20 @@
 (import hooks :prefix "")
 (import commands :prefix "")
 (import config :prefix "")
+(import storage :prefix "")
 
 (var session/save-timer nil)
 (var session/restoring false)
 
-(defn session/init-schema []
-  (db/sql/exec
-    "CREATE TABLE IF NOT EXISTS workspace_sessions (
+(storage/register-schema :session
+  @["CREATE TABLE IF NOT EXISTS workspace_sessions (
        name TEXT PRIMARY KEY,
        payload TEXT NOT NULL,
        updated_at INTEGER NOT NULL
-     );"))
+     );"])
+
+# Thin idempotent wrapper: the schema is registered at import time above.
+(defn session/init-schema [] true)
 
 (defn session/collect-snapshot []
   (def frames-out @[])
@@ -112,16 +115,13 @@
                     (when tree
                       (def focus-pid (restore-tree root-pid tree (get fspec :focused-pane) doc-cache))
                       (when focus-pid (pane/focus/id focus-pid)))))
-                # Frame ids are regenerated on restore, so locate the saved
-                # current frame by its serialized id and focus the frame that
-                # was restored at that same position.
+                # Focus the saved current frame when it survived the restore;
+                # fall back to the first restored frame otherwise. Snapshots
+                # without :current-frame take the same fallback path.
                 (def saved-cur (get snap :current-frame))
-                (var cur-idx 0)
-                (for i 0 (length fspecs)
-                  (when (= (get (fspecs i) :frame-id) saved-cur)
-                    (set cur-idx i)))
-                (when-let [cf (get restored-frames cur-idx)]
-                  (frame/window/focus cf))
+                (def cf (or (when saved-cur (find |(= $ saved-cur) restored-frames))
+                            (first restored-frames)))
+                (when cf (frame/window/focus cf))
                 (unless quiet
                   (ui/notification/send :info "Workspace session restored" {:timeout-ms 1500}))
                 true)
@@ -134,7 +134,7 @@
     (when session/save-timer
       (sys/timer/cancel session/save-timer)
       (set session/save-timer nil))
-    (def ms (max 250 (or (get-opt :session-save-debounce-ms) 1500)))
+    (def ms (max 250 (or (get-opt :session/save-debounce-ms) 1500)))
     (set session/save-timer
          (sys/timer/set ms (fn []
                          (set session/save-timer nil)

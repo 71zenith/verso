@@ -4,7 +4,14 @@
 (import log :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
+(import input :prefix "")
+(import overlay :prefix "")
 (import config :prefix "")
+(import schema :prefix "")
+(import open :prefix "")
+(import clipboard :prefix "")
+(import selection :prefix "")
+(import history :prefix "")
 (import repl :prefix "")
 (import storage :prefix "")
 (import session :prefix "")
@@ -25,15 +32,10 @@
 (import ui :prefix "")
 (import vim :prefix "")
 
-# Initialize unified *Log* buffer and SQLite WAL schemas
+# Initialize the unified *Log* buffer. Every module now registers its SQLite
+# schema at import time through `schema/register` (`storage/register-schema`),
+# backed by the single `schema_migrations` ledger — no init ordering to manage.
 (log/init)
-(repl/init-schema)
-(storage/init-schema)
-(session/init-schema)
-(analytics/init-schema)
-(completion/init-schema)
-(yomitan/init-schema)
-(tts/init-schema)
 
 # Give the completion popup full access to all imported/core symbols
 (repl/set-env (curenv))
@@ -58,8 +60,11 @@
       (frame/window/focus fid)
       (ui/refresh-chrome fid)
       fid)
-    (let [sview (keyword (get-opt :startup-view :welcome))
-          auto? (or (true? (get-opt :session-auto-restore false)) (= sview :session))]
+    # :ui/startup/view advertises only :welcome (the fallback), :library and
+    # :session. Calibre metadata is merged into the *Library* buffer by
+    # library/refresh, so there is no separate :calibre startup buffer.
+    (let [sview (keyword (get-opt :ui/startup/view :welcome))
+          auto? (or (true? (get-opt :session/auto-restore false)) (= sview :session))]
       (if (and auto? (session/restore true) (frame/window/current))
         (let [rfid (frame/window/current)]
           (ui/refresh-chrome rfid)
@@ -77,7 +82,7 @@
 
 (hook/add :on-daemon-start :session-auto-restore
   (fn []
-    (when (and (empty? (frame/window/list)) (true? (get-opt :session-auto-restore false)))
+    (when (and (empty? (frame/window/list)) (true? (get-opt :session/auto-restore false)))
       (when (session/restore true)
         (each fid (frame/window/list)
           (ui/refresh-chrome fid)))))
@@ -85,9 +90,13 @@
 
 (hook/add :on-daemon-start :yomitan-preload-and-auto
   (fn []
-    (yomitan/preload)
+    # Defer both SQLite touches off the startup path: the preload is a single
+    # combined query, but COUNT(*) on a large dictionary table still costs
+    # I/O. The bounded one-shot timer keeps startup non-blocking; no dead
+    # sys/job/spawn is involved.
     (sys/timer/set 800
       (fn []
+        (yomitan/preload)
         (yomitan/ensure-default-dicts false))))
   {:priority 80})
 
@@ -124,15 +133,14 @@
                       (set user-init-reload-timer nil)
                       (config/reload)))))))
           ([_err _f] nil)))))
-  (doc/view/opts-set {:zoom-min (get-opt :zoom-min 0.25)
-                      :zoom-max (get-opt :zoom-max 5.0)
-                      :wheel-zoom-on-cursor (true? (get-opt :wheel-zoom-on-cursor true))
-                      :smooth-scroll (true? (get-opt :smooth-scroll true))
-})
-  (overlay/meta/style-set (keyword (or (get-opt :meta-style) :compact)))
-  (overlay/width/set (max 480 (or (get-opt :overlay-width) 620)))
-  (set modes/key-hints-delay-ms (or (get-opt :key-hints-delay-ms) 280))
+  (doc/view/opts-set {:zoom-min (get-opt :ui/navigation/zoom-min 0.25)
+                      :zoom-max (get-opt :ui/navigation/zoom-max 5.0)
+                      :wheel-zoom-on-cursor (true? (get-opt :ui/navigation/wheel-zoom-on-cursor true))
+                      :smooth-scroll (true? (get-opt :ui/navigation/smooth-scroll true))})
+  (overlay/meta/style-set (keyword (or (get-opt :ui/chrome/meta-style) :compact)))
+  (overlay/width/set (max 480 (or (get-opt :ui/chrome/overlay-width) 620)))
+  (set modes/key-hints-delay-ms (or (get-opt :keys/hints-delay-ms) 280))
   (magnifier/sync-opts)
-  (theme/load (get-opt :theme :dark) true))
+  (theme/load (get-opt :theme/name :dark) true))
 
 (init-user-config)

@@ -3,6 +3,7 @@
 #include "doc/doc_backend.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <list>
 #include <unordered_map>
 #include <unordered_set>
@@ -47,6 +48,39 @@ public:
     }
     void finish_request(const TileKey &key) { in_flight_.erase(key); }
     void mark_failed(const TileKey &key) { failed_.insert(key); }
+
+    // Main-thread completion of a tile request. Consumes `gbytes` in all cases.
+    // `current_gen` is the backend's layout generation; a mismatch discards a
+    // result prepared for an older generation. A stale epoch means clear()
+    // already ran, so the request bookkeeping was reset with it.
+    void complete_request(const TileKey &key, GBytes *gbytes, int out_w, int out_h,
+                          uint64_t epoch, uint64_t current_gen,
+                          std::function<void()> on_ready) {
+        if (epoch != epoch_) {
+            if (gbytes) g_bytes_unref(gbytes);
+            return;
+        }
+        finish_request(key);
+
+        bool ok = gbytes && out_w > 0 && out_h > 0 && key.gen == current_gen;
+        if (ok) {
+            GdkTexture *tex = gdk_memory_texture_new(
+                out_w, out_h, GDK_MEMORY_R8G8B8A8, gbytes, static_cast<gsize>(out_w) * 4);
+            if (!tex) {
+                ok = false;
+            } else {
+                insert(key, tex, static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4);
+            }
+        }
+        if (gbytes) g_bytes_unref(gbytes);
+
+        if (!ok) {
+            // No on_ready on failure: a redraw would re-request this tile immediately.
+            mark_failed(key);
+            return;
+        }
+        if (on_ready) on_ready();
+    }
 
     // Returns an existing texture and promotes the entry to MRU, or nullptr.
     GdkTexture *lookup(const TileKey &key) {

@@ -1,9 +1,6 @@
-#include "ext/extensions.hpp"
+#include "ext/async_job.hpp"
 #include "core/database.hpp"
-#include "core/jobs.hpp"
-#include "core/worker_pool.hpp"
 #include "janet/helpers.hpp"
-#include "ui/app.hpp"
 
 #include <sqlite3.h>
 #include <yyjson.h>
@@ -122,25 +119,34 @@ std::string extract_glossary_str(yyjson_val *v) {
     std::vector<std::string> parts;
     flatten_glossary_val(v, parts);
     constexpr size_t kCap = 4096;
+    constexpr size_t kEllipsisLen = 3;
     std::string joined;
+    joined.reserve(kCap);
+
+    // Always compute the remaining budget from a value known to be <= kCap,
+    // so a 4096-byte field can never underflow and let an arbitrarily large
+    // part be appended. The ellipsis is included in the 4 KiB budget too.
+    auto append_capped = [&](const char *s, size_t n) {
+        const size_t room = joined.size() < kCap ? kCap - joined.size() : 0;
+        joined.append(s, std::min(n, room));
+    };
+
     for (size_t i = 0; i < parts.size(); ++i) {
-        if (joined.size() >= kCap) {
-            joined += "...";
+        const bool add_sep = (i > 0 && !joined.empty());
+        const size_t sep_len = add_sep ? 2 : 0;
+        const size_t used = joined.size() + sep_len;
+        if (used > kCap || kCap - used <= kEllipsisLen) {
+            append_capped("...", kEllipsisLen);
             break;
         }
-        if (i > 0) {
-            if (joined.size() + 2 > kCap) {
-                joined += "...";
-                break;
-            }
-            joined += "; ";
-        }
-        size_t remaining = kCap - joined.size();
-        if (parts[i].size() > remaining) {
-            joined.append(parts[i].data(), remaining);
-            joined += "...";
+        const size_t budget = kCap - used - kEllipsisLen;
+        if (parts[i].size() > budget) {
+            if (add_sep) joined += "; ";
+            append_capped(parts[i].data(), budget);
+            append_capped("...", kEllipsisLen);
             break;
         }
+        if (add_sep) joined += "; ";
         joined += parts[i];
     }
     return joined;
@@ -431,40 +437,18 @@ extern "C" Janet cfun_yomitan_import_zip_async(int32_t argc, Janet *argv) {
     return jhelp::safe_cfun([&]() -> Janet {
         std::string zip_path = path_c ? path_c : "";
         std::string db_path = Database::instance().current_path().string();
-        JobId jid = JobRegistry::instance().create_job("yomitan-import: " + zip_path);
-        uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-
-        App::instance().worker_pool().post_background([zip_path, db_path, cb_id, jid]() {
-            YomitanImportStats stats;
-            std::string err;
-            try {
-                stats = import_yomitan_zip_sync(zip_path, db_path);
-            } catch (const std::exception &e) {
-                err = e.what();
-            }
-
-            WorkerPool::post_main([cb_id, jid, stats = std::move(stats), err = std::move(err)]() {
-                JanetRoot cb = MainCallbackStore::instance().take(cb_id);
-                if (!err.empty()) {
-                    JobRegistry::instance().fail(jid, err);
-                    if (JanetFunction *fn = cb.as_function()) {
-                        Janet args[2] = {janet_wrap_nil(), jhelp::make_str(err)};
-                        JanetVm::instance().pcall(fn, 2, args);
-                    }
-                    return;
-                }
+        JobId jid = asyncjob::async_job<YomitanImportStats>(
+            "yomitan-import: " + zip_path, cb_val,
+            [zip_path, db_path](const asyncjob::Ctx &, std::string &) {
+                return import_yomitan_zip_sync(zip_path, db_path);
+            },
+            [](const YomitanImportStats &stats, std::string &) {
                 JanetTable *res = janet_table(3);
                 janet_table_put(res, janet_ckeywordv("title"), jhelp::make_str(stats.title));
                 janet_table_put(res, janet_ckeywordv("terms"), janet_wrap_number(static_cast<double>(stats.terms)));
                 janet_table_put(res, janet_ckeywordv("meta"), janet_wrap_number(static_cast<double>(stats.meta)));
-                Janet res_val = janet_wrap_table(res);
-                JobRegistry::instance().complete(jid, res_val);
-                if (JanetFunction *fn = cb.as_function()) {
-                    Janet args[2] = {res_val, janet_wrap_nil()};
-                    JanetVm::instance().pcall(fn, 2, args);
-                }
+                return janet_wrap_table(res);
             });
-        });
 
         return jhelp::make_id(jid);
     });

@@ -62,8 +62,13 @@ public:
         ma_uint64 len = 0;
         if (ma_sound_get_length_in_pcm_frames(&sound_, &len) == MA_SUCCESS) {
             total_frames_ = len;
+            // A malformed file can report extreme frame counts; keep the
+            // double -> int64 conversion finite and in range (llround on an
+            // out-of-range value is UB).
+            const double raw_ms = static_cast<double>(len) * 1000.0 /
+                                  static_cast<double>(sample_rate_);
             duration_ms_ = static_cast<int64_t>(
-                std::llround(static_cast<double>(len) * 1000.0 / static_cast<double>(sample_rate_)));
+                std::llround(jhelp::bounded_number(raw_ms, 0.0, 9.0e18, 0.0)));
         } else {
             total_frames_ = 0;
             duration_ms_ = 0;

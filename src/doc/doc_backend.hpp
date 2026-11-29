@@ -3,6 +3,7 @@
 #include <gdk/gdk.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lr {
@@ -29,6 +31,14 @@ inline int doc_bounded_dim(double size, double zoom) {
     constexpr double cap = 16777216.0; // keeps (dim + kTileSize) well inside int range
     if (v > cap) return static_cast<int>(cap);
     return std::max(1, static_cast<int>(v));
+}
+
+// std::clamp does not reject NaN, and casting a NaN/huge double to int is UB.
+inline int doc_bounded_offset(double v, double cap = 16777216.0) {
+    if (!std::isfinite(v)) return 0;
+    if (v > cap) return static_cast<int>(cap);
+    if (v < -cap) return -static_cast<int>(cap);
+    return static_cast<int>(v);
 }
 
 inline std::string doc_ascii_lower(std::string_view sv) {
@@ -97,6 +107,11 @@ struct DocLink {
 struct RectF {
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
 };
+
+inline bool doc_rect_finite(const RectF &r) {
+    return std::isfinite(r.x0) && std::isfinite(r.y0) &&
+           std::isfinite(r.x1) && std::isfinite(r.y1);
+}
 
 enum class SearchCaseMode {
     SmartCase,
@@ -216,6 +231,14 @@ public:
                                        int &h_out,
                                        RectF &page_rect_out) const = 0;
 
+    // Monotonic async-reload request ticket. doc_reload_async() claims one at
+    // dispatch time and re-checks it inside its main-thread callback, so a
+    // reload that prepared off-thread but was superseded by a newer request
+    // cannot install stale state last. Non-virtual: the vtable and every
+    // existing override are unchanged.
+    uint64_t claim_reload_seq() { return reload_seq_.fetch_add(1) + 1; }
+    bool is_latest_reload_seq(uint64_t seq) const { return reload_seq_.load() == seq; }
+
     virtual bool reload(std::string &err_out) = 0;
     virtual void reload_async(WorkerPool &pool,
                               std::function<void(bool ok, std::string err)> cb) = 0;
@@ -228,7 +251,52 @@ public:
                                             WorkerPool &pool,
                                             std::function<void()> on_ready) = 0;
     virtual void clear_tiles() = 0;
+
+private:
+    std::atomic<uint64_t> reload_seq_{0};
 };
+
+// Clips a tile key's physical pixel index to the zoomed page. Returns false
+// when the tile lies outside the page; otherwise px1/py1 are exclusive bounds.
+inline bool doc_tile_bounds(const TileKey &key, int full_w, int full_h,
+                            int &px0, int &py0, int &px1, int &py1) {
+    const int64_t x0 = static_cast<int64_t>(key.tile_x) * IDocBackend::kTileSize;
+    const int64_t y0 = static_cast<int64_t>(key.tile_y) * IDocBackend::kTileSize;
+    if (x0 < 0 || y0 < 0 || x0 >= full_w || y0 >= full_h) return false;
+    px0 = static_cast<int>(x0);
+    py0 = static_cast<int>(y0);
+    px1 = std::min(full_w, px0 + IDocBackend::kTileSize);
+    py1 = std::min(full_h, py0 + IDocBackend::kTileSize);
+    return true;
+}
+
+// Publishes a prepared reload on the main thread. Tile invalidation (and its
+// epoch bump) must precede the state swap so no redraw can observe a new
+// layout generation with stale tiles. `install` swaps the backend state and
+// bumps layout_gen under the backend's own lock.
+template <class Install>
+void commit_doc_reload(IDocBackend &backend, Install &&install) {
+    backend.clear_tiles();
+    std::forward<Install>(install)();
+}
+
+// Shared reload plumbing used by both backends. `prepare(err)` runs off-thread
+// and returns true on success; `install()` then runs on the main thread only
+// on success and only if no newer reload was dispatched meanwhile. The helper
+// owns the tile-invalidation/generation ordering and the stale-request guard.
+void doc_reload_async(std::shared_ptr<IDocBackend> self,
+                      WorkerPool &pool,
+                      std::function<bool(std::string &err)> prepare,
+                      std::function<void()> install,
+                      std::function<void(bool ok, std::string err)> cb);
+
+// Shared cover wrapper: reuse an existing non-empty PNG, create the output
+// directory, run `extract` on a worker, and deliver the result on the main
+// thread. Each backend supplies only its own extraction step.
+void doc_extract_cover_async(const std::string &out_png_path,
+                             WorkerPool &pool,
+                             std::function<bool()> extract,
+                             std::function<void(bool ok, std::string out_path)> cb);
 
 std::shared_ptr<IDocBackend> open_document_backend(const std::string &path, std::string &err_out);
 

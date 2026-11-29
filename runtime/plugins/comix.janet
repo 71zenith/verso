@@ -24,25 +24,16 @@
 (var comix/key-waiters @[])
 (var comix/key-loading false)
 
-(defopt :comix-cache-dir "~/.cache/verso/comix"
-        {:doc "Cache directory for downloaded comix.to CBZ chapters"})
-(defopt :comix-search-limit 20
-        {:doc "Maximum number of comix.to search results to show"})
-(defopt :comix-chapter-limit 100
-        {:doc "Maximum number of comix.to chapters fetched per title"})
-(defopt :comix-parallelism 8
-        {:doc "Number of comix.to page images downloaded concurrently"})
-(defopt :comix-retries 3
-        {:doc "Retries per failed comix.to page image before giving up"})
-(defopt :comix-download-dir "~/Downloads/comix"
-        {:doc "Directory for comix.to chapters saved without opening"})
+# comix.to options are registered in config.janet under the :comix group:
+#   :comix/cache-dir :comix/search-limit :comix/chapter-limit
+#   :comix/parallelism :comix/retries :comix/download-dir
 
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
 
 (defn- comix/cache-dir []
-  (util/expand-home (get-opt :comix-cache-dir "~/.cache/verso/comix")))
+  (util/expand-home (get-opt :comix/cache-dir "~/.cache/verso/comix")))
 
 (defn- comix/pad4 [n]
   (def s (string n))
@@ -596,7 +587,7 @@
 
 (defn comix/download-chapter
   "Download chapter CID into a CBZ. Optional callback receives (path err).
-  When SAVE-ONLY is true, save to :comix-download-dir without opening."
+  When SAVE-ONLY is true, save to :comix/download-dir without opening."
   [cid &opt callback save-only]
   (def cid-str (string cid))
   (comix/api
@@ -616,7 +607,7 @@
               (when callback (callback nil "chapter has no pages")))
             (do
               (def dir (if save-only
-                         (util/expand-home (get-opt :comix-download-dir "~/Downloads/comix"))
+                         (util/expand-home (get-opt :comix/download-dir "~/Downloads/comix"))
                          (comix/cache-dir)))
               (util/mkdir-p dir)
               (def num (string/replace-all "." "_"
@@ -634,7 +625,7 @@
                   (when callback (callback cbz nil)))
                 (let [chapter-dir (string dir "/" rid)
                       entries @[]
-                      opt-parallel (get-opt :comix-parallelism 8)
+                      opt-parallel (get-opt :comix/parallelism 8)
                       parallel (min (if (number? opt-parallel) (max 1 (math/floor opt-parallel)) 8)
                                     (length pages))]
                   (util/mkdir-p chapter-dir)
@@ -705,7 +696,7 @@
                              {:timeout-ms 2000})
                   (http/request-batch requests
                     {:parallel parallel
-                     :retries (get-opt :comix-retries 3)
+                     :retries (get-opt :comix/retries 3)
                      :retry-delay-ms 300
                      :on-progress (fn [done total]
                                     (when fid
@@ -735,7 +726,7 @@
   (comix/api
     (string "/manga/" hid "/chapters")
     @[["page" 1]
-      ["limit" (get-opt :comix-chapter-limit 100)]
+      ["limit" (get-opt :comix/chapter-limit 100)]
       ["order[number]" "desc"]
       ["v" 0]
       ["w" 0]]
@@ -787,7 +778,7 @@
                       @[["content_rating[0]" "safe"]
                         ["content_rating[1]" "suggestive"]
                         ["keyword" q]
-                        ["limit" (get-opt :comix-search-limit 20)]
+                        ["limit" (get-opt :comix/search-limit 20)]
                         ["order[relevance]" "desc"]
                         ["page" 1]]
                       (fn [obj err]

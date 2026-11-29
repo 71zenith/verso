@@ -130,7 +130,7 @@ done
 if [[ -z "$CAL_OPT" ]]; then CAL_OPT="$FIXTURES/calibre_mock"; fi
 verso_eval "(upscope
   (var audit-cal-done false)
-  (set-opt :calibre-library-path \"$CAL_OPT\")
+  (set-opt :library/path \"$CAL_OPT\")
   (library/open)
   (set audit-cal-done true)
   true)" >/dev/null

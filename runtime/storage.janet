@@ -4,6 +4,8 @@
 (import commands :prefix "")
 (import config :prefix "")
 (import util :prefix "")
+(import history :prefix "")
+(import schema :prefix "")
 
 (def storage/doc-hashes @{})
 (def storage/file-watches @{})
@@ -16,16 +18,28 @@
       (db/sql/exec sql))
     ([_ _] nil)))
 
-(defn storage/init-schema []
-  (db/sql/exec
-    "CREATE TABLE IF NOT EXISTS documents (
+(defn storage/register-schema
+  "Register DOMAIN's schema with the shared `schema_migrations` ledger."
+  [domain ddl &opt migration-fn]
+  (schema/register domain ddl migration-fn))
+
+(defn- storage/migrate-legacy []
+  # One-shot data migrations: legacy clipboard rows and older library columns.
+  (safe-exec "INSERT INTO clipboard_ring(doc_hash, page, text, created_at)
+              SELECT doc_hash, page, text, created_at FROM yank_history
+              WHERE NOT EXISTS (SELECT 1 FROM clipboard_ring);")
+  (safe-exec "ALTER TABLE library_books ADD COLUMN series TEXT DEFAULT '';")
+  (safe-exec "ALTER TABLE library_books ADD COLUMN total_pages INTEGER DEFAULT 0;")
+  (safe-exec "ALTER TABLE library_books ADD COLUMN added_at INTEGER DEFAULT 0;"))
+
+(schema/register :storage
+  @["CREATE TABLE IF NOT EXISTS documents (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        hash TEXT UNIQUE NOT NULL,
        path TEXT NOT NULL,
        title TEXT,
        updated_at INTEGER NOT NULL
-     );")
-  (db/sql/exec
+     );"
     "CREATE TABLE IF NOT EXISTS sessions (
        doc_hash TEXT PRIMARY KEY,
        page INTEGER NOT NULL DEFAULT 1,
@@ -34,8 +48,7 @@
        scroll_mode TEXT NOT NULL DEFAULT 'continuous',
        recolor TEXT NOT NULL DEFAULT 'none',
        updated_at INTEGER NOT NULL
-     );")
-  (db/sql/exec
+     );"
     "CREATE TABLE IF NOT EXISTS bookmarks (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        doc_hash TEXT NOT NULL,
@@ -43,20 +56,14 @@
        title TEXT NOT NULL,
        note TEXT DEFAULT '',
        created_at INTEGER NOT NULL
-     );")
-  (db/sql/exec
+     );"
     "CREATE TABLE IF NOT EXISTS clipboard_ring (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        doc_hash TEXT,
        page INTEGER,
        text TEXT NOT NULL,
        created_at INTEGER NOT NULL
-     );")
-  # Migrate clipboard history from the legacy table.
-  (safe-exec "INSERT INTO clipboard_ring(doc_hash, page, text, created_at)
-              SELECT doc_hash, page, text, created_at FROM yank_history
-              WHERE NOT EXISTS (SELECT 1 FROM clipboard_ring);")
-  (db/sql/exec
+     );"
     "CREATE TABLE IF NOT EXISTS library_books (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        path TEXT UNIQUE NOT NULL,
@@ -67,12 +74,9 @@
        thumb_path TEXT DEFAULT '',
        total_pages INTEGER DEFAULT 0,
        added_at INTEGER DEFAULT 0
-     );")
-  (safe-exec "ALTER TABLE library_books ADD COLUMN series TEXT DEFAULT '';")
-  (safe-exec "ALTER TABLE library_books ADD COLUMN total_pages INTEGER DEFAULT 0;")
-  (safe-exec "ALTER TABLE library_books ADD COLUMN added_at INTEGER DEFAULT 0;")
-  (db/sql/exec
-    "CREATE VIRTUAL TABLE IF NOT EXISTS library_fts USING fts5(title, author, tags, path);"))
+     );"
+    "CREATE VIRTUAL TABLE IF NOT EXISTS library_fts USING fts5(title, author, tags, path);"]
+  storage/migrate-legacy)
 
 (defn storage/doc-hash [buf-id]
   (or (get storage/doc-hashes buf-id)
@@ -86,13 +90,21 @@
   (when (and path (not (empty? path)))
     (def now (os/time))
     (def old (db/sql/query "SELECT title, author, tags FROM library_books WHERE path = ?1;" @[path]))
-    (def fts-row @[(or title path) (or author "") (or tags "") path])
+    (def prev (if (empty? old) @{} (old 0)))
+    (def prev-title (if (or (nil? (prev :title)) (empty? (prev :title))) path (prev :title)))
+    (def prev-author (or (prev :author) ""))
+    (def prev-tags (or (prev :tags) ""))
+    # Empty metadata means "keep the stored value" (see the CASE clauses
+    # below). Compare against those effective values so page turns, which
+    # pass empty metadata, never rewrite library_fts.
+    (def eff-title (if (or (nil? title) (empty? title)) prev-title title))
+    (def eff-author (if (or (nil? author) (empty? author)) prev-author author))
+    (def eff-tags (if (or (nil? tags) (empty? tags)) prev-tags tags))
     (def fts-changed?
       (or (empty? old)
-          (let [r (old 0)]
-            (or (not= (or (r :title) path) (or title path))
-                (not= (or (r :author) "") (or author ""))
-                (not= (or (r :tags) "") (or tags ""))))))
+          (not= prev-title eff-title)
+          (not= prev-author eff-author)
+          (not= prev-tags eff-tags)))
     (db/sql/exec
       "INSERT INTO library_books(path, title, author, series, tags, thumb_path, total_pages, added_at)
        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -110,7 +122,7 @@
       (db/sql/exec "DELETE FROM library_fts WHERE path = ?1;" @[path])
       (db/sql/exec
         "INSERT INTO library_fts(title, author, tags, path) VALUES(?1, ?2, ?3, ?4);"
-        fts-row))))
+        @[eff-title eff-author eff-tags path]))))
 
 (defn storage/save-session [buf-id]
   (when-let [info (doc/state/info buf-id)
@@ -130,6 +142,13 @@
            scroll_mode=excluded.scroll_mode, recolor=excluded.recolor, updated_at=excluded.updated_at;"
         @[h (info :page) (info :y-offset) (info :zoom)
           "continuous" (string (info :recolor)) now])
+      (history/push :recent h
+                    {:hash h
+                     :path (info :path)
+                     :title (or (info :title) (info :path))
+                     :updated_at now
+                     :page (info :page)
+                     :total_pages (info :pages)})
       (storage/upsert-library-book (info :path) (or (info :title) (info :path)) "" "" "" "" (info :pages)))))
 
 (defn storage/restore-session [buf-id]
@@ -143,7 +162,7 @@
           (when-let [rc (r :recolor)]
             (let [k (keyword rc)
                   info (doc/state/info buf-id)]
-              (when (or (nil? info) (not= (info :kind) :comic) (not (get-opt :comic-disable-recolor true)))
+              (when (or (nil? info) (not= (info :kind) :comic) (not (get-opt :comic/disable-recolor true)))
                 (doc/recolor/set buf-id k))))
           (when-let [p (r :page)]
             (doc/navigation/goto buf-id p))
@@ -152,16 +171,24 @@
     false))
 
 (defn storage/list-recent-docs [&opt limit]
-  (db/sql/query
-    "SELECT d.hash, d.path, d.title, d.updated_at,
-            COALESCE(s.page, 1) AS page,
-            COALESCE(lb.total_pages, 0) AS total_pages
-     FROM documents d
-     LEFT JOIN sessions s ON s.doc_hash = d.hash
-     LEFT JOIN library_books lb ON lb.path = d.path
-     ORDER BY d.updated_at DESC
-     LIMIT ?1;"
-    @[(or limit 60)]))
+  # Same row shape as the old documents/sessions/library_books join, now
+  # served from the shared :recent history domain.
+  (def rows (history/list :recent))
+  (def lim (max 0 (or limit 60)))
+  (def start (max 0 (- (length rows) lim)))
+  (def out @[])
+  (var i (dec (length rows)))
+  (while (>= i start)
+    (when-let [r (history/payload (rows i))]
+      (array/push out
+                  @{:hash (get r :hash (get (rows i) :item_key))
+                    :path (get r :path "")
+                    :title (get r :title "")
+                    :updated_at (get r :updated_at 0)
+                    :page (get r :page 1)
+                    :total_pages (get r :total_pages 0)}))
+    (-- i))
+  out)
 
 (defn storage/add-bookmark [buf-id title &opt note]
   (when-let [info (doc/state/info buf-id)
@@ -218,8 +245,8 @@
   (when-let [old (get storage/reload-timers buf-id)]
     (sys/timer/cancel old)
     (put storage/reload-timers buf-id nil))
-  (when (true? (get-opt :auto-reload true))
-    (def delay-ms (max 50 (or (get-opt :auto-reload-debounce-ms) 300)))
+  (when (true? (get-opt :file/auto-reload true))
+    (def delay-ms (max 50 (or (get-opt :file/auto-reload-debounce-ms) 300)))
     (put storage/reload-timers buf-id
          (sys/timer/set delay-ms
            (fn []
@@ -241,8 +268,8 @@
     (unless restored
       (def is-comic (and info (= (info :kind) :comic)))
       (def fmode (keyword (if is-comic
-                            (get-opt :comic-default-fit-mode :best-fit)
-                            (get-opt :default-fit-mode :best-fit))))
+                            (get-opt :comic/default-fit-mode :best-fit)
+                            (get-opt :ui/navigation/default-fit-mode :best-fit))))
       (doc/view/fit buf-id fmode)
       (theme/apply-to-buffer buf-id))
     (try

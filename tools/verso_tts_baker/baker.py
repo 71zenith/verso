@@ -1282,106 +1282,100 @@ def run_bake_targets(
     decision_model: str, decision_endpoint: str,
 ) -> None:
     rep = CliReporter()
-    doc = fitz.open(file)
-    doc_hash = compute_doc_hash(file)
-    out_dir = default_cache_dir(doc_hash)
-    resolved_db = db_path or default_db_path()
-    use_db = not (no_db or dry_run)
-    book_title = (doc.metadata.get("title") or "").strip() or file.stem
+    # One lifetime for the document across every success, error and sys.exit
+    # path; no manual close() calls that can be skipped by an exception.
+    with closing(fitz.open(file)) as doc:
+        doc_hash = compute_doc_hash(file)
+        out_dir = default_cache_dir(doc_hash)
+        resolved_db = db_path or default_db_path()
+        use_db = not (no_db or dry_run)
+        book_title = (doc.metadata.get("title") or "").strip() or file.stem
 
-    click.echo(click.style(f"\nverso-bake  {file.name}", bold=True))
-    rep.log("info", f"doc_hash   : {doc_hash} ({len(doc)} pages)")
-    rep.log("tts", f"engine     : {engine} (model={model or 'default'}, narrator={narrator_voice}, span-cache={'off' if no_span_cache else 'on'})")
-    attr_label = "reuse-spans" if reuse_spans else attr
-    rep.log("flm", f"attribution: {attr_label}" + (f" (model={flm_model} @ {flm_url})" if attr_label == "llm" else ""))
-    if decision_model and attr_label == "llm":
-        rep.log("flm", f"decision pass: {decision_model} @ {decision_endpoint}")
-    rep.log("info", f"output     : {out_dir}" + (" [dry-run]" if dry_run else f" | db: {'disabled' if no_db else resolved_db}"))
+        click.echo(click.style(f"\nverso-bake  {file.name}", bold=True))
+        rep.log("info", f"doc_hash   : {doc_hash} ({len(doc)} pages)")
+        rep.log("tts", f"engine     : {engine} (model={model or 'default'}, narrator={narrator_voice}, span-cache={'off' if no_span_cache else 'on'})")
+        attr_label = "reuse-spans" if reuse_spans else attr
+        rep.log("flm", f"attribution: {attr_label}" + (f" (model={flm_model} @ {flm_url})" if attr_label == "llm" else ""))
+        if decision_model and attr_label == "llm":
+            rep.log("flm", f"decision pass: {decision_model} @ {decision_endpoint}")
+        rep.log("info", f"output     : {out_dir}" + (" [dry-run]" if dry_run else f" | db: {'disabled' if no_db else resolved_db}"))
 
-    if page_spec:
-        try:
+        if page_spec:
             sp, ep = parse_page_range(page_spec, len(doc))
-        except click.BadParameter:
-            doc.close()
-            raise
-        targets = [{"idx": 0, "title": f"Pages {sp}-{ep}", "start_page": sp, "end_page": ep}]
-    else:
-        all_ch = extract_chapters(doc)
-        if chapter_spec:
-            selected = parse_index_spec(chapter_spec)
-            targets = [c for c in all_ch if c["idx"] in selected]
+            targets = [{"idx": 0, "title": f"Pages {sp}-{ep}", "start_page": sp, "end_page": ep}]
         else:
-            targets = all_ch
+            all_ch = extract_chapters(doc)
+            if chapter_spec:
+                selected = parse_index_spec(chapter_spec)
+                targets = [c for c in all_ch if c["idx"] in selected]
+            else:
+                targets = all_ch
 
-    if not targets:
-        rep.log("error", "No matching chapters found.")
-        doc.close()
-        sys.exit(1)
-
-    already_baked: set[int] = set()
-    if use_db and not force:
-        with closing(open_db(resolved_db)) as conn:
-            rows = conn.execute("SELECT chapter_idx FROM tts_chapters WHERE doc_hash = ?", (doc_hash,)).fetchall()
-            already_baked = {int(r[0]) for r in rows}
-
-    synth = None
-    for ch in targets:
-        idx, title, sp, ep = ch["idx"], ch["title"], ch["start_page"], ch["end_page"]
-        if idx in already_baked:
-            rep.log("info", f"Skipping ch {idx}: {title} (already baked; use --force or rebake)")
-            continue
-
-        click.echo(click.style(f"\n==> Chapter {idx}: {title} (p.{sp}-{ep})", fg="white", bold=True))
-        words = extract_words(doc, sp, ep)
-        if not words:
-            rep.log("warn", "No extractable text on these pages; skipping.")
-            continue
-
-        cast_rows: list[dict[str, Any]] = []
-        if use_db:
-            with closing(open_db(resolved_db)) as conn:
-                cast_rows = load_cast_from_db(conn, doc_hash)
-        manifest = {
-            "doc_hash": doc_hash, "chapter_idx": idx,
-            "book_title": book_title, "chapter_title": title,
-            "words": words,
-            "cast": cast_rows,
-            "config": {
-                "engine": engine, "model": model, "attribution_mode": attr,
-                "llm_endpoint": flm_url, "llm_model": flm_model, "narrator_voice": narrator_voice,
-                "pause_dialogue_ms": 180, "pause_paragraph_ms": 350, "quote_pairs": DEFAULT_QUOTE_PAIRS,
-                "dry_run": dry_run, "reuse_spans": reuse_spans,
-                "use_span_cache": not no_span_cache,
-            },
-        }
-        t0 = time.perf_counter()
-        try:
-            res, synth = bake_manifest(
-                manifest, out_dir, synth=synth, progress_fn=rep.progress, log_fn=rep.log,
-                dry_run=dry_run,
-                reuse_spans=reuse_spans, use_span_cache=not no_span_cache,
-                decision_model=decision_model, decision_endpoint=decision_endpoint,
-            )
-        except Exception as exc:
-            rep.log("error", str(exc))
-            doc.close()
+        if not targets:
+            rep.log("error", "No matching chapters found.")
             sys.exit(1)
 
-        elapsed = time.perf_counter() - t0
-        if dry_run:
-            rep.finish(f"Dry-run finished in {elapsed:.1f}s (no audio written)")
-            for s in res.get("samples", []):
-                click.echo(f"      [D{s['span_id']:>3}] {s['speaker']:<20} ({s['voice']:<8})  {s['text']}")
-            continue
-
-        dur_s = res["duration_ms"] / 1000.0
-        rep.finish(f"{dur_s:.1f}s audio in {elapsed:.1f}s ({dur_s / max(0.1, elapsed):.1f}x realtime) -> {res['audio_path']}")
-        if use_db:
+        already_baked: set[int] = set()
+        if use_db and not force:
             with closing(open_db(resolved_db)) as conn:
-                save_bake_to_db(conn, doc_hash, idx, title, sp, ep, res)
-            rep.log("ok", f"Saved {len(res['words'])} aligned words + {len(res['cast'])} cast voices to {resolved_db.name}")
+                rows = conn.execute("SELECT chapter_idx FROM tts_chapters WHERE doc_hash = ?", (doc_hash,)).fetchall()
+                already_baked = {int(r[0]) for r in rows}
 
-    doc.close()
+        synth = None
+        for ch in targets:
+            idx, title, sp, ep = ch["idx"], ch["title"], ch["start_page"], ch["end_page"]
+            if idx in already_baked:
+                rep.log("info", f"Skipping ch {idx}: {title} (already baked; use --force or rebake)")
+                continue
+
+            click.echo(click.style(f"\n==> Chapter {idx}: {title} (p.{sp}-{ep})", fg="white", bold=True))
+            words = extract_words(doc, sp, ep)
+            if not words:
+                rep.log("warn", "No extractable text on these pages; skipping.")
+                continue
+
+            cast_rows: list[dict[str, Any]] = []
+            if use_db:
+                with closing(open_db(resolved_db)) as conn:
+                    cast_rows = load_cast_from_db(conn, doc_hash)
+            manifest = {
+                "doc_hash": doc_hash, "chapter_idx": idx,
+                "book_title": book_title, "chapter_title": title,
+                "words": words,
+                "cast": cast_rows,
+                "config": {
+                    "engine": engine, "model": model, "attribution_mode": attr,
+                    "llm_endpoint": flm_url, "llm_model": flm_model, "narrator_voice": narrator_voice,
+                    "pause_dialogue_ms": 180, "pause_paragraph_ms": 350, "quote_pairs": DEFAULT_QUOTE_PAIRS,
+                    "dry_run": dry_run, "reuse_spans": reuse_spans,
+                    "use_span_cache": not no_span_cache,
+                },
+            }
+            t0 = time.perf_counter()
+            try:
+                res, synth = bake_manifest(
+                    manifest, out_dir, synth=synth, progress_fn=rep.progress, log_fn=rep.log,
+                    dry_run=dry_run,
+                    reuse_spans=reuse_spans, use_span_cache=not no_span_cache,
+                    decision_model=decision_model, decision_endpoint=decision_endpoint,
+                )
+            except Exception as exc:
+                rep.log("error", str(exc))
+                sys.exit(1)
+
+            elapsed = time.perf_counter() - t0
+            if dry_run:
+                rep.finish(f"Dry-run finished in {elapsed:.1f}s (no audio written)")
+                for s in res.get("samples", []):
+                    click.echo(f"      [D{s['span_id']:>3}] {s['speaker']:<20} ({s['voice']:<8})  {s['text']}")
+                continue
+
+            dur_s = res["duration_ms"] / 1000.0
+            rep.finish(f"{dur_s:.1f}s audio in {elapsed:.1f}s ({dur_s / max(0.1, elapsed):.1f}x realtime) -> {res['audio_path']}")
+            if use_db:
+                with closing(open_db(resolved_db)) as conn:
+                    save_bake_to_db(conn, doc_hash, idx, title, sp, ep, res)
+                rep.log("ok", f"Saved {len(res['words'])} aligned words + {len(res['cast'])} cast voices to {resolved_db.name}")
 
 
 def _emit_jsonl(payload: dict[str, Any]) -> None:

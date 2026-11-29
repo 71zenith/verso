@@ -1,7 +1,6 @@
 #include "ui/overlay.hpp"
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
-#include "ui/readline_keys.hpp"
 #include "ui/ui_helpers.hpp"
 #include "ui/widget_helpers.hpp"
 
@@ -92,15 +91,12 @@ OverlayPanel::OverlayPanel() {
     gtk_widget_set_visible(which_grid_, FALSE);
     gtk_box_append(GTK_BOX(root_), which_grid_);
 
+    editor_.attach_entry(GTK_ENTRY(entry_));
+
     g_signal_connect(entry_, "changed", G_CALLBACK(on_entry_changed), this);
     g_signal_connect(entry_, "activate", G_CALLBACK(on_entry_activate), this);
     g_signal_connect(list_box_, "row-selected", G_CALLBACK(on_row_selected), this);
     g_signal_connect(list_box_, "row-activated", G_CALLBACK(on_row_activated), this);
-
-    GtkEventController *key_ctrl = gtk_event_controller_key_new();
-    gtk_event_controller_set_propagation_phase(key_ctrl, GTK_PHASE_CAPTURE);
-    g_signal_connect(key_ctrl, "key-pressed", G_CALLBACK(on_entry_key), this);
-    gtk_widget_add_controller(entry_, key_ctrl);
 }
 
 const char *OverlayPanel::mode_keyword() const {
@@ -126,18 +122,8 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
         panel_w = std::clamp(static_cast<int>(*w), 460, 1280);
     }
 
-    history_.clear();
-    Janet hist_val = jhelp::opt_field(opts, "history");
-    const Janet *hist_arr = nullptr;
-    int32_t hist_len = 0;
-    if (janet_indexed_view(hist_val, &hist_arr, &hist_len)) {
-        for (int32_t i = 0; i < hist_len; ++i) {
-            std::string h = jhelp::to_std_string(hist_arr[i]);
-            if (!h.empty()) history_.push_back(std::move(h));
-        }
-    }
-    history_cursor_ = static_cast<int>(history_.size());
-    history_draft_.clear();
+    // Prompt history lives in history.janet's `:overlay` domain. The `:history`
+    // option is accepted for compatibility but no longer copied into the UI.
 
     std::string prompt = jhelp::opt_string_field(opts, "prompt").value_or("");
     const bool show_side_prompt = (mode_ == OverlayMode::WhichKey && !prompt.empty());
@@ -185,9 +171,9 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
     on_select_.reset(jhelp::opt_field(opts, "on-select"));
     on_close_.reset(jhelp::opt_field(opts, "on-close"));
 
-    updating_text_ = true;
     std::string init_query = jhelp::opt_string_field(opts, "query").value_or("");
-    gtk_editable_set_text(GTK_EDITABLE(entry_), mode_ == OverlayMode::Password ? "" : init_query.c_str());
+    updating_text_ = true;
+    editor_.set_text(mode_ == OverlayMode::Password ? "" : init_query);
     updating_text_ = false;
 
     // Layout matrix: WhichKey / Search / password-or-text / default.
@@ -248,9 +234,9 @@ void OverlayPanel::close(bool invoke_callback) {
 
     if (old_mode == OverlayMode::Password && entry_) {
         updating_text_ = true;
-        gtk_editable_set_text(GTK_EDITABLE(entry_), "");
-        gtk_entry_set_visibility(GTK_ENTRY(entry_), TRUE);
+        editor_.set_text("");
         updating_text_ = false;
+        gtk_entry_set_visibility(GTK_ENTRY(entry_), TRUE);
     }
     if (entry_) {
         gtk_entry_set_placeholder_text(GTK_ENTRY(entry_), nullptr);
@@ -269,9 +255,6 @@ void OverlayPanel::close(bool invoke_callback) {
     on_select_.reset();
     items_.clear();
     selected_idx_ = -1;
-    history_.clear();
-    history_cursor_ = -1;
-    history_draft_.clear();
 
     if (invoke_callback) {
         if (JanetFunction *fn = cb.as_function()) {
@@ -296,13 +279,16 @@ int OverlayPanel::last_selectable_idx() const {
     return -1;
 }
 
-void OverlayPanel::set_query(const std::string &query) {
+void OverlayPanel::set_query_silent(const std::string &query) {
     if (!entry_) return;
     updating_text_ = true;
-    gtk_editable_set_text(GTK_EDITABLE(entry_), query.c_str());
-    gtk_editable_set_position(GTK_EDITABLE(entry_), -1);
+    editor_.set_text(query);
     updating_text_ = false;
-    on_entry_changed(GTK_EDITABLE(entry_), this);
+}
+
+void OverlayPanel::set_query(const std::string &query) {
+    set_query_silent(query);
+    if (entry_) on_entry_changed(GTK_EDITABLE(entry_), this);
 }
 
 std::string OverlayPanel::selected_title() const {
@@ -337,9 +323,10 @@ void OverlayPanel::set_items(Janet items_val, const std::string &counter_overrid
 }
 
 std::string OverlayPanel::current_eval_token(int *out_start_byte, int *out_cursor_byte) const {
-    std::string s = current_query();
-    int char_pos = entry_ ? gtk_editable_get_position(GTK_EDITABLE(entry_)) : 0;
-    size_t pos = detail::utf8_char_to_byte(s, char_pos);
+    std::string s = editor_.text();
+    int char_pos = editor_.state().pos;
+    const char *byte_at_cursor = g_utf8_offset_to_pointer(s.c_str(), char_pos);
+    size_t pos = static_cast<size_t>(byte_at_cursor - s.c_str());
     size_t start = pos;
     while (start > 0 && is_eval_sym_char(s[start - 1])) {
         --start;
@@ -589,16 +576,14 @@ bool OverlayPanel::accept_eval_completion() {
     const std::string sym = !it.id.empty() ? it.id : it.title;
     if (sym.empty()) return false;
 
-    std::string s = current_query();
+    std::string s = editor_.text();
     int start_b = 0, cur_b = 0;
     current_eval_token(&start_b, &cur_b);
     std::string next = s.substr(0, static_cast<size_t>(start_b)) + sym + s.substr(static_cast<size_t>(cur_b));
-    int new_char_pos = detail::utf8_byte_to_char(next, static_cast<size_t>(start_b) + sym.size());
-
+    int start_char = static_cast<int>(g_utf8_pointer_to_offset(s.c_str(), s.c_str() + start_b));
+    int new_char_pos = start_char + static_cast<int>(g_utf8_strlen(sym.c_str(), -1));
     updating_text_ = true;
-    gtk_editable_set_text(GTK_EDITABLE(entry_), next.c_str());
-    gtk_editable_set_position(GTK_EDITABLE(entry_), new_char_pos);
-    gtk_editable_select_region(GTK_EDITABLE(entry_), new_char_pos, new_char_pos);
+    editor_.set_text(next, new_char_pos);
     updating_text_ = false;
 
     items_.clear();
@@ -653,38 +638,6 @@ void OverlayPanel::set_default_width(int px) {
     default_width_ = std::clamp(px, 480, 1200);
 }
 
-bool OverlayPanel::history_prev() {
-    if (mode_ == OverlayMode::None || !entry_ || history_.empty()) return false;
-    int n = static_cast<int>(history_.size());
-    if (history_cursor_ < 0 || history_cursor_ >= n) {
-        history_draft_ = current_query();
-        history_cursor_ = n;
-    }
-    if (history_cursor_ > 0) --history_cursor_;
-    updating_text_ = true;
-    gtk_editable_set_text(GTK_EDITABLE(entry_), history_[static_cast<size_t>(history_cursor_)].c_str());
-    gtk_editable_set_position(GTK_EDITABLE(entry_), -1);
-    updating_text_ = false;
-    return true;
-}
-
-bool OverlayPanel::history_next() {
-    if (mode_ == OverlayMode::None || !entry_ || history_.empty()) return false;
-    int n = static_cast<int>(history_.size());
-    if (history_cursor_ < 0) history_cursor_ = n;
-    updating_text_ = true;
-    if (history_cursor_ + 1 < n) {
-        ++history_cursor_;
-        gtk_editable_set_text(GTK_EDITABLE(entry_), history_[static_cast<size_t>(history_cursor_)].c_str());
-    } else {
-        history_cursor_ = n;
-        gtk_editable_set_text(GTK_EDITABLE(entry_), history_draft_.c_str());
-    }
-    gtk_editable_set_position(GTK_EDITABLE(entry_), -1);
-    updating_text_ = false;
-    return true;
-}
-
 void OverlayPanel::refresh_completions() {
     refresh_from_source(current_query());
 }
@@ -710,37 +663,10 @@ bool OverlayPanel::counter_visible() const {
     return counter_lbl_ && gtk_widget_get_visible(counter_lbl_);
 }
 
-bool OverlayPanel::handle_key(guint keyval, GdkModifierType state) {
-    if (mode_ == OverlayMode::None || mode_ == OverlayMode::WhichKey) return false;
-
-    // Key naming only; :overlay-key hook in Janet owns command policy.
-    const std::string key_str = normalize_overlay_key_event(keyval, state);
-    if (key_str.empty()) return false;
-
-    Janet args[5] = {
-        janet_ckeywordv("overlay-key"),
-        janet_wrap_false(),
-        jhelp::make_id(owner_frame_),
-        janet_ckeywordv(mode_keyword()),
-        jhelp::make_str(key_str),
-    };
-    Janet consumed = janet_wrap_nil();
-    if (JanetVm::instance().call_global("hook/run-filter", 5, args, &consumed) &&
-        janet_truthy(consumed))
-        return true;
-
-    // Unconsumed keys: only readline byte editing here; the rest falls through.
-    if (entry_ &&
-        handle_readline_entry_key(GTK_ENTRY(entry_), keyval, state, kill_ring_,
-                                  mode_ != OverlayMode::Password)) {
-        return true;
-    }
-    return false;
-}
-
 void OverlayPanel::on_entry_changed(GtkEditable *editable, gpointer user_data) {
     auto *self = static_cast<OverlayPanel *>(user_data);
     if (self->updating_text_ || self->mode_ == OverlayMode::None) return;
+    self->editor_.sync_from_entry(GTK_ENTRY(editable));
     const char *txt = gtk_editable_get_text(editable);
     std::string q = txt ? txt : "";
 
@@ -755,10 +681,6 @@ void OverlayPanel::on_entry_changed(GtkEditable *editable, gpointer user_data) {
 
 void OverlayPanel::on_entry_activate(GtkEntry * /*entry*/, gpointer user_data) {
     static_cast<OverlayPanel *>(user_data)->activate_selected();
-}
-
-gboolean OverlayPanel::on_entry_key(GtkEventControllerKey * /*ctrl*/, guint keyval, guint /*keycode*/, GdkModifierType state, gpointer user_data) {
-    return static_cast<OverlayPanel *>(user_data)->handle_key(keyval, state) ? TRUE : FALSE;
 }
 
 void OverlayPanel::on_row_selected(GtkListBox * /*box*/, GtkListBoxRow *row, gpointer user_data) {

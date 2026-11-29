@@ -20,8 +20,8 @@
 (defn dialogue/highlight-page
 "Compute and apply :dialogue layer highlights on `buf-id` for `page`. Returns span count."
 [buf-id page] (def chars (extract-page-codepoints buf-id page))
-(def pairs (or (get-opt :dialogue-quote-pairs) @[["\"" "\""] ["“" "”"] ["«" "»"]]))
-(def dim-narration (true? (get-opt :dialogue-dim-narration)))
+(def pairs (or (get-opt :dialogue/quote-pairs) @[["\"" "\""] ["“" "”"] ["«" "»"]]))
+(def dim-narration (true? (get-opt :dialogue/dim-narration)))
 (def spans (dialogue/find-spans chars pairs)) (def ops @[])
 (when (and dim-narration (> (length chars) 0)) (var cursor 0) (each [s e] spans (when (> s cursor)
 (def nr (doc/stext/range buf-id page cursor s)) (each q (get nr :quads @[])
@@ -53,5 +53,5 @@
 (hook/add :on-doc-open :dialogue-open (fn [buf-id _path]
 (when (mode/active? buf-id :dialogue-highlight-mode) (dialogue/refresh buf-id))) {:priority 65})
 (hook/add :on-opt-change :dialogue-opt (fn [k _v]
-(when (or (= k :dialogue-quote-pairs) (= k :dialogue-dim-narration)) (dialogue/refresh)))
+(when (or (= k :dialogue/quote-pairs) (= k :dialogue/dim-narration)) (dialogue/refresh)))
 {:priority 65})

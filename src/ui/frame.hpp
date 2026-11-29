@@ -92,15 +92,26 @@ public:
     void append_repl_raw(const std::string &text);
     void clear_repl_display();
     void scroll_repl_by(double dy);
-    const std::vector<std::string> &repl_cmd_history() const { return repl_cmd_history_; }
-    void set_repl_cmd_history(const std::vector<std::string> &hist);
-    void repl_history_move(int delta);
     void repl_cursor_move(int delta);
     int repl_cursor_pos() const;
     int repl_cursor_len() const;
     std::string repl_entry_text() const;
     void repl_exit_input();
-    GtkWidget *create_repl_pane_widget(PaneId pid, BufId bid);
+
+    // Buffer-scoped REPL state. A frame may host two REPL panes; the focused
+    // one decides which buffer's transcript/editor the legacy cfuns address.
+    std::shared_ptr<BufferModel> focused_repl_buffer();
+    // Called by the REPL view's focus controller without stealing focus back
+    // to the transcript (unlike set_focused_pane).
+    void set_focused_pane_from_entry(PaneId pid);
+    // Signals from the REPL entry widget; the buffer's EditorModel is the
+    // single source of truth for the input text.
+    void repl_entry_changed(BufId bid);
+    void repl_entry_activate(GtkEntry *entry, BufId bid);
+    // Called by the single window-level key router when input/handle returns
+    // an :insert string. Returns false when there is no editable target.
+    bool insert_into_focused_input(const std::string &text);
+
     void set_fullscreen(bool fs);
     bool is_fullscreen() const { return fullscreen_; }
 
@@ -127,10 +138,13 @@ public:
     void completion_show() { update_completion_completions(); }
     void completion_doc_scroll(double dy) { scroll_completion_doc(dy); }
     int completion_count() const { return static_cast<int>(completion_items_.size()); }
+    int completion_selected() const { return completion_selected_; }
     void scroll_completion_doc(double dy);
     double completion_doc_scroll_value() const;
-    void clear_repl_history();
-    std::string repl_history_text() const;
+    // Clears only the live transcript/entry; the canonical history service
+    // (history.janet) owns the stored commands.
+    void clear_repl_transcript();
+    std::string repl_transcript_text() const;
     double repl_scroll_value() const;
     double completion_scroll_value() const;
     bool save_screenshot(const std::string &out_png_path);
@@ -174,9 +188,6 @@ private:
     static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer user_data);
     static void on_right_click_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
     static void on_sidebar_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
-    static void on_repl_changed(GtkEditable *editable, gpointer user_data);
-    static void on_repl_activate(GtkEntry *entry, gpointer user_data);
-    static gboolean on_repl_key(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer user_data);
     static void on_completion_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
     static void on_completion_motion(GtkEventControllerMotion *ctrl, double x, double y, gpointer user_data);
     static void on_completion_leave(GtkEventControllerMotion *ctrl, gpointer user_data);
@@ -238,17 +249,6 @@ private:
     double audio_drag_start_x_ = 0.0;
     AudioBarState audio_bar_state_{};
     uint64_t audio_bar_cb_id_ = 0;
-
-    // Shared by all :repl panes; the pane owns the only REPL UI.
-    GtkTextBuffer *repl_history_buf_ = nullptr;
-    GtkTextMark *repl_end_mark_ = nullptr;
-    GtkWidget *active_repl_entry_ = nullptr;
-    GtkWidget *active_repl_scroll_ = nullptr;
-    std::vector<std::string> repl_cmd_history_;
-    int repl_history_cursor_ = -1;
-    std::string repl_draft_;
-    std::string repl_kill_ring_;
-    bool updating_repl_entry_ = false;
 
     GtkWidget *completion_popup_ = nullptr;
     GtkWidget *completion_scroll_ = nullptr;

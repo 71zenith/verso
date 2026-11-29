@@ -381,34 +381,28 @@ bool CbzBackend::reload(std::string &err_out) {
     if (!load_cbz_pages(path_, next_pages, err_out)) {
         return false;
     }
-    clear_tiles();
-    std::lock_guard lk(mu_);
-    pages_ = std::move(next_pages);
-    ++layout_gen_;
+    commit_doc_reload(*this, [&] {
+        std::lock_guard lk(mu_);
+        pages_ = std::move(next_pages);
+        ++layout_gen_;
+    });
     return true;
 }
 
 void CbzBackend::reload_async(WorkerPool &pool, std::function<void(bool ok, std::string err)> cb) {
     auto self = shared_from_this();
     std::string p = path_;
-    pool.post_background([self, p, cb = std::move(cb)]() mutable {
-        std::vector<CbzPageEntry> next_pages;
-        std::string err;
-        const bool ok = load_cbz_pages(p, next_pages, err);
-
-        // page list, generation and tile cache change together on the main
-        // thread: no redraw can observe a new generation with stale tiles.
-        WorkerPool::post_main([self, next_pages = std::move(next_pages), ok,
-                               err = std::move(err), cb = std::move(cb)]() mutable {
-            if (ok) {
-                self->clear_tiles();
-                std::lock_guard lk(self->mu_);
-                self->pages_ = std::move(next_pages);
-                ++self->layout_gen_;
-            }
-            if (cb) cb(ok, err);
-        });
-    });
+    auto next_pages = std::make_shared<std::vector<CbzPageEntry>>();
+    doc_reload_async(self, pool,
+                     [p, next_pages](std::string &err) {
+                         return load_cbz_pages(p, *next_pages, err);
+                     },
+                     [self, next_pages] {
+                         std::lock_guard lk(self->mu_);
+                         self->pages_ = std::move(*next_pages);
+                         ++self->layout_gen_;
+                     },
+                     std::move(cb));
 }
 
 void CbzBackend::extract_cover_async(const std::string &src_path,
@@ -416,59 +410,47 @@ void CbzBackend::extract_cover_async(const std::string &src_path,
                                      int target_h,
                                      WorkerPool &pool,
                                      std::function<void(bool ok, std::string out_path)> cb) {
-    pool.post_background([src_path, out_png_path, target_h, cb = std::move(cb)]() mutable {
+    doc_extract_cover_async(out_png_path, pool, [src_path, out_png_path, target_h]() -> bool {
         bool ok = false;
-        std::error_code ec;
-        // Same cover-cache policy as the MuPDF backend: reuse an existing PNG.
-        if (std::filesystem::exists(out_png_path, ec) && std::filesystem::file_size(out_png_path, ec) > 0) {
-            ok = true;
-        } else {
-            auto parent = std::filesystem::path(out_png_path).parent_path();
-            if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-
-            int zerr = 0;
-            if (zip_t *za = zip_open(src_path.c_str(), ZIP_RDONLY, &zerr)) {
-                std::vector<std::pair<std::string, uint64_t>> imgs;
-                zip_int64_t n = zip_get_num_entries(za, 0);
-                for (zip_int64_t i = 0; i < n; ++i) {
-                    const char *nm = zip_get_name(za, static_cast<zip_uint64_t>(i), 0);
-                    if (nm && is_supported_comic_image(nm)) {
-                        imgs.emplace_back(nm, static_cast<uint64_t>(i));
-                    }
+        int zerr = 0;
+        if (zip_t *za = zip_open(src_path.c_str(), ZIP_RDONLY, &zerr)) {
+            std::vector<std::pair<std::string, uint64_t>> imgs;
+            zip_int64_t n = zip_get_num_entries(za, 0);
+            for (zip_int64_t i = 0; i < n; ++i) {
+                const char *nm = zip_get_name(za, static_cast<zip_uint64_t>(i), 0);
+                if (nm && is_supported_comic_image(nm)) {
+                    imgs.emplace_back(nm, static_cast<uint64_t>(i));
                 }
-                std::sort(imgs.begin(), imgs.end(), [](const auto &a, const auto &b) {
-                    return natural_compare(a.first, b.first) < 0;
-                });
-                if (!imgs.empty()) {
-                    std::vector<uint8_t> raw;
-                    std::string read_err;
-                    if (read_zip_entry_bytes(za, imgs[0].second, raw, &read_err)) {
-                        if (GdkPixbuf *pb = decode_pixbuf_rgba(raw)) {
-                            int bw = std::max(1, gdk_pixbuf_get_width(pb));
-                            int bh = std::max(1, gdk_pixbuf_get_height(pb));
-                            int th = std::clamp(target_h, 64, 600);
-                            int tw = std::max(1, static_cast<int>(std::round(static_cast<double>(bw) * th / bh)));
-                            if (GdkPixbuf *scaled = gdk_pixbuf_scale_simple(pb, tw, th, GDK_INTERP_BILINEAR)) {
-                                GError *serr = nullptr;
-                                ok = gdk_pixbuf_save(scaled, out_png_path.c_str(), "png", &serr, nullptr) != FALSE;
-                                if (serr) g_error_free(serr);
-                                g_object_unref(scaled);
-                            }
-                            g_object_unref(pb);
-                        }
-                    }
-                    if (!ok && !read_err.empty()) {
-                        g_warning("CBZ cover read failed: %s", read_err.c_str());
-                    }
-                }
-                zip_close(za);
             }
-        } // existing-cover check
-
-        WorkerPool::post_main([ok, out_png_path, cb = std::move(cb)]() mutable {
-            if (cb) cb(ok, out_png_path);
-        });
-    });
+            std::sort(imgs.begin(), imgs.end(), [](const auto &a, const auto &b) {
+                return natural_compare(a.first, b.first) < 0;
+            });
+            if (!imgs.empty()) {
+                std::vector<uint8_t> raw;
+                std::string read_err;
+                if (read_zip_entry_bytes(za, imgs[0].second, raw, &read_err)) {
+                    if (GdkPixbuf *pb = decode_pixbuf_rgba(raw)) {
+                        int bw = std::max(1, gdk_pixbuf_get_width(pb));
+                        int bh = std::max(1, gdk_pixbuf_get_height(pb));
+                        int th = std::clamp(target_h, 64, 600);
+                        int tw = std::max(1, static_cast<int>(std::round(static_cast<double>(bw) * th / bh)));
+                        if (GdkPixbuf *scaled = gdk_pixbuf_scale_simple(pb, tw, th, GDK_INTERP_BILINEAR)) {
+                            GError *serr = nullptr;
+                            ok = gdk_pixbuf_save(scaled, out_png_path.c_str(), "png", &serr, nullptr) != FALSE;
+                            if (serr) g_error_free(serr);
+                            g_object_unref(scaled);
+                        }
+                        g_object_unref(pb);
+                    }
+                }
+                if (!ok && !read_err.empty()) {
+                    g_warning("CBZ cover read failed: %s", read_err.c_str());
+                }
+            }
+            zip_close(za);
+        }
+        return ok;
+    }, std::move(cb));
 }
 
 void CbzBackend::clear_tiles() {
@@ -515,13 +497,8 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
                     double zoom = static_cast<double>(key.scale_bucket) / 100.0;
                     int full_w = doc_bounded_dim(pe.width, zoom);
                     int full_h = doc_bounded_dim(pe.height, zoom);
-                    int64_t px0_64 = static_cast<int64_t>(key.tile_x) * kTileSize;
-                    int64_t py0_64 = static_cast<int64_t>(key.tile_y) * kTileSize;
-                    if (px0_64 >= 0 && py0_64 >= 0 && px0_64 < full_w && py0_64 < full_h) {
-                        int px0 = static_cast<int>(px0_64);
-                        int py0 = static_cast<int>(py0_64);
-                        int px1 = std::min(full_w, px0 + kTileSize);
-                        int py1 = std::min(full_h, py0 + kTileSize);
+                    int px0 = 0, py0 = 0, px1 = 0, py1 = 0;
+                    if (doc_tile_bounds(key, full_w, full_h, px0, py0, px1, py1)) {
                         out_w = px1 - px0;
                         out_h = py1 - py0;
 
@@ -552,32 +529,8 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
 
         WorkerPool::post_main([self, key, gbytes, out_w, out_h, epoch,
                                on_ready = std::move(on_ready)]() mutable {
-            // Epoch mismatch: clear_tiles() ran mid-job; discard the stale result.
-            if (epoch != self->tiles_.epoch()) {
-                if (gbytes) g_bytes_unref(gbytes);
-                return;
-            }
-            self->tiles_.finish_request(key);
-
-            bool ok = gbytes && out_w > 0 && out_h > 0 && key.gen == self->layout_gen();
-            if (ok) {
-                GdkTexture *tex = gdk_memory_texture_new(
-                    out_w, out_h, GDK_MEMORY_R8G8B8A8, gbytes, static_cast<gsize>(out_w) * 4);
-                if (!tex) {
-                    ok = false;
-                } else {
-                    size_t nbytes = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4;
-                    self->tiles_.insert(key, tex, nbytes);
-                }
-            }
-            if (gbytes) g_bytes_unref(gbytes);
-
-            if (!ok) {
-                // No on_ready on failure: a redraw would re-request this tile immediately.
-                self->tiles_.mark_failed(key);
-                return;
-            }
-            if (on_ready) on_ready();
+            self->tiles_.complete_request(key, gbytes, out_w, out_h, epoch,
+                                          self->layout_gen(), std::move(on_ready));
         });
     });
 
@@ -589,6 +542,53 @@ std::shared_ptr<IDocBackend> open_document_backend(const std::string &path, std:
         return CbzBackend::open(path, err_out);
     }
     return MuPdfDocState::open(path, err_out);
+}
+
+void doc_reload_async(std::shared_ptr<IDocBackend> self,
+                      WorkerPool &pool,
+                      std::function<bool(std::string &err)> prepare,
+                      std::function<void()> install,
+                      std::function<void(bool ok, std::string err)> cb) {
+    // Claim a ticket at dispatch time; a later reload claims a higher one.
+    const uint64_t seq = self->claim_reload_seq();
+    pool.post_background([self, seq, prepare = std::move(prepare), install = std::move(install),
+                          cb = std::move(cb)]() mutable {
+        std::string err;
+        const bool ok = prepare(err);
+        // State swap, tile invalidation and generation bump happen together on
+        // main: redraws can never see a new generation with an old tile cache.
+        WorkerPool::post_main([self, seq, ok, err = std::move(err),
+                               install = std::move(install), cb = std::move(cb)]() mutable {
+            // Workers may finish out of dispatch order. Only the newest request
+            // may swap state/tile cache; an older prepared document must not be
+            // installed last and disagree with the current layout generation.
+            if (self->is_latest_reload_seq(seq) && ok) commit_doc_reload(*self, install);
+            // Still deliver the callback for superseded requests: the caller
+            // owns a callback id that must be consumed exactly once.
+            if (cb) cb(ok, err);
+        });
+    });
+}
+
+void doc_extract_cover_async(const std::string &out_png_path,
+                             WorkerPool &pool,
+                             std::function<bool()> extract,
+                             std::function<void(bool ok, std::string out_path)> cb) {
+    pool.post_background([out_png_path, extract = std::move(extract), cb = std::move(cb)]() mutable {
+        bool ok = false;
+        std::error_code ec;
+        // Reuse an existing non-empty cover PNG instead of extracting again.
+        if (std::filesystem::exists(out_png_path, ec) && std::filesystem::file_size(out_png_path, ec) > 0) {
+            ok = true;
+        } else {
+            auto parent = std::filesystem::path(out_png_path).parent_path();
+            if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+            ok = extract();
+        }
+        WorkerPool::post_main([ok, out_png_path, cb = std::move(cb)]() mutable {
+            if (cb) cb(ok, out_png_path);
+        });
+    });
 }
 
 void extract_document_cover_async(const std::string &src_path,

@@ -1,73 +1,114 @@
 # runtime/overlay.janet — All key-to-command policy for the interactive
 # completion overlay and for frame-level cancellation.
 #
-# C++ only translates keyvals into key strings and fires the generic
-# :overlay-key / :on-cancel hooks via hook/run-filter. Every semantic meaning
-# assigned to a key lives in the tables and handlers below.
+# C++ only translates keyvals into key strings and builds a context table for
+# `(input/handle ctx)`. Every semantic meaning assigned to a key lives in the
+# tables and handlers below. The old :overlay-key hook is gone.
 
 (import hooks :prefix "")
+(import history :prefix "")
+(import selection :prefix "")
+
+# Overlay prompt history lives in history.janet's `:overlay` domain. C++ only
+# renders the chosen value into the live entry; it stores no history itself.
+(defn- overlay/history-move [delta]
+  (def items (history/list :overlay))
+  (if (empty? items)
+    false
+    (do
+      (when (= (get (history/cursor :overlay) :index (length items)) (length items))
+        (history/set-draft :overlay (or (editor/text) "")))
+      (if-let [value (if (< delta 0) (history/prev :overlay) (history/next :overlay))]
+        (overlay/entry/text-set value)
+        (when (and (> delta 0)
+                   (= (get (history/cursor :overlay) :index (length items)) (length items)))
+          (when-let [draft (history/draft :overlay)]
+            (overlay/entry/text-set draft))))
+      true)))
+
+(defn overlay/history/prev [] (overlay/history-move -1))
+(defn overlay/history/next [] (overlay/history-move 1))
+
+# ---------- result helper (same shape as input.janet) ----------
+
+(defn- ov-result [&opt consumed insert forward]
+  @{:consumed (not (or (nil? consumed) (false? consumed)))
+    :insert (when (string? insert) insert)
+    :forward (if (nil? forward)
+               (or (nil? consumed) (false? consumed))
+               (not (or (nil? forward) (false? forward))))})
+
+(defn- printable? [k]
+  (or (= k "SPC")
+      (and (string? k) (= (length k) 1) (>= (k 0) 32))))
+
+(defn- text-input [ctx]
+  (def k (or (get ctx :key) ""))
+  (if (printable? k)
+    (ov-result true (if (= k "SPC") " " k) false)
+    (ov-result false nil true)))
 
 # ---------- narrow overlay primitives ----------
 
-(defn- ov-close [] (overlay/session/close) true)
-(defn- ov-cycle [] (overlay/meta/cycle) true)
-(defn- ov-scroll [dy] (overlay/list/scroll dy) true)
-(defn- ov-move [n] (overlay/selection/move n) true)
-(defn- ov-activate [] (overlay/selection/activate) true)
+(defn- ov-close [_ctx] (overlay/session/close) (selection/clear :overlay) (ov-result true))
+(defn- ov-cycle [_ctx] (overlay/meta/cycle) (ov-result true))
+(defn- ov-scroll [dy] (fn [_ctx] (overlay/list/scroll dy) (ov-result true)))
+(defn- ov-move [n] (fn [_ctx]
+                      (overlay/selection/move n)
+                      (selection/move :overlay (+ n (or (selection/cursor :overlay) 0)))
+                      (ov-result true)))
+(defn- ov-activate [_ctx] (overlay/selection/activate) (selection/clear :overlay) (ov-result true))
 
 (defn- ov-count []
   (or (get (overlay/state/get) :count) 0))
 
 # ---------- eval-mode helpers ----------
 
-(defn- eval-tab [_fid _key]
+(defn- eval-tab [_ctx]
   (if (> (ov-count) 0)
     (overlay/completion/accept)
     (overlay/completion/refresh))
-  true)
+  (ov-result true))
 
-(defn- eval-up [_fid _key]
+(defn- eval-up [_ctx]
   (if (and (= (ov-count) 0) (overlay/history/prev))
-    true
-    (do (overlay/selection/move -1) true)))
+    (ov-result true)
+    (do (overlay/selection/move -1) (ov-result true))))
 
-(defn- eval-down [_fid _key]
+(defn- eval-down [_ctx]
   (if (and (= (ov-count) 0) (overlay/history/next))
-    true
-    (do (overlay/selection/move 1) true)))
+    (ov-result true)
+    (do (overlay/selection/move 1) (ov-result true))))
 
-(defn- eval-hist-prev [_fid _key]
-  (overlay/history/prev))
-
-(defn- eval-hist-next [_fid _key]
-  (overlay/history/next))
+(defn- eval-hist-prev [_ctx] (overlay/history/prev) (ov-result true))
+(defn- eval-hist-next [_ctx] (overlay/history/next) (ov-result true))
 
 # ---------- keymaps ----------
 
-# Key strings are the output of normalize_overlay_key_event in frame.cpp:
-#   ESC, RET, TAB, S-TAB, UP, DOWN, PGUP, PGDN, C-n, C-S-n, C-p, C-S-p,
-#   M-a, M-S-a, M-p, M-S-p, M-n, M-S-n, M-v, M-S-v.
+# Key strings are the output of normalize_overlay_key_event / normalize_key_event
+# in C++: ESC, RET, TAB, S-TAB, UP, DOWN, PGUP, PGDN, BS, C-n, C-S-n, C-p,
+# C-S-p, M-a, M-S-a, M-p, M-S-p, M-n, M-S-n, M-v, M-S-v.
 (defn- base-keymap []
-  @{ "ESC" (fn [_ _] (ov-close))
-     "C-g" (fn [_ _] (ov-close))
-     "M-a" (fn [_ _] (ov-cycle))
-     "M-S-a" (fn [_ _] (ov-cycle))
-     "C-S-n" (fn [_ _] (ov-scroll 64))
-     "C-S-p" (fn [_ _] (ov-scroll -64))
-     "RET" (fn [_ _] (ov-activate))
-     "DOWN" (fn [_ _] (ov-move 1))
-     "UP" (fn [_ _] (ov-move -1))
-     "C-n" (fn [_ _] (ov-move 1))
-     "C-p" (fn [_ _] (ov-move -1))
-     "TAB" (fn [_ _] (ov-move 1))
-     "S-TAB" (fn [_ _] (ov-move -1))
-     "PGDN" (fn [_ _] (ov-move 8))
-     "PGUP" (fn [_ _] (ov-move -8))
-     "M-v" (fn [_ _] (ov-move -8))
-     "M-S-v" (fn [_ _] (ov-move -8))
-     # Unhandled keys keep native GtkEntry behaviour; the only side effect is
-     # an explicit focus request (a narrow widget mutation).
-     :any (fn [_ _] (overlay/input/focus) false)})
+  @{ "ESC" ov-close
+     "C-g" ov-close
+     "M-a" ov-cycle
+     "M-S-a" ov-cycle
+     "C-S-n" (ov-scroll 64)
+     "C-S-p" (ov-scroll -64)
+     "RET" ov-activate
+     "DOWN" (ov-move 1)
+     "UP" (ov-move -1)
+     "C-n" (ov-move 1)
+     "C-p" (ov-move -1)
+     "TAB" (ov-move 1)
+     "S-TAB" (ov-move -1)
+     "PGDN" (ov-move 8)
+     "PGUP" (ov-move -8)
+     "M-v" (ov-move -8)
+     "M-S-v" (ov-move -8)
+     # Plain text (including digits) is inserted by C++ through the contract;
+     # anything else falls through to native GTK/IME behaviour.
+     :any text-input})
 
 (defn- eval-keymap []
   (def m (base-keymap))
@@ -84,19 +125,23 @@
   {:picker (base-keymap)
    :search (base-keymap)
    :password (base-keymap)
-   :eval (eval-keymap)})
+   :eval (eval-keymap)
+   :key-hints (base-keymap)})
 
-# ---------- generic hook handlers ----------
+# ---------- dispatcher entry point used by input.janet ----------
 
-# hook/run-filter calls this as (handled fid mode key); a truthy result means
-# "consumed" and stops the key from reaching GTK or other dispatch layers.
-(hook/add :overlay-key :overlay-keymap
-  (fn [handled fid mode key]
-    (if handled
-      handled
-      (when-let [kmap (get overlay/keymaps mode)]
-        (when-let [action (or (get kmap key) (get kmap :any))]
-          (action fid key))))))
+(defn input/overlay-handler
+  "Resolve an overlay key through `overlay/keymaps` for the overlay mode in ctx."
+  [ctx]
+  (def mode (or (get ctx :overlay-mode)
+                (when (overlay/state/open?) (get (overlay/state/get) :mode))))
+  (def kmap (or (get overlay/keymaps mode) (get overlay/keymaps :picker)))
+  (def action (or (get kmap (get ctx :key)) (get kmap :any)))
+  (if action
+    (action ctx)
+    (ov-result false nil true)))
+
+# ---------- legacy cancellation hook (still fired by older C++ paths) ----------
 
 # Called by Frame::on_key_pressed for every non-overlay key with the frame id,
 # key string and plain state flags (capture?, popover-visible?, overlay-open?).
@@ -119,7 +164,7 @@
           :else false)
 
         # Capture mode: q/ESC/C-g dismiss a visible popover; otherwise let
-        # dispatch-key handle mode/prefix cancellation as usual.
+        # input/handle handle mode/prefix cancellation as usual.
         (and capture? pop? (or (= key "ESC") (= key "C-g") (= key "q")))
         (do (ui/popover/hide) true)
 

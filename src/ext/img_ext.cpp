@@ -1,6 +1,4 @@
-#include "ext/extensions.hpp"
-#include "core/jobs.hpp"
-#include "core/worker_pool.hpp"
+#include "ext/async_job.hpp"
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
 
@@ -15,6 +13,14 @@ namespace {
 
 constexpr int kMaxImageDim = 16384;
 constexpr size_t kMaxImageBytes = size_t{512} * 1024 * 1024;
+
+struct ImgLoadResult {
+    GBytes *bytes = nullptr;
+    int w = 0;
+    int h = 0;
+    int stride = 0;
+    bool has_alpha = false;
+};
 
 extern "C" Janet cfun_img_load_async(int32_t argc, Janet *argv) {
     janet_arity(argc, 2, 3);
@@ -39,87 +45,70 @@ extern "C" Janet cfun_img_load_async(int32_t argc, Janet *argv) {
                 req_h = static_cast<int>(jhelp::bounded_number(*h, 1, kMaxImageDim, 0));
         }
 
-        uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-        JobId jid = JobRegistry::instance().create_job("img: " + path);
+        asyncjob::Options<ImgLoadResult> job_opts;
+        job_opts.emit = asyncjob::Emit::ValueAndExtra;
+        job_opts.to_extra = [](const ImgLoadResult &res) {
+            JanetTable *meta = janet_table(2);
+            janet_table_put(meta, janet_ckeywordv("w"), janet_wrap_number(res.w));
+            janet_table_put(meta, janet_ckeywordv("h"), janet_wrap_number(res.h));
+            return janet_wrap_table(meta);
+        };
 
-        App::instance().worker_pool().post_background(
-            [path, req_w, req_h, cb_id, jid]() {
-                GError *err = nullptr;
+        JobId jid = asyncjob::async_job<ImgLoadResult>(
+            "img: " + path, cb_val,
+            [path, req_w, req_h](const asyncjob::Ctx &, std::string &err) {
+                GError *gerr = nullptr;
                 GdkPixbuf *pb = nullptr;
                 if (req_w > 0 && req_h > 0)
-                    pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), req_w, req_h, TRUE, &err);
+                    pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), req_w, req_h, TRUE, &gerr);
                 else
-                    pb = gdk_pixbuf_new_from_file(path.c_str(), &err);
+                    pb = gdk_pixbuf_new_from_file(path.c_str(), &gerr);
 
-                std::string err_msg;
-                GBytes *bytes = nullptr;
-                int w = 0, h = 0, stride = 0;
-                bool has_alpha = false;
+                ImgLoadResult res;
                 if (!pb) {
-                    err_msg = err ? err->message : ("failed loading image: " + path);
-                    if (err) g_error_free(err);
+                    err = (gerr && gerr->message && *gerr->message)
+                              ? gerr->message
+                              : ("failed loading image: " + path);
+                    if (gerr) g_error_free(gerr);
                 } else {
-                    w = gdk_pixbuf_get_width(pb);
-                    h = gdk_pixbuf_get_height(pb);
-                    stride = gdk_pixbuf_get_rowstride(pb);
-                    has_alpha = gdk_pixbuf_get_has_alpha(pb) != FALSE;
-                    size_t total = static_cast<size_t>(stride) * static_cast<size_t>(h);
-                    if (w <= 0 || h <= 0 || w > kMaxImageDim || h > kMaxImageDim ||
+                    res.w = gdk_pixbuf_get_width(pb);
+                    res.h = gdk_pixbuf_get_height(pb);
+                    res.stride = gdk_pixbuf_get_rowstride(pb);
+                    res.has_alpha = gdk_pixbuf_get_has_alpha(pb) != FALSE;
+                    size_t total = static_cast<size_t>(res.stride) * static_cast<size_t>(res.h);
+                    if (res.w <= 0 || res.h <= 0 || res.w > kMaxImageDim || res.h > kMaxImageDim ||
                         total == 0 || total > kMaxImageBytes) {
-                        err_msg = "image too large or invalid: " + path;
+                        err = "image too large or invalid: " + path;
                         g_object_unref(pb);
-                        pb = nullptr;
                     } else {
                         auto *copy = static_cast<unsigned char *>(g_malloc(total));
                         if (!copy) {
-                            err_msg = "out of memory loading image: " + path;
+                            err = "out of memory loading image: " + path;
                         } else {
                             std::memcpy(copy, gdk_pixbuf_get_pixels(pb), total);
-                            bytes = g_bytes_new_take(copy, total);
+                            res.bytes = g_bytes_new_take(copy, total);
+                            if (!res.bytes) {
+                                err = "out of memory loading image: " + path;
+                            }
                         }
                         g_object_unref(pb);
                     }
                 }
-
-                WorkerPool::post_main(
-                    [cb_id, jid, bytes, w, h, stride, has_alpha,
-                     err_msg = std::move(err_msg)]() mutable {
-                        JanetRoot cb = MainCallbackStore::instance().take(cb_id);
-                        if (!bytes) {
-                            JobRegistry::instance().fail(jid, err_msg);
-                            if (JanetFunction *fn = cb.as_function()) {
-                                Janet args[2] = {janet_wrap_nil(), jhelp::make_str(err_msg)};
-                                JanetVm::instance().pcall(fn, 2, args);
-                            }
-                            return;
-                        }
-
-                        GdkMemoryFormat fmt = has_alpha ? GDK_MEMORY_R8G8B8A8
-                                                        : GDK_MEMORY_R8G8B8;
-                        GdkTexture *tex = gdk_memory_texture_new(
-                            w, h, fmt, bytes, static_cast<gsize>(stride));
-                        g_bytes_unref(bytes);
-                        if (!tex) {
-                            JobRegistry::instance().fail(jid, "failed to allocate texture");
-                            if (JanetFunction *fn = cb.as_function()) {
-                                Janet args[2] = {janet_wrap_nil(), jhelp::make_str("failed to allocate texture")};
-                                JanetVm::instance().pcall(fn, 2, args);
-                            }
-                            return;
-                        }
-
-                        TexId tid = App::instance().register_texture(tex);
-                        JanetTable *meta = janet_table(2);
-                        janet_table_put(meta, janet_ckeywordv("w"), janet_wrap_number(w));
-                        janet_table_put(meta, janet_ckeywordv("h"), janet_wrap_number(h));
-                        Janet tid_v = jhelp::make_id(tid);
-                        JobRegistry::instance().complete(jid, tid_v);
-                        if (JanetFunction *fn = cb.as_function()) {
-                            Janet args[2] = {tid_v, janet_wrap_table(meta)};
-                            JanetVm::instance().pcall(fn, 2, args);
-                        }
-                    });
-            });
+                return res;
+            },
+            [](const ImgLoadResult &res, std::string &err) {
+                GdkMemoryFormat fmt = res.has_alpha ? GDK_MEMORY_R8G8B8A8
+                                                    : GDK_MEMORY_R8G8B8;
+                GdkTexture *tex = gdk_memory_texture_new(
+                    res.w, res.h, fmt, res.bytes, static_cast<gsize>(res.stride));
+                g_bytes_unref(res.bytes);
+                if (!tex) {
+                    err = "failed to allocate texture";
+                    return janet_wrap_nil();
+                }
+                return jhelp::make_id(App::instance().register_texture(tex));
+            },
+            job_opts);
 
         return jhelp::make_id(jid);
     });

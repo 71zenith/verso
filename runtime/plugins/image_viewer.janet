@@ -7,6 +7,9 @@
 (import modes :prefix "")
 (import util :prefix "")
 (import ui :prefix "")
+(import open :prefix "")
+(import selection :prefix "")
+(import clipboard :prefix "")
 
 # ---- state ----------------------------------------------------------------
 (var image-viewer/gallery-bid nil)
@@ -16,7 +19,9 @@
 (var image-viewer/zoom-pending 0)    # zoom command wins over a late texture callback
 (def viewer-state
   @{:paths @[] :items @[] :counts @{} :total 0 :index 0 :path nil
-    :ext "" :size 0 :tex nil :w 0 :h 0 :zoom 1.0 :ox 0 :oy 0 :magnifier false})
+    :ext "" :size 0 :tex nil :w 0 :h 0 :zoom 1.0 :ox 0 :oy 0 :magnifier false
+    :info false                       # 'i' overlay (ext, size, idx/total, zoom)
+    :lens-x 0 :lens-y 0 :lens-zoom 2.0})  # lens focus is in image pixels
 (defn image-viewer/state [key] (get viewer-state key))  # public read-only accessor
 (def image-viewer/cache @[])       # LRU {:path :tex :w :h}, oldest entry first
 (def image-viewer/pending @{})
@@ -39,6 +44,10 @@
     (put t (kvs i) (kvs (+ i 1)))
     (+= i 2))
   t)
+(defn- image-viewer/lens-center []
+  (image-viewer/put-all viewer-state
+                        :lens-x (/ (max 1 (get viewer-state :w 1)) 2)
+                        :lens-y (/ (max 1 (get viewer-state :h 1)) 2)))
 (defn- image-viewer/norm-path [path] (string/trimr (string path) "/"))
 (defn- image-viewer/local-ext? [name] (get image-viewer/extensions (image-viewer/ext name)))
 (defn- image-viewer/local-paths [dir]
@@ -84,6 +93,7 @@
     " · "))
 (defn- image-viewer/vim-state [bid]
   (cond
+    (mode/active? bid :gallery-visual-mode) "VISUAL"
     (mode/active? bid :visual-mode) "VISUAL"
     (mode/active? bid :caret-mode) "CARET"
     (mode/active? bid :hint-mode) "HINT"
@@ -103,7 +113,7 @@
 (defn- image-viewer/free-tex [tex]
   (when tex (try (img/texture/free tex) ([_ _] nil))))
 (defn- image-viewer/cache-limit []
-  (max 1 (math/round (or (get-opt :image-cache-limit 24) 24))))
+  (max 1 (math/round (or (get-opt :image/viewer/cache-limit 24) 24))))
 (defn- image-viewer/cache-entry [path]
   (find |(= (get $ :path) path) image-viewer/cache))
 (defn- image-viewer/cache-touch [path]
@@ -138,6 +148,14 @@
         (break)))
     (image-viewer/free-tex tex)
     (image-viewer/put-all viewer-state :tex nil :w 0 :h 0)))
+(defn- image-viewer/deactivate-image []
+  # Leaving image view must also invalidate in-flight loads: without the
+  # generation bump a late texture callback would re-apply and draw into a
+  # buffer the user is no longer looking at.
+  (++ image-viewer/generation)
+  (table/clear image-viewer/pending)
+  (image-viewer/unload-active)
+  (image-viewer/put-all viewer-state :path nil :lens-x 0 :lens-y 0))
 (defn- image-viewer/free-all-textures []
   (def txs @[])
   (each e image-viewer/cache
@@ -164,7 +182,13 @@
     (list/on-select/set image-viewer/gallery-bid
       (fn [item]
         (when (and (or (table? item) (struct? item)) (get item :index))
-          (put viewer-state :index (get item :index)))))
+          (def idx (get item :index))
+          (put viewer-state :index idx)
+          # Keep the shared :gallery selection cursor in sync with the native
+          # list, including keyboard/mouse changes, so visual yanks see the
+          # same position the user sees.
+          (when (selection/active? :gallery image-viewer/gallery-bid)
+            (selection/move :gallery idx image-viewer/gallery-bid)))))
     (list/activation/set image-viewer/gallery-bid
       (fn [item]
         (when (and (or (table? item) (struct? item)) (get item :index))
@@ -194,19 +218,67 @@
             x (+ (/ (- cw w) 2) (get st :ox 0))
             y (+ (/ (- ch h) 2) (get st :oy 0))
             ops @[[:clear (pal :base00)] [:image x y w h (st :tex)]]]
-        # Magnifier is a whole-image zoom lens: canvas has no pointer tracking,
-        # so it is centred on the current pan focus, not the mouse. A true
-        # pointer-following circular lens needs native pointer support.
+        # Magnifier lens. The native primitives (canvas/pointer, image-region,
+        # circle-clip, pop) are landed in src/ui/buffer.cpp / bindings.cpp; we
+        # verified their final signatures read-only: [:image-region x y w h tex
+        # sx sy sw sh] and [:circle-clip cx cy radius] (with [:pop] to restore
+        # clipping). Gate on canvas/pointer being present so this file also
+        # loads against an older renderer; in that case the keyboard-driven
+        # virtual lens is used instead.
         (when (get st :magnifier)
-          (def mz (min 8.0 (* z 2.0)))
-          (def mw (* cw 0.62)) (def mh (* ch 0.62))
-          (def mx (/ (- cw mw) 2)) (def my (/ (- ch mh) 2))
-          (def icx (/ (- (/ cw 2) x) z)) (def icy (/ (- (/ ch 2) y) z))
-          (array/push ops [:roundedrect mx my mw mh 14 (pal :base01)])
-          (array/push ops [:image (- (+ mx (/ mw 2)) (* icx mz))
-                                (- (+ my (/ mh 2)) (* icy mz))
-                                (* iw mz) (* ih mz) (st :tex)])
-          (array/push ops [:border mx my mw mh 2 (pal :base0B)]))
+          (def lz (max 1.0 (min 8.0 (get st :lens-zoom 2.0))))
+          (def mz (max 0.01 (* z lz)))
+          (var fx (max 0 (min iw (get st :lens-x (/ iw 2)))))
+          (var fy (max 0 (min ih (get st :lens-y (/ ih 2)))))
+          (def cx (/ cw 2)) (def cy (/ ch 2))
+          (def native-lens? (selection/native? 'canvas/pointer))
+          (when native-lens?
+            (when-let [p (selection/native-call 'canvas/pointer (frame/window/current))]
+              (when (p :inside)
+                (set fx (max 0 (min iw (+ (/ iw 2)
+                                            (/ (- (get p :x cx) cx) (max 0.01 z))))))
+                (set fy (max 0 (min ih (+ (/ ih 2)
+                                            (/ (- (get p :y cy) cy) (max 0.01 z))))))
+                (image-viewer/put-all viewer-state :lens-x fx :lens-y fy))))
+          (if native-lens?
+            (let [r (* 0.31 (min cw ch))
+                  sw (/ (* 2 r) mz) sh sw]
+              # Mask first, then draw only the magnified crop inside the circle.
+              (array/push ops [:circle-clip cx cy r])
+              (array/push ops [:image-region (- cx r) (- cy r) (* 2 r) (* 2 r)
+                               (st :tex) (- fx (/ sw 2)) (- fy (/ sh 2)) sw sh])
+              # Pop the clip so the frame/crosshair/label below stay unmasked.
+              (array/push ops [:pop]))
+            # Legacy: magnified full image centered on the virtual focus.
+            (array/push ops [:image (- cx (* fx mz)) (- cy (* fy mz))
+                             (* iw mz) (* ih mz) (st :tex)]))
+          (def lw (* cw 0.62)) (def lh (* ch 0.62))
+          (def lx (/ (- cw lw) 2)) (def ly (/ (- ch lh) 2))
+          (array/push ops [:border lx ly lw lh 3 (pal :base0B)])
+          (array/push ops [:line (- cx 14) cy (+ cx 14) cy 1 (pal :base0A)])
+          (array/push ops [:line cx (- cy 14) cx (+ cy 14) 1 (pal :base0A)])
+          # Label with a correctly named rounded-rect badge (the old code used
+          # :roundedrect, which the C++ parser silently drops).
+          (def lens-label (string/format "LENS %.1fx  @ %.0f,%.0f" lz fx fy))
+          (def bx (+ lx 10)) (def by (+ ly 10))
+          (def bw (max 80 (+ 24 (* 7 (length lens-label))))) (def bh 24)
+          (array/push ops [:rounded-rect bx by bw bh 6 (pal :base01)])
+          (array/push ops [:text (+ bx 8) (+ by 5) lens-label
+                           {:size 12 :color (pal :base0B)}]))
+        # 'i' info overlay: extension, human size, index/total and zoom.
+        (when (get st :info)
+          (def total (max 0 (get st :total 0)))
+          (def idx (if (> total 0) (inc (mod (get st :index 0) total)) 0))
+          (def info-text (string/format "%s · %s · %d/%d · %.0f%%"
+                         (string/ascii-upper (or (get st :ext "") "IMAGE"))
+                         (image-viewer/human-size (get st :size 0))
+                         idx total (* 100 (get st :zoom 1.0))))
+          (def bx 16) (def by 16)
+          (def bw (max 240 (+ 32 (* 7 (length info-text))))) (def bh 30)
+          (array/push ops [:rect bx by bw bh (string (pal :base00) "dd")])
+          (array/push ops [:border bx by bw bh 1 (pal :base0B)])
+          (array/push ops [:text (+ bx 10) (+ by 6) info-text
+                           {:size 13 :color (pal :base05)}]))
         (canvas/render/draw target ops))
       (canvas/render/draw target
         @[[:clear (pal :base00)]
@@ -224,6 +296,8 @@
   (image-viewer/draw target))
 (defn- image-viewer/apply-entry [entry]
   (image-viewer/put-all viewer-state :tex (entry :tex) :w (entry :w) :h (entry :h))
+  # A new texture means new image dimensions: reset the virtual lens focus.
+  (image-viewer/lens-center)
   (if (> image-viewer/zoom-pending 0)
     # A zoom command already ran: never re-fit on a late async callback.
     (image-viewer/draw (image-viewer/ensure-image))
@@ -284,6 +358,7 @@
   (def gid (image-viewer/ensure-gallery))
   (list/items/set gid items)
   (list/selection/index gid 0)
+  (selection/start :gallery 0 gid)
   (when-let [fid (frame/window/current) pid (frame/focus/pane fid)]
     (pane/buffer/set pid gid))
   (image-viewer/refresh-modeline)
@@ -327,6 +402,11 @@
       (ui/notification/send :warn (string "Not a file or directory: " src)
                             {:timeout-ms 2200})
       nil)))
+
+(open/register :image
+  (fn [p _o] (image-viewer/open p))
+  (fn [p] (and (string? p) (image-viewer/local-ext? p))))
+
 (defn image-viewer/step [delta]
   (def st viewer-state)
   (def n (get st :total 0))
@@ -334,7 +414,8 @@
     (def idx (mod (+ (get st :index 0) delta) n))
     (put st :index idx)
     (when (util/buf-alive? image-viewer/gallery-bid)
-      (list/selection/index image-viewer/gallery-bid idx))
+      (list/selection/index image-viewer/gallery-bid idx)
+      (selection/move :gallery idx image-viewer/gallery-bid))
     (image-viewer/load-index)))
 (defn image-viewer/zoom [factor]
   (set image-viewer/zoom-pending 1)
@@ -342,19 +423,22 @@
   (image-viewer/draw)
   (image-viewer/refresh-modeline))
 (defn image-viewer/pan [dx dy]
-  (def d (or (get-opt :image-pan-step 80) 80))
+  (def d (or (get-opt :image/viewer/pan-step 80) 80))
   (def st viewer-state)
   (image-viewer/put-all st :ox (+ (get st :ox 0) (* dx d))
                         :oy (+ (get st :oy 0) (* dy d)))
   (image-viewer/draw))
 # ---- commands ---------------------------------------------------------------
-(defcmd image/viewer-open "Open an image file or directory in the gallery viewer" [&opt path]
-  (def src (or path (get-opt :image-default-dir "") ""))
+(defn- image-viewer/open-command [path]
+  (def src (or path (get-opt :image/viewer/default-dir "") ""))
   (if (empty? (string/trim (string src)))
     (completion/open-unified-switcher)
-    (image-viewer/open src)))
+    (open/resolve src {:kind :image})))
+(defcmd image/viewer-open "Open an image file or directory in the gallery viewer" [&opt path]
+  (image-viewer/open-command path))
 (defcmd image/open "Open an image file or directory (alias of image/viewer-open)" [&opt path]
-  (image/viewer-open path))
+  # Single implementation: delegate so the alias can never drift.
+  (commands/run "image/viewer-open" path))
 (defcmd image/toggle "Toggle between gallery and full image view" []
   (def gid (image-viewer/ensure-gallery))
   (def iid (image-viewer/ensure-image))
@@ -363,17 +447,25 @@
   (when-let [fid (frame/window/current) pid (frame/focus/pane fid)]
     (pane/buffer/set pid target))
   (if to-image?
+    # Entering: load (or fetch from cache) the current image and let
+    # apply-entry/fit update ext/size + zoom in the modeline.
     (do (mode/enable iid :image-mode) (image-viewer/load-index))
+    # Leaving: free the on-screen texture and cancel any in-flight load so a
+    # late callback cannot resurrect it behind the gallery.
     (do (mode/disable iid :image-mode)
-        (image-viewer/unload-active) (image-viewer/draw iid)))
+        (mode/disable iid :image-magnifier-mode)
+        (mode/disable iid :visual-mode)
+        (selection/clear :image iid)
+        (put viewer-state :magnifier false)
+        (image-viewer/deactivate-image) (image-viewer/draw iid)))
   (image-viewer/refresh-modeline)
   target)
 (defcmd image/next "Show the next image" [] (image-viewer/step 1))
 (defcmd image/prev "Show the previous image" [] (image-viewer/step -1))
 (defcmd image/zoom-in "Zoom the image in" []
-  (image-viewer/zoom (or (get-opt :image-zoom-step 1.25) 1.25)))
+  (image-viewer/zoom (or (get-opt :image/viewer/zoom-step 1.25) 1.25)))
 (defcmd image/zoom-out "Zoom the image out" []
-  (image-viewer/zoom (/ 1.0 (or (get-opt :image-zoom-step 1.25) 1.25))))
+  (image-viewer/zoom (/ 1.0 (or (get-opt :image/viewer/zoom-step 1.25) 1.25))))
 (defcmd image/pan-left "Pan the image left" [] (image-viewer/pan -1 0))
 (defcmd image/pan-right "Pan the image right" [] (image-viewer/pan 1 0))
 (defcmd image/pan-up "Pan the image up" [] (image-viewer/pan 0 -1))
@@ -381,16 +473,145 @@
 (defcmd image/fit "Fit the image to the viewport" []
   (image-viewer/fit (image-viewer/ensure-image))
   (image-viewer/refresh-modeline))
-(defcmd image/magnifier-toggle "Toggle the whole-image magnifier lens" []
+
+# ---- nsxiv-style extras -----------------------------------------------------
+(defcmd image/info-toggle "Toggle the image info overlay (ext, size, index/total, zoom)" []
+  (put viewer-state :info (not (get viewer-state :info false)))
+  (image-viewer/draw)
+  (image-viewer/refresh-modeline)
+  (get viewer-state :info))
+
+(defcmd image/fullscreen-toggle "Toggle fullscreen on the current OS window" []
+  # Native cfun: (frame/fullscreen/set frame-id &opt bool). With no bool it
+  # toggles Frame::is_fullscreen(); no Janet-side fullscreen state to desync.
+  (when-let [fid (frame/window/current)]
+    (frame/fullscreen/set fid))
+  true)
+
+# ---- shared VISUAL selection (gallery + image) -----------------------------
+# Both use :visual-mode from selection/visual-keymap so the modeline badge is
+# simply VISUAL. Native list/selection/current is preferred when present;
+# otherwise the shared :gallery domain cursor is authoritative.
+(defn- image/gallery-idx [bid]
+  (if (selection/native? 'list/selection/current)
+    (or (selection/native-call 'list/selection/current bid) 0)
+    (or (selection/cursor :gallery bid) 0)))
+
+(defn- image/gallery-visual-move [cnt dx dy]
+  (when (util/buf-alive? image-viewer/gallery-bid)
+    (def bid image-viewer/gallery-bid)
+    (for _ 0 cnt (list/selection/move bid dx dy))
+    (if (selection/native? 'list/selection/current)
+      (selection/move :gallery (or (selection/native-call 'list/selection/current bid) 0) bid)
+      (let [cur (or (selection/cursor :gallery bid) 0)]
+        (selection/move :gallery (max 0 (+ cur (if (not= dx 0) dx (* dy 4)))) bid)))))
+
+(defn- image/gallery-visual-copy-fn [] (commands/run "image/gallery-visual-copy"))
+(defn- image/gallery-visual-exit-fn [] (commands/run "image/gallery-visual-exit"))
+
+(def image/gallery-visual-handlers
+  @{:move image/gallery-visual-move
+    :copy image/gallery-visual-copy-fn
+    :exit image/gallery-visual-exit-fn})
+
+(defn- image/visual-move [cnt dx dy]
+  (def n (get viewer-state :total 0))
+  (when (> n 0)
+    (def step (cond (> dx 0) 1 (< dx 0) -1 (> dy 0) 1 true -1))
+    (def delta (* (max 1 cnt) step))
+    (def iid (image-viewer/ensure-image))
+    (def idx (mod (+ (get viewer-state :index 0) delta) n))
+    (image-viewer/step delta)
+    (selection/move :image idx iid)))
+
+(defn- image/visual-copy-fn [] (commands/run "image/visual-copy"))
+(defn- image/visual-exit-fn [] (commands/run "image/visual-exit"))
+
+(def image/visual-handlers
+  @{:move image/visual-move
+    :copy image/visual-copy-fn
+    :exit image/visual-exit-fn})
+
+(defcmd image/visual-enter "Enter VISUAL selection in image view" []
+  (when-let [iid (image-viewer/ensure-image)]
+    (def idx (get viewer-state :index 0))
+    (selection/start :image idx iid {:index idx})
+    (selection/register-visual iid image/visual-handlers)
+    (mode/enable iid :visual-mode)
+    (image-viewer/refresh-modeline))
+  true)
+
+(defcmd image/visual-exit "Leave image VISUAL selection" []
+  (when-let [iid image-viewer/image-bid]
+    (when (util/buf-alive? iid)
+      (mode/disable iid :visual-mode)
+      (selection/clear :image iid)
+      (image-viewer/refresh-modeline)))
+  true)
+
+(defcmd image/visual-copy "Copy the visually selected image path" []
+  (when-let [iid image-viewer/image-bid]
+    (when (and (util/buf-alive? iid) (mode/active? iid :visual-mode))
+      (when-let [p (get viewer-state :path)]
+        (clipboard/set p)
+        (ui/notification/send :info
+          (string "Copied image path: " (image-viewer/basename p))
+          {:timeout-ms 1600}))
+      (commands/run "image/visual-exit")))
+  true)
+
+(defn- image-viewer/image-buffer []
+  (if (and image-viewer/image-bid (util/buf-alive? image-viewer/image-bid))
+    image-viewer/image-bid
+    (image-viewer/ensure-image)))
+(defn- image-viewer/lens-move [dx dy]
+  (def iw (max 1 (get viewer-state :w 1)))
+  (def ih (max 1 (get viewer-state :h 1)))
+  (def d (max 1 (or (get-opt :image/viewer/pan-step 80) 80)))
+  (image-viewer/put-all viewer-state
+    :lens-x (max 0 (min iw (+ (get viewer-state :lens-x (/ iw 2)) (* dx d))))
+    :lens-y (max 0 (min ih (+ (get viewer-state :lens-y (/ ih 2)) (* dy d)))))
+  (image-viewer/draw))
+(defn- image-viewer/lens-zoom-by [factor]
+  (put viewer-state :lens-zoom
+       (max 1.0 (min 8.0 (* (get viewer-state :lens-zoom 2.0) factor))))
+  (image-viewer/draw)
+  (image-viewer/refresh-modeline))
+(defcmd image/magnifier-toggle "Toggle the keyboard-driven magnifier lens" []
+  (def bid (image-viewer/image-buffer))
   (def on? (not (get viewer-state :magnifier false)))
   (put viewer-state :magnifier on?)
-  (image-viewer/draw)
-  (ui/notification/send :info (string "Magnifier lens: " (if on? "on" "off"))
-                        {:timeout-ms 1200})
+  (if on?
+    (do (image-viewer/lens-center) (mode/enable bid :image-magnifier-mode))
+    (mode/disable bid :image-magnifier-mode))
+  (image-viewer/draw bid)
+  (ui/notification/send :info
+    (string "Magnifier lens " (if on? "on" "off")
+            " (h/l/j/k move focus, +/- lens zoom)")
+    {:timeout-ms 1600})
   on?)
+(defcmd image/magnifier-left "Move the lens focus left" [] (image-viewer/lens-move -1 0))
+(defcmd image/magnifier-right "Move the lens focus right" [] (image-viewer/lens-move 1 0))
+(defcmd image/magnifier-up "Move the lens focus up" [] (image-viewer/lens-move 0 -1))
+(defcmd image/magnifier-down "Move the lens focus down" [] (image-viewer/lens-move 0 1))
+(defcmd image/magnifier-zoom-in "Increase magnifier lens zoom" []
+  (image-viewer/lens-zoom-by 1.25))
+(defcmd image/magnifier-zoom-out "Decrease magnifier lens zoom" []
+  (image-viewer/lens-zoom-by (/ 1.0 1.25)))
+(defn- image-viewer/show-ocr-popover [bid txt]
+  (when (and bid (util/buf-alive? bid))
+    (def pal (theme/palette))
+    (def body (if (empty? txt) "(No text recognized)" txt))
+    (def markup
+      (string "<span foreground=\"" (pal :base06) "\"><b>Image OCR</b></span>  "
+              "<span foreground=\"" (pal :base04) "\">· " (length txt)
+              " chars copied</span>\n\n"
+              "<span foreground=\"" (pal :base05) "\">"
+              (util/pango-escape body) "</span>"))
+    (ui/popover/show bid [40 70 200 90] {:markup true :text markup :max-w 620})))
 (defcmd image/ocr "Run OCR on the current image and copy text to clipboard" []
   (when-let [path (get viewer-state :path)]
-    (def lang (or (get-opt :ocr-language "eng") "eng"))
+    (def lang (or (get-opt :ocr/language "eng") "eng"))
     (ui/notification/send :info
       (string "Running OCR on " (image-viewer/basename path) " (" lang ")...")
       {:timeout-ms 1500})
@@ -399,7 +620,9 @@
         (ui/notification/send :error (string "Image OCR failed: " err) {:timeout-ms 2500})
         (let [txt (string/trim (or (get result :text "") ""))
               words (get result :words nil)]
-          (unless (empty? txt) (input/clipboard/set txt))
+          (unless (empty? txt) (clipboard/set txt))
+          # Display the recognized text, not just a char count.
+          (image-viewer/show-ocr-popover (image-viewer/image-buffer) txt)
           (ui/notification/send :info
             (if (and words (> (length words) 0))
               (string/format "Image OCR: %d words, %d chars copied"
@@ -409,13 +632,17 @@
 (defcmd image/layout-toggle "Toggle gallery between flat grid and list" []
   (set image-viewer/gallery-layout
        (if (= image-viewer/gallery-layout :grid) :list :grid))
+  # Always target the gallery buffer. Using current-bid here could flip the
+  # canvas image buffer into a list layout when invoked from image view.
   (def bid (if (util/buf-alive? image-viewer/gallery-bid)
-             image-viewer/gallery-bid (image-viewer/current-bid)))
-  # cfun_list_set_layout flips buf/state/type synchronously.
+             image-viewer/gallery-bid (image-viewer/ensure-gallery)))
+  # cfun_list_set_layout flips buf/state/type synchronously. layout-kind maps
+  # only to :grid/:list so the gallery always stays flat (never sectioned).
   (when (and bid (util/buf-alive? bid))
     (set image-viewer/gallery-bid bid)
     (list/layout/set bid (image-viewer/layout-kind image-viewer/gallery-layout)
-                     {:cols 4 :thumb-h 120}))
+                     {:cols 4 :thumb-h 120})
+    (image-viewer/refresh-modeline))
   (ui/notification/send :info
     (string "Gallery layout: " (string image-viewer/gallery-layout)) {:timeout-ms 1200})
   bid)
@@ -426,12 +653,65 @@
   (set image-viewer/gallery-bid nil)
   (set image-viewer/image-bid nil)
   (image-viewer/put-all viewer-state :paths @[] :items @[] :counts @{} :total 0
-                        :index 0 :path nil :ext "" :size 0 :magnifier false)
+                        :index 0 :path nil :ext "" :size 0 :magnifier false
+                        :lens-x 0 :lens-y 0 :lens-zoom 2.0)
+  true)
+# ---- gallery visual selection ------------------------------------------------
+# Uses the same shared :visual-mode keymap/badge as documents, REPL, library and
+# log. :gallery is the selection domain. The old :gallery-visual-mode keyword
+# remains registered for compatibility but is no longer what 'v' enables.
+(defcmd image/gallery-visual-enter "Enter gallery VISUAL selection mode" []
+  (def bid (image-viewer/ensure-gallery))
+  (def idx (image/gallery-idx bid))
+  (selection/start :gallery idx bid {:index idx})
+  (selection/register-visual bid image/gallery-visual-handlers)
+  (mode/enable bid :visual-mode)
+  (image-viewer/refresh-modeline)
+  true)
+(defcmd image/gallery-visual-exit "Leave gallery VISUAL selection mode" []
+  (when-let [bid image-viewer/gallery-bid]
+    (when (util/buf-alive? bid)
+      (mode/disable bid :visual-mode)
+      (mode/disable bid :gallery-visual-mode)
+      (selection/clear :gallery bid)
+      (image-viewer/refresh-modeline)))
+  true)
+(defcmd image/gallery-visual-copy "Copy paths of the visually selected images" []
+  (when-let [bid image-viewer/gallery-bid]
+    (when (and (util/buf-alive? bid)
+               (or (mode/active? bid :visual-mode)
+                   (mode/active? bid :gallery-visual-mode)))
+      (def paths (get viewer-state :paths @[]))
+      (def n (length paths))
+      (when (> n 0)
+        (def rng (or (selection/range :gallery bid) @{:start 0 :end 0}))
+        (def a (max 0 (min (get rng :start 0) (dec n))))
+        (def b (max a (min (get rng :end 0) (dec n))))
+        (def chosen @[])
+        (for i a (inc b) (array/push chosen (paths i)))
+        (unless (empty? chosen)
+          (def txt (string/join chosen "\n"))
+          (clipboard/set txt)
+          (ui/notification/send :info
+            (string "Copied " (length chosen) " image path(s) to clipboard")
+            {:timeout-ms 1800})))
+      (commands/run "image/gallery-visual-exit")))
   true)
 # ---- modes ------------------------------------------------------------------
 (defn- image-viewer/gallery-move [dx dy]
   (when (util/buf-alive? image-viewer/gallery-bid)
-    (list/selection/move image-viewer/gallery-bid dx dy)))
+    (list/selection/move image-viewer/gallery-bid dx dy)
+    # The native list owns the exact index; on-select mirrors it into the
+    # shared :gallery domain. If the domain was cleared, restart it at the
+    # current position rather than at 0 (which would corrupt a visual yank).
+    (unless (selection/active? :gallery image-viewer/gallery-bid)
+      (selection/start :gallery (get viewer-state :index 0)
+                       image-viewer/gallery-bid))))
+(defmode :gallery-visual-mode
+  # Legacy alias: 'v' now enables :visual-mode, but anything still enabling
+  # this keyword gets the same shared keymap and VISUAL badge.
+  {:keymap selection/visual-keymap
+   :modeline "VISUAL"})
 (defmode :gallery-mode
   {:keymap @{"h" (fn [_ _] (image-viewer/gallery-move -1 0))
              "l" (fn [_ _] (image-viewer/gallery-move 1 0))
@@ -444,18 +724,42 @@
              "RET" (fn [_ _] (when (util/buf-alive? image-viewer/gallery-bid)
                                 (list/activation/trigger image-viewer/gallery-bid)))
              "g" "image/layout-toggle"
+             "v" "image/gallery-visual-enter"
              "q" "image/close"}
    :modeline "GAL"})
-# j/k deliberately pan (not next/prev); n/N are the image navigation keys.
+# nsxiv conventions: n/SPC/Right = next, p/Left = prev, q/ESC = back.
+# vim keys h/l/j/k (and the remaining arrows) still pan, so they are aliases
+# for panning rather than navigation. N remains a prev alias for old muscle
+# memory. All semantics live in commands, never in the keymap.
 (defmode :image-mode
-  {:keymap @{"h" "image/pan-left" "l" "image/pan-right"
-             "k" "image/pan-up" "j" "image/pan-down"
+  {:keymap @{"n" "image/next" "SPC" "image/next" "RIGHT" "image/next"
+             "p" "image/prev" "LEFT" "image/prev" "N" "image/prev"
+             "q" "image/toggle" "ESC" "image/toggle"
              "+" "image/zoom-in" "=" "image/zoom-in"
              "-" "image/zoom-out" "_" "image/zoom-out"
-             "0" "image/fit" "n" "image/next" "N" "image/prev"
-             "m" "image/magnifier-toggle" "o" "image/ocr"
-             "q" "image/toggle" "ESC" "image/toggle"}
+             "0" "image/fit"
+             "h" "image/pan-left" "l" "image/pan-right"
+             "j" "image/pan-down" "k" "image/pan-up"
+             "UP" "image/pan-up" "DOWN" "image/pan-down"
+             "i" "image/info-toggle" "f" "image/fullscreen-toggle"
+             "m" "image/magnifier-toggle" "v" "image/visual-enter"
+             "o" "image/ocr"}
    :modeline "IMAGE"})
+# Stacked on top of :image-mode while the lens is on, so focus/zoom keys have
+# their own meanings without disturbing the underlying pan/zoom state.
+(defmode :image-magnifier-mode
+  {:keymap @{"h" "image/magnifier-left" "l" "image/magnifier-right"
+             "k" "image/magnifier-up" "j" "image/magnifier-down"
+             "LEFT" "image/magnifier-left" "RIGHT" "image/magnifier-right"
+             "UP" "image/magnifier-up" "DOWN" "image/magnifier-down"
+             "+" "image/magnifier-zoom-in" "=" "image/magnifier-zoom-in"
+             "-" "image/magnifier-zoom-out" "_" "image/magnifier-zoom-out"
+             # ESC closes only the stacked lens; q keeps the nsxiv "back to
+             # gallery" meaning. image/magnifier-toggle disables the mode and
+             # clears the lens state without leaving the image view.
+             "m" "image/magnifier-toggle" "ESC" "image/magnifier-toggle"
+             "q" "image/toggle"}
+   :modeline "LENS"})
 # ---- modeline ---------------------------------------------------------------
 (hook/add :filter-modeline :image-viewer-modeline
   (fn [segs fid]
@@ -471,10 +775,15 @@
               total (get st :total 0)
               idx (if (> total 0) (inc (mod (get st :index 0) total)) 0)]
           (put segs :left (mk (if (empty? ext) "IMAGE" ext) (pal :base0B)))
-          (put segs :right (string/join
-            [(mk (string/format "%.0f%%" (* 100 (get st :zoom 1.0))) (pal :base05))
-             (mk (image-viewer/human-size (get st :size 0)) (pal :base04))
-             (mk (string idx "/" total) (pal :base04))] sep)))
+          (def parts @[(mk (string/format "%.0f%%" (* 100 (get st :zoom 1.0)))
+                           (pal :base05))
+                       (mk (image-viewer/human-size (get st :size 0)) (pal :base04))
+                       (mk (string idx "/" total) (pal :base04))])
+          (when (get st :magnifier)
+            (array/insert parts 0
+              (mk (string/format "LENS %.1fx" (get st :lens-zoom 2.0))
+                  (pal :base0A))))
+          (put segs :right (string/join parts sep)))
         (and (or (= :grid btype) (= :list btype)) (mode/active? bid :gallery-mode))
         (let [state-str (image-viewer/vim-state bid)]
           (put segs :left
@@ -493,7 +802,16 @@
   (fn [bid _path]
     (when (or (= bid image-viewer/image-bid) (= bid image-viewer/gallery-bid))
       (when (= bid image-viewer/image-bid)
+        (mode/disable bid :image-magnifier-mode)
+        (mode/disable bid :image-mode)
+        (mode/disable bid :visual-mode)
+        (selection/clear :image bid)
+        (put viewer-state :magnifier false)
         (image-viewer/reset-cache)
         (set image-viewer/image-bid nil))
       (when (= bid image-viewer/gallery-bid)
+        (mode/disable bid :gallery-visual-mode)
+        (mode/disable bid :visual-mode)
+        (mode/disable bid :gallery-mode)
+        (selection/clear :gallery bid)
         (set image-viewer/gallery-bid nil)))))

@@ -391,9 +391,6 @@ void build_toc_recursive(fz_context *ctx, fz_document *doc, fz_outline *node, st
     }
 }
 
-// Shared helpers (doc_finite_clamp / doc_bounded_dim / doc_ascii_lower) live in
-// doc/doc_backend.hpp so the MuPDF, CBZ and view paths use one definition.
-
 // Single acceptance predicate for open and reload alike: an empty document is
 // a valid document and must remain reloadable (M3 in the audit).
 bool acceptable_page_count(int n) { return n >= 0; }
@@ -418,15 +415,6 @@ bool regex_pattern_too_complex(const std::string &pat) {
         }
     }
     return false;
-}
-
-// std::clamp does not reject NaN, and casting a NaN/huge double to int is UB.
-int bounded_offset(double v) {
-    if (!std::isfinite(v)) return 0;
-    double cap = 16777216.0;
-    if (v > cap) return static_cast<int>(cap);
-    if (v < -cap) return -static_cast<int>(cap);
-    return static_cast<int>(v);
 }
 
 } // namespace
@@ -695,30 +683,32 @@ bool MuPdfDocState::load_metadata_and_pages_locked(std::string &err_out) {
     return true;
 }
 
+void MuPdfDocState::snapshot_reload_inputs(std::string &path, std::string &css,
+                                           std::string &pw, bool &use_doc,
+                                           float &w, float &h, float &em) const {
+    std::lock_guard lk(doc_mu_);
+    path = path_;
+    css = user_css_;
+    pw = password_;
+    use_doc = use_doc_css_;
+    w = epub_w_;
+    h = epub_h_;
+    em = epub_em_;
+}
+
 bool MuPdfDocState::reload(std::string &err_out) {
     std::string css_copy, pw_copy, path_copy;
     bool use_doc = true;
     float ew = 595.0f, eh = 842.0f, eem = 14.0f;
-    {
-        std::lock_guard lk(doc_mu_);
-        path_copy = path_;
-        css_copy = user_css_;
-        pw_copy = password_;
-        use_doc = use_doc_css_;
-        ew = epub_w_;
-        eh = epub_h_;
-        eem = epub_em_;
-    }
+    snapshot_reload_inputs(path_copy, css_copy, pw_copy, use_doc, ew, eh, eem);
 
     ReloadPrepared prepared = prepare_reload(path_copy, css_copy, pw_copy, use_doc, ew, eh, eem, err_out);
     if (!prepared) return false;
 
-    // Called on the main thread: invalidate tiles before exposing the new generation.
-    clear_tiles();
-    {
+    commit_doc_reload(*this, [&] {
         std::lock_guard lk(doc_mu_);
         install_reload_locked(std::move(prepared));
-    }
+    });
     return true;
 }
 
@@ -727,35 +717,20 @@ void MuPdfDocState::reload_async(WorkerPool &pool, std::function<void(bool ok, s
     std::string css_copy, pw_copy, path_copy;
     bool use_doc = true;
     float ew = 595.0f, eh = 842.0f, eem = 14.0f;
-    {
-        std::lock_guard lk(doc_mu_);
-        path_copy = path_;
-        css_copy = user_css_;
-        pw_copy = password_;
-        use_doc = use_doc_css_;
-        ew = epub_w_;
-        eh = epub_h_;
-        eem = epub_em_;
-    }
+    snapshot_reload_inputs(path_copy, css_copy, pw_copy, use_doc, ew, eh, eem);
 
-    pool.post_background([self, path_copy, css_copy, pw_copy, use_doc, ew, eh, eem, cb = std::move(cb)]() mutable {
-        std::string err_out;
-        ReloadPrepared prepared = self->prepare_reload(
-            path_copy, css_copy, pw_copy, use_doc, ew, eh, eem, err_out);
-        const bool ok = static_cast<bool>(prepared);
-
-        // State swap + tile invalidation happen together on the main thread.
-        // Intervening redraws can never see a new generation with an old cache.
-        WorkerPool::post_main([self, prepared = std::move(prepared), ok,
-                               err_out = std::move(err_out), cb = std::move(cb)]() mutable {
-            if (ok) {
-                self->clear_tiles();
-                std::lock_guard lk(self->doc_mu_);
-                self->install_reload_locked(std::move(prepared));
-            }
-            if (cb) cb(ok, err_out);
-        });
-    });
+    auto prepared = std::make_shared<ReloadPrepared>();
+    doc_reload_async(self, pool,
+                     [self, path_copy, css_copy, pw_copy, use_doc, ew, eh, eem, prepared](std::string &err) {
+                         *prepared = self->prepare_reload(
+                             path_copy, css_copy, pw_copy, use_doc, ew, eh, eem, err);
+                         return static_cast<bool>(*prepared);
+                     },
+                     [self, prepared] {
+                         std::lock_guard lk(self->doc_mu_);
+                         self->install_reload_locked(std::move(*prepared));
+                     },
+                     std::move(cb));
 }
 
 std::string MuPdfDocState::title() const {
@@ -1307,33 +1282,27 @@ void MuPdfDocState::set_epub_css_async(const std::string &css,
         pw_copy = self->password_;
     }
 
-    pool.post_background([self, css, layout_w, layout_h, layout_em, use_document_css,
-                          path_copy, pw_copy, cb = std::move(cb)]() mutable {
-        std::string err;
-        // Reopen the document with the requested CSS/layout instead of mutating
-        // the live one. This makes failure self-rolling-back: the live document
-        // is untouched, so there is no rejected CSS to roll back (H9), and the
-        // CSS settings, document and tile cache all change together on main.
-        ReloadPrepared prepared = self->prepare_reload(
-            path_copy, css, pw_copy, use_document_css, layout_w, layout_h, layout_em, err);
-        const bool ok = static_cast<bool>(prepared);
-
-        WorkerPool::post_main([self, css, layout_w, layout_h, layout_em, use_document_css,
-                               prepared = std::move(prepared), ok, err = std::move(err),
-                               cb = std::move(cb)]() mutable {
-            if (ok) {
-                self->clear_tiles();
-                std::lock_guard lk(self->doc_mu_);
-                self->user_css_ = css;
-                self->epub_w_ = layout_w;
-                self->epub_h_ = layout_h;
-                self->epub_em_ = layout_em;
-                self->use_doc_css_ = use_document_css;
-                self->install_reload_locked(std::move(prepared));
-            }
-            if (cb) cb(ok, err);
-        });
-    });
+    // Reopen with the requested CSS/layout instead of mutating the live one:
+    // failure leaves the live document, settings and tile cache untouched.
+    auto prepared = std::make_shared<ReloadPrepared>();
+    doc_reload_async(self, pool,
+                     [self, path_copy, pw_copy, css, use_document_css,
+                      layout_w, layout_h, layout_em, prepared](std::string &err) {
+                         *prepared = self->prepare_reload(
+                             path_copy, css, pw_copy, use_document_css,
+                             layout_w, layout_h, layout_em, err);
+                         return static_cast<bool>(*prepared);
+                     },
+                     [self, css, use_document_css, layout_w, layout_h, layout_em, prepared] {
+                         std::lock_guard lk(self->doc_mu_);
+                         self->user_css_ = css;
+                         self->epub_w_ = layout_w;
+                         self->epub_h_ = layout_h;
+                         self->epub_em_ = layout_em;
+                         self->use_doc_css_ = use_document_css;
+                         self->install_reload_locked(std::move(*prepared));
+                     },
+                     std::move(cb));
 }
 
 void MuPdfDocState::render_region_async(int page_1b,
@@ -1367,10 +1336,7 @@ void MuPdfDocState::render_region_async(int page_1b,
             err = "render-region: invalid page or display list";
         } else {
             float zoom = static_cast<float>(doc_finite_clamp(scale, 0.5, 4.0));
-            bool finite_rect = std::isfinite(pr.x0) && std::isfinite(pr.y0) &&
-                               std::isfinite(pr.x1) && std::isfinite(pr.y1) &&
-                               std::isfinite(bbox.x0) && std::isfinite(bbox.y0) &&
-                               std::isfinite(bbox.x1) && std::isfinite(bbox.y1);
+            bool finite_rect = doc_rect_finite(pr) && doc_rect_finite(bbox);
             if (!finite_rect) {
                 err = "render-region: invalid rectangle";
             } else {
@@ -1384,10 +1350,10 @@ void MuPdfDocState::render_region_async(int page_1b,
                     rx1 = pr.x1;
                     ry1 = std::min(pr.y1, pr.y0 + 180.0f);
                 }
-                int px0 = bounded_offset((rx0 - pr.x0) * zoom);
-                int py0 = bounded_offset((ry0 - pr.y0) * zoom);
-                int px1 = bounded_offset((rx1 - pr.x0) * zoom);
-                int py1 = bounded_offset((ry1 - pr.y0) * zoom);
+                int px0 = doc_bounded_offset((rx0 - pr.x0) * zoom);
+                int py0 = doc_bounded_offset((ry0 - pr.y0) * zoom);
+                int px1 = doc_bounded_offset((rx1 - pr.x0) * zoom);
+                int py1 = doc_bounded_offset((ry1 - pr.y0) * zoom);
                 constexpr int64_t kDimCap = std::numeric_limits<int>::max() - 8;
                 w = static_cast<int>(std::clamp<int64_t>(static_cast<int64_t>(px1) - px0, 1, kDimCap));
                 h = static_cast<int>(std::clamp<int64_t>(static_cast<int64_t>(py1) - py0, 1, kDimCap));
@@ -1455,22 +1421,13 @@ void MuPdfDocState::extract_cover_async(const std::string &src_path,
                                         int target_h,
                                         WorkerPool &pool,
                                         std::function<void(bool ok, std::string out_path)> cb) {
-    pool.post_background([src_path, out_png_path, target_h, cb = std::move(cb)]() mutable {
-        bool ok = false;
-        std::error_code ec;
-        if (std::filesystem::exists(out_png_path, ec) && std::filesystem::file_size(out_png_path, ec) > 0) {
-            ok = true;
-        } else {
-            auto parent = std::filesystem::path(out_png_path).parent_path();
-            if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-            if (fz_context *ctx = MuPdfGlobal::instance().thread_ctx()) {
-                ok = fz_extract_cover_safe(ctx, src_path.c_str(), out_png_path.c_str(), std::clamp(target_h, 64, 600));
-            }
+    doc_extract_cover_async(out_png_path, pool, [src_path, out_png_path, target_h]() -> bool {
+        if (fz_context *ctx = MuPdfGlobal::instance().thread_ctx()) {
+            return fz_extract_cover_safe(ctx, src_path.c_str(), out_png_path.c_str(),
+                                         std::clamp(target_h, 64, 600));
         }
-        WorkerPool::post_main([ok, out_png_path, cb = std::move(cb)]() mutable {
-            if (cb) cb(ok, out_png_path);
-        });
-    });
+        return false;
+    }, std::move(cb));
 }
 
 GdkTexture *MuPdfDocState::get_or_request_tile(int page_1b,
@@ -1517,8 +1474,7 @@ GdkTexture *MuPdfDocState::get_or_request_tile(int page_1b,
                 if (dl) {
                     fz_keep_display_list(dl_ctx, dl);
                     pr = self->page_rects_[static_cast<size_t>(key.page)];
-                    active = std::isfinite(pr.x0) && std::isfinite(pr.y0) &&
-                             std::isfinite(pr.x1) && std::isfinite(pr.y1);
+                    active = doc_rect_finite(pr);
                 }
             }
         }
@@ -1527,13 +1483,8 @@ GdkTexture *MuPdfDocState::get_or_request_tile(int page_1b,
             float zoom = static_cast<float>(key.scale_bucket) / 100.0f;
             int full_w = doc_bounded_dim(pr.x1 - pr.x0, zoom);
             int full_h = doc_bounded_dim(pr.y1 - pr.y0, zoom);
-            int64_t px0_64 = static_cast<int64_t>(key.tile_x) * kTileSize;
-            int64_t py0_64 = static_cast<int64_t>(key.tile_y) * kTileSize;
-            if (px0_64 >= 0 && py0_64 >= 0 && px0_64 < full_w && py0_64 < full_h) {
-                int px0 = static_cast<int>(px0_64);
-                int py0 = static_cast<int>(py0_64);
-                int px1 = std::min(full_w, px0 + kTileSize);
-                int py1 = std::min(full_h, py0 + kTileSize);
+            int px0 = 0, py0 = 0, px1 = 0, py1 = 0;
+            if (doc_tile_bounds(key, full_w, full_h, px0, py0, px1, py1)) {
                 out_w = px1 - px0;
                 out_h = py1 - py0;
                 gbytes = fz_render_tile_safe(ctx, dl, pr, zoom, px0, py0, px1, py1);
@@ -1547,32 +1498,8 @@ GdkTexture *MuPdfDocState::get_or_request_tile(int page_1b,
 
         WorkerPool::post_main([self, key, gbytes, out_w, out_h, epoch,
                                on_ready = std::move(on_ready)]() mutable {
-            // Epoch mismatch: clear_tiles() ran mid-job, so discard the result.
-            if (epoch != self->tiles_.epoch()) {
-                if (gbytes) g_bytes_unref(gbytes);
-                return;
-            }
-            self->tiles_.finish_request(key);
-
-            bool ok = gbytes && out_w > 0 && out_h > 0 && key.gen == self->layout_gen();
-            if (ok) {
-                GdkTexture *tex = gdk_memory_texture_new(
-                    out_w, out_h, GDK_MEMORY_R8G8B8A8, gbytes, static_cast<gsize>(out_w) * 4);
-                if (!tex) {
-                    ok = false;
-                } else {
-                    size_t nbytes = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4;
-                    self->tiles_.insert(key, tex, nbytes);
-                }
-            }
-            if (gbytes) g_bytes_unref(gbytes);
-
-            if (!ok) {
-                // No on_ready on failure: a redraw would re-request this tile immediately.
-                self->tiles_.mark_failed(key);
-                return;
-            }
-            if (on_ready) on_ready();
+            self->tiles_.complete_request(key, gbytes, out_w, out_h, epoch,
+                                          self->layout_gen(), std::move(on_ready));
         });
     });
 

@@ -1,7 +1,5 @@
-#include "ext/extensions.hpp"
-#include "core/worker_pool.hpp"
+#include "ext/async_job.hpp"
 #include "janet/helpers.hpp"
-#include "ui/app.hpp"
 
 #include <yyjson.h>
 
@@ -401,18 +399,16 @@ private:
     uint64_t nonce_ = 0; // only touched under mu_
 };
 
-void post_bool_cb(uint64_t cb_id, bool ok, const std::string &err) {
-    if (cb_id == 0) return;
-    WorkerPool::post_main([cb_id, ok, err]() {
-        JanetRoot cb = MainCallbackStore::instance().take(cb_id);
-        if (JanetFunction *fn = cb.as_function()) {
-            Janet args[2] = {
-                janet_wrap_boolean(ok ? 1 : 0),
-                err.empty() ? janet_wrap_nil() : jhelp::make_str(err),
-            };
-            JanetVm::instance().pcall(fn, 2, args);
-        }
-    });
+// All three Discord async bindings share the (ok-bool, err-or-nil) shape and
+// have no JobRegistry job.
+template <class Work>
+void async_bool(Janet cb, Work work) {
+    asyncjob::Options<bool> opts;
+    opts.emit = asyncjob::Emit::BoolAndError;
+    opts.use_job = false;
+    asyncjob::async_job<bool>(
+        "discord", cb, std::move(work),
+        [](const bool &ok, std::string &) { return janet_wrap_boolean(ok ? 1 : 0); }, opts);
 }
 
 extern "C" Janet cfun_discord_connect(int32_t argc, Janet *argv) {
@@ -433,11 +429,8 @@ extern "C" Janet cfun_discord_connect(int32_t argc, Janet *argv) {
 
     return jhelp::safe_cfun([&]() -> Janet {
         std::string client_id = cid_c ? cid_c : "";
-        uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-        App::instance().worker_pool().post_background([client_id, explicit_sock, cb_id]() {
-            std::string err;
-            bool ok = DiscordIpcClient::instance().connect_sync(client_id, explicit_sock, err);
-            post_bool_cb(cb_id, ok, err);
+        async_bool(cb_val, [client_id, explicit_sock](const asyncjob::Ctx &, std::string &err) {
+            return DiscordIpcClient::instance().connect_sync(client_id, explicit_sock, err);
         });
         return janet_wrap_true();
     });
@@ -464,12 +457,10 @@ extern "C" Janet cfun_discord_set_activity(int32_t argc, Janet *argv) {
         std::string small_img = jhelp::opt_string_field(opts, "small-image").value_or("");
         std::string small_text = jhelp::opt_string_field(opts, "small-text").value_or("");
 
-        uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-        App::instance().worker_pool().post_background([details, state, start_ts, large_img, large_text, small_img, small_text, cb_id]() {
-            std::string err;
-            bool ok = DiscordIpcClient::instance().send_set_activity_sync(
+        async_bool(cb_val, [details, state, start_ts, large_img, large_text, small_img, small_text](
+                               const asyncjob::Ctx &, std::string &err) {
+            return DiscordIpcClient::instance().send_set_activity_sync(
                 false, details, state, start_ts, large_img, large_text, small_img, small_text, err);
-            post_bool_cb(cb_id, ok, err);
         });
         return janet_wrap_true();
     });
@@ -481,12 +472,9 @@ extern "C" Janet cfun_discord_clear_activity(int32_t argc, Janet *argv) {
                        ? janet_wrap_function(janet_getfunction(argv, 0))
                        : janet_wrap_nil();
     return jhelp::safe_cfun([&]() -> Janet {
-        uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-        App::instance().worker_pool().post_background([cb_id]() {
-            std::string err;
-            bool ok = DiscordIpcClient::instance().send_set_activity_sync(
+        async_bool(cb_val, [](const asyncjob::Ctx &, std::string &err) {
+            return DiscordIpcClient::instance().send_set_activity_sync(
                 true, "", "", 0, "", "", "", "", err);
-            post_bool_cb(cb_id, ok, err);
         });
         return janet_wrap_true();
     });

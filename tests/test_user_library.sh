@@ -51,7 +51,7 @@ echo "[INFO] CBZ: $CBZ_FILE"
 CAL=$(ev "(do (var r nil) (calibre/load-library \"$CALIBRE_DIR\" (fn [b e] (set r [b e]))) (assert (nil? (r 1))) (assert (> (length (r 0)) 0)) (def b ((r 0) 0)) (assert (not (empty? (b :title)))) (assert (not (empty? (b :path)))) (string \"books=\" (length (r 0))))")
 echo "[PASS] Calibre metadata.db ingestion: $CAL"
 
-LIB=$(ev "(do (set-opt :calibre-library-path \"$CALIBRE_DIR\") (library/open) (assert (= (buf/state/title (pane/buffer/get (pane/focus/current))) \"*Library*\")) (assert (> (length library/items) 0)) (string \"items=\" (length library/items)))")
+LIB=$(ev "(do (set-opt :library/path \"$CALIBRE_DIR\") (library/open) (assert (= (buf/state/title (pane/buffer/get (pane/focus/current))) \"*Library*\")) (assert (> (length library/items) 0)) (string \"items=\" (length library/items)))")
 echo "[PASS] Calibre merged into *Library*: $LIB"
 
 for k in j j k l h G g g ENTER; do ev "(dispatch-key (frame/window/current) \"$k\")" >/dev/null; done

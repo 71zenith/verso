@@ -33,6 +33,8 @@ AnchoredPopover::AnchoredPopover(GtkOverlay *parent_overlay) : parent_overlay_(p
     gtk_label_set_wrap_mode(GTK_LABEL(label_), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_xalign(GTK_LABEL(label_), 0.0f);
     gtk_label_set_yalign(GTK_LABEL(label_), 0.0f);
+    // Always non-selectable by design; see the note on AnchoredPopover in
+    // popover.hpp. There is no Janet-facing option to turn this on.
     gtk_label_set_selectable(GTK_LABEL(label_), FALSE);
     gtk_widget_set_can_focus(label_, FALSE);
     gtk_widget_add_css_class(label_, "lr-popover-text");

@@ -5,6 +5,8 @@
 (import modes :prefix "")
 (import config :prefix "")
 (import util :prefix "")
+(import clipboard :prefix "")
+(import selection :prefix "")
 
 (var log/buf-id nil)
 (def log/entries @[])
@@ -157,7 +159,7 @@
 
 (defcmd log/copy-all "Copy *Logs* contents to system clipboard" []
   (def txt (log/get-text))
-  (input/clipboard/set txt)
+  (clipboard/set txt)
   (ui/notification/send :info (string "Copied " (length txt) " chars to clipboard") {:timeout-ms 1200}))
 
 (defcmd log/close "Close *Logs* pane or switch to previous buffer" []
@@ -174,6 +176,62 @@
   (when-let [bid (log/buffer-id)]
     (def vp (or (text/view/size bid) @{:width 800 :height 600}))
     (text/scroll/by bid 0 (* frac (max 120 (get vp :height 600))))))
+
+# ---- Log VISUAL selection --------------------------------------------------
+# The :log domain holds a line index into log/entries; all state goes through
+# the shared selection service and the shared :visual-mode keymap.
+(defn- log/visual-move [cnt dx dy]
+  (when-let [bid (log/buffer-id)]
+    (def n (length log/entries))
+    (when (> n 0)
+      (def cur (or (selection/cursor :log bid) 0))
+      (def step (if (not= dy 0) dy dx))
+      (selection/move :log (max 0 (min (dec n) (+ cur (* (max 1 cnt) step)))) bid))))
+
+(defn- log/visual-copy-fn [] (commands/run "log/visual-copy"))
+(defn- log/visual-exit-fn [] (commands/run "log/visual-exit"))
+
+(def log/visual-handlers
+  @{:move log/visual-move
+    :copy log/visual-copy-fn
+    :exit log/visual-exit-fn})
+
+(defcmd log/visual-enter "Enter VISUAL line selection in *Logs*" []
+  (when-let [bid (log/buffer-id)]
+    (selection/start :log 0 bid)
+    (selection/register-visual bid log/visual-handlers)
+    (mode/enable bid :visual-mode)
+    # log.janet loads before ui.janet: go through the hook ui registers for
+    # exactly this (avoids a circular import / forward-symbol compile error).
+    (hook/run :on-header-refresh))
+  true)
+
+(defcmd log/visual-exit "Leave *Logs* VISUAL selection" []
+  (when-let [bid (log/buffer-id)]
+    (mode/disable bid :visual-mode)
+    (selection/clear :log bid)
+    (hook/run :on-header-refresh))
+  true)
+
+(defcmd log/visual-copy "Copy the visually selected log lines" []
+  (when-let [bid (log/buffer-id)]
+    (when (and (util/buf-alive? bid) (mode/active? bid :visual-mode))
+      (def n (length log/entries))
+      (when (> n 0)
+        (def rng (or (selection/range :log bid) @{:start 0 :end 0}))
+        (def a (max 0 (min (rng :start) (dec n))))
+        (def b (max a (min (rng :end) (dec n))))
+        (def lines @[])
+        (for i a (inc b)
+          (array/push lines (string/trimr (log/entries i) "\n")))
+        (def txt (string/join lines "\n"))
+        (unless (empty? txt)
+          (clipboard/set txt)
+          (ui/notification/send :info
+            (string "Copied " (length lines) " log line(s)")
+            {:timeout-ms 1500})))
+      (log/visual-exit)))
+  true)
 
 (defmode :log-mode
   {:keymap @{"j" (fn [cnt _] (text/scroll/by (log/buffer-id) 0 (* 48 (max 1 (or cnt 1)))))
@@ -204,6 +262,7 @@
              "N" (fn [cnt _] (log/search-prev cnt))
              "ESC" (fn [_ _] (log/clear-search))
              "C-g" (fn [_ _] (log/clear-search))
+             "v" "log/visual-enter"
              "y" "log/copy-all"
              "q" "log/close"}
    :modeline "LOG"})

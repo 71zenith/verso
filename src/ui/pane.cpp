@@ -4,6 +4,7 @@
 #include "ui/canvas_view.hpp"
 #include "ui/frame.hpp"
 #include "ui/list_view.hpp"
+#include "ui/repl_view.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -119,12 +120,9 @@ void PaneTree::attach_view_to_leaf(PaneNode *leaf, BufId buf_id) {
         leaf->view_widget = scrolled;
         break;
     }
-    case BufType::Repl: {
-        if (Frame *f = App::instance().get_frame(leaf->frame_id)) {
-            leaf->view_widget = f->create_repl_pane_widget(leaf->pane_id, buf_id);
-        }
+    case BufType::Repl:
+        leaf->view_widget = lr_repl_view_new(buf_id, leaf->pane_id);
         break;
-    }
     }
 
     if (leaf->view_widget) {
@@ -149,6 +147,19 @@ PaneNode *PaneTree::find_pane_recursive(PaneNode *node, PaneId pane_id) {
 }
 
 PaneNode *PaneTree::find_pane(PaneId pane_id) {
+    return find_pane_recursive(root_.get(), pane_id);
+}
+
+const PaneNode *PaneTree::find_pane_recursive(const PaneNode *node, PaneId pane_id) const {
+    if (!node) return nullptr;
+    if (node->is_leaf) {
+        return node->pane_id == pane_id ? node : nullptr;
+    }
+    if (auto *p = find_pane_recursive(node->first.get(), pane_id)) return p;
+    return find_pane_recursive(node->second.get(), pane_id);
+}
+
+const PaneNode *PaneTree::find_pane(PaneId pane_id) const {
     return find_pane_recursive(root_.get(), pane_id);
 }
 

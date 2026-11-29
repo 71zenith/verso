@@ -8,6 +8,9 @@
 (import analytics :prefix "")
 (import completion :prefix "")
 (import util :prefix "")
+(import open :prefix "")
+(import selection :prefix "")
+(import clipboard :prefix "")
 
 (var library/buf-id nil)
 (var library/layout :grid)
@@ -148,7 +151,7 @@
 
 (defcmd library/refresh "Refresh *Library* catalog and merge Calibre metadata" []
   (library/rebuild-items)
-  (def cdir (string/trim (or (get-opt :calibre-library-path) "")))
+  (def cdir (string/trim (or (get-opt :library/path) "")))
   (when (not (empty? cdir))
     (calibre/load-library cdir
       (fn [books err]
@@ -185,13 +188,79 @@
      :on-select (fn [item]
                   (when (and (or (table? item) (struct? item)) (item :path))
                     (completion/record-usage "library" (item :path))
-                    (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)]
-                      (open-fn (item :path) pid))))}))
+                    (open/resolve (item :path) {:target-pid pid :kind :document})))}))
 
 (defcmd library/clear-filter "Reset *Library* list and jump to top item" []
   (library/rebuild-items)
   (when library/buf-id
     (list/selection/index library/buf-id 0)))
+
+# ---- Library VISUAL selection ---------------------------------------------
+# Uses the shared :visual-mode keymap/selection service. :library is the
+# selection domain; the native list owns the highlighted row. The native
+# `list/selection/current` primitive is preferred when the C++ side has landed
+# it; until then the shared domain cursor is authoritative.
+(defn- library/current-index [bid]
+  (if (selection/native? 'list/selection/current)
+    (or (selection/native-call 'list/selection/current bid) 0)
+    (or (selection/cursor :library bid) 0)))
+
+(defn- library/visual-move [cnt dx dy]
+  (when (and library/buf-id (util/buf-alive? library/buf-id))
+    (def bid library/buf-id)
+    (for _ 0 cnt (list/selection/move bid dx dy))
+    (if (selection/native? 'list/selection/current)
+      (selection/move :library (or (selection/native-call 'list/selection/current bid) 0) bid)
+      (let [cur (or (selection/cursor :library bid) 0)]
+        (selection/move :library (max 0 (+ cur (if (not= dx 0) dx (* dy 4)))) bid)))))
+
+(defn- library/visual-copy-fn [] (commands/run "library/visual-copy"))
+(defn- library/visual-exit-fn [] (commands/run "library/visual-exit"))
+
+(def library/visual-handlers
+  @{:move library/visual-move
+    :copy library/visual-copy-fn
+    :exit library/visual-exit-fn})
+
+(defcmd library/visual-enter "Enter VISUAL selection in *Library*" []
+  (when-let [bid (if (and library/buf-id (util/buf-alive? library/buf-id))
+                   library/buf-id (buf/focus/current))]
+    (def idx (library/current-index bid))
+    (selection/start :library idx bid {:index idx})
+    (selection/register-visual bid library/visual-handlers)
+    (mode/enable bid :visual-mode)
+    # library.janet loads before ui.janet; ui's :on-header-refresh hook is the
+    # deferred, cycle-free way to request a chrome refresh.
+    (hook/run :on-header-refresh))
+  true)
+
+(defcmd library/visual-exit "Leave *Library* VISUAL selection" []
+  (when-let [bid library/buf-id]
+    (when (util/buf-alive? bid)
+      (mode/disable bid :visual-mode)
+      (selection/clear :library bid)
+      (hook/run :on-header-refresh)))
+  true)
+
+(defcmd library/visual-copy "Copy paths of the visually selected library items" []
+  (when-let [bid library/buf-id]
+    (when (and (util/buf-alive? bid) (mode/active? bid :visual-mode))
+      (def n (length library/items))
+      (when (> n 0)
+        (def rng (or (selection/range :library bid) @{:start 0 :end 0}))
+        (def a (max 0 (min (rng :start) (dec n))))
+        (def b (max a (min (rng :end) (dec n))))
+        (def paths @[])
+        (for i a (inc b)
+          (when-let [p (get (library/items i) :path)]
+            (array/push paths p)))
+        (unless (empty? paths)
+          (clipboard/set (string/join paths "\n"))
+          (ui/notification/send :info
+            (string "Copied " (length paths) " library path(s)")
+            {:timeout-ms 1800})))
+      (library/visual-exit)))
+  true)
 
 (defmode :library-mode
   {:keymap @{"h" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id -1 0)))
@@ -203,7 +272,8 @@
              "DOWN" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 0 1)))
              "UP" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 0 -1)))
              "RET" (fn [_cnt _] (when library/buf-id (list/activation/trigger library/buf-id)))
-             "v" "library/toggle-view"
+             "v" "library/visual-enter"
+             "V" "library/toggle-view"
              "/" "library/filter"
              "]" (fn [cnt _] (when library/buf-id (list/navigation/section library/buf-id (max 1 (or cnt 1)))))
              "[" (fn [cnt _] (when library/buf-id (list/navigation/section library/buf-id (- (max 1 (or cnt 1))))))
@@ -241,20 +311,24 @@
       (fn [item]
         (when (and (or (table? item) (struct? item)) (item :path))
           (completion/record-usage "library" (item :path))
-          (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)
-                fid (frame/window/current)
+          (let [fid (frame/window/current)
                 pid (when fid (frame/focus/pane fid))]
-            (open-fn (item :path) pid)))))
+            (open/resolve (item :path) {:target-pid pid :kind :document})))))
     (mode/enable library/buf-id :library-mode))
   library/buf-id)
 
-(defcmd library/open "Open *Library* book browser" []
+(defn- library/open-impl []
   (def bid (library/ensure-buffer))
   (library/refresh)
   (when-let [fid (frame/window/current)
              pid (frame/focus/pane fid)]
     (pane/buffer/set pid bid))
   bid)
+
+(open/register :library (fn [_p _o] (library/open-impl)))
+
+(defcmd library/open "Open *Library* book browser" []
+  (open/resolve nil {:kind :library}))
 
 # C++ destroy_buffer fallback when no non-internal buffer remains open
 (defn buf/on-last-closed [&opt _closing-bid]

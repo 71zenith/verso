@@ -56,9 +56,10 @@ KCONST = [
 # URLs arrive in a remote API response, so they are untrusted input.
 ALLOWED_HOSTS = ("comix.to",)
 ALLOWED_HOST_SUFFIXES = (".comix.to",)
-# Path/identifier segments must be plain path components: no traversal, no
-# slashes or backslashes, no escapes, no control characters.
-SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+# Path/identifier segments must be plain path components: no dots, traversal,
+# slashes or backslashes, escapes, or control characters. This is the allowlist
+# every parsed hid/chapter id and every API path segment must satisfy.
+SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _rotr(x, n):
@@ -125,7 +126,7 @@ def _decode_payload(s):
 def _safe_segment(value, label):
     """Validate one path/identifier segment before interpolating it into a URL."""
     value = str(value or "")
-    if not value or not value.strip(".") or not SEGMENT_RE.fullmatch(value):
+    if not value or not SEGMENT_RE.fullmatch(value):
         raise ValueError("invalid %s: %r" % (label, value))
     return value
 
@@ -149,8 +150,10 @@ def check_fetch_url(url, what="URL"):
     host = (parts.hostname or "").lower().rstrip(".")
     if parts.scheme != "https" or not host or parts.username or parts.password:
         raise ValueError("refusing non-HTTPS or malformed %s: %r" % (what, url))
-    if not any(host == h or host.endswith(h) for h in
-               ALLOWED_HOSTS + ALLOWED_HOST_SUFFIXES):
+    # Match the apex exactly and subdomains only at a dot boundary, so an
+    # unrelated host like "evilcomix.to" cannot pass by suffix confusion.
+    if not (host in ALLOWED_HOSTS
+            or any(host.endswith(h) for h in ALLOWED_HOST_SUFFIXES)):
         raise ValueError("refusing %s host: %s" % (what, host))
     try:
         port = parts.port
@@ -361,10 +364,12 @@ def download_cbz(chapter_id, out_path=None, progress=True):
         os.path.expanduser("~/.cache/verso/comix"),
         "chapter_%s_%s.cbz" % (info.get("id"), str(num).replace(".", "_")))
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    tmpdir = tempfile.mkdtemp(prefix="comix-")
     tmpcbz = out + ".part.%d" % os.getpid()
+    tmpdir = None
     names = []
     try:
+        # Created inside the try so no failure path can leave it behind.
+        tmpdir = tempfile.mkdtemp(prefix="comix-")
         for i, page in enumerate(pages, 1):
             src = check_fetch_url(page["url"], "page URL")
             ext = os.path.splitext(urllib.parse.urlparse(src).path)[1].lower()
@@ -395,6 +400,8 @@ def download_cbz(chapter_id, out_path=None, progress=True):
             except OSError:
                 pass
         for leftover in (tmpcbz, tmpdir):
+            if not leftover:
+                continue
             try:
                 if os.path.isdir(leftover):
                     os.rmdir(leftover)

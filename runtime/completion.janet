@@ -8,51 +8,32 @@
 (import log :prefix "")
 (import overlay :prefix "")
 (import util :prefix "")
+(import history :prefix "")
+(import open :prefix "")
+(import clipboard :prefix "")
 
 (def completion/search-state @{})
 (var completion/search-timer nil)
-(var completion/schema-ready false)
 
 (defn- cur-buf []
   (when-let [fid (frame/window/current)
              pid (frame/focus/pane fid)]
     (pane/buffer/get pid)))
 
-(defn completion/init-schema []
-  (unless completion/schema-ready
-    (db/sql/exec
-      "CREATE TABLE IF NOT EXISTS completion_history (
-         scope TEXT NOT NULL,
-         item_key TEXT NOT NULL,
-         use_count INTEGER NOT NULL DEFAULT 0,
-         last_used INTEGER NOT NULL DEFAULT 0,
-         PRIMARY KEY (scope, item_key)
-       );")
-    (set completion/schema-ready true)))
-
 (defn completion/record-usage [scope item-key]
   (when (and scope item-key (not (empty? (string item-key))))
-    (completion/init-schema)
-    (db/sql/exec
-      "INSERT INTO completion_history(scope, item_key, use_count, last_used)
-       VALUES(?1, ?2, 1, ?3)
-       ON CONFLICT(scope, item_key) DO UPDATE SET
-         use_count = completion_history.use_count + 1,
-         last_used = excluded.last_used;"
-      @[(string scope) (string item-key) (os/time)])))
+    (def s (string scope))
+    (def k (string item-key))
+    (history/push :completion k {:scope s :item-key k} s)))
 
 (defn completion/frecency-map [scope]
-  (completion/init-schema)
   (def now (os/time))
-  (def rows
-    (db/sql/query
-      "SELECT item_key, use_count, last_used FROM completion_history WHERE scope = ?1;"
-      @[(string scope)]))
   (def fmap @{})
-  (each r rows
+  (each r (history/list :completion nil (string scope))
     (def age-days (/ (max 0 (- now (get r :last_used now))) 86400.0))
     (def score (* (get r :use_count 1) (/ 1.0 (+ 1.0 age-days))))
-    (put fmap (r :item_key) score))
+    (def k (string (get (history/payload r) :item-key (history/value r (string scope)))))
+    (put fmap k score))
   fmap)
 
 (defn completion/rank-items [scope query items &opt limit key-fn]
@@ -104,7 +85,7 @@
 # ---------- Theme Picker with Live Preview (Frecency) ----------
 
 (defcmd theme/select "Choose theme with live preview" []
-  (def orig-theme (theme/canonical-name (get-opt :theme :dark)))
+  (def orig-theme (theme/canonical-name (get-opt :theme/name :dark)))
   (def items
     (map (fn [k]
            (def t (get theme/registry k))
@@ -202,8 +183,7 @@
      :on-select (fn [item]
                   (when (and (or (table? item) (struct? item)) (item :path))
                     (completion/record-usage "file" (item :path))
-                    (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)]
-                      (open-fn (item :path) pid))))}))
+                    (open/resolve (item :path) {:target-pid pid :kind :document})))}))
 
 # ---------- Unified Switcher (SPC , : buffers, recents, bookmarks) ----------
 
@@ -277,14 +257,12 @@
                       (= (item :kind) :recent)
                       (when (item :path)
                         (completion/record-usage "file" (item :path))
-                        (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)]
-                          (open-fn (item :path) pid)))
+                        (open/resolve (item :path) {:target-pid pid :kind :document}))
 
                       (= (item :kind) :bookmark)
                       (when (item :path)
                         (completion/record-usage "bookmark" (string (item :id)))
-                        (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)
-                              res (open-fn (item :path) pid)]
+                        (let [res (open/resolve (item :path) {:target-pid pid :kind :document})]
                           (when (number? res)
                             (doc/navigation/goto res (item :page))))))))}))
 
@@ -294,7 +272,7 @@
   (def pal (theme/palette))
   (def active-col (string (get pal :base09 "#ffaf00") "58"))
   (def other-col (string (get pal :base0D "#5faf5f") "34"))
-  (def show-all (true? (get-opt :search-highlight-all true)))
+  (def show-all (true? (get-opt :search/highlight-all true)))
   (def ops @[])
   (for i 0 (length hits)
     (when (or show-all (= i active-idx))
@@ -362,7 +340,7 @@
     (when (> (length hits) 0)
       (def n (length hits))
       (def next-idx
-        (if (true? (get-opt :search-wrap true))
+        (if (true? (get-opt :search/wrap true))
           (mod (+ idx n) n)
           (max 0 (min (- n 1) idx))))
       (put st :idx next-idx)
@@ -408,9 +386,9 @@
                         (overlay/layer/draw bid :search @[])
                         (overlay/items/set @[] "[0/0]")
                         (hook/run :on-header-refresh))
-                      (let [delay-ms (max 0 (or (get-opt :search-debounce-ms) 200))
-                            opts @{:case-mode (keyword (get-opt :search-case-mode :smart))
-                                   :regex (true? (get-opt :search-regex))}]
+                      (let [delay-ms (max 0 (or (get-opt :search/debounce-ms) 200))
+                            opts @{:case-mode (keyword (get-opt :search/case-mode :smart))
+                                   :regex (true? (get-opt :search/regex))}]
                         (set completion/search-timer
                              (sys/timer/set delay-ms
                                (fn []
@@ -539,14 +517,14 @@
                      :hint (string "p." (row :page))
                      :meta (string (length (row :text)) " chars")
                      :text (row :text)})
-                  (storage/ring/list)))
+                  (clipboard/ring/list)))
   (overlay/session/open
     {:mode :picker
      :preset :wide
      :items (fn [q] (orderless-filter-items q clipboard-entries 100))
      :on-select (fn [item]
                   (when (and (or (table? item) (struct? item)) (item :text))
-                    (input/clipboard/set (item :text))
+                    (clipboard/set (item :text))
                     (ui/notification/send :info (string "Copied " (length (item :text)) " chars")))) }))
 
 (defcmd help/bindings "Browse all active keybindings" []
@@ -575,6 +553,9 @@
       (string/has-suffix? ".zip" lo)))
 
 (defn file/open-browser [&opt start-dir]
+  (open/resolve start-dir {:kind :directory}))
+
+(defn file/open-browser-impl [&opt start-dir]
   (def bid (cur-buf))
   (def doc-dir
     (when (and bid (= (buf/state/type bid) :document))
@@ -652,8 +633,7 @@
                     (and (or (table? item) (struct? item)) (item :path))
                     (do
                       (completion/record-usage "file" (item :path))
-                      (let [open-fn (or commands/open-path (dyn :verso/open-path) doc/lifecycle/open)]
-                        (open-fn (item :path) pid)))
+                      (open/resolve (item :path) {:target-pid pid :kind :document}))
 
                     (string? item)
                     (let [p (util/expand-home (string/trim item))
@@ -665,5 +645,11 @@
                         (and st (= (st :mode) :file))
                         (do
                           (completion/record-usage "file" full)
-                          ((or commands/open-path (dyn :verso/open-path) doc/lifecycle/open) full pid))))))}))
+                          (open/resolve full {:target-pid pid :kind :document}))))))}))
+
+
+(open/register :directory
+  (fn [p _o] (file/open-browser-impl p))
+  (fn [p] (and (string? p)
+               (= :directory (get (or (os/stat p) {}) :mode)))))
 

@@ -4,14 +4,15 @@
 (import config :prefix "")
 (import log :prefix "")
 (import util :prefix "")
+(import storage :prefix "")
 (var yomitan/last-hover nil)
 (var yomitan/auto-running false)
 (var yomitan/schema-initialized false)
 (var yomitan/internal-has-meta nil)
 (def yomitan/lookup-cache @{})
 (defn yomitan/preload
-"Collect Yomitan table counts at startup with a single query. `init-schema`
-has already run before :on-daemon-start, so the tables always exist here."
+"Collect Yomitan table counts at startup with a single query. The tables are
+registered at import time, so they always exist here."
 [&opt callback]
 (def started (os/clock)) (var dicts 0) (var terms 0)
 (try (when-let [row (first (db/sql/query
@@ -26,15 +27,15 @@ has already run before :on-daemon-start, so the tables always exist here."
 (set yomitan/internal-has-meta nil))
 (hook/add :on-word-hover :yomitan-track-hover (fn [buf-id word bbox]
 (set yomitan/last-hover @{:buf-id buf-id :word word :bbox bbox})) {:priority 75})
-(defn yomitan/init-schema [] (unless yomitan/schema-initialized (db/sql/exec
-"CREATE TABLE IF NOT EXISTS yomitan_dicts (
+(storage/register-schema :yomitan
+@["CREATE TABLE IF NOT EXISTS yomitan_dicts (
          id INTEGER PRIMARY KEY AUTOINCREMENT,
          title TEXT UNIQUE NOT NULL,
          revision TEXT DEFAULT '',
          format INTEGER DEFAULT 3,
          imported_at INTEGER NOT NULL
-       );")
-(db/sql/exec "CREATE TABLE IF NOT EXISTS yomitan_terms (
+       );"
+  "CREATE TABLE IF NOT EXISTS yomitan_terms (
          id INTEGER PRIMARY KEY AUTOINCREMENT,
          dict_id INTEGER NOT NULL,
          expression TEXT NOT NULL,
@@ -43,29 +44,31 @@ has already run before :on-daemon-start, so the tables always exist here."
          rules TEXT DEFAULT '',
          score INTEGER DEFAULT 0,
          glossary TEXT NOT NULL
-       );")
-(db/sql/exec "CREATE INDEX IF NOT EXISTS idx_yt_expr ON yomitan_terms(expression);")
-(db/sql/exec "CREATE INDEX IF NOT EXISTS idx_yt_expr_lo ON yomitan_terms(LOWER(expression));")
-(db/sql/exec "CREATE INDEX IF NOT EXISTS idx_yt_read ON yomitan_terms(reading);")
-(db/sql/exec "CREATE INDEX IF NOT EXISTS idx_yt_read_lo ON yomitan_terms(LOWER(reading));")
-(db/sql/exec "CREATE TABLE IF NOT EXISTS yomitan_meta (
+       );"
+  "CREATE INDEX IF NOT EXISTS idx_yt_expr ON yomitan_terms(expression);"
+  "CREATE INDEX IF NOT EXISTS idx_yt_expr_lo ON yomitan_terms(LOWER(expression));"
+  "CREATE INDEX IF NOT EXISTS idx_yt_read ON yomitan_terms(reading);"
+  "CREATE INDEX IF NOT EXISTS idx_yt_read_lo ON yomitan_terms(LOWER(reading));"
+  "CREATE TABLE IF NOT EXISTS yomitan_meta (
          id INTEGER PRIMARY KEY AUTOINCREMENT,
          dict_id INTEGER NOT NULL,
          expression TEXT NOT NULL,
          mode TEXT NOT NULL,
          data TEXT NOT NULL
-       );")
-(db/sql/exec "CREATE INDEX IF NOT EXISTS idx_ym_expr ON yomitan_meta(expression);") (db/sql/exec
-"CREATE TABLE IF NOT EXISTS yomitan_auto_state (
+       );"
+  "CREATE INDEX IF NOT EXISTS idx_ym_expr ON yomitan_meta(expression);"
+  "CREATE TABLE IF NOT EXISTS yomitan_auto_state (
          dict_id TEXT PRIMARY KEY,
          url TEXT NOT NULL,
          zip_path TEXT DEFAULT '',
          title TEXT DEFAULT '',
          installed_at INTEGER NOT NULL
-       );")
-(set yomitan/schema-initialized true)))
+       );"])
+# Thin idempotent wrapper kept for the callers below; the schema is registered
+# at import time above.
+(defn yomitan/init-schema [] (set yomitan/schema-initialized true) true)
 (defn yomitan/download-zip [url &opt dest-name on-done] (yomitan/init-schema)
-(def dir (util/expand-home (get-opt :yomitan-dict-dir))) (util/mkdir-p dir)
+(def dir (util/expand-home (get-opt :yomitan/dict-dir))) (util/mkdir-p dir)
 (def fname (or dest-name "downloaded-yomitan.zip")) (def out-path (string dir "/" fname))
 (ui/notification/send :info (string "Downloading Yomitan zip: " fname) {:timeout-ms 2500})
 (http/request/send {:method :get :url url :output-path out-path :timeout-ms 300000
@@ -83,10 +86,10 @@ has already run before :on-daemon-start, so the tables always exist here."
 (> (get (drows 0) :c 0) 0) (> (length drows) 0)))))
 (defn yomitan/ensure-default-dicts [&opt force on-all-done] (yomitan/init-schema)
 (def no-env? (not (empty? (or (os/getenv "VERSO_NO_AUTO_DOWNLOAD") "")))) (cond
-(and (not force) (or no-env? (not (true? (get-opt :yomitan-auto-download true)))))
+(and (not force) (or no-env? (not (true? (get-opt :yomitan/auto-download true)))))
 (do (when on-all-done (on-all-done :skipped)) :skipped) yomitan/auto-running
 (do (when on-all-done (on-all-done :busy)) :busy) true
-(let [specs (or (get-opt :yomitan-default-dicts) @[])
+(let [specs (or (get-opt :yomitan/default-dicts) @[])
 pending (filter (fn [s] (and (or force (not (dict-installed? (s :id))))
 (s :url) (not (empty? (s :url))))) specs)] (if (empty? pending)
 (do (when on-all-done (on-all-done @[])) @[]) (do (set yomitan/auto-running true) (def results @[])
@@ -94,7 +97,7 @@ pending (filter (fn [s] (and (or force (not (dict-installed? (s :id))))
 (set yomitan/auto-running false) (when on-all-done (on-all-done results))) (let [spec (pending idx)
 did (string (or (spec :id) (string "dict-" idx))) nm (string (or (spec :name) did))
 fnm (string (or (spec :filename) (string did ".zip")))
-dir (util/expand-home (get-opt :yomitan-dict-dir)) zpath (string dir "/" fnm)] (util/mkdir-p dir)
+dir (util/expand-home (get-opt :yomitan/dict-dir)) zpath (string dir "/" fnm)] (util/mkdir-p dir)
 (defn finish-entry [imp err] (yomitan/invalidate-cache) (if err
 (ui/notification/send :warn (string "Yomitan " nm ": " err) {:timeout-ms 3000})
 (let [ttl (string (or (when imp (get imp :title)) nm))] (db/sql/exec
@@ -146,7 +149,7 @@ dir (util/expand-home (get-opt :yomitan-dict-dir)) zpath (string dir "/" fnm)] (
 (defn yomitan/candidate-forms [raw-text] (def s (strip-edge-punct (string/trim (or raw-text ""))))
 (def cands @[]) (def seen @{}) (defn add-c [c] (when (and (not (empty? c)) (not (get seen c)))
 (put seen c true) (array/push cands c))) (unless (empty? s)
-(def route-auto (true? (get-opt :yomitan-auto-script-route true)))
+(def route-auto (true? (get-opt :yomitan/auto-script-route true)))
 (if (and route-auto (yomitan/japanese-script? s)) (each pfx (utf8-prefix-slices s 12) (add-c pfx)
 (each [suf rep] jp-rules (when (string/has-suffix? suf pfx)
 (add-c (string (string/slice pfx 0 (- (length pfx) (length suf))) rep)))))
@@ -193,11 +196,11 @@ dir (util/expand-home (get-opt :yomitan-dict-dir)) zpath (string dir "/" fnm)] (
 (array/push blocks (string hdr meta-line (if (empty? gloss) "" (string "\n" gloss)))))
 (ui/popover/show buf-id (or bbox [60 90 140 110])
 {:page p :text (string/join blocks "\n\n") :markup true :center (nil? bbox) :follow-mouse false
-:max-w (get-opt :overlay-width 620)}))
+:max-w (get-opt :ui/chrome/overlay-width 620)}))
 (defn yomitan/lookup
 "Look up `word` in imported SQLite Yomitan dictionaries with batched indexed SQL & Base16 popover."
 [word &opt buf-id bbox page] (yomitan/init-schema) (def raw-w (string/trim (or word "")))
-(def max-res (max 1 (or (get-opt :yomitan-max-results) 8)))
+(def max-res (max 1 (or (get-opt :yomitan/max-results) 8)))
 (def cache-key (string (string/ascii-lower raw-w) "|" max-res))
 (def cached (get yomitan/lookup-cache cache-key)) (def pal (theme/palette)) (def results (if cached
 cached (let [cands (yomitan/candidate-forms raw-w) lo-cands @[] lo-rank @{}] (each c cands

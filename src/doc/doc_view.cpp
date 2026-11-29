@@ -920,9 +920,7 @@ bool finish_region_selection(DocViewImpl *impl, double x0, double y0, double x1,
     }
     double z = std::max(0.05, impl->zoom);
     RectF pr = buf->doc->page_rect(page);
-    bool finite_page = std::isfinite(pr.x0) && std::isfinite(pr.y0) &&
-                       std::isfinite(pr.x1) && std::isfinite(pr.y1);
-    if (!finite_page) {
+    if (!doc_rect_finite(pr)) {
         impl->region_dragging = false;
         gtk_widget_queue_draw(GTK_WIDGET(impl->widget));
         return false;

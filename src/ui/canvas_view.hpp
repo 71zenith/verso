@@ -13,8 +13,19 @@ G_END_DECLS
 
 namespace lr {
 
+// Pointer position in canvas-local coordinates, tracked by the view's motion
+// controller. `inside` is false until the pointer enters (and after it leaves).
+struct CanvasPointerState {
+    double x = 0.0;
+    double y = 0.0;
+    bool inside = false;
+};
+
 GtkWidget *lr_canvas_view_new(BufId buf_id, PaneId pane_id);
 void lr_canvas_view_invalidate(LispReadCanvasView *view);
 void lr_canvas_view_invalidate_all();
+
+// Main-thread only: reads the state recorded by the GTK motion controller.
+CanvasPointerState lr_canvas_view_pointer(const LispReadCanvasView *view);
 
 } // namespace lr

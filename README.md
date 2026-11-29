@@ -45,8 +45,12 @@ verso-bake --help                  # offline TTS baker
 A minimal config:
 
 ```janet
-(set-opt :theme :sepia)
-(set-opt :startup-view :calibre)
+(set-opt :theme/name :sepia)
+(set-opt :ui/startup/view :library)
 ```
+
+Options use hierarchical compound keys (`:theme/name`, `:ui/typography/size-text`, …).
+`(get-opt :ui/typography)` returns a group snapshot and `(set-opt :ui/typography {:size-text 18})`
+updates several leaves at once.
 
 See `HANDBOOK.md` for the full list of options, commands and internals.

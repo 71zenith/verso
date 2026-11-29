@@ -4,7 +4,8 @@
 #include "janet/helpers.hpp"
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
-#include "ui/readline_keys.hpp"
+#include "ui/editor.hpp"
+#include "ui/repl_view.hpp"
 #include "ui/ui_helpers.hpp"
 #include "ui/widget_helpers.hpp"
 
@@ -173,11 +174,6 @@ Frame::~Frame() {
     MainCallbackStore::instance().erase(audio_bar_cb_id_);
     audio_bar_cb_id_ = 0;
   }
-  active_repl_entry_ = nullptr;
-  active_repl_scroll_ = nullptr;
-  if (repl_history_buf_) {
-    g_clear_object(&repl_history_buf_);
-  }
   if (window_ && !closing_) {
     closing_ = true;
     gtk_window_destroy(GTK_WINDOW(window_));
@@ -272,14 +268,6 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   gtk_widget_set_hexpand(workspace_box_, TRUE);
   gtk_widget_set_vexpand(workspace_box_, TRUE);
   gtk_box_append(GTK_BOX(center_hbox_), workspace_box_);
-
-  // Shared REPL buffer must exist before panes: an initial :repl builds its
-  // widget immediately.
-  repl_history_buf_ = gtk_text_buffer_new(nullptr);
-  GtkTextIter repl_init_end;
-  gtk_text_buffer_get_end_iter(repl_history_buf_, &repl_init_end);
-  repl_end_mark_ = gtk_text_buffer_create_mark(repl_history_buf_, "lr-repl-end",
-                                               &repl_init_end, FALSE);
 
   panes_.init_root(workspace_box_, id_, initial_pane, initial_buf);
   panes_.update_focus_styles(focused_pane_);
@@ -621,23 +609,11 @@ void Frame::set_focused_pane(PaneId pid) {
     focused_pane_ = pid;
     panes_.update_focus_styles(pid);
     if (pn->view_type == BufType::Repl && pn->view_widget) {
-      GtkWidget *re = static_cast<GtkWidget *>(
-          g_object_get_data(G_OBJECT(pn->view_widget), "lr-repl-entry"));
-      GtkWidget *rs = static_cast<GtkWidget *>(
-          g_object_get_data(G_OBJECT(pn->view_widget), "lr-repl-scroll"));
-      GtkWidget *tv = static_cast<GtkWidget *>(
-          g_object_get_data(G_OBJECT(pn->view_widget), "lr-repl-view"));
-      if (re)
-        active_repl_entry_ = re;
-      if (rs)
-        active_repl_scroll_ = rs;
       // Focus the history view, not the entry, so global vim/SPC keymaps keep
-      // receiving keys.
-      if (tv && GTK_IS_TEXT_VIEW(tv))
-        gtk_widget_grab_focus(tv);
-    } else if (pn->view_type != BufType::Repl) {
-      active_repl_entry_ = nullptr;
-      active_repl_scroll_ = nullptr;
+      // receiving keys. The entry is focused explicitly (via repl/input/focus).
+      if (GtkWidget *tv = lr_repl_view_text_view(pn->view_widget)) {
+        if (GTK_IS_TEXT_VIEW(tv)) gtk_widget_grab_focus(tv);
+      }
     }
     if (!overlay_ || !overlay_->is_open()) {
       App::instance().set_capture_mode(true);
@@ -646,6 +622,12 @@ void Frame::set_focused_pane(PaneId pid) {
       }
     }
   }
+}
+
+void Frame::set_focused_pane_from_entry(PaneId pid) {
+  if (pid == 0 || pid == focused_pane_ || !panes_.find_pane(pid)) return;
+  focused_pane_ = pid;
+  panes_.update_focus_styles(pid);
 }
 
 void Frame::set_title(const std::string &title) {
@@ -811,124 +793,40 @@ void Frame::set_sidebar(const std::string &mode,
   gtk_widget_set_visible(sidebar_box_, TRUE);
 }
 
-GtkWidget *Frame::active_repl_entry_widget() const {
-  if (active_repl_entry_ && GTK_IS_ENTRY(active_repl_entry_) &&
-      gtk_widget_get_visible(active_repl_entry_)) {
-    return active_repl_entry_;
+std::shared_ptr<BufferModel> Frame::focused_repl_buffer() {
+  if (PaneNode *pn = panes_.find_pane(focused_pane_)) {
+    if (pn->view_type == BufType::Repl) {
+      auto buf = App::instance().get_buffer(pn->buf_id);
+      if (buf && buf->type == BufType::Repl) return buf;
+    }
   }
+  // A REPL pane may exist without being focused (e.g. output written from a
+  // non-REPL pane); fall back to the first REPL pane in this frame.
+  std::vector<PaneId> pids;
+  panes_.collect_panes(pids);
+  for (PaneId pid : pids) {
+    PaneNode *pn = panes_.find_pane(pid);
+    if (!pn || pn->view_type != BufType::Repl) continue;
+    auto buf = App::instance().get_buffer(pn->buf_id);
+    if (buf && buf->type == BufType::Repl) return buf;
+  }
+  return nullptr;
+}
+
+GtkWidget *Frame::active_repl_entry_widget() const {
+  const PaneNode *pn = panes_.find_pane(focused_pane_);
+  if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) return nullptr;
+  GtkWidget *entry = lr_repl_view_entry(pn->view_widget);
+  if (entry && GTK_IS_ENTRY(entry) && gtk_widget_get_visible(entry)) return entry;
   return nullptr;
 }
 
 GtkWidget *Frame::active_repl_scroll_widget() const {
-  if (active_repl_scroll_ && GTK_IS_SCROLLED_WINDOW(active_repl_scroll_) &&
-      gtk_widget_get_visible(active_repl_scroll_)) {
-    return active_repl_scroll_;
-  }
+  const PaneNode *pn = panes_.find_pane(focused_pane_);
+  if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) return nullptr;
+  GtkWidget *sw = lr_repl_view_scroll(pn->view_widget);
+  if (sw && GTK_IS_SCROLLED_WINDOW(sw) && gtk_widget_get_visible(sw)) return sw;
   return nullptr;
-}
-
-GtkWidget *Frame::create_repl_pane_widget(PaneId pid, BufId /*bid*/) {
-  GtkWidget *pane_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_add_css_class(pane_box, "lr-repl-pane");
-  gtk_widget_set_hexpand(pane_box, TRUE);
-  gtk_widget_set_vexpand(pane_box, TRUE);
-
-  GtkWidget *sw = gtk_scrolled_window_new();
-  gtk_widget_set_hexpand(sw, TRUE);
-  gtk_widget_set_vexpand(sw, TRUE);
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER,
-                                 GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(sw), TRUE);
-
-  GtkWidget *tv = gtk_text_view_new_with_buffer(repl_history_buf_);
-  gtk_text_view_set_editable(GTK_TEXT_VIEW(tv), FALSE);
-  gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(tv), FALSE);
-  gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(tv), GTK_WRAP_WORD_CHAR);
-  gtk_widget_set_focusable(tv, TRUE);
-  gtk_widget_add_css_class(tv, "lr-repl-history");
-  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), tv);
-  gtk_box_append(GTK_BOX(pane_box), sw);
-
-  GtkWidget *prompt_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-  gtk_widget_add_css_class(prompt_bar, "lr-repl-prompt-bar");
-  GtkWidget *prompt_lbl = gtk_label_new(">");
-  gtk_widget_add_css_class(prompt_lbl, "lr-repl-prompt-label");
-  GtkWidget *entry = gtk_entry_new();
-  gtk_widget_set_hexpand(entry, TRUE);
-  gtk_widget_add_css_class(entry, "lr-repl-entry");
-  gtk_box_append(GTK_BOX(prompt_bar), prompt_lbl);
-  gtk_box_append(GTK_BOX(prompt_bar), entry);
-  gtk_box_append(GTK_BOX(pane_box), prompt_bar);
-
-  g_object_set_data(G_OBJECT(pane_box), "lr-repl-entry", entry);
-  g_object_set_data(G_OBJECT(pane_box), "lr-repl-scroll", sw);
-  g_object_set_data(G_OBJECT(pane_box), "lr-repl-view", tv);
-  g_object_set_data(G_OBJECT(entry), "lr-repl-pane-id",
-                    reinterpret_cast<gpointer>(static_cast<uintptr_t>(pid)));
-
-  g_signal_connect(entry, "changed", G_CALLBACK(on_repl_changed), this);
-  g_signal_connect(entry, "activate", G_CALLBACK(on_repl_activate), this);
-
-  GtkEventController *rkey = gtk_event_controller_key_new();
-  gtk_event_controller_set_propagation_phase(rkey, GTK_PHASE_CAPTURE);
-  g_signal_connect(rkey, "key-pressed", G_CALLBACK(on_repl_key), this);
-  gtk_widget_add_controller(entry, rkey);
-
-  auto *focus_ctrl = gtk_event_controller_focus_new();
-  g_object_set_data(G_OBJECT(focus_ctrl), "lr-frame", this);
-  g_object_set_data(G_OBJECT(focus_ctrl), "lr-sw", sw);
-  g_signal_connect(
-      focus_ctrl, "enter",
-      G_CALLBACK(+[](GtkEventControllerFocus *fc, gpointer ed_ptr) {
-        auto *self =
-            static_cast<Frame *>(g_object_get_data(G_OBJECT(fc), "lr-frame"));
-        auto *scroll_w =
-            static_cast<GtkWidget *>(g_object_get_data(G_OBJECT(fc), "lr-sw"));
-        GtkWidget *ed = GTK_WIDGET(ed_ptr);
-        if (!self || self->closing_)
-          return;
-        self->active_repl_entry_ = ed;
-        self->active_repl_scroll_ = scroll_w;
-        PaneId pane_id = static_cast<PaneId>(reinterpret_cast<uintptr_t>(
-            g_object_get_data(G_OBJECT(ed), "lr-repl-pane-id")));
-        if (pane_id != 0 && self->focused_pane_ != pane_id) {
-          self->focused_pane_ = pane_id;
-          self->panes_.update_focus_styles(pane_id);
-        }
-        App::instance().set_capture_mode(false);
-      }),
-      entry);
-  gtk_widget_add_controller(entry, GTK_EVENT_CONTROLLER(focus_ctrl));
-
-  g_signal_connect(entry, "destroy", G_CALLBACK(+[](GtkWidget *w, gpointer ud) {
-                     auto *self = static_cast<Frame *>(ud);
-                     if (self && self->active_repl_entry_ == w)
-                       self->active_repl_entry_ = nullptr;
-                   }),
-                   this);
-  g_signal_connect(sw, "destroy", G_CALLBACK(+[](GtkWidget *w, gpointer ud) {
-                     auto *self = static_cast<Frame *>(ud);
-                     if (self && self->active_repl_scroll_ == w)
-                       self->active_repl_scroll_ = nullptr;
-                   }),
-                   this);
-
-  // Clicking history returns to normal mode; entry focus is explicit only.
-  GtkGesture *tv_click = gtk_gesture_click_new();
-  g_signal_connect(tv_click, "pressed",
-                   G_CALLBACK(+[](GtkGestureClick *, int, double, double,
-                                  gpointer pane_ptr) {
-                     PaneId pane_id = static_cast<PaneId>(
-                         reinterpret_cast<uintptr_t>(pane_ptr));
-                     App::instance().focus_pane_by_id(pane_id);
-                   }),
-                   reinterpret_cast<gpointer>(static_cast<uintptr_t>(pid)));
-  gtk_widget_add_controller(tv, GTK_EVENT_CONTROLLER(tv_click));
-
-  active_repl_entry_ = entry;
-  active_repl_scroll_ = sw;
-  scroll_repl_to_bottom();
-  return pane_box;
 }
 
 namespace {
@@ -1131,20 +1029,25 @@ void Frame::on_audio_btn_clicked(GtkButton *btn, gpointer user_data) {
 }
 
 void Frame::scroll_repl_to_bottom() {
-  if (!repl_history_buf_)
-    return;
+  auto buf = focused_repl_buffer();
+  if (!buf) return;
+  GtkTextBuffer *tb = repl_output_for_buffer(buf->id);
+  if (!tb) return;
   GtkTextIter end;
-  gtk_text_buffer_get_end_iter(repl_history_buf_, &end);
-  if (!repl_end_mark_) {
-    repl_end_mark_ = gtk_text_buffer_create_mark(repl_history_buf_,
-                                                 "lr-repl-end", &end, FALSE);
+  gtk_text_buffer_get_end_iter(tb, &end);
+  GtkTextMark *mark = gtk_text_buffer_get_mark(tb, "lr-repl-end");
+  if (!mark) {
+    mark = gtk_text_buffer_create_mark(tb, "lr-repl-end", &end, FALSE);
   } else {
-    gtk_text_buffer_move_mark(repl_history_buf_, repl_end_mark_, &end);
+    gtk_text_buffer_move_mark(tb, mark, &end);
   }
-  auto scroll_one = [&](GtkWidget *sw, GtkWidget *tv) {
+  for (PaneId pid : buf->attached_panes) {
+    PaneNode *pn = panes_.find_pane(pid);
+    if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) continue;
+    GtkWidget *sw = lr_repl_view_scroll(pn->view_widget);
+    GtkWidget *tv = lr_repl_view_text_view(pn->view_widget);
     if (tv && GTK_IS_TEXT_VIEW(tv)) {
-      gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(tv), repl_end_mark_, 0.0, TRUE,
-                                   0.0, 1.0);
+      gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(tv), mark, 0.0, TRUE, 0.0, 1.0);
     }
     if (sw && GTK_IS_SCROLLED_WINDOW(sw)) {
       if (GtkAdjustment *vadj =
@@ -1156,10 +1059,6 @@ void Frame::scroll_repl_to_bottom() {
         }
       }
     }
-  };
-  if (GtkWidget *sw = active_repl_scroll_widget()) {
-    GtkWidget *tv = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(sw));
-    scroll_one(sw, tv);
   }
 }
 
@@ -1177,8 +1076,12 @@ void Frame::scroll_repl_by(double dy) {
 
 void Frame::insert_repl_buffer_impl(const char *data, size_t len,
                                     bool is_markup) {
-  if (!window_ || !repl_history_buf_ || !data || len == 0)
+  auto buf = focused_repl_buffer();
+  if (!window_ || !buf || !data || len == 0)
     return;
+  GtkTextBuffer *tb = repl_output_for_buffer(buf->id);
+  if (!tb) return;
+
   auto is_pinned = [](GtkWidget *sw) {
     if (!sw || !GTK_IS_SCROLLED_WINDOW(sw))
       return false;
@@ -1191,17 +1094,26 @@ void Frame::insert_repl_buffer_impl(const char *data, size_t len,
     return (upper <= page + 4.0) ||
            (gtk_adjustment_get_value(vadj) >= adjustment_max_value(vadj) - 24.0);
   };
-  bool pinned = active_repl_scroll_ ? is_pinned(active_repl_scroll_) : true;
+  bool pinned = true;
+  bool any_view = false;
+  for (PaneId pid : buf->attached_panes) {
+    PaneNode *pn = panes_.find_pane(pid);
+    if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) continue;
+    GtkWidget *sw = lr_repl_view_scroll(pn->view_widget);
+    if (!sw || !GTK_IS_SCROLLED_WINDOW(sw)) continue;
+    any_view = true;
+    if (!is_pinned(sw)) pinned = false;
+  }
+  if (!any_view) pinned = true;
 
   GtkTextIter end;
-  gtk_text_buffer_get_end_iter(repl_history_buf_, &end);
+  gtk_text_buffer_get_end_iter(tb, &end);
   if (is_markup) {
     std::string mk(data, len);
-    gtk_text_buffer_insert_markup(repl_history_buf_, &end, mk.c_str(),
+    gtk_text_buffer_insert_markup(tb, &end, mk.c_str(),
                                   static_cast<gint>(mk.size()));
   } else {
-    gtk_text_buffer_insert(repl_history_buf_, &end, data,
-                           static_cast<gint>(len));
+    gtk_text_buffer_insert(tb, &end, data, static_cast<gint>(len));
   }
 
   if (pinned) {
@@ -1223,23 +1135,19 @@ void Frame::append_repl_raw(const std::string &text) {
 }
 
 void Frame::clear_repl_display() {
-  if (!repl_history_buf_)
-    return;
-  gtk_text_buffer_set_text(repl_history_buf_, "", 0);
+  auto buf = focused_repl_buffer();
+  if (!buf) return;
+  GtkTextBuffer *tb = repl_output_for_buffer(buf->id);
+  if (!tb) return;
+  gtk_text_buffer_set_text(tb, "", 0);
   GtkTextIter end;
-  gtk_text_buffer_get_end_iter(repl_history_buf_, &end);
-  if (repl_end_mark_) {
-    gtk_text_buffer_move_mark(repl_history_buf_, repl_end_mark_, &end);
+  gtk_text_buffer_get_end_iter(tb, &end);
+  GtkTextMark *mark = gtk_text_buffer_get_mark(tb, "lr-repl-end");
+  if (!mark) {
+    gtk_text_buffer_create_mark(tb, "lr-repl-end", &end, FALSE);
   } else {
-    repl_end_mark_ = gtk_text_buffer_create_mark(repl_history_buf_,
-                                                 "lr-repl-end", &end, FALSE);
+    gtk_text_buffer_move_mark(tb, mark, &end);
   }
-}
-
-void Frame::set_repl_cmd_history(const std::vector<std::string> &hist) {
-  repl_cmd_history_ = hist;
-  repl_history_cursor_ = static_cast<int>(repl_cmd_history_.size());
-  repl_draft_.clear();
 }
 
 void Frame::scroll_completion_doc(double dy) {
@@ -1370,13 +1278,23 @@ void Frame::close_window() {
 }
 
 std::string Frame::current_repl_token(int *out_start_pos) const {
+  auto buf = const_cast<Frame *>(this)->focused_repl_buffer();
   GtkWidget *ew = active_repl_entry_widget();
-  const char *txt = ew ? gtk_editable_get_text(GTK_EDITABLE(ew)) : "";
-  std::string s = txt ? txt : "";
-  int char_len = detail::utf8_byte_to_char(s, s.size());
-  int pos = ew ? gtk_editable_get_position(GTK_EDITABLE(ew)) : char_len;
+  std::string s;
+  int pos = 0;
+  if (buf) {
+    EditorModel::State st = buf->editor.state();
+    s = st.text;
+    pos = st.pos;
+  } else if (ew) {
+    const char *txt = gtk_editable_get_text(GTK_EDITABLE(ew));
+    s = txt ? txt : "";
+    pos = gtk_editable_get_position(GTK_EDITABLE(ew));
+  }
+  int char_len = static_cast<int>(g_utf8_strlen(s.c_str(), -1));
   pos = std::clamp(pos, 0, char_len);
-  size_t byte_pos = detail::utf8_char_to_byte(s, pos);
+  const char *cursor_byte = g_utf8_offset_to_pointer(s.c_str(), pos);
+  size_t byte_pos = static_cast<size_t>(cursor_byte - s.c_str());
 
   // Walk bytes backward over symbol chars; report start in GTK char offsets.
   int start = pos;
@@ -1391,7 +1309,8 @@ std::string Frame::current_repl_token(int *out_start_pos) const {
     --start;
     p = prev;
   }
-  size_t start_byte = detail::utf8_char_to_byte(s, start);
+  const char *start_byte_ptr = g_utf8_offset_to_pointer(s.c_str(), start);
+  size_t start_byte = static_cast<size_t>(start_byte_ptr - s.c_str());
   if (out_start_pos)
     *out_start_pos = start;
   return s.substr(start_byte, byte_pos - start_byte);
@@ -1528,27 +1447,24 @@ void Frame::accept_completion_selection() {
   if (!completion_visible_ || completion_selected_ < 0 ||
       completion_selected_ >= static_cast<int>(completion_items_.size()))
     return;
-  GtkWidget *ew = active_repl_entry_widget();
-  if (!ew)
+  auto buf = focused_repl_buffer();
+  if (!buf || !active_repl_entry_widget())
     return;
   const std::string sym =
       completion_items_[static_cast<size_t>(completion_selected_)].sym;
   int start = 0;
   current_repl_token(&start);
-  const char *txt = gtk_editable_get_text(GTK_EDITABLE(ew));
-  std::string s = txt ? txt : "";
-  int char_len = detail::utf8_byte_to_char(s, s.size());
-  int pos =
-      std::clamp(gtk_editable_get_position(GTK_EDITABLE(ew)), start, char_len);
-  size_t start_byte = detail::utf8_char_to_byte(s, start);
-  size_t pos_byte = detail::utf8_char_to_byte(s, pos);
+  std::string s = buf->editor.text();
+  int char_len = static_cast<int>(g_utf8_strlen(s.c_str(), -1));
+  int pos = std::clamp(buf->editor.state().pos, start, char_len);
+  const char *start_ptr = g_utf8_offset_to_pointer(s.c_str(), start);
+  const char *pos_ptr = g_utf8_offset_to_pointer(s.c_str(), pos);
+  size_t start_byte = static_cast<size_t>(start_ptr - s.c_str());
+  size_t pos_byte = static_cast<size_t>(pos_ptr - s.c_str());
 
   std::string next = s.substr(0, start_byte) + sym + s.substr(pos_byte);
-  updating_repl_entry_ = true;
-  gtk_editable_set_text(GTK_EDITABLE(ew), next.c_str());
-  gtk_editable_set_position(GTK_EDITABLE(ew),
-                            start + detail::utf8_byte_to_char(sym, sym.size()));
-  updating_repl_entry_ = false;
+  int new_cursor = start + static_cast<int>(g_utf8_strlen(sym.c_str(), -1));
+  buf->editor.set_text(next, new_cursor);
   hide_completion();
 }
 
@@ -1629,54 +1545,39 @@ GtkWidget *Frame::ensure_repl_entry_for_sim() {
 
 bool Frame::simulate_repl_text(const std::string &text) {
   GtkWidget *ew = ensure_repl_entry_for_sim();
-  if (!ew)
-    return false;
-  updating_repl_entry_ = true;
-  gtk_editable_set_text(GTK_EDITABLE(ew), text.c_str());
-  gtk_editable_set_position(GTK_EDITABLE(ew),
-                            detail::utf8_byte_to_char(text, text.size()));
-  updating_repl_entry_ = false;
-  active_repl_entry_ = ew;
+  if (!ew) return false;
+  auto buf = focused_repl_buffer();
+  if (!buf) return false;
+  buf->editor.set_text(text);
   update_completion_completions();
   return true;
 }
 
 bool Frame::simulate_repl_eval(const std::string &code) {
   GtkWidget *ew = ensure_repl_entry_for_sim();
-  if (!ew)
-    return false;
+  if (!ew) return false;
+  auto buf = focused_repl_buffer();
+  if (!buf) return false;
   hide_completion();
-  updating_repl_entry_ = true;
-  gtk_editable_set_text(GTK_EDITABLE(ew), code.c_str());
-  gtk_editable_set_position(GTK_EDITABLE(ew),
-                            detail::utf8_byte_to_char(code, code.size()));
-  updating_repl_entry_ = false;
-  active_repl_entry_ = ew;
-  on_repl_activate(GTK_ENTRY(ew), this);
+  buf->editor.set_text(code);
+  repl_entry_activate(GTK_ENTRY(ew), buf->id);
   return true;
 }
 
-void Frame::clear_repl_history() {
+void Frame::clear_repl_transcript() {
+  auto buf = focused_repl_buffer();
   clear_repl_display();
-  repl_cmd_history_.clear();
-  repl_history_cursor_ = 0;
-  repl_draft_.clear();
-  updating_repl_entry_ = true;
-  if (active_repl_entry_ && GTK_IS_EDITABLE(active_repl_entry_)) {
-    gtk_editable_set_text(GTK_EDITABLE(active_repl_entry_), "");
-    gtk_editable_set_position(GTK_EDITABLE(active_repl_entry_), -1);
-  }
-  updating_repl_entry_ = false;
+  if (buf) buf->editor.set_text("");
   hide_completion();
 }
 
-std::string Frame::repl_history_text() const {
-  if (!repl_history_buf_)
-    return {};
+std::string Frame::repl_transcript_text() const {
+  auto buf = const_cast<Frame *>(this)->focused_repl_buffer();
+  if (!buf || !buf->repl_output) return {};
   GtkTextIter start, end;
-  gtk_text_buffer_get_start_iter(repl_history_buf_, &start);
-  gtk_text_buffer_get_end_iter(repl_history_buf_, &end);
-  char *txt = gtk_text_buffer_get_text(repl_history_buf_, &start, &end, FALSE);
+  gtk_text_buffer_get_start_iter(buf->repl_output, &start);
+  gtk_text_buffer_get_end_iter(buf->repl_output, &end);
+  char *txt = gtk_text_buffer_get_text(buf->repl_output, &start, &end, FALSE);
   std::string out = txt ? txt : "";
   if (txt)
     g_free(txt);
@@ -1776,42 +1677,107 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval,
   if (!self || self->closing_)
     return FALSE;
 
-  // Key naming only. All key-to-command policy lives in Janet.
-  const std::string key_str = normalize_key_event(keyval, state);
+  // The single key entry point. C++ only names the key and describes focus;
+  // every key-to-command decision lives in Janet's (input/handle ctx).
+  // Overlays keep their historical Shift-encoded names (S-TAB, C-S-n, ...)
+  // so the existing overlay keymaps still match; everything else uses the
+  // canonical normalize_key_event spelling.
+  const bool overlay_for_key = self->overlay_ && self->overlay_->is_open();
+  const std::string key_str = overlay_for_key
+                                  ? normalize_overlay_key_event(keyval, state)
+                                  : normalize_key_event(keyval, state);
   if (key_str.empty())
     return FALSE;
 
-  // Interactive overlays get first refusal via the :overlay-key hook.
-  if (self->overlay_ && self->overlay_->is_open() &&
-      self->overlay_->mode() != OverlayMode::WhichKey) {
-    return self->overlay_->handle_key(keyval, state) ? TRUE : FALSE;
+  PaneId pid = self->focused_pane_;
+  BufId bid = 0;
+  const char *view_kw = "text";
+  if (PaneNode *pn = self->panes_.find_pane(pid)) {
+    bid = pn->buf_id;
+    switch (pn->view_type) {
+    case BufType::Document: view_kw = "document"; break;
+    case BufType::Canvas:   view_kw = "canvas";   break;
+    case BufType::List:     view_kw = "list";     break;
+    case BufType::Grid:     view_kw = "grid";     break;
+    case BufType::Text:     view_kw = "text";     break;
+    case BufType::Repl:     view_kw = "repl";     break;
+    }
   }
 
-  // C++ only supplies state to :on-cancel; Janet decides dismissal and
-  // consumption.
-  Janet args[7] = {
-      janet_ckeywordv("on-cancel"),
-      janet_wrap_false(),
-      jhelp::make_id(self->id_),
-      jhelp::make_str(key_str),
-      janet_wrap_boolean(App::instance().is_capture_mode() ? 1 : 0),
-      janet_wrap_boolean(
-          (self->popover_ && self->popover_->is_visible()) ? 1 : 0),
-      janet_wrap_boolean((self->overlay_ && self->overlay_->is_open()) ? 1 : 0),
-  };
-  Janet consumed = janet_wrap_nil();
-  if (JanetVm::instance().call_global("hook/run-filter", 7, args, &consumed) &&
-      janet_truthy(consumed))
-    return TRUE;
+  const bool overlay_open = overlay_for_key;
+  JanetTable *ctx = janet_table(8);
+  janet_table_put(ctx, janet_ckeywordv("frame"), jhelp::make_id(self->id_));
+  janet_table_put(ctx, janet_ckeywordv("pane"), jhelp::make_id(pid));
+  janet_table_put(ctx, janet_ckeywordv("buf"), jhelp::make_id(bid));
+  janet_table_put(ctx, janet_ckeywordv("view"), janet_ckeywordv(view_kw));
+  janet_table_put(ctx, janet_ckeywordv("key"), jhelp::make_str(key_str));
+  janet_table_put(ctx, janet_ckeywordv("capture?"),
+                  janet_wrap_boolean(App::instance().is_capture_mode() ? 1 : 0));
+  janet_table_put(ctx, janet_ckeywordv("overlay?"),
+                  janet_wrap_boolean(overlay_open ? 1 : 0));
+  janet_table_put(ctx, janet_ckeywordv("overlay-mode"),
+                  overlay_open ? janet_ckeywordv(self->overlay_->mode_keyword())
+                               : janet_wrap_nil());
 
-  // Let REPL entry keys reach the :repl-key controller in on_repl_key.
-  if (!App::instance().is_capture_mode())
+  Janet ctx_val = janet_wrap_table(ctx);
+  Janet result = janet_wrap_nil();
+  if (!JanetVm::instance().call_global("input/handle", 1, &ctx_val, &result))
     return FALSE;
 
-  // Capture mode: the normal/mode keymaps own everything else.
-  Janet argv[2] = {jhelp::make_id(self->id_), jhelp::make_str(key_str)};
-  JanetVm::instance().call_global("dispatch-key", 2, argv);
-  return TRUE;
+  // Janet's result may carry BOTH :consumed true and :insert (its insert-any
+  // handler does), so apply the insert first; :consumed only means "handled"
+  // when there is no text to insert.
+  if (auto insert = jhelp::opt_string_field(result, "insert")) {
+    if (self->insert_into_focused_input(*insert))
+      return TRUE;
+    // No editable target (e.g. a Document/Canvas/List view). Janet's insert
+    // handlers set :forward false because they expect the insert to consume
+    // the key; once it cannot be applied the key must still be forwarded to
+    // GTK/IME instead of being swallowed with no visible effect.
+    return FALSE;
+  }
+  // An explicit :forward wins: the dispatcher asked the widget to receive
+  // this key (also the default when nothing was consumed).
+  if (janet_truthy(jhelp::opt_field(result, "forward")))
+    return FALSE;
+  if (janet_truthy(jhelp::opt_field(result, "consumed")))
+    return TRUE;
+  // Unconsumed: let GTK/IME deliver printable input to the focused widget.
+  return FALSE;
+}
+
+bool Frame::insert_into_focused_input(const std::string &text) {
+  if (text.empty()) return false;
+  if (overlay_ && overlay_->is_open()) {
+    EditorModel &ed = overlay_->editor();
+    ed.insert(text);
+    return true;
+  }
+  if (PaneNode *pn = panes_.find_pane(focused_pane_)) {
+    if (pn->view_type == BufType::Repl) {
+      auto buf = App::instance().get_buffer(pn->buf_id);
+      if (buf) {
+        buf->editor.insert(text);
+        return true;
+      }
+    }
+    if (pn->view_type == BufType::Text) {
+      auto buf = App::instance().get_buffer(pn->buf_id);
+      if (buf && buf->text_buffer) {
+        GtkTextIter at;
+        GtkTextMark *mark = gtk_text_buffer_get_mark(buf->text_buffer, "insert");
+        if (mark) {
+          gtk_text_buffer_get_iter_at_mark(buf->text_buffer, &at, mark);
+        } else {
+          gtk_text_buffer_get_end_iter(buf->text_buffer, &at);
+        }
+        gtk_text_buffer_insert(buf->text_buffer, &at, text.data(),
+                               static_cast<gint>(text.size()));
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void Frame::on_right_click_pressed(GtkGestureClick *gesture, int /*n_press*/,
@@ -1866,46 +1832,8 @@ bool Frame::simulate_key_str(const std::string &key_str) {
   if (!parse_key_str(key_str, keyval, state)) {
     return false;
   }
-
-  if (overlay_ && overlay_->is_open() &&
-      overlay_->mode() != OverlayMode::WhichKey) {
-    if (overlay_->handle_key(keyval, state)) {
-      return true;
-    }
-    bool ctrl = (state & GDK_CONTROL_MASK) != 0;
-    bool alt = (state & GDK_ALT_MASK) != 0;
-    // Test-only simulation of plain text input; key commands are handled above.
-    if (keyval == GDK_KEY_BackSpace) {
-      std::string q = overlay_->current_query();
-      if (!q.empty()) {
-        const char *p = q.c_str();
-        const char *prev = g_utf8_find_prev_char(p, p + q.size());
-        overlay_->set_query(prev ? std::string(p, static_cast<size_t>(prev - p))
-                                 : "");
-      }
-      return true;
-    }
-    if (!ctrl && !alt) {
-      guint32 uc = gdk_keyval_to_unicode(keyval);
-      if (uc >= 32 && uc != 127) {
-        char utf8[8] = {0};
-        int len = g_unichar_to_utf8(uc, utf8);
-        overlay_->set_query(overlay_->current_query() +
-                            std::string(utf8, static_cast<size_t>(len)));
-        return true;
-      }
-    }
-    return true;
-  }
-
-  // Route to the entry only in REPL insert mode; normal keys go to
-  // on_key_pressed.
-  GtkWidget *re = active_repl_entry_widget();
-  if (re && !App::instance().is_capture_mode() &&
-      on_repl_key(nullptr, keyval, 0, state, this) == TRUE) {
-    return true;
-  }
-
+  // Simulation feeds the very same window-level router as a real key press;
+  // there is no separate REPL/overlay key controller any more.
   return on_key_pressed(nullptr, keyval, 0, state, this) == TRUE;
 }
 
@@ -2014,41 +1942,33 @@ void Frame::on_sidebar_row_activated(GtkListBox * /*box*/, GtkListBoxRow *row,
   }
 }
 
-void Frame::on_repl_changed(GtkEditable *editable, gpointer user_data) {
-  auto *self = static_cast<Frame *>(user_data);
-  if (!self || self->updating_repl_entry_)
-    return;
-  self->active_repl_entry_ = GTK_WIDGET(editable);
-  self->update_completion_completions();
+void Frame::repl_entry_changed(BufId bid) {
+  auto buf = App::instance().get_buffer(bid);
+  if (!buf) return;
+  // EditorModel is already synced from the entry by the REPL view.
+  update_completion_completions();
 }
 
-void Frame::on_repl_activate(GtkEntry *entry, gpointer user_data) {
-  auto *self = static_cast<Frame *>(user_data);
-  if (!self || !entry)
-    return;
-  self->active_repl_entry_ = GTK_WIDGET(entry);
-  if (self->completion_visible_) {
-    self->accept_completion_selection();
+void Frame::repl_entry_activate(GtkEntry *entry, BufId bid) {
+  if (!entry) return;
+  auto buf = App::instance().get_buffer(bid);
+  if (!buf || buf->type != BufType::Repl) return;
+  EditorModel &ed = buf->editor;
+  if (completion_visible_) {
+    accept_completion_selection();
     return;
   }
-  const char *txt = gtk_editable_get_text(GTK_EDITABLE(entry));
-  std::string code = txt ? txt : "";
+  std::string code = ed.text();
   bool only_ws = std::all_of(code.begin(), code.end(), [](unsigned char c) {
     return std::isspace(c) != 0;
   });
   if (only_ws)
     return;
 
-  if (self->repl_cmd_history_.empty() ||
-      self->repl_cmd_history_.back() != code) {
-    self->repl_cmd_history_.push_back(code);
-  }
-  self->repl_draft_.clear();
-  self->repl_history_cursor_ = static_cast<int>(self->repl_cmd_history_.size());
-  self->append_repl_raw("> " + code + "\n");
-  self->updating_repl_entry_ = true;
-  gtk_editable_set_text(GTK_EDITABLE(entry), "");
-  self->updating_repl_entry_ = false;
+  // The command is recorded once by `repl/record-command` in the canonical
+  // history service; the editor keeps only its in-flight draft.
+  append_repl_raw("> " + code + "\n");
+  ed.set_text("");
 
   auto &vm = JanetVm::instance();
   Janet rec_arg = jhelp::make_str(code);
@@ -2060,7 +1980,7 @@ void Frame::on_repl_activate(GtkEntry *entry, gpointer user_data) {
     if (janet_resolve(vm.env(), janet_csymbol("repl/eval-line"), &eval_fn) !=
             JANET_BINDING_NONE &&
         janet_checktype(eval_fn, JANET_FUNCTION)) {
-      Janet argv[2] = {jhelp::make_id(self->id_), jhelp::make_str(code)};
+      Janet argv[2] = {jhelp::make_id(id_), jhelp::make_str(code)};
       vm.pcall(janet_unwrap_function(eval_fn), 2, argv);
       return;
     }
@@ -2069,9 +1989,9 @@ void Frame::on_repl_activate(GtkEntry *entry, gpointer user_data) {
   Janet out = janet_wrap_nil();
   std::string err;
   if (vm.eval_string(code, "<repl>", &out, &err, /*report=*/false)) {
-    self->append_repl_line("[OK] " + vm.format_value(out));
+    append_repl_line("[OK] " + vm.format_value(out));
   } else {
-    self->append_repl_line("[ERR] " + err);
+    append_repl_line("[ERR] " + err);
   }
 }
 
@@ -2079,10 +1999,9 @@ void Frame::exit_repl_input() {
   // Escape/C-g dismiss only the suggestion; the REPL pane stays open.
   hide_completion();
   App::instance().set_capture_mode(true);
-  if (GtkWidget *sw = active_repl_scroll_widget()) {
-    if (GtkWidget *tv =
-            gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(sw))) {
-      gtk_widget_grab_focus(tv);
+  if (PaneNode *pn = panes_.find_pane(focused_pane_)) {
+    if (GtkWidget *tv = lr_repl_view_text_view(pn->view_widget)) {
+      if (GTK_IS_TEXT_VIEW(tv)) gtk_widget_grab_focus(tv);
     }
   }
 }
@@ -2098,97 +2017,26 @@ bool Frame::focus_repl_input() {
 
 void Frame::repl_exit_input() { exit_repl_input(); }
 
-void Frame::repl_history_move(int delta) {
-  GtkWidget *entry = active_repl_entry_widget();
-  if (!entry || repl_cmd_history_.empty())
-    return;
-  int n = static_cast<int>(repl_cmd_history_.size());
-  if (repl_history_cursor_ < 0 || repl_history_cursor_ >= n) {
-    const char *cur = gtk_editable_get_text(GTK_EDITABLE(entry));
-    repl_draft_ = cur ? cur : "";
-    repl_history_cursor_ = n;
-  }
-  int next = repl_history_cursor_ + delta;
-  next = std::clamp(next, -1, n);
-  updating_repl_entry_ = true;
-  if (next >= 0 && next < n)
-    gtk_editable_set_text(GTK_EDITABLE(entry),
-                          repl_cmd_history_[static_cast<size_t>(next)].c_str());
-  else
-    gtk_editable_set_text(GTK_EDITABLE(entry), repl_draft_.c_str());
-  gtk_editable_set_position(GTK_EDITABLE(entry), -1);
-  updating_repl_entry_ = false;
-  repl_history_cursor_ = next;
-}
-
 void Frame::repl_cursor_move(int delta) {
-  GtkWidget *entry = active_repl_entry_widget();
-  if (!entry) return;
-  GtkEditable *ed = GTK_EDITABLE(entry);
-  const char *text = gtk_editable_get_text(ed);
-  int len = text ? static_cast<int>(g_utf8_strlen(text, -1)) : 0;
-  int pos = std::clamp(gtk_editable_get_position(ed), 0, len);
-  int next = std::clamp(pos + delta, 0, len);
-  gtk_editable_set_position(ed, next);
-  gtk_editable_select_region(ed, next, next);
+  auto buf = focused_repl_buffer();
+  if (!buf) return;
+  EditorModel::State st = buf->editor.state();
+  buf->editor.set_cursor(st.pos + delta);
 }
 
 int Frame::repl_cursor_pos() const {
-  GtkWidget *entry = active_repl_entry_widget();
-  if (!entry) return 0;
-  const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
-  int len = text ? static_cast<int>(g_utf8_strlen(text, -1)) : 0;
-  return std::clamp(gtk_editable_get_position(GTK_EDITABLE(entry)), 0, len);
+  auto buf = const_cast<Frame *>(this)->focused_repl_buffer();
+  return buf ? buf->editor.state().pos : 0;
 }
 
 int Frame::repl_cursor_len() const {
-  GtkWidget *entry = active_repl_entry_widget();
-  if (!entry) return 0;
-  const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
-  return text ? static_cast<int>(g_utf8_strlen(text, -1)) : 0;
+  auto buf = const_cast<Frame *>(this)->focused_repl_buffer();
+  return buf ? buf->editor.state().len : 0;
 }
 
 std::string Frame::repl_entry_text() const {
-  GtkWidget *entry = active_repl_entry_widget();
-  if (!entry) return {};
-  const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
-  return text ? std::string(text) : std::string();
-}
-
-gboolean Frame::on_repl_key(GtkEventControllerKey * /*ctrl*/, guint keyval,
-                            guint /*keycode*/, GdkModifierType state,
-                            gpointer user_data) {
-  auto *self = static_cast<Frame *>(user_data);
-  if (!self || self->closing_)
-    return FALSE;
-  GtkEntry *entry = GTK_ENTRY(self->active_repl_entry_widget());
-  if (!entry)
-    return FALSE;
-
-  // Key naming only: all key-to-command policy lives in Janet.
-  const std::string key = normalize_key_event(keyval, state);
-  if (key.empty())
-    return FALSE;
-
-  // Use hook/run-filter (not hook/run) to obtain the truthy "consumed" signal.
-  Janet args[4] = {
-      janet_ckeywordv("repl-key"),
-      janet_wrap_false(),
-      jhelp::make_id(self->id_),
-      jhelp::make_str(key),
-  };
-  Janet consumed = janet_wrap_nil();
-  if (JanetVm::instance().call_global("hook/run-filter", 4, args, &consumed) &&
-      janet_truthy(consumed))
-    return TRUE;
-
-  // Unconsumed keys: C++ does only readline byte editing; the rest falls
-  // through.
-  if (handle_readline_entry_key(entry, keyval, state, self->repl_kill_ring_,
-                                true)) {
-    return TRUE;
-  }
-  return FALSE;
+  auto buf = const_cast<Frame *>(this)->focused_repl_buffer();
+  return buf ? buf->editor.text() : std::string();
 }
 
 } // namespace lr

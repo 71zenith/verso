@@ -6,45 +6,91 @@
 (import modes :prefix "")
 (import log :prefix "")
 (import util :prefix "")
+(import history :prefix "")
+(import selection :prefix "")
+(import clipboard :prefix "")
 
 (var repl/root-env nil)
 (var repl/buf-id nil)
 (var repl/last-exit 0)
+
+# The two remaining C++ history primitives are pure UI accessors: one returns
+# the REPL transcript, the other clears the live transcript/entry. Neither
+# stores history any more — history.janet owns that state.
+(def repl/history/text-cfun repl/history/text)
+(def repl/history/clear-cfun repl/history/clear)
 
 (defn repl/status [] @{:exit repl/last-exit})
 
 (defn repl/set-env [env]
   (set repl/root-env env))
 
-(defn repl/init-schema []
-  (db/sql/exec
-    "CREATE TABLE IF NOT EXISTS repl_history (
-       id INTEGER PRIMARY KEY AUTOINCREMENT,
-       cmd TEXT NOT NULL,
-       created_at INTEGER NOT NULL
-     );")
-  (db/sql/exec "CREATE INDEX IF NOT EXISTS idx_repl_hist_id ON repl_history(id);"))
-
 (defn repl/load-history [&opt limit]
   (def lim (max 1 (or limit 500)))
-  (try
-    (do
-      (def rows
-        (db/sql/query
-          "SELECT cmd FROM (SELECT id, cmd FROM repl_history ORDER BY id DESC LIMIT ?1) ORDER BY id ASC;"
-          @[lim]))
-      (map |(get $ :cmd) rows))
-    ([_ _] @[])))
+  (map |(get $ :item_key) (history/recent :repl lim)))
 
 (defn repl/record-command [cmd]
   (def c (string/trim (string (or cmd ""))))
-  (when (not (empty? c))
-    (try
-      (do
-        (def last-row (db/sql/query "SELECT cmd FROM repl_history ORDER BY id DESC LIMIT 1;"))
-        (when (or (empty? last-row) (not= (get (last-row 0) :cmd) c))
-          (db/sql/exec "INSERT INTO repl_history(cmd, created_at) VALUES(?1, ?2);" @[c (os/time)])))
-      ([_ _] nil))))
+  (unless (empty? c)
+    (def last-cmd (get (first (history/recent :repl 1)) :item_key))
+    (when (not= last-cmd c)
+      (history/push :repl c))
+    # H2: direct entry activation (src/ui/frame.cpp calls this) used to push
+    # without moving the history cursor. After walking back with k and then
+    # submitting from the GTK entry, the cursor stayed at the old index and
+    # the next k skipped the newest commands. Keep the cursor at the draft
+    # end whenever a command is recorded. `history/push` itself never touches
+    # the cursor, and `repl/history/set` (which pushes directly) is unaffected.
+    (history/set-cursor :repl (length (history/list :repl)))))
+
+# Compatibility wrappers: the canonical store is `history/push :repl` and the
+# navigation cursor lives in history.janet. C++ only renders the chosen value
+# into the live entry (or the transcript for `text`).
+(defn- repl/entry-text-set [text fid]
+  (if (nil? fid)
+    (repl/entry/text-set text)
+    (repl/entry/text-set text fid)))
+
+(defn- repl/entry-text [fid]
+  (def st (if (nil? fid) (repl/cursor/state) (repl/cursor/state fid)))
+  (string (or (get st :text) "")))
+
+(defn repl/history/move-impl [delta &opt fid]
+  (def n (min 1000 (if (< delta 0) (- delta) delta)))
+  (def total (length (history/list :repl)))
+  # The first step back saves the in-flight draft; C++ no longer keeps one.
+  (when (and (> n 0) (< delta 0) (= (get (history/cursor :repl) :index total) total))
+    (history/set-draft :repl (repl/entry-text fid)))
+  (for _ 0 n
+    (if-let [value (if (< delta 0) (history/prev :repl) (history/next :repl))]
+      (repl/entry-text-set value fid)
+      # At the draft end, stepping forward again restores the saved draft.
+      (when (and (> delta 0) (= (get (history/cursor :repl) :index total) total))
+        (when-let [draft (history/draft :repl)]
+          (repl/entry-text-set draft fid)))))
+  true)
+
+(defn repl/history/text [&opt fid]
+  (if (nil? fid)
+    (repl/history/text-cfun)
+    (repl/history/text-cfun fid)))
+
+(defn repl/history/clear [&opt fid]
+  (history/clear :repl)
+  (history/set-cursor :repl 0)
+  (if (nil? fid)
+    (repl/history/clear-cfun)
+    (repl/history/clear-cfun fid)))
+
+(defn repl/history/set [& args]
+  (def items (last args))
+  (when (indexed? items)
+    (history/clear :repl)
+    (each it items
+      (def s (string/trim (string (or it ""))))
+      (unless (empty? s) (history/push :repl s)))
+    (history/set-cursor :repl (length (history/list :repl))))
+  true)
 
 (defn- resolve-color [c pal]
   (cond
@@ -241,7 +287,7 @@
   (def pid (pane/focus/current))
   (when (and fid pid buf-id)
     (def ratio (if (= (or dir :horizontal) :horizontal)
-                 (or (get-opt :repl-popup-ratio 0.7) 0.7) 0.5))
+                 (or (get-opt :repl/popup-ratio 0.7) 0.7) 0.5))
     (if-let [npid (pane/layout/split pid (or dir :horizontal) nil ratio)]
       (do
         (pane/buffer/set npid buf-id)
@@ -296,54 +342,92 @@
       (repl/close-buffer f pid)
       (repl/open-buffer f))))
 
-# Insert-mode key handling for the entry. The C++ key controller only fires a
-# generic :repl-key hook; this table is the :repl-mode insert keymap that the
-# hook consults. Normal-mode keys stay in the :repl-mode :keymap below.
-(defn- repl/insert-navigate [delta]
-  (cond
-    (completion/doc-visible?) (completion/doc-scroll (* delta 56))
-    (completion/visible?) (completion/move delta)
-    :else (repl/history/move delta)))
-
-(defn- repl/insert-tab [back?]
-  (if (completion/visible?)
-    (completion/move (if back? -1 1))
-    (completion/show)))
-
-(defn- repl/insert-updown [delta]
-  (if (completion/visible?)
-    (completion/move delta)
-    (repl/history/move delta)))
-
-(defn- repl/insert-return []
-  (when (completion/visible?) (completion/accept)))
-
-# ESC/C-g dismiss a visible completion popup *first* and keep insert mode
-# intact. The :on-cancel hook applies the same policy on the normal key path;
-# doing it here too keeps simulated entry keys and real GTK keys consistent.
-(defn- repl/insert-escape []
-  (if (or (completion/doc-visible?) (completion/visible?))
-    (completion/hide)
-    (repl/input/exit)))
-
-(defn- repl/enter-insert []
+(defcmd repl/enter-insert "Enter INSERT mode in the REPL entry" []
   # Ensure the REPL buffer/view (and therefore its entry widget) exists and the
-  # pane is focused before leaving capture mode. Focusing the pane installs the
-  # frame's active entry; repl/input/focus then grabs keyboard focus and flips
-  # capture off. All of this is idempotent when already in a REPL pane.
+  # pane is focused. Focusing the pane installs the frame's active entry;
+  # repl/input/focus then grabs keyboard focus and flips capture off. Both are
+  # idempotent when already in a REPL pane. Key policy lives in :insert-mode.
   (def fid (frame/window/current))
   (when fid
     (repl/open-buffer fid)
     (when-let [pid (find (fn [p] (= (pane/buffer/get p) repl/buf-id))
                          (frame/layout/panes fid))]
       (when (not= pid (frame/focus/pane fid))
-        (pane/focus/id pid))))
-  (or (repl/input/focus fid)
-      (do
-        # Last resort: never leave capture mode silently failing. The entry's
-        # focus controller will take over as soon as the widget is realized.
-        (input/mode :passthrough)
-        false)))
+        (pane/focus/id pid)))
+    (repl/input/focus fid))
+  (when-let [pid (when fid (frame/focus/pane fid))]
+    (when-let [bid (pane/buffer/get pid)]
+      (mode/enable bid :insert-mode)))
+  true)
+
+(defcmd repl/enter-visual "Enter REPL transcript VISUAL mode" []
+  (when-let [fid (frame/window/current)]
+    (when-let [pid (frame/focus/pane fid)]
+      (when-let [bid (pane/buffer/get pid)]
+        (selection/start :repl (get (or (editor/cursor bid) @{:pos 0}) :pos 0) bid)
+        # REPL keeps its legacy :repl-visual-mode keyword (E2E relies on it)
+        # but shares selection/visual-keymap with every other VISUAL buffer.
+        # All cursor/selection state goes through the :repl domain.
+        (selection/register-visual bid
+          @{:move (fn [cnt dx dy]
+                    (when-let [b (or (get (or (dyn :input/ctx) {}) :buf) bid)]
+                      (if (not= dx 0)
+                        (for _ 0 cnt
+                          (let [s (or (editor/cursor b) @{:pos 0 :len 0})]
+                            (editor/cursor/set
+                              (max 0 (min (get s :len 0) (+ (get s :pos 0) dx))) b)))
+                        (for _ 0 cnt (repl/history/move dy)))
+                      (selection/move :repl
+                                      (get (or (editor/cursor b) @{:pos 0}) :pos 0) b)))
+            :edge (fn [end?]
+                    (when-let [b (or (get (or (dyn :input/ctx) {}) :buf) bid)]
+                      (def s (or (editor/cursor b) @{:pos 0 :len 0}))
+                      (editor/cursor/set (if end? (get s :len 0) 0) b)
+                      (selection/move :repl
+                                      (get (or (editor/cursor b) @{:pos 0}) :pos 0) b)))
+            :copy (fn [] (commands/run "repl/visual-copy"))
+            :exit (fn [] (input/normal-mode))})
+        (mode/enable bid :repl-visual-mode))))
+  true)
+
+# Editor cursor positions are UTF-8 *character* offsets (GTK iter offsets),
+# while string/slice takes byte offsets. Slice [a,b) by character index.
+(defn- repl/slice-chars [s a b]
+  (def n (length s))
+  (var i 0)
+  (var bi 0)
+  (var bs nil)
+  (var be nil)
+  (while (< bi n)
+    (when (= i a) (set bs bi))
+    (when (= i b) (set be bi) (break))
+    (def c (s bi))
+    (+= bi (cond (< c 0x80) 1 (< c 0xE0) 2 (< c 0xF0) 3 true 4))
+    (++ i))
+  (set be (or be n))
+  (if (nil? bs) "" (string/slice s bs be)))
+
+(defcmd repl/visual-copy "Copy the selected REPL transcript text" []
+  (when-let [fid (frame/window/current)]
+    (when-let [pid (frame/focus/pane fid)]
+      (when-let [bid (pane/buffer/get pid)]
+        (def line (string (or (editor/text bid) "")))
+        (def rng (selection/range :repl bid))
+        # H3: VISUAL is no longer cosmetic. selection/range :repl is the single
+        # source of the anchor/cursor, and editor positions are insertion
+        # offsets, so [start,end) is exactly the highlighted text. A zero-width
+        # or absent selection keeps the old fallback (entry line, or the whole
+        # transcript when the entry is blank) so existing REPL flows still work.
+        (def txt
+          (if (and rng (> (rng :end) (rng :start)))
+            (repl/slice-chars line (rng :start) (rng :end))
+            (if (empty? (string/trim line)) (repl/history/text fid) line)))
+        (unless (empty? txt)
+          (clipboard/set txt)
+          (ui/notification/send :info (string "Copied " (length txt) " chars") {:timeout-ms 1800}))
+        (mode/disable bid :repl-visual-mode)
+        (selection/clear :repl bid)
+        txt))))
 
 # Normal-mode word motions. :pos/:len from repl/cursor/state are UTF-8
 # character indices, so classify one entry per codepoint (not per byte) and
@@ -390,12 +474,10 @@
         (= cp 0x3000)) :space
     :punct))
 
-(defn- repl/word-forward [st]
-  (def pos (get st :pos 0))
-  (def len (get st :len 0))
+(defn- repl/word-forward [txt pos len]
   (if (>= pos len) len
     (do
-      (def cls (map repl/word-class (repl/codepoints (get st :text ""))))
+      (def cls (map repl/word-class (repl/codepoints txt)))
       (defn kind [i] (get cls i :space))
       (var i pos)
       (def k (kind i))
@@ -404,11 +486,10 @@
       (while (and (< i len) (= (kind i) :space)) (++ i))
       i)))
 
-(defn- repl/word-backward [st]
-  (def pos (get st :pos 0))
+(defn- repl/word-backward [txt pos]
   (if (<= pos 0) 0
     (do
-      (def cls (map repl/word-class (repl/codepoints (get st :text ""))))
+      (def cls (map repl/word-class (repl/codepoints txt)))
       (defn kind [i] (get cls i :space))
       (var i (dec pos))
       (while (and (>= i 0) (= (kind i) :space)) (-- i))
@@ -418,61 +499,57 @@
           (while (and (>= i 0) (= (kind i) k)) (-- i))
           (inc i))))))
 
+(defn- repl/active-bid []
+  (or (get (or (dyn :input/ctx) {}) :buf)
+      (when-let [fid (frame/window/current)]
+        (when-let [pid (frame/focus/pane fid)]
+          (pane/buffer/get pid)))))
+
+(defn- repl/cursor-step [delta]
+  (when-let [bid (repl/active-bid)]
+    (def st (or (editor/cursor bid) @{:pos 0 :len 0}))
+    (editor/cursor/set (max 0 (min (get st :len 0) (+ (get st :pos 0) delta))) bid)))
+
 (defn- repl/move-to-edge [end?]
-  (when-let [st (repl/cursor/state)]
-    (repl/cursor/move (if end?
-                        (- (get st :len 0) (get st :pos 0))
-                        (- 0 (get st :pos 0))))))
+  (when-let [bid (repl/active-bid)]
+    (def st (or (editor/cursor bid) @{:pos 0 :len 0}))
+    (editor/cursor/set (if end? (get st :len 0) 0) bid)))
 
 (defn- repl/move-word [forward?]
-  (when-let [st (repl/cursor/state)]
-    (def to (if forward? (repl/word-forward st) (repl/word-backward st)))
-    (repl/cursor/move (- to (get st :pos 0)))))
-
-(def repl/insert-keymap
-  @{"ESC" (fn [_ _] (repl/insert-escape))
-    "C-g" (fn [_ _] (repl/insert-escape))
-    "C-l" (fn [_ _] (repl/display/clear))
-    "PGUP" (fn [_ _] (repl/history/scroll -80))
-    "PGDN" (fn [_ _] (repl/history/scroll 80))
-    "C-n" (fn [_ _] (repl/insert-navigate 1))
-    "C-p" (fn [_ _] (repl/insert-navigate -1))
-    "TAB" (fn [_ _] (repl/insert-tab false))
-    "S-TAB" (fn [_ _] (repl/insert-tab true))
-    "UP" (fn [_ _] (repl/insert-updown -1))
-    "DOWN" (fn [_ _] (repl/insert-updown 1))
-    "RET" (fn [_ _] (repl/insert-return))})
+  (when-let [bid (repl/active-bid)]
+    (def st (or (editor/cursor bid) @{:pos 0 :len 0}))
+    (def txt (string (or (editor/text bid) "")))
+    (def to (if forward?
+              (repl/word-forward txt (get st :pos 0) (get st :len 0))
+              (repl/word-backward txt (get st :pos 0))))
+    (editor/cursor/set to bid)))
 
 (defmode :repl-mode
-  {:keymap @{"i" (fn [_ _] (repl/enter-insert))
-             "RET" (fn [_ _] (repl/enter-insert))
+  {:keymap @{"i" "repl/enter-insert"
+             "RET" "repl/enter-insert"
              # vim motions: h/l move the input cursor, j/k walk command history.
-             "h" (fn [c _] (for _ 0 c (repl/cursor/move -1)))
-             "l" (fn [c _] (for _ 0 c (repl/cursor/move 1)))
-             "j" (fn [c _] (for _ 0 c (repl/history/move 1)))
-             "k" (fn [c _] (for _ 0 c (repl/history/move -1)))
-             # line/word motions, all computed in Janet from cursor state.
-             "0" (fn [_ _] (repl/move-to-edge false))
-             "$" (fn [_ _] (repl/move-to-edge true))
-             "w" (fn [c _] (for _ 0 c (repl/move-word true)))
-             "b" (fn [c _] (for _ 0 c (repl/move-word false)))
+             "h" (fn [c _] (for _ 0 c (repl/cursor-step -1)) true)
+             "l" (fn [c _] (for _ 0 c (repl/cursor-step 1)) true)
+             "j" (fn [c _] (for _ 0 c (repl/history/move 1)) true)
+             "k" (fn [c _] (for _ 0 c (repl/history/move -1)) true)
+             # line/word motions, all computed in Janet from editor primitives.
+             "0" (fn [_ _] (repl/move-to-edge false) true)
+             "$" (fn [_ _] (repl/move-to-edge true) true)
+             "w" (fn [c _] (for _ 0 c (repl/move-word true)) true)
+             "b" (fn [c _] (for _ 0 c (repl/move-word false)) true)
              # append/insert: move the input cursor, then enter insert mode.
              "A" (fn [_ _] (repl/move-to-edge true) (repl/enter-insert))
              "I" (fn [_ _] (repl/move-to-edge false) (repl/enter-insert))
-             "q" "repl/toggle"}
+             "v" "repl/enter-visual"
+             "q" "repl/toggle"
+             "ESC" "input/normal-mode"
+             "C-g" "input/normal-mode"}
    :modeline "REPL"})
-
-(hook/add :repl-key :repl-insert-keymap
-  (fn [handled fid key]
-    (if handled
-      handled
-      (when-let [action (get repl/insert-keymap key)]
-        (if (action fid key) true nil)))))
 
 (hook/add :on-frame-new :repl-frame-setup
   (fn [fid]
-    (repl/history/set fid (repl/load-history 500))
-    (def msg (string/trim (string (or (get-opt :repl-welcome-message) ""))))
+    (history/set-cursor :repl (length (history/list :repl)))
+    (def msg (string/trim (string (or (get-opt :repl/welcome-message) ""))))
     (when (not (empty? msg))
       (def cur-hist (repl/history/text fid))
       (when (empty? cur-hist)
@@ -660,11 +737,11 @@
   @{:audio (audio/playback/state) :tts st})
 
 (defcmd eval/expression "Evaluate a Janet expression cleanly without opening REPL" []
+  (history/set-cursor :overlay (length (history/list :overlay)))
   (overlay/session/open
     {:mode :eval
      :preset :wide
      :placeholder "Eval expression"
-     :history (repl/load-history 200)
      :items (fn [tok]
               (map (fn [c]
                      (def docline (one-line (c :doc)))
@@ -679,7 +756,8 @@
                   (def trimmed (string/trim (string (or code ""))))
                   (when (not (empty? trimmed))
                     (repl/record-command trimmed)
-                    (repl/history/set nil (repl/load-history 500))
+                    (history/push :overlay trimmed)
+                    (history/set-cursor :repl (length (history/list :repl)))
                     (when-let [fid (frame/window/current)]
                       (repl/output/append fid (string "> " trimmed "\n")))
                     (def r (repl/eval-captured trimmed))

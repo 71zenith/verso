@@ -225,3 +225,62 @@ With the higher end of the factoring estimates (the subsystem passes give 440 fo
 - LOC savings are engineering estimates from the cited line ranges, not measured diffs. Overlaps between subsystem reports were removed manually; the totals in §6 do not double-count.
 - The `src/ui` CSS split and `runtime/config.janet` edits were in flight during the audit and landed as commit `b61ddb2` midway through. M28/M37 describe the state as audited; the options may be intentionally deprecated rather than accidentally broken.
 - I did not read `HANDBOOK.md` at any point, and no finding relies on it.
+- **Post-audit implementation note (not a finding):** the findings below deliberately describe the tree as audited. Since then the option surface has been reorganized into hierarchical groups (`config/defgroup`, compound keys such as `:theme/name` and `:ui/typography/size-text`, with no flat aliases), keys now go through the single `input/handle` dispatcher, the REPL is a per-buffer `LispReadReplView` backed by `EditorModel`, and `src/ext/async_job.hpp` and `runtime/history.janet` have landed. Option names such as `:selection-color`, `:ui-font-size-*` and `:repl-height` in H11/M28/D14 are audit-time names; their current keys are `:theme/selection-color`, `:ui/typography/size-*` and `:repl/height`. See §§8–10 for consolidation status; no finding above has been rewritten.
+
+---
+
+## 8. Future consolidation plan — history
+
+At audit time history was seven unrelated mechanisms: REPL command history (C++ vector in `Frame` + SQLite `repl_history` + Janet array), REPL transcript (frame-level `GtkTextBuffer`), overlay/eval history (C++ vector in `OverlayPanel`), completion frecency (`completion_history` table), recent documents (`documents` + `sessions` tables), jump list (Janet `jump/stacks`), and sessions/bookmarks/clipboard ring/analytics (separate SQLite tables). Layout undo/redo is C++ widget-snapshot state and should stay separate.
+
+1. Add `runtime/history.janet`: one API — `history/push`, `history/list`, `history/prev`, `history/next`, `history/cursor`, `history/clear` — with domain keys `:repl :overlay :completion :recent :jump :search :clipboard`.
+2. Migrate REPL: retire the legacy `repl_history` table and DB→Janet→C++ triple copy; `repl/history/*` become thin wrappers over `history/*`; `repl/record-command` calls `history/push :repl`.
+3. Migrate overlay: delete `OverlayPanel::history_*` fields and the `overlay/history/prev|next` cfuns; overlay keymaps call `(history/prev :overlay)` / `(history/next :overlay)`.
+4. Migrate jump list: replace `jump/stacks` with domain `:jump`, keeping `jump/back|forward` working.
+5. Unify frecency + recents into one `history_events(domain, item_key, payload, use_count, last_used, created_at)` table with a primary key on `(domain, item_key)`.
+6. Keep structurally different stores separate for now: `workspace_sessions`, `bookmarks`, `clipboard_ring`, `page_events`, `book_stats`.
+7. Keep pane layout undo/redo in C++.
+8. Estimated size: ~200 LOC new module + migration, ~250 LOC changed, ~150 LOC removed; net ~+150 LOC but one coherent abstraction and one test target.
+
+**Implementation status (post-audit):** all of items 1–5 have landed. History is now fully consolidated through `runtime/history.janet` (imported by `runtime/init.janet`) and the single `history_events(domain, item_key, payload, use_count, last_used, created_at)` table, which backs `:repl`, `:overlay`, `:completion`, `:recent`, `:jump`, `:search` and `:clipboard`. The no-op `history/init-schema` and `repl/init-schema` hooks are gone; schema registration happens at import time via `schema/register :history` (DDL plus a one-shot `migrate-legacy!` recorded in the shared `schema_migrations` ledger). Legacy `repl_history` and `completion_history` rows are migrated on first import and there are no remaining writers for either table, so item 2's table retirement is complete. `repl/record-command` calls `history/push :repl`; jump/back-forward, completion, recents and clipboard call sites use `history/push`, `history/list` and `history/recent`; and `repl/history/*` are thin compatibility wrappers over the shared service. The legacy C++ history vectors are retired — `Frame::repl_cmd_history()` and the `OverlayPanel` history fields are gone, leaving C++ only the pure UI accessors (`repl/history/text`, `repl/history/clear`) plus the per-buffer `EditorModel` input-history vector behind `editor/history/push|move`.
+
+### 9. High-value consolidation (low risk)
+
+1. **Async wrapper duplication (C++):** `img`, `zip`, `zip_write`, `ocr`, `audio`, `discord`, `proc`, `portal`, `http` all repeat store-callback → `post_background` → `post_main` → take-callback → `pcall` → `JobRegistry::complete/fail`. One `AsyncJob<Result>` helper with a typed `result_to_janet` callback removes ~300–500 LOC and a class of callback-lifetime bugs.
+2. **Schema registration (Janet):** replace per-module `init-schema` calls from `init.janet` with `(storage/register-schema domain ddl migration-fn)` plus a `schema_migrations` table. ~60–100 LOC; removes ordering dependencies.
+3. **Key-hint generation (Janet):** derive all hints from mode/keymap tables; delete the manual leader-map hint block. ~50–80 LOC; removes binding/display drift.
+4. **Color/theme helpers:** unify `theme/palette`, `config/color-keys`, `util/valid-css-color`, `valid-hex6` in `vim.janet`, `css-font-stack` and C++ `parse_color_or` into one `theme/color` module plus one C++ `parse_color`. ~60–100 LOC.
+
+**Implementation status (post-audit):** item 1 is implemented via `asyncjob::async_job<Result>` in `src/ext/async_job.hpp`, covering `http` and `http_batch` (both through `src/ext/http_common.hpp`), `img`, `ocr`, `zip`, `zip_write` and `discord`. `audio`, `proc` and `portal` were investigated and intentionally keep bespoke paths: `audio` is a long-lived miniaudio playback engine with audio-thread end callbacks and a generation guard, `proc` streams child stdout/stderr through pipes and `poll()` with incremental `on-line` callbacks, and `portal` is a GLib/GDBus state machine (async callbacks, `g_source` timeouts, `g_spawn` fallback) — none can adopt a one-shot job helper without changing behavior. Item 2 has landed: `schema/register` (publicly `storage/register-schema`) applies idempotent DDL from a single `schema_migrations` ledger and runs one-shot migrations; modules register at import time and `init.janet` no longer sequences `init-schema` calls. Item 3 is implemented in `input/handle`, whose prefix-hint popup derives labels from the overlay/mode/global keymaps (preferring the shared VISUAL keymap). Item 4 is partly addressed: `config/defgroup` group specs (`:css` maps, `:derive`, per-option `:css-format`), `config/build-theme-css` and `util/valid-css-color` cover the Janet side, and C++ now has one `parse_color` in `src/ui/color.hpp`, but there is still no standalone `theme/color` module.
+
+### 10. Medium-value consolidation (medium risk)
+
+1. **Open-path unification:** `verso/open-path`, `ipc/open-files`, `file/open-portal`, `file/open-browser` and completion pickers → one `(open/resolve path opts)` in Janet; C++ supplies primitives only. ~80–120 LOC.
+2. **Selection abstraction:** caret/visual, REPL visual, list selection, gallery visual and overlay selection all track `{:anchor :cursor}` separately; one `selection/*` domain completes the `input` + `history` + `selection` state-service trio. ~100–150 LOC.
+3. **Modeline/headerline providers:** replace `ui/refresh-chrome`'s per-`BufType` branches with provider functions returning `{:left :center :right :markup}` through one composition pipeline. ~80 LOC.
+4. **Clipboard:** `input/clipboard/set|get`, `clipboard_ring`, yank history and `storage/ring/*` → one `clipboard/*` API with a ring backend. ~60 LOC.
+
+**Implementation status (post-audit):** items 1, 2 and 4 have landed. `runtime/open.janet` provides `open/resolve` as the single path-opening policy entry point, with native cfuns left as primitives and kind handlers registered for document/directory/image/library. `runtime/selection.janet` provides one `{:anchor :cursor}` state service (`:caret`, `:mouse`, `:overlay`, `:repl`, `:log`, `:library`, `:gallery` and `:image` domains, with legacy names kept as the real backing stores) and the shared `selection/visual-keymap`. `runtime/clipboard.janet` unifies system clipboard access with the persistent ring (`clipboard/set|get|copy`, `clipboard/ring/record|list`) over the `input/clipboard/*` and `storage/ring/*` primitives. Item 3 is partly landed: `ui/register-modeline-provider` and `ui/register-modeline-segment-provider` now feed one `ui/refresh-chrome` composition pipeline (base provider → segment providers → `:modeline-format` → `:filter-modeline` hooks), but providers remain keyed per BufType rather than a source-agnostic interface. The other related consolidations that landed are the unified `input/handle` dispatcher, the per-buffer `EditorModel`/`LispReadReplView` REPL path, hierarchical `config/defgroup` options, and the §8 history service.
+
+### 11. Deferred but worth adding
+
+1. **Search unification:** document text search, `text/search/*`, completion's orderless ranking, OCR FTS5 and bookmark/library filters are five search implementations. A `search/*` interface over sources (document, editor, FTS, list items) gives one ranking/counting/navigation contract. ~200+ LOC and user-visible, so it is a project of its own rather than a cleanup.
+2. **Two list widgets:** `OverlayPanel` uses `GtkListBox` + a which-key `GtkFlowBox`, while `LispReadListView` uses `GtkListView`/`GtkGridView`/sectioned `GtkFlowBox`. Unifying them would give one item contract, one async thumbnail loader with generation guards, one keyboard/selection model, and one grid/list layout implementation — so features like visual selection or image-copy work identically in pickers and gallery buffers. High regression risk; treat as a deliberate UI rewrite, not a trim.
+
+Document-backend sharing is intentionally not proposed: the remaining MuPDF/CBZ overlap is small and correctness-sensitive (MuPDF exceptions, GLib object lifetimes).
+
+Recommended order after the input redesign: High-value 1 → 2 → 3 → 4, then Medium-value 1 → 2 → 3 → 4.
+
+---
+
+## 12. Post-audit consolidation status (final)
+
+The pending work described above has since landed (notably in commit `1c57ac2`, "stopgap consolidation"). Verified highlights:
+
+- **HTTP unification:** `src/ext/http_common.hpp` owns the shared curl/write callbacks, response marshalling and `asyncjob` plumbing; `http_ext.cpp` (`launch_single`) and `http_batch_ext.cpp` (`launch_batch`) are thin binding layers over it.
+- **Document backends:** CBZ and MuPDF now share `doc/doc_backend.hpp` (`IDocBackend`, `commit_doc_reload`, `doc_reload_async`) and `doc/tile_cache.hpp`. Async reload uses a monotonic request ticket (`claim_reload_seq` / `is_latest_reload_seq`) plus layout-generation checks so stale off-thread results and tiles are discarded before install.
+- **Visual mode everywhere:** one `selection/visual-keymap` and `:visual-mode` now serve documents, REPL, library, log and gallery/image buffers (`:repl-visual-mode` / `:gallery-visual-mode` survive only as legacy aliases), and `input/handle` prefers the shared VISUAL keymap when resolving a bound key.
+- **Image viewer:** nsxiv conventions (`n`/`SPC`/`Right` next, `p`/`Left` prev, `q`/`ESC` back, `+`/`-` zoom, `0` fit) alongside pan/zoom/fullscreen/visual/OCR commands; native canvas primitives (`canvas/view/size`, `canvas/pointer`, `[:image-region ...]`, `[:circle-clip ...]`, `[:pop]`, `canvas/render/draw`) landed in `src/ui/buffer.cpp` and the Janet bindings.
+- **Real-input harnesses:** `tests/test_ui_real.sh` and `tests/test_ui_visual_nsxiv.sh` drive the focused window with actual `wtype` keystrokes and verify state via IPC plus per-frame `test/frame/screenshot` captures, rather than simulated dispatch keys.
+
+Known remaining limitations: there is still no standalone `theme/color` module (Janet color handling stays in `config/defgroup` / `config/build-theme-css` / `util/valid-css-color`, although C++ has a single `parse_color`); modeline providers are composed through one pipeline but are still registered per BufType; and the circular magnifier lens remains a keyboard-driven masked crop (`h/l/j/k` to move focus, `+/-` to zoom) rather than a free pointer-driven lens.

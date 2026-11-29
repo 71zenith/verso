@@ -26,11 +26,11 @@ fallback into an error.
 | Janet (`runtime/*.janet`, `runtime/plugins/*.janet`) | Options, commands, keymaps, modes, hooks, completion/ranking, sessions, policy, all "what should happen" decisions |
 | Extensions (`src/ext/*.cpp`) | Native cfuns for HTTP, JSON, fuzzy matching, images, ZIP/Yomitan dictionaries, crypto/hash, file watching, portals, OCR, Discord, audio, processes |
 
-C++ fires generic hooks (`:repl-key`, `:overlay-key`, `:on-cancel`, `:on-page-turn`,
-`:on-doc-open`, `:on-selection`, `:on-link-click`, …) with only key names and state flags.
-The *meaning* of a key or event is assigned in Janet. The same applies to rendering values:
-C++ rejects physically invalid geometry, but Janet chooses colors, zoom limits, paddings and
-font stacks.
+C++ fires generic hooks (`:on-cancel`, `:on-page-turn`, `:on-doc-open`, `:on-selection`,
+`:on-link-click`, …) with only key names and state flags. Key handling goes through one
+dispatcher: C++ names the key and the focused context, Janet's `input/handle` decides what it
+means (see §4). The same applies to rendering values: C++ rejects physically invalid geometry,
+but option specs in Janet choose colors, zoom limits, paddings and font stacks.
 
 ## 2. Getting started
 
@@ -61,8 +61,8 @@ broken config is reported to stderr but never prevents the daemon from starting.
 config:
 
 ```janet
-(set-opt :theme :sepia)
-(set-opt :startup-view :calibre)     # :welcome | :library | :session
+(set-opt :theme/name :sepia)
+(set-opt :ui/startup/view :library)     # :welcome | :library | :session
 ```
 
 Saving the file triggers a debounced hot reload (180 ms) via `fs/watch/set`. Use
@@ -77,8 +77,8 @@ Saving the file triggers a debounced hot reload (180 ms) via `fs/watch/set`. Use
 | SQLite DB | `VERSO_DB_PATH`, else `$XDG_DATA_HOME/verso/verso.db`, else `~/.local/share/verso/verso.db` (WAL mode) |
 | IPC socket | `$XDG_RUNTIME_DIR/verso.sock`, else `/tmp/verso-<uid>.sock`; override with `--socket` |
 | Cover cache | `$XDG_CACHE_HOME/verso/covers/<doc-hash>.png` |
-| TTS cache | `:tts-audio-dir` or `$XDG_CACHE_HOME/verso/tts/<doc-hash>/` |
-| Yomitan dictionaries | `:yomitan-dict-dir`, default `$XDG_DATA_HOME/verso/yomitan` |
+| TTS cache | `:tts/audio-dir` or `$XDG_CACHE_HOME/verso/tts/<doc-hash>/` |
+| Yomitan dictionaries | `:yomitan/dict-dir`, default `$XDG_DATA_HOME/verso/yomitan` |
 
 Useful test/escape-hatch environment variables: `VERSO_NO_AUTO_DOWNLOAD=1` (skip default
 dictionary downloads), `VERSO_AUDIO_NULL=1` (no real audio device), `VERSO_TEST_MODE=1`
@@ -86,71 +86,91 @@ dictionary downloads), `VERSO_AUDIO_NULL=1` (no real audio device), `VERSO_TEST_
 
 ## 3. Configuration
 
-### Options
+### Option groups
 
-Options are declared with `defopt` (or `config/register-opt`) and read/written with
-`get-opt`/`set-opt`. An option spec may carry `:doc` and `:on-change`:
+Options live in named groups registered with `config/defgroup`. Canonical storage keys are
+compound keywords such as `:theme/palette/base0B`, `:ui/typography/size-text` and
+`:image/viewer/zoom-step`; there are no aliases for the old flat names. A group spec carries
+`:doc`, an `:options` map of leaf specs, an optional `:derive` function and an optional `:css`
+map from CSS variable to a leaf or derived key. Each leaf spec declares `:default` and may
+declare `:doc`, `:type` (`:bool`, `:int`, `:number`, `:string`, `:keyword`, `:color`, `:any`),
+`:min`, `:max`, `:validate`, `:coerce`, `:css-format` and `:on-change`:
 
 ```janet
-(defopt :scroll-step 96 {:doc "Pixels per j/k press"})
+(config/defgroup :my
+  {:doc "My feature"
+   :options
+   {:wrap {:default true :type :bool
+           :doc "Wrap long lines in my view"
+           :on-change (fn [v] (ui/notification/send :info (string "wrap=" v)))}}})
 
-(defopt :my-wrap true
-  {:doc "Wrap my feature"
-   :on-change (fn [v] (ui/notification/send :info (string "wrap=" v)))})
+(set-opt :my/wrap false)        ; a compound leaf key
 ```
 
-While the user init file is being evaluated, `on-change` callbacks are suppressed and
-recorded; they are fired once afterwards by `config/apply-init-opts` (theme callbacks are
-skipped because the theme is loaded once, after all options are applied). An `:on-opt-change`
-hook also runs for every `set-opt` outside init loading.
+`set-opt` validates and coerces the value against its spec (`:type`, `:min`/`:max`,
+`:validate`, `:coerce`) before storing it; a rejected value falls back to the declared
+default. It then calls the leaf's `:on-change` and fires `:on-opt-change`. While the user init
+file is being evaluated, callbacks are suppressed and recorded; they are fired once afterwards
+by `config/apply-init-opts` (theme/CSS callbacks are skipped because the theme is loaded once,
+after all options are applied).
 
-Introspection:
+`get-opt` takes a compound leaf key (with an optional fallback) or a group keyword, which
+returns a snapshot table keyed by leaf name. `set-opt` also accepts a group keyword plus a
+table of leaves for a bulk update; validation and callbacks run once per changed leaf.
 
 ```janet
-(config/list-options)          # [{:name :value :default :doc} ...]
-(get-opt :theme :dark)         # value, declared default, or supplied fallback
-(set-opt :zoom-max 4.0)        # returns the effective value
+(get-opt :theme/name :dark)                             ; value, default, or fallback
+(get-opt :ui/typography)                                ; snapshot table of leaves
+(set-opt :ui/typography {:size-text 18 :size-meta 18})  ; bulk update
+(config/group-options :ui/typography)                   ; leaf → spec table
+(config/reset-group :ui/typography)                     ; restore a group to defaults
+(config/list-options)                                   ; [{:name :group :leaf :value :default :doc} ...]
 ```
 
 ### Themes and colors
 
 Themes are Base16 palettes. Built-ins are `:dark`, `:light` and `:sepia`; custom themes use
-`define-theme :name {...}` with `:base00`…`:base0F` and `:recolor` (`:none`, `:dark`,
-`:sepia`). `theme/load` rebuilds CSS, recolors every document buffer, fires
-`:on-theme-change`, and updates progress/sidebar/overlay sizing. `theme/select` is the live
-preview picker (`SPC t c`).
+`define-theme :name {...}` with Base16 slot names (`:base00`…`:base0F` inside the theme spec)
+and `:recolor` (`:none`, `:dark`, `:sepia`). `theme/load` rebuilds CSS, recolors every document
+buffer, fires `:on-theme-change`, and updates progress/sidebar/overlay sizing. `theme/select`
+is the live preview picker (`SPC t c`).
 
 User color overrides are **Base16 slots only** and apply only to the theme configured as the
-default:
+default. They are leaves of the `:theme/palette` group, not bare slot keywords:
 
 ```janet
-(set-opt :theme :dark)
-(set-opt :base07 "#00afaf")     # #RRGGBB only; invalid values fall back
+(set-opt :theme/name :dark)
+(set-opt :theme/palette/base07 "#00afaf")   # #RRGGBB only; invalid values fall back
 ```
 
 Other color-ish options behave the same way: `util/valid-css-color` and native hex parsing
 accept `#RRGGBB` (and `#RRGGBBAA` where alpha is meaningful) and ignore anything else.
 Document recoloring is GPU-based: `doc/recolor-dark`, `doc/recolor-sepia` (`C-r`, `SPC t d/s`)
-toggle `:dark-mode`/`:sepia-mode` minor modes; `:dark-mode-contrast` scales it. CBZ buffers
-skip recoloring when `:comic-disable-recolor` is true.
+toggle `:dark-mode`/`:sepia-mode` minor modes; `:theme/dark-mode-contrast` scales it. CBZ buffers
+skip recoloring when `:comic/disable-recolor` is true.
 
 ### CSS-variable typography
 
-`config/build-theme-css` emits only custom properties; structural rules live in
+`config/build-theme-css` emits only `:root` custom properties; structural rules live in
 `src/ui/theme.css` and are compiled into the embedded fallback stylesheet at configure time.
-Janet options map to CSS variables:
+It walks every registered group in `config/group-order`, reads that group's `:css` map, and
+formats each referenced leaf (or derived key) with the spec's `:css-format` or a default based
+on `:type`. `:theme/palette` is rendered from the active theme plus user overrides; `:derive`
+supplies computed values such as the audio tokens and the spacing scale. The mapped variables
+include:
 
-- `:ui-font-sans` → `--font-sans`, `:ui-font-mono` → `--font-mono`
-- `:ui-font-size-text/meta/hint` → `--fs-text`, `--fs-meta`, `--fs-hint` (and derived `--fs-counter`)
-- `:ui-icon-size` → `--icon-size`, `:ui-bar-height` → `--bar-h`
-- `:ui-padding-scale` → `--sp-1` … `--sp-54`
+- `:ui/typography/font-sans` → `--font-sans`, `:ui/typography/font-mono` → `--font-mono`
+- `:ui/typography/size-text` / `:ui/typography/size-meta` / `:ui/typography/size-hint` →
+  `--fs-text`, `--fs-meta`, `--fs-hint` (plus derived `--fs-counter`)
+- `:ui/chrome/icon-size` → `--icon-size`, `:ui/chrome/bar-height` → `--bar-h`
+- `:ui/chrome/padding-scale` → `--sp-1` … `--sp-54` (derived)
 
 A bare font family name is quoted and given a generic fallback; stacks containing commas or
 quotes are used verbatim. Changing any of these options reloads the theme CSS live. EPUB
 reflow uses a separate builder: `config/build-epub-css` / `config/apply-epub-layout` turn
-`:epub-font-*`, `:epub-line-height`, `:epub-margin-*`, `:epub-text-align`,
-`:epub-ignore-publisher-css` and `:epub-custom-css` into injected layout CSS and call
-`doc/epub/layout-set`.
+`:epub/font-family`, `:epub/font-size`, `:epub/font-path`, `:epub/line-height`,
+`:epub/margin-x`, `:epub/margin-y`, `:epub/text-align`, `:epub/ignore-publisher-css` and
+`:epub/custom-css` into injected layout CSS and call `doc/epub/layout-set`.
 
 ## 4. Keys and modes
 
@@ -176,19 +196,37 @@ tables for prefixes. `:_label` labels a prefix in the key-hints popup. A `:any` 
 as a catch-all (used by `:hint-mode`). `bind-global` installs into the global map; the
 `SPC` leader tree is a global prefix map, and key hints are derived from it.
 
-### Dispatch
+### Dispatch — the `input/handle` contract
 
-GTK's capture controller calls `(dispatch-key frame-id key-string)` synchronously.
-Resolution order is: overlay map → active buffer modes (newest first) → global map.
-Digits accumulate a count (clamped to 1…100) and are passed as the first argument to
-functions; named commands are invoked that many times. A prefix match waits for the next
-key and shows a hints popup after `:key-hints-delay-ms` (default 280 ms). `M-x` opens the
-command prompt; `SPC` opens the leader tree; `help/describe-key` (`SPC h k`) describes the
-next sequence.
+There is one key entry point. A window-level `GtkEventControllerKey` in `Frame::on_key_pressed`
+(`src/ui/frame.cpp`) normalizes the key to a name and builds a context table:
 
-ESC / C-g cancel a pending prefix or count. Frame-level dismissal lives in the
-`:on-cancel` filter hook: a visible completion popup is dismissed first, then a popover,
-then an overlay; otherwise the key continues to the REPL insert path or normal dispatch.
+```janet
+{:frame <id> :pane <id> :buf <id> :view :document|:canvas|:list|:grid|:text|:repl
+ :key "j" :capture? true|false :overlay? true|false :overlay-mode <keyword-or-nil>}
+```
+
+It calls `(input/handle ctx)` (`runtime/input.janet`) synchronously. The result is always
+`{:consumed <bool> :insert <string-or-nil> :forward <bool>}`: C++ applies `:insert` to the
+focused input surface first (overlay prompt, REPL editor or text buffer), then treats
+`:consumed` as "handled"; if neither applies, the key falls through to GTK/IME as printable
+input. No C++ readline/keybinding table remains (`src/ui/readline_keys.hpp` is gone) — C++
+only names keys and supplies focus context, and every key-to-command decision lives in Janet.
+`dispatch-key` is retained as a compatibility wrapper that builds the same context and returns
+the `:consumed` flag.
+
+Resolution order inside `input/handle` is: overlay map → active buffer modes (newest first) →
+global map. Digits accumulate a count (clamped to 1…100) and are passed as the first argument
+to functions; named commands are invoked that many times. A prefix match waits for the next
+key and shows a hints popup after `:keys/hints-delay-ms` (default 280 ms). `M-x` opens the
+command prompt; `SPC` opens the leader tree; `help/describe-key` (`SPC h k`) describes the next
+sequence through the same binding lookup.
+
+ESC / C-g dismiss a visible completion first, then a popover, then a pending prefix or count;
+this policy lives in `input/handle`. `input/normal-mode` also leaves insert mode. The legacy
+`:on-cancel` hook still has a handler in `runtime/overlay.janet`, but live dismissal is driven
+by `input/handle` and `Frame::handle_cancel_action` (which re-dispatches ESC through
+`dispatch-key`).
 
 ### Core key maps
 
@@ -197,12 +235,17 @@ then an overlay; otherwise the key continues to the REPL insert path or normal d
 | Documents | `h/j/k/l` scroll, `J/K` or `PGDN/PGUP` pages, `d/u`/`C-d/C-u` half screen, `[`/`]` chapters, `gg`/`G` first/last, `C-o/C-i` jump list, `+/-/0` zoom, `s/W/a/H/c` fit modes, `/` search, `n/N` next/prev match, `f/F/;` link hints, `v` caret, `y` copy, `m` magnifier, `g k` peek, `TAB` TOC, `C-r` recolor, `ESC` exit modes |
 | Library / gallery | `h/j/k/l` and arrows move, `RET` open, `v` layout toggle, `/` filter, `[`/`]` sections, `gg/G/HOME/END` bounds, `d/u` half page, `C-f/C-b/PGDN/PGUP` full page |
 | Image viewer | `h/j/k/l` pan, `+/-/0` zoom/fit, `n/N` next/prev image, `m` lens, `o` OCR, `q/ESC` back to gallery; gallery `g` layout, `q` close |
-| REPL normal | `i`/`RET` insert, `h/l` cursor, `j/k` history, `0/$` line edges, `w/b` words, `A/I` append/insert, `q` close |
+| REPL normal (`:repl-mode`) | `i`/`RET` insert, `h/l` cursor, `j/k` history, `0/$` line edges, `w/b` words, `A/I` append/insert, `v` transcript visual, `q` close |
+| Insert (`:insert-mode`) | `ESC`/`C-g` dismiss completion or call `input/normal-mode`; `C-a/C-e/C-b/C-f`, `C-d/C-h`, `C-k/C-u` line editing; `TAB`/`S-TAB` completion; `UP`/`DOWN`/`C-p`/`C-n` completion or history; `PGUP`/`PGDN` scroll; `C-l` clear display |
 | Global | `C-h/j/k/l` pane focus, `C-w v/s/h/j/k/l/H/J/K/L/…` window tree, `M-RIGHT/LEFT/UP/DOWN` resize, `C-=` zoom in, `C--` out, `C-0` reset, `C-c` copy, `F11` zen, `M-x` commands, `M-:` eval |
 
-`input/mode :capture|:passthrough` controls whether keys go through `dispatch-key` or reach
-GTK entries directly. Zen mode (`F11`, `SPC t z`) hides chrome and optionally fullscreens,
-with per-frame state saved and restored.
+`:insert-mode` is a real buffer mode defined with `defmode` in `runtime/modes.janet`; its
+catch-all `:any` binding inserts printable characters through the dispatcher's `:insert`
+result. `input/insert-mode` enables it and switches to passthrough; `input/normal-mode`
+disables it (and `:repl-visual-mode`) and returns to capture. The native `input/mode
+:capture|:passthrough` switch only describes that state — it no longer decides key meaning.
+Zen mode (`F11`, `SPC t z`) hides chrome and optionally fullscreens, with per-frame state saved
+and restored.
 
 ## 5. Core workflows
 
@@ -230,12 +273,12 @@ Commands: `pane/split-horizontal`, `pane/split-vertical`, `pane/close-current`,
 `:zoom`, `:recolor`, `:reflowable`, `:path`, `:title`, `:viewport-h`, etc. Navigation uses
 `doc/navigation/goto`, `doc/navigation/scroll`, `doc/zoom/set` and `doc/view/fit` with
 `:best-fit`, `:fit-width`, `:fit-height`, `:fit-content` or `:original`. View limits come
-from `:zoom-min`/`:zoom-max`/`:zoom-step`/`:default-fit-mode`; smooth scrolling is enabled
-by `:smooth-scroll`.
+from `:ui/navigation/zoom-min`/`:ui/navigation/zoom-max`/`:ui/navigation/zoom-step`/`:ui/navigation/default-fit-mode`; smooth scrolling is enabled
+by `:ui/navigation/smooth-scroll`.
 
-`completion/open-search` (`/`, `SPC s s`) runs a debounced (`:search-debounce-ms`) search via
+`completion/open-search` (`/`, `SPC s s`) runs a debounced (`:search/debounce-ms`) search via
 `doc/search/run`, groups hits by chapter, highlights all matches with an overlay layer and
-previews on highlight; `n`/`N` use `:search-wrap`, `:search-case-mode` and `:search-regex`.
+previews on highlight; `n`/`N` use `:search/wrap`, `:search/case-mode` and `:search/regex`.
 `SPC t t` toggles the TOC sidebar; `SPC t j` opens the TOC jump picker with preview;
 `[`/`]` step chapters. `bookmark/add` (`SPC s m`) stores a titled bookmark at the current
 page; `completion/open-bookmarks` (`SPC s b`) lists them.
@@ -250,8 +293,8 @@ ring.
 Document progress is keyed by `util/doc-hash` (XXH3 of resolved path + size + mtime) in
 `documents`, `sessions`, `bookmarks`, `clipboard_ring`, `library_books` and `library_fts`.
 The whole frame/pane tree is saved as JSON in `workspace_sessions` (debounced by
-`:session-save-debounce-ms`, flushed on quit); `:session-auto-restore` or
-`:startup-view :session` restores it at daemon start. `session/save` / `session/restore`
+`:session/save-debounce-ms`, flushed on quit); `:session/auto-restore` or
+`:ui/startup/view :session` restores it at daemon start. `session/save` / `session/restore`
 are available under `SPC Q`.
 
 `completion/open-recents` (`SPC f r`) browses recent documents; `SPC ,` is the unified
@@ -260,8 +303,9 @@ orderless matching with SQLite frecency (`completion_history`).
 
 The `*Library*` buffer is a `:grid` buffer grouped by series with cached cover thumbnails.
 `library/open` (`SPC f l`), `library/refresh`, `library/toggle-view`, `library/filter`,
-`library/clear-filter`. Calibre metadata is read from `:calibre-library-path/metadata.db`
-with an `ATTACH DATABASE` query (`calibre/load-library`) and merged into the local catalog;
+`library/clear-filter`. Calibre metadata is read from `metadata.db` under the directory set by
+`:library/path` with an `ATTACH DATABASE` query (`calibre/load-library`) and merged into the
+local catalog;
 series index controls ordering.
 
 ### Links and footnotes
@@ -270,26 +314,34 @@ series index controls ordering.
 follows typed prefixes; external URIs go through `portal/uri/open`. A single click on an
 internal link peeks the target via `footnote/peek-link` (rendered PDF region or extracted
 EPUB text); double-click jumps. `footnote/peek-at-point` is `SPC s p`, and `g k`
-(`smart/peek-or-lookup`) peeks a link or falls back to Yomitan. `:dialogue-quote-pairs`
+(`smart/peek-or-lookup`) peeks a link or falls back to Yomitan. `:dialogue/quote-pairs`
 drives the `:dialogue-highlight-mode` minor mode (`SPC t q`) that highlights quoted speech
 and can dim narration.
 
 ## 6. REPL
 
-`repl/toggle` (`SPC t r`) opens `*REPL*` in the current pane; `repl/popup` (`SPC r b`) splits
-a pane below with ratio `:repl-popup-ratio`. The entry is a native GTK entry; the normal-mode
-keymap handles capture-mode keys and the `:repl-key` hook supplies the insert keymap. Unlike
-documents, canvas and list buffers, the REPL is not a custom snapshot widget — see
-*How views are drawn* for the frame-level state implications.
+`repl/toggle` (`SPC t r`) opens or reuses one `*REPL*` `:repl` buffer in the current pane;
+`repl/popup` (`SPC r b`) shows it in a pane below with ratio `:repl/popup-ratio`. Its view is
+a `LispReadReplView` per buffer (see *How views are drawn*), backed by the buffer's
+`EditorModel`. Both normal and insert key policies are Janet `defmode`s driven by the single
+`input/handle` dispatcher: there is no `:repl-key` hook and no C++ REPL keymap.
 
 | Mode | Keys |
 | --- | --- |
-| Normal | `i` / `RET` enter insert; `h`/`l` char; `j`/`k` history; `0`/`$` line edges; `w`/`b` word motions; `A`/`I` append/insert at edge; `q` close |
-| Insert | `ESC`/`C-g` dismiss suggestions first, otherwise leave insert; `TAB`/`S-TAB` show or move completion; `RET` accept completion; `UP`/`DOWN` and `C-p`/`C-n` completion or history; `M-p`/`M-n` history in eval overlay; `PGUP`/`PGDN` scroll history; `C-l` clear display |
+| `:repl-mode` (normal) | `i` / `RET` enter insert via `repl/enter-insert`; `h`/`l` char; `j`/`k` history; `0`/`$` line edges; `w`/`b` word motions; `A`/`I` append/insert at edge; `v` transcript visual; `q` close |
+| `:insert-mode` (insert) | `ESC`/`C-g` dismiss suggestions first, otherwise `input/normal-mode`; `TAB`/`S-TAB` show or move completion; `RET` accept completion or submit; `UP`/`DOWN` and `C-p`/`C-n` completion or history; `PGUP`/`PGDN` scroll history; `C-l` clear display |
 
-Command history is persisted in SQLite (`repl_history`) and loaded per frame. Completion
-draws from the root environment, registered commands and `:option` keywords; exact prefix
-matches rank ahead of substring matches. Useful exploration:
+Command history is persisted in SQLite (`history_events`; the legacy `repl_history` table is
+migrated on startup) and loaded per frame into the `repl/history/*` cfuns; `EditorModel` also
+keeps a per-buffer history exposed as
+`editor/history/push` and `editor/history/move`. The single `history/*` service in
+`runtime/history.janet` is now imported and initialized at startup (see §13): new history
+state goes into its `history_events` table, while the `repl/history/*` cfuns remain as
+wrappers for the live entry/transcript. Do not add another independent store. Completion
+draws from the root environment, registered commands and the compound option keys in
+`config/options`
+(`:theme/name`, `:ui/typography/size-text`, …); exact prefix matches rank ahead of substring
+matches. Useful exploration:
 
 ```janet
 (describe/functions "buf/")       ; or any prefix
@@ -310,18 +362,18 @@ The image viewer is implemented with two buffers: a `:grid` `*Gallery*` and a `:
 
 | Command | Effect |
 | --- | --- |
-| `(image/open &opt path)` / `(image/viewer-open &opt path)` | Open a file or scan a directory into a gallery; no argument uses `:image-default-dir` or the unified switcher |
+| `(image/open &opt path)` / `(image/viewer-open &opt path)` | Open a file or scan a directory into a gallery; no argument uses `:image/viewer/default-dir` or the unified switcher |
 | `image/toggle` | Switch between gallery and full image view (`q`/`ESC` in image mode) |
 | `image/next`, `image/prev` | Step through the gallery (`n`/`N` in image mode) |
-| `image/zoom-in`, `image/zoom-out`, `image/fit` | Zoom by `:image-zoom-step`, clamp 0.05…8; fit to viewport (`+`/`-`/`0`) |
-| `image/pan-left/right/up/down` | Pan by `:image-pan-step` pixels (`h/j/k/l` in image mode) |
+| `image/zoom-in`, `image/zoom-out`, `image/fit` | Zoom by `:image/viewer/zoom-step`, clamp 0.05…8; fit to viewport (`+`/`-`/`0`) |
+| `image/pan-left/right/up/down` | Pan by `:image/viewer/pan-step` pixels (`h/j/k/l` in image mode) |
 | `image/layout-toggle` | Sectioned grid ↔ sectioned list (`g` in gallery) |
 | `image/magnifier-toggle` | Whole-image zoom lens (`m`) |
-| `image/ocr` | OCR the current file with `:ocr-language`, copy text, report word/char counts (`o`) |
+| `image/ocr` | OCR the current file with `:ocr/language`, copy text, report word/char counts (`o`) |
 | `image/close` | Destroy gallery and image buffers and free textures (`q` in gallery) |
 
 Images decode off-thread through `img/texture/load`, which passes a texture id and
-`{:w :h}` to a main-loop callback. Janet keeps an LRU of at most `:image-cache-limit`
+`{:w :h}` to a main-loop callback. Janet keeps an LRU of at most `:image/viewer/cache-limit`
 (24) textures, never evicting the one on screen, and uses a generation counter plus a
 `zoom-pending` flag so late async loads cannot overwrite a zoom or a closed gallery. Every
 texture must be released with `img/texture/free`; `image/close` and the `:on-doc-close` hook
@@ -330,9 +382,10 @@ do this.
 The canvas renderer supports `clear`, `rect`, `roundedrect`, `border`, `line`, `text`, `image`
 and Pango markup. The image magnifier is drawn as a centered rounded rectangle with a
 second, larger image draw plus a border: it magnifies the current pan focus, **not** the
-mouse position, because the canvas view has no pointer-following lens. `:magnifier-radius`,
-`:magnifier-zoom` and `:magnifier-border-*` apply to the document magnifier; the image lens
-uses its own fixed geometry.
+mouse position, because the canvas view has no pointer-following lens.
+`:magnifier/radius`, `:magnifier/zoom`, `:magnifier/border-width` and
+`:magnifier/border-color` apply to the document magnifier; the image lens uses its own fixed
+geometry.
 
 ## 8. Other features
 
@@ -341,7 +394,7 @@ uses its own fixed geometry.
 Audio is baked offline and played back in the daemon:
 
 1. `tts/bake-chapter` (`SPC a b`) or `tts/bake-book` (`SPC a B`) writes a JSON manifest and
-   spawns `verso-bake` (`:tts-baker-cmd`) through `proc/lines/spawn`.
+   spawns `verso-bake` (`:tts/baker-cmd`) through `proc/lines/spawn`.
 2. The baker emits JSON lines (`progress`, `log`, `done`, `error`); the daemon imports the
    aligned audio, `tts_cast`, `tts_chapters` and `tts_words` rows transactionally.
 3. `tts/toggle-play` (`SPC a p`) loads baked audio for the current chapter and plays it with
@@ -360,14 +413,14 @@ Other commands: `tts/stop`, `tts/seek-back`/`seek-forward` (±10 s),
 - **OCR** (`ocr/page/run`, `ocr/region/run`, `ocr/document/run`, `ocr/file/run`; `SPC d o/r/O`)
   uses Tesseract + Leptonica off-thread. Results are copied to the clipboard, shown in a
   popover, or indexed into SQLite FTS5. Region selection is interactive with
-  `:ocr-min-drag` and fill/border colors.
+  `:ocr/min-drag` and fill/border colors.
 - **Yomitan** imports `.zip` dictionaries (`yomitan/import-file`, `yomitan/download-prompt`,
   `yomitan/download-defaults`) into SQLite, routes Latin vs CJK lookups with inflections, and
   shows a Base16 popover. Hover and `g k` / `SPC d d` trigger lookups;
-  `:yomitan-auto-download` and `VERSO_NO_AUTO_DOWNLOAD` control startup downloads.
+  `:yomitan/auto-download` and `VERSO_NO_AUTO_DOWNLOAD` control startup downloads.
 - **Magnifier** (`m`, `SPC t m`) is a circular document lens; `+/-` zoom and `[/]` radius in
   `:magnifier-mode`.
-- **Discord Rich Presence** is opt-in (`:discord-rpc-enabled`, `:discord-client-id`); the
+- **Discord Rich Presence** is opt-in (`:discord/rpc-enabled`, `:discord/client-id`); the
   native extension connects to the local Discord RPC socket and syncs title, chapter and page
   on document/buffer/page hooks with backoff and reconnect.
 - **Portal** integration provides `portal/file/open` (native GDBus FileChooser with in-app
@@ -408,7 +461,7 @@ Client behavior:
   when `XDG_ACTIVATION_TOKEN` is set; otherwise send the expression as-is.
 - With files, send `(ipc/open-files @["/abs/path" ...] "<token>")`.
 - With neither, send `(ipc/open-default "<token>")`, which focuses the current window or
-  restores a session / opens `:startup-view`.
+  restores a session / opens `:ui/startup/view`.
 - The server evaluates the payload in the daemon's root Janet environment and replies with
   the formatted value plus a newline, or `ERROR: <message>` on stderr with exit code 1.
 
@@ -430,11 +483,12 @@ verso -e '(commands/list "image/")'
 
 ## 10. How views are drawn
 
-verso has four display paths. Three are custom GTK widgets with a `snapshot()`
-implementation; the REPL is the exception — it is a composite of stock widgets.
-Knowing which path a buffer uses tells you where to look when changing rendering,
-invalidation or key handling. The widget for a buffer is chosen by its `BufType` when a
-pane builds its content.
+verso has four display paths. Document, canvas and REPL buffers get custom `GtkWidget`s with
+a `snapshot()` method; the document and canvas views draw their own content, while the REPL
+view's `snapshot()` only forwards to its stock child widgets, so it has no draw-op list or
+tiles. List/grid buffers get a custom `GtkBox` that composes stock GTK list widgets. Knowing
+which path a buffer uses tells you where to look when changing rendering, invalidation or key
+handling. The widget for a buffer is chosen by its `BufType` when a pane builds its content.
 
 ### Document buffers → `LispReadDocView` (`src/doc/doc_view.cpp`)
 
@@ -538,40 +592,35 @@ The decoded texture is cached on the item (`impl->thumb`) so re-binding is insta
 `section_cards`. The same view powers `*Library*`, `*Gallery*`, the completion pickers and
 the clipboard ring.
 
-### REPL → not a custom snapshot widget
+### REPL buffers → `LispReadReplView` (`src/ui/repl_view.cpp`)
 
-`repl/toggle` / `repl/popup` build their pane in `Frame::create_repl_pane_widget`
-(`src/ui/frame.cpp:830`). The result is a vertical `GtkBox` containing a scrolled,
-non-editable `GtkTextView` for history plus a horizontal prompt bar (`GtkLabel` `>` and a
-`GtkEntry`). There is no `snapshot()` override, no REPL entry in `buf->canvas_ops`, and no
-document backend.
+The REPL is a first-class `BufType::Repl` buffer. When a pane builds that buffer's leaf it
+calls `lr_repl_view_new(buf_id, pane_id)`, which creates the final `GtkWidget`
+`LispReadReplView` (`G_DEFINE_FINAL_TYPE(LispReadReplView, lr_repl_view, GTK_TYPE_WIDGET)`).
+Its `snapshot()` and `size_allocate()` only lay out its single child: a vertical `GtkBox`
+holding a scrolled, non-editable `GtkTextView` plus a horizontal prompt bar (`GtkLabel` `>`
+and a `GtkEntry`). There is no `canvas_ops` list and no document backend; theme recolor and
+`canvas/render/draw` cannot affect it. Styling uses CSS classes (`lr-repl-pane`,
+`lr-repl-history`, `lr-repl-entry`) applied through `ui/css/load`.
 
-Every `Frame` owns one `repl_history_buf_` — created at frame construction
-(`src/ui/frame.cpp:278`) with an `lr-repl-end` mark. Each pane's `GtkTextView` is created
-with `gtk_text_view_new_with_buffer(repl_history_buf_)`, so all REPL panes of a frame show
-the same history buffer.
+The transcript is **buffer-scoped**: `repl_output_for_buffer(buf_id)` (`src/ui/editor.cpp`)
+lazily creates a `GtkTextBuffer` on the `:repl` buffer, and the view binds its `GtkTextView`
+to that buffer. Input is likewise buffer-scoped: `buf->editor` is an `EditorModel`
+(`src/ui/editor.hpp`) owning the input `GtkTextBuffer`, cursor/selection marks and a small
+per-editor history. The view attaches its `GtkEntry` to that model and syncs text in both
+directions; Janet reaches the primitives through the `editor/*` cfuns (`editor/text`,
+`editor/cursor`, `editor/cursor/set`, `editor/insert`, `editor/delete`, `editor/home`,
+`editor/end`, `editor/history/push`, `editor/history/move`, `editor/clipboard/set-image`).
 
-Keys are handled by a `GtkEventControllerKey` attached to the entry in the **capture**
-phase (`GTK_PHASE_CAPTURE`). `Frame::on_repl_key` (`src/ui/frame.cpp:2158`) normalizes the
-key to a name and calls `hook/run-filter :repl-key false frame-id key-name`; a truthy
-result from any filter consumes the key. Otherwise C++ performs only readline byte editing
-(`handle_readline_entry_key` with `repl_kill_ring_`) and lets the rest fall through to the
-entry. The insert keymap itself is pure Janet — the `:repl-key` hook in
-`runtime/repl.janet:465` — while normal-mode REPL keys go through the ordinary dispatch
-path.
-
-**Implication:** REPL state is frame-level, not buffer-model-level. History text, the end
-mark, kill ring, cursor and scroll helpers live on `Frame`, not on a `BufferModel`.
-
-- Multiple REPL panes in one frame (a popup plus a dedicated pane) share one history
-  buffer and show the same output; they are views of the same frame state, not independent
-  buffers.
-- There is no "REPL buffer id" to attach a buffer-scoped hook or minor mode to. Customize
-  REPL behavior through `:repl-key`, `:on-frame-new` and the global/overlay maps, or
-  through the `repl/*` cfuns — not through `defmode` on a buffer.
-- The REPL never enters the tile or canvas pipeline, so theme recolor and
-  `canvas/render/draw` changes cannot affect it. Styling is CSS classes (`lr-repl-pane`,
-  `lr-repl-history`, `lr-repl-entry`) applied through `ui/css/load`.
+Keys come from the same window-level router as every other view: `Frame::on_key_pressed`
+fills the `input/handle` context from the focused pane (`:view :repl`) and Janet chooses the
+action; a returned `:insert` is applied to the buffer's `EditorModel` by
+`Frame::insert_into_focused_input`. There is no REPL-specific GTK key controller, no
+`readline_keys.hpp` table and no separate `repl-key` hook — `:repl-mode`, `:insert-mode` and
+`:repl-visual-mode` are ordinary buffer `defmode`s, so buffer-scoped hooks and minor modes
+work here as elsewhere. The `repl/history/*` wrappers still accept an optional frame id for
+the live editor/transcript, while the shared `history/*` service holds the canonical entries;
+prefer that service for new history state.
 
 ## 11. Extending verso
 
@@ -581,17 +630,23 @@ they cannot collide with built-ins.
 
 ### Concrete Janet building blocks
 
-**An option.** `defopt` (`runtime/config.janet:35`) registers a default and optional
-metadata. `:on-change` callbacks are suppressed while the user init file loads, then fired
-once by `config/apply-init-opts`; any `set-opt` outside init also fires `:on-opt-change`.
+**An option group.** `config/defgroup` (`runtime/config.janet:75`) registers a group of leaf
+specs; its keys are compound (`<group>/<leaf>`). Specs declare defaults, types, bounds and
+optional validation/coercion plus `:on-change`. Callbacks are suppressed while the user init
+file loads, then fired once by `config/apply-init-opts`; any `set-opt` outside init also fires
+`:on-opt-change`.
 
 ```janet
-(defopt :my-wrap true
-  {:doc "Wrap long lines in my view"
-   :on-change (fn [v] (ui/notification/send :info (string "my-wrap=" v)))})
+(config/defgroup :my
+  {:doc "My feature"
+   :options
+   {:wrap {:default true :type :bool
+           :doc "Wrap long lines in my view"
+           :on-change (fn [v] (ui/notification/send :info (string "my/wrap=" v)))}}})
 
-(get-opt :my-wrap true)     ; value, declared default, or supplied fallback
-(set-opt :my-wrap false)    ; returns the effective value
+(get-opt :my/wrap true)     ; value, declared default, or supplied fallback
+(set-opt :my/wrap false)    ; returns the effective value
+(config/group-options :my)  ; introspect the specs
 ```
 
 **A command.** `defcmd` (`runtime/commands.janet:14`) defines a function and registers it
@@ -600,7 +655,7 @@ times; a keymap function receives `(fn [count key-str] ...)` instead.
 
 ```janet
 (defcmd my/toggle-wrap "Toggle my wrap setting" []
-  (set-opt :my-wrap (not (get-opt :my-wrap true))))
+  (set-opt :my/wrap (not (get-opt :my/wrap true))))
 
 (my/toggle-wrap)            ; callable directly from Janet
 (commands/run "my/toggle-wrap")
@@ -636,7 +691,7 @@ among the hook arguments.
           {:priority 60 :buf bid})
 
 (hook/add :filter-modeline :my-modeline
-          (fn [segs fid] (array/push segs [:my (get-opt :my-wrap)]) segs)
+          (fn [segs fid] (array/push segs [:my (get-opt :my/wrap)]) segs)
           {:priority 50})
 
 (hook/run-filter :filter-modeline segs fid)   ; => threaded segments
@@ -688,9 +743,12 @@ and expose its state through prefixed names (`my/...`). Because all runtime modu
 (import hooks :prefix "")
 (import ui :prefix "")
 
-(defopt :my-enabled false
-  {:doc "Enable my feature"
-   :on-change (fn [v] (ui/notification/send :info (string "my-enabled=" v)))})
+(config/defgroup :my
+  {:doc "My feature"
+   :options
+   {:enabled {:default false :type :bool
+              :doc "Enable my feature"
+              :on-change (fn [v] (ui/notification/send :info (string "my/enabled=" v)))}}})
 
 (var my/last-buffer nil)
 
@@ -698,7 +756,7 @@ and expose its state through prefixed names (`my/...`). Because all runtime modu
   (set my/last-buffer bid))
 
 (defcmd my/toggle "Toggle my feature" []
-  (set-opt :my-enabled (not (get-opt :my-enabled false))))
+  (set-opt :my/enabled (not (get-opt :my/enabled false))))
 
 (defmode :my-mode
   {:keymap @{"m" "my/toggle"
@@ -707,7 +765,7 @@ and expose its state through prefixed names (`my/...`). Because all runtime modu
 
 (hook/add :on-page-turn :my-page my/record {:priority 60})
 (hook/add :filter-modeline :my-modeline
-          (fn [segs fid] (if (get-opt :my-enabled) (array/push segs [:my "on"]) segs)))
+          (fn [segs fid] (if (get-opt :my/enabled) (array/push segs [:my "on"]) segs)))
 
 (put (get modes/global-map "SPC") "m" "my/toggle")
 ```
@@ -731,6 +789,12 @@ with `config/reload` (`SPC f R`) after editing.
    Janet, and heavy work (rendering, decoding, network, SQLite, long loops) in C++ on the
    worker pool with a main-loop callback.
 
+For the common off-thread pattern, use `asyncjob::async_job<Result>` from
+`src/ext/async_job.hpp` — now the single helper shared by the HTTP, batch-HTTP, image, OCR,
+ZIP, ZIP-write and Discord extensions. It takes the worker callable, a `to_janet` conversion
+and an `Options<Result>` describing the callback shape and job/progress behavior, so
+extensions no longer hand-roll store-callback → background → main-loop → pcall plumbing.
+
 ## 12. Walkthroughs
 
 These are end-to-end sequences you can perform with the default config. Each names the
@@ -748,17 +812,17 @@ from the keyboard.
    `:kind`, `:page`, `:pages`, `:zoom`, `:path`, `:title`, `:viewport-h`.
 3. Scroll by a screenful with `d`/`u` (`doc/scroll-half-down` / `doc/scroll-half-up`), by a
    page with `J`/`K` or `PGDN`/`PGUP` (`doc/next-page` / `doc/prev-page`), and line-by-line
-   with `j`/`k` (`doc/scroll-down` / `doc/scroll-up`, `:scroll-step` pixels). Mouse wheel
-   scrolls by `:move-screen-ratio`; `h`/`l` pan horizontally.
+   with `j`/`k` (`doc/scroll-down` / `doc/scroll-up`, `:ui/navigation/scroll-step` pixels). Mouse wheel
+   scrolls by `:ui/navigation/move-screen-ratio`; `h`/`l` pan horizontally.
 4. Jump to chapter boundaries with `]`/`[` (`doc/next-chapter` / `doc/prev-chapter`) or to
    document bounds with `gg`/`G` (`doc/goto-top` / `doc/goto-bottom`). Follow links with
    `f`/`F`/`;` (`hint/activate`); single-click peeks, double-click jumps. `C-o`/`C-i` move
    back/forward in the jump list.
 5. Change zoom with `+`/`-`/`0` (`doc/zoom-in`, `doc/zoom-out`, `doc/zoom-reset`) and fit with
    `s`/`W`/`a`/`H`/`c` (`doc/fit-best`, `doc/fit-width`, `doc/fit-height`, `doc/fit-content`,
-   `doc/zoom-reset`). Limits come from `:zoom-min`/`:zoom-max`/`:zoom-step` and
-   `:default-fit-mode`.
-6. Search with `/` (`completion/open-search`, debounced by `:search-debounce-ms`) and move
+   `doc/zoom-reset`). Limits come from `:ui/navigation/zoom-min`/`:ui/navigation/zoom-max`/`:ui/navigation/zoom-step` and
+   `:ui/navigation/default-fit-mode`.
+6. Search with `/` (`completion/open-search`, debounced by `:search/debounce-ms`) and move
    between hits with `n`/`N` (`completion/search-next` / `completion/search-prev`). Toggle
    the TOC sidebar with `SPC t t` (`ui/toggle-toc`) or jump through it with `SPC t j`
    (`completion/open-toc-jump`). `TAB` opens the TOC; `SPC s m` (`bookmark/add`) saves a
@@ -768,7 +832,7 @@ from the keyboard.
 
 1. Import books by opening them once: `verso/open-path` indexes them through the
    `:on-doc-open` storage hook into `library_books`/`library_fts`. To merge a Calibre
-   catalog, set `:calibre-library-path`; `calibre/load-library` attaches its `metadata.db`
+   catalog, set `:library/path`; `calibre/load-library` attaches its `metadata.db`
    and merges series metadata.
 2. Open the grid with `SPC f l` (`library/open`). The `*Library*` buffer is a `:grid`
    buffer driven by `LispReadListView` with sectioned grouping by series. Covers come from
@@ -784,12 +848,12 @@ from the keyboard.
 
 ### Bake and play TTS
 
-1. Configure voices/speed with `:tts-engine`, `:tts-model`, `:tts-narrator-voice`,
-   `:tts-voice-pools`, `:tts-default-speed` and `:tts-speed-cycle`. Use `tts/cast-editor`
+1. Configure voices/speed with `:tts/engine`, `:tts/model`, `:tts/narrator-voice`,
+   `:tts/voice-pools`, `:tts/default-speed` and `:tts/speed-cycle`. Use `tts/cast-editor`
    (`SPC a c`) to assign per-speaker voice, speed and color.
 2. Bake a chapter with `SPC a b` (`tts/bake-chapter`) or the whole book with `SPC a B`
    (`tts/bake-book`). This writes a JSON manifest and spawns `verso-bake`
-   (`:tts-baker-cmd`) via `proc/lines/spawn`; the baker emits `progress`, `log`, `done` and
+   (`:tts/baker-cmd`) via `proc/lines/spawn`; the baker emits `progress`, `log`, `done` and
    `error` JSON lines that the daemon imports into `tts_audio`, `tts_cast`,
    `tts_chapters` and `tts_words` in one transaction. Watch progress in `*Logs*`.
 3. Play with `SPC a p` (`tts/toggle-play`). Baked audio is played by miniaudio; word
@@ -798,18 +862,18 @@ from the keyboard.
    `tts/speed-up` / `tts/speed-down`, `tts/prev-chapter`, `tts/toggle-bar` and `tts/stop`.
 4. Troubleshooting commands: `tts/status`, `tts/inspect`, `tts/voices`, `tts/library`,
    `tts/doctor`, `tts/rebake`, `tts/recast`, `tts/export`, `tts/clear`. For a dry run set
-   `:tts-dry-run` true and inspect the manifest without calling the baker.
+   `:tts/dry-run` true and inspect the manifest without calling the baker.
 
 ### Run OCR on a page and an image file
 
 1. Page: with a document buffer focused, run `SPC d o` (`ocr/run-page`, backed by the
    `ocr/page/run` cfun) to OCR the current page. For a crop, use `SPC d r` (`ocr/run-region`
    / `ocr/region/run`), then drag a rectangle — the fill/border colors come from
-   `:ocr-fill-color` / `:ocr-border-color` and a drag shorter than `:ocr-min-drag` is
+   `:ocr/fill-color` / `:ocr/border-color` and a drag shorter than `:ocr/min-drag` is
    ignored. `SPC d O` (`ocr/run-document` / `ocr/document/run`) indexes the whole document
    into SQLite FTS5 as a background job.
 2. All OCR runs are off-thread Tesseract/Leptonica. Results are copied to the clipboard,
-   shown in a popover, or indexed; `:ocr-language` selects the language (Tesseract data is
+   shown in a popover, or indexed; `:ocr/language` selects the language (Tesseract data is
    supplied by `TESSDATA_PREFIX` under `nix develop`).
 3. Image file from disk: `(ocr/file/run "/path/scan.png" "eng")` (the `ocr/file/run` cfun)
    OCRs an arbitrary image file via Leptonica + Tesseract and returns the text with word
@@ -821,45 +885,50 @@ from the keyboard.
 ### Open the image gallery and switch to image mode
 
 1. `M-x image/open` or `(image/open "/path/photos")` scans a directory into a `:grid`
-   `*Gallery*` buffer; with no argument it uses `:image-default-dir` or the unified
+   `*Gallery*` buffer; with no argument it uses `:image/viewer/default-dir` or the unified
    switcher. Supported extensions: png, webp, jpg/jpeg, gif, bmp, tif/tiff, avif.
 2. The gallery uses `LispReadListView`: `h/j/k/l` moves, `RET` opens, `g`
    (`image/layout-toggle`) switches sectioned grid ↔ sectioned list, `q` closes and frees
    textures (`image/close`).
 3. `RET` on an image opens `*Image*`, a `:canvas` buffer, and enters image mode. `n`/`N`
    (`image/next` / `image/prev`) step through the gallery. `+`/`-`/`0` zoom and fit by
-   `:image-zoom-step`, clamped to 0.05…8; `h/j/k/l` pan by `:image-pan-step`. `m`
+   `:image/viewer/zoom-step`, clamped to 0.05…8; `h/j/k/l` pan by `:image/viewer/pan-step`. `m`
    (`image/magnifier-toggle`) draws the centered lens (it magnifies the pan focus, not the
    mouse position). `o` runs OCR, and `q`/`ESC` returns to the gallery.
 4. Textures decode off-thread via `img/texture/load`; Janet keeps an LRU of at most
-   `:image-cache-limit` (24) textures, never evicting the on-screen one. A generation
+   `:image/viewer/cache-limit` (24) textures, never evicting the on-screen one. A generation
    counter and `zoom-pending` flag stop late loads from overwriting a zoom or a closed
    gallery; `image/close` and the `:on-doc-close` hook release every texture.
 
 ### Use the REPL for config experiments
 
 1. `SPC t r` (`repl/toggle`) opens `*REPL*` in the current pane, or `SPC r b`
-   (`repl/popup`) splits a pane below it with ratio `:repl-popup-ratio`. Press `i`/`RET` to
-   enter insert mode; type an expression and press `RET` to evaluate it.
+   (`repl/popup`) splits a pane below it with ratio `:repl/popup-ratio`. Press `i`/`RET` to
+   run `repl/enter-insert` (which enables `:insert-mode` via `input/insert-mode`); type an
+   expression and press `RET` to evaluate it.
 2. Inspect the environment before changing it:
 
    ```janet
-   (config/list-options)          ; every option with :name/:value/:default/:doc
-   (get-opt :theme :dark)         ; current value with fallback
+   (config/list-options)          ; compound keys with :name/:group/:leaf/:value/:default/:doc
+   (get-opt :theme/name :dark)    ; current value with fallback
+   (config/group-options :ui/typography)
    (commands/list "doc/")         ; interactive commands by prefix
    (describe/functions "buf/")    ; native cfuns by prefix
    (hook/list :on-page-turn)      ; registered handlers
    (repl/pp (state/current))      ; pretty-print buffer/app state
    ```
 
-3. Try a live change: `(set-opt :theme :sepia)` recolors every document and reloads CSS;
-   `(set-opt :scroll-step 120)` takes effect on the next `j`/`k`; `(set-opt :smooth-scroll
-   false)` changes scrolling immediately. `:on-change` callbacks and the `:on-opt-change`
-   hook fire for each `set-opt` outside init loading.
+3. Try a live change: `(set-opt :theme/name :sepia)` recolors every document and reloads CSS;
+   `(set-opt :ui/navigation/scroll-step 120)` takes effect on the next `j`/`k`;
+   `(set-opt :ui/navigation/smooth-scroll false)` changes scrolling immediately. Or bulk-set a
+   group: `(set-opt :ui/typography {:size-text 18})`. `:on-change` callbacks and the
+   `:on-opt-change` hook fire for each changed leaf outside init loading.
 4. History is persistent: `j`/`k` in normal mode step through it, `C-p`/`C-n` and
-   `UP`/`DOWN` complete or recall, and it survives restarts via the `repl_history` table.
-   `M-:` (`eval/expression`, also `SPC :` / `SPC r e`) is a one-shot overlay evaluator with
-   the same completion and shared history.
+   `UP`/`DOWN` complete or recall, and it survives restarts via the `history_events` table.
+   The per-buffer input editor also exposes `editor/history/push` and `editor/history/move`;
+   history state now goes through the single `history/*` service described in §13, so avoid
+   new ad-hoc stores. `M-:` (`eval/expression`, also `SPC :` / `SPC r e`) is a one-shot
+   overlay evaluator with the same completion and shared history.
 5. To make an experiment permanent, paste the working expression into
    `~/.config/verso/init.janet` and press `SPC f R` (`config/reload`) to hot-reload it.
 
@@ -939,6 +1008,30 @@ logged rather than breaking the UI.
 next key sequence, `describe/functions "prefix"` lists native cfuns, `commands/list
 "prefix"` lists interactive commands, and `config/list-options` lists options. `M-x`
 (`command-prompt`) is the entry point for any registered command.
+
+### The single history service
+
+`runtime/history.janet` consolidates history-like state into one SQLite table,
+`history_events(domain, item_key, payload, use_count, last_used, created_at)`, with a primary
+key on `(domain, item_key)` and an index on `(domain, last_used)`. `history/domains` lists
+`:repl`, `:overlay`, `:completion`, `:recent`, `:jump`, `:search` and `:clipboard`. An optional
+`subkey` namespaces items (a buffer id or picker scope) and a JSON `payload` carries
+structured data; cursors and drafts stay in Janet-side tables, and every DB write is guarded
+so a broken database cannot break the UI.
+
+The API is `history/push`, `history/list`, `history/recent`, `history/payload`,
+`history/value`, `history/cursor`, `history/set-cursor`, `history/set-draft`, `history/draft`,
+`history/entry`, `history/prev`, `history/next`, `history/pop`, `history/drop-oldest`,
+`history/truncate`, `history/clear` and `history/init-schema`. The last one creates the
+table/index and migrates legacy `repl_history`, `completion_history` and
+`documents`/`sessions`/`library_books` rows once.
+
+`runtime/init.janet` imports the module and calls `history/init-schema`. REPL, overlay, jump,
+completion, recents and clipboard call sites now use `history/push`, `history/list`,
+`history/recent`, `history/prev` and `history/next`; the `repl/history/*` cfuns remain thin
+compatibility wrappers that keep the live entry and transcript in sync. When debugging a
+"missing history" report, check whether the path reads the shared table or a C++ editor
+buffer.
 
 ## 14. Testing
 
@@ -1037,7 +1130,7 @@ they are safe to run in parallel with a live desktop daemon as long as each uses
   parameters (identifiers are validated separately); numeric inputs are clamped before
   integer casts; paths are canonicalized for deduplication; IPC buffers are size-capped.
 - **Colors are Base16-only for themes.** Arbitrary CSS is not accepted as a theme; the only
-  free-form CSS hooks are the explicit `:epub-custom-css` option and generated custom
+  free-form CSS hooks are the explicit `:epub/custom-css` option and generated custom
   properties, both emitted through validated values.
 - **Document sessions and workspace sessions are separate.** Per-document page/zoom is keyed
   by file hash; workspace snapshots store the layout tree plus document paths. Restoring a
@@ -1051,22 +1144,23 @@ they are safe to run in parallel with a live desktop daemon as long as each uses
 Use `(config/list-options)` and `(commands/list "prefix")` for the authoritative,
 always-current lists. The tables below group the most useful names by domain; "command"
 means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindings), while
-"option" is a `defopt` entry read with `get-opt` / `set-opt`.
+"option" is a leaf registered by `config/defgroup` and read with `get-opt` / `set-opt` under
+its compound `<group>/<leaf>` key.
 
 ### Theme and typography
 
 | Item | Kind | Default | Purpose |
 | --- | --- | --- | --- |
-| `:theme` | option | `:dark` | Base16 palette: `:dark`, `:light`, `:sepia` or a `define-theme` name |
-| `:base00`…`:base0F` | color key | — | Per-theme Base16 slot overrides via `set-opt` (not declared with `defopt`) |
-| `:dark-mode-contrast` | option | `1.0` | GPU recolor contrast scale |
-| `:selection-color` | option | `""` | Document selection highlight color |
-| `:ui-font-sans` / `:ui-font-mono` | option | `"Inter", …` / `"Helix …"` | `--font-sans` / `--font-mono` |
-| `:ui-font-size-text/meta/hint` | option | `13.5` / `12` / `10.5` | `--fs-text`, `--fs-meta`, `--fs-hint` |
-| `:ui-icon-size`, `:ui-bar-height`, `:ui-padding-scale` | option | `18`, `28`, `1.0` | Icon size, bar height, spacing scale |
-| `:epub-font-family/size/path` | option | `"serif"`, `16`, `""` | EPUB reflow typography |
-| `:epub-line-height`, `:epub-margin-x/y`, `:epub-text-align` | option | `1.5`, `2rem`, `1.5rem`, `"left"` | EPUB layout CSS |
-| `:epub-ignore-publisher-css`, `:epub-custom-css` | option | `false`, `""` | Suppress publisher CSS / inject custom CSS |
+| `:theme/name` | option | `:dark` | Base16 palette: `:dark`, `:light`, `:sepia` or a `define-theme` name |
+| `:theme/palette/base00`…`:theme/palette/base0F` | option | Base16 defaults | Slot overrides on the configured default theme; the group's `:derive` also emits audio/shadow CSS tokens |
+| `:theme/dark-mode-contrast` | option | `1.0` | GPU recolor contrast scale |
+| `:theme/selection-color` | option | `""` | Document selection highlight color |
+| `:ui/typography/font-sans` / `:ui/typography/font-mono` | option | `"Inter", …` / `"Helix …"` | `--font-sans` / `--font-mono` |
+| `:ui/typography/size-text`, `:ui/typography/size-meta`, `:ui/typography/size-hint` | option | `13.5`, `12`, `10.5` | `--fs-text`, `--fs-meta`, `--fs-hint` (plus derived `--fs-counter`) |
+| `:ui/chrome/icon-size`, `:ui/chrome/bar-height`, `:ui/chrome/padding-scale` | option | `18`, `28`, `1.0` | Icon size, bar height, derived spacing scale |
+| `:epub/font-family`, `:epub/font-size`, `:epub/font-path` | option | `"serif"`, `16`, `""` | EPUB reflow typography |
+| `:epub/line-height`, `:epub/margin-x`, `:epub/margin-y`, `:epub/text-align` | option | `1.5`, `2rem`, `1.5rem`, `"left"` | EPUB layout CSS |
+| `:epub/ignore-publisher-css`, `:epub/custom-css` | option | `false`, `""` | Suppress publisher CSS / inject custom CSS |
 | `theme/select` | command | — | Live theme picker (`SPC t c`) |
 | `doc/recolor-dark`, `doc/recolor-sepia` | command | — | Toggle recolor minor modes (`C-r`, `SPC t d/s`) |
 | `ui/toggle-zen` | command | — | Zen mode (`F11`, `SPC t z`) |
@@ -1075,14 +1169,14 @@ means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindin
 
 | Item | Kind | Default | Purpose |
 | --- | --- | --- | --- |
-| `:key-hints-delay-ms` | option | `280` | Delay before prefix key hints appear |
-| `:hover-delay-ms` | option | `250` | Word-hover lookup delay |
-| `:show-headerline`, `:show-modeline` | option | `true`, `true` | Chrome visibility |
-| `:headerline-format`, `:modeline-format` | option | `:default` | Chrome templates |
-| `:header-progress-mode`, `:header-progress-ticks` | option | `:book`, `true` | Reading progress display |
-| `:sidebar-width`, `:overlay-width` | option | `260`, `620` | TOC sidebar and completion popup widths |
-| `:zen-fullscreen` | option | `true` | Fullscreen when entering zen mode |
-| `:meta-style` | option | `:compact` | Library/list metadata density |
+| `:keys/hints-delay-ms` | option | `280` | Delay before prefix key hints appear |
+| `:ui/hover/delay-ms` | option | `250` | Word-hover lookup delay |
+| `:ui/header/show-headerline`, `:ui/header/show-modeline` | option | `true`, `true` | Chrome visibility |
+| `:ui/header/line-format`, `:ui/header/modeline-format` | option | `:default` | Chrome templates |
+| `:ui/header/progress-mode`, `:ui/header/progress-ticks` | option | `:book`, `true` | Reading progress display |
+| `:ui/chrome/sidebar-width`, `:ui/chrome/overlay-width` | option | `260`, `620` | TOC sidebar and completion popup widths |
+| `:ui/navigation/zen-fullscreen` | option | `true` | Fullscreen when entering zen mode |
+| `:ui/chrome/meta-style` | option | `:compact` | Library/list metadata density |
 | `help/bindings`, `help/describe-key` | command | — | Key documentation (`SPC h b/k`) |
 | `command-prompt`, `eval/expression` | command | — | `M-x`, `M-:` one-shot evaluation |
 | `vim/exit-modes` | command | — | Leave active minor modes (`ESC`) |
@@ -1092,15 +1186,15 @@ means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindin
 
 | Item | Kind | Default | Purpose |
 | --- | --- | --- | --- |
-| `:scroll-step`, `:move-screen-ratio` | option | `96`, `0.5` | Line scroll and wheel/page ratio |
-| `:smooth-scroll`, `:wheel-zoom-on-cursor` | option | `true`, `true` | Scroll feel |
-| `:zoom-step`, `:zoom-min`, `:zoom-max` | option | `1.15`, `0.25`, `5.0` | Zoom limits/step |
-| `:default-fit-mode` | option | `:best-fit` | Initial fit |
-| `:search-debounce-ms`, `:search-wrap`, `:search-regex` | option | `200`, `true`, `false` | Search behavior |
-| `:search-case-mode` | option | `:smart` | `:smart`, `:insensitive`, `:sensitive` |
-| `:search-highlight-all` | option | `true` | Highlight every match |
-| `:auto-reload`, `:auto-reload-debounce-ms` | option | `true`, `300` | File-change reload via `fs/watch/set` |
-| `:comic-disable-recolor`, `:comic-default-fit-mode` | option | `true`, `:best-fit` | CBZ rendering |
+| `:ui/navigation/scroll-step`, `:ui/navigation/move-screen-ratio` | option | `96`, `0.5` | Line scroll and wheel/page ratio |
+| `:ui/navigation/smooth-scroll`, `:ui/navigation/wheel-zoom-on-cursor` | option | `true`, `true` | Scroll feel |
+| `:ui/navigation/zoom-step`, `:ui/navigation/zoom-min`, `:ui/navigation/zoom-max` | option | `1.15`, `0.25`, `5.0` | Zoom limits/step |
+| `:ui/navigation/default-fit-mode` | option | `:best-fit` | Initial fit |
+| `:search/debounce-ms`, `:search/wrap`, `:search/regex` | option | `200`, `true`, `false` | Search behavior |
+| `:search/case-mode` | option | `:smart` | `:smart`, `:insensitive`, `:sensitive` |
+| `:search/highlight-all` | option | `true` | Highlight every match |
+| `:file/auto-reload`, `:file/auto-reload-debounce-ms` | option | `true`, `300` | File-change reload via `fs/watch/set` |
+| `:comic/disable-recolor`, `:comic/default-fit-mode` | option | `true`, `:best-fit` | CBZ rendering |
 | `doc/goto-top`, `doc/goto-bottom` | command | — | `gg`, `G` |
 | `doc/next-page`, `doc/prev-page` | command | — | `J`/`K`, `PGDN`/`PGUP` |
 | `doc/scroll-up/down/left/right`, `doc/scroll-half-up/down` | command | — | `h/j/k/l`, `d/u`, `C-d/C-u` |
@@ -1114,10 +1208,10 @@ means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindin
 
 | Item | Kind | Default | Purpose |
 | --- | --- | --- | --- |
-| `:startup-view` | option | `:welcome` | `:welcome`, `:library`, `:session`, `:calibre` |
-| `:calibre-library-path` | option | `~/docs/books/kindle` | Calibre `metadata.db` directory |
-| `:session-auto-restore` | option | `false` | Restore workspace at daemon start |
-| `:session-save-debounce-ms` | option | `1500` | Workspace save debounce |
+| `:ui/startup/view` | option | `:welcome` | `:welcome`, `:library`, `:session` |
+| `:library/path` | option | `~/docs/books/kindle` | Calibre `metadata.db` directory |
+| `:session/auto-restore` | option | `false` | Restore workspace at daemon start |
+| `:session/save-debounce-ms` | option | `1500` | Workspace save debounce |
 | `library/open`, `library/refresh` | command | — | Open/rebuild `*Library*` |
 | `library/toggle-view`, `library/filter`, `library/clear-filter` | command | — | Grid/list toggle and FTS filtering |
 | `session/save`, `session/restore` | command | — | Explicit workspace snapshots (`SPC Q`) |
@@ -1128,9 +1222,11 @@ means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindin
 
 | Item | Kind | Default | Purpose |
 | --- | --- | --- | --- |
-| `:repl-popup-ratio` | option | `0.7` | Split ratio for `repl/popup` |
-| `:repl-height`, `:repl-welcome-message` | option | `260`, `"REPL …"` | Pane height / banner |
+| `:repl/popup-ratio` | option | `0.7` | Split ratio for `repl/popup` |
+| `:repl/height`, `:repl/welcome-message` | option | `260`, `"REPL ready."` | Pane height / banner |
 | `repl/toggle`, `repl/popup` | command | — | `SPC t r`, `SPC r b` |
+| `repl/enter-insert`, `repl/enter-visual` | command | — | Enter `:insert-mode` / `:repl-visual-mode` |
+| `input/insert-mode`, `input/normal-mode` | command | — | Enable/disable `:insert-mode` on a buffer |
 | `eval/expression` | command | — | `M-:`, `SPC :`, `SPC r e` |
 | `describe/functions`, `commands/list`, `config/list-options` | command | — | Introspection helpers |
 
@@ -1138,13 +1234,14 @@ means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindin
 
 | Item | Kind | Default | Purpose |
 | --- | --- | --- | --- |
-| `:tts-engine`, `:tts-model`, `:tts-narrator-voice` | option | `:pocket`, `""`, `"alba"` | Baker voice/model selection |
-| `:tts-voice-pools`, `:tts-speed-cycle` | option | — , `@[1.0 …]` | Per-speaker pools and speed cycling |
-| `:tts-default-speed` | option | `1.0` | Playback speed |
-| `:tts-pause-dialogue-ms`, `:tts-pause-paragraph-ms` | option | `180`, `350` | Baked pauses |
-| `:tts-baker-cmd`, `:tts-audio-dir`, `:tts-db-path` | option | `"verso-bake"`, `""`, `""` | Baker command and storage overrides |
-| `:tts-dry-run`, `:tts-force`, `:tts-fresh-audio` | option | `false` | Baker behavior flags |
-| `:tts-attribution-mode`, `:tts-llm-endpoint/-model`, `:tts-decision-endpoint/-model` | option | `:llm`, local endpoint | Speaker attribution via LLM |
+| `:tts/engine`, `:tts/model`, `:tts/narrator-voice` | option | `:pocket`, `""`, `"alba"` | Baker voice/model selection |
+| `:tts/voice-pools`, `:tts/speed-cycle` | option | — , `@[1.0 …]` | Per-speaker pools and speed cycling |
+| `:tts/default-speed` | option | `1.0` | Playback speed |
+| `:tts/pause-dialogue-ms`, `:tts/pause-paragraph-ms` | option | `180`, `350` | Baked pauses |
+| `:tts/baker-cmd`, `:tts/audio-dir`, `:tts/db-path` | option | `"verso-bake"`, `""`, `""` | Baker command and storage overrides |
+| `:tts/dry-run`, `:tts/force`, `:tts/fresh-audio` | option | `false` | Baker behavior flags |
+| `:tts/attribution-mode`, `:tts/llm-endpoint`, `:tts/llm-model` | option | `:llm`, local endpoint | Speaker attribution via LLM |
+| `:tts/decision-endpoint`, `:tts/decision-model` | option | `""`, `""` | Second-pass attribution overrides |
 | `tts/bake-chapter`, `tts/bake-book` | command | — | `SPC a b/B` |
 | `tts/toggle-play`, `tts/stop` | command | — | `SPC a p`, stop playback |
 | `tts/seek-back/forward`, `tts/speed-up/down` | command | — | ±10 s, speed steps |
@@ -1155,9 +1252,9 @@ means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindin
 
 | Item | Kind | Default | Purpose |
 | --- | --- | --- | --- |
-| `:ocr-language` | option | `"eng"` | Tesseract language |
-| `:ocr-min-drag` | option | `6` | Minimum region drag in pixels |
-| `:ocr-fill-color`, `:ocr-border-color` | option | `#ffaf0024`, `#ffaf00f2` | Region selection colors |
+| `:ocr/language` | option | `"eng"` | Tesseract language |
+| `:ocr/min-drag` | option | `6` | Minimum region drag in pixels |
+| `:ocr/fill-color`, `:ocr/border-color` | option | `#ffaf0024`, `#ffaf00f2` | Region selection colors |
 | `ocr/run-page`, `ocr/run-region`, `ocr/run-document` | command | — | `SPC d o/r/O` |
 | `ocr/page/run`, `ocr/region/run`, `ocr/document/run`, `ocr/file/run` | cfun | — | Underlying `ocr/*` primitives |
 
@@ -1165,10 +1262,10 @@ means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindin
 
 | Item | Kind | Default | Purpose |
 | --- | --- | --- | --- |
-| `:yomitan-dict-dir` | option | `$XDG_DATA_HOME/verso/yomitan` | Dictionary storage |
-| `:yomitan-auto-download`, `:yomitan-default-dicts` | option | `true`, list | Startup downloads (disabled by `VERSO_NO_AUTO_DOWNLOAD`) |
-| `:yomitan-auto-script-route` | option | `true` | Route Latin vs CJK lookups |
-| `:yomitan-max-results` | option | `8` | Popover result cap |
+| `:yomitan/dict-dir` | option | `$XDG_DATA_HOME/verso/yomitan` | Dictionary storage |
+| `:yomitan/auto-download`, `:yomitan/default-dicts` | option | `true`, list | Startup downloads (disabled by `VERSO_NO_AUTO_DOWNLOAD`) |
+| `:yomitan/auto-script-route` | option | `true` | Route Latin vs CJK lookups |
+| `:yomitan/max-results` | option | `8` | Popover result cap |
 | `yomitan/import-file`, `yomitan/download-prompt`, `yomitan/download-defaults` | command | — | Dictionary management |
 | `yomitan/lookup-at-point`, `yomitan/lookup-prompt` | command | — | `SPC d d`, hover and `g k` fallback |
 | `yomitan/dict/import` | cfun | — | Native ZIP dictionary importer |
@@ -1177,11 +1274,11 @@ means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindin
 
 | Item | Kind | Default | Purpose |
 | --- | --- | --- | --- |
-| `:image-default-dir` | option | `""` | Directory scanned by bare `image/open` |
-| `:image-zoom-step`, `:image-pan-step` | option | `1.25`, `80` | Viewer zoom/pan increments (zoom clamped 0.05…8) |
-| `:image-cache-limit` | option | `24` | Texture LRU size |
-| `:magnifier-radius`, `:magnifier-zoom` | option | `120`, `2.5` | Document magnifier geometry |
-| `:magnifier-border-width/color` | option | `2.0`, `nil` | Document magnifier border |
+| `:image/viewer/default-dir` | option | `""` | Directory scanned by bare `image/open` |
+| `:image/viewer/zoom-step`, `:image/viewer/pan-step` | option | `1.25`, `80` | Viewer zoom/pan increments (zoom clamped 0.05…8) |
+| `:image/viewer/cache-limit` | option | `24` | Texture LRU size |
+| `:magnifier/radius`, `:magnifier/zoom` | option | `120`, `2.5` | Document magnifier geometry |
+| `:magnifier/border-width`, `:magnifier/border-color` | option | `2.0`, `nil` | Document magnifier border |
 | `image/open`, `image/viewer-open` | command | — | Scan directory / open one file |
 | `image/toggle`, `image/next`, `image/prev`, `image/close` | command | — | Gallery ↔ image mode, stepping, teardown |
 | `image/zoom-in/out`, `image/fit`, `image/pan-*` | command | — | `+/-/0`, `h/j/k/l` |
@@ -1192,10 +1289,10 @@ means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindin
 
 | Item | Kind | Default | Purpose |
 | --- | --- | --- | --- |
-| `:discord-rpc-enabled` | option | `false` | Opt-in Rich Presence |
-| `:discord-client-id` | option | `""` | Discord application id |
-| `:discord-show-title/chapter/page`, `:discord-idle-text` | option | `true`, `"On …"` | Presence fields |
-| `:analytics-min/max-dwell-sec`, `:default-pages-per-min` | option | `5`/`120`, `1.0` | Dwell filtering and KPI baseline |
+| `:discord/rpc-enabled` | option | `false` | Opt-in Rich Presence |
+| `:discord/client-id` | option | `""` | Discord application id |
+| `:discord/show-title`, `:discord/show-chapter`, `:discord/show-page`, `:discord/idle-text` | option | `true`, `"On …"` | Presence fields |
+| `:analytics/min-dwell-sec`, `:analytics/max-dwell-sec`, `:analytics/default-pages-per-min` | option | `5`, `120`, `1.0` | Dwell filtering and KPI baseline |
 | `discord/toggle` | command | — | Toggle presence |
 | `file/open-portal`, `portal/file/open`, `portal/uri/open` | command/cfun | — | Native portal with in-app fallback |
 | `analytics/open` | command | — | `SPC h a` canvas dashboard |
@@ -1210,6 +1307,8 @@ means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindin
 | `sys/job/spawn`, `sys/dir/scan`, `sys/timer/set/cancel`, `sys/cli/opts` | cfun | Jobs, scans, timers, CLI options |
 | `db/sql/exec`, `db/sql/query` | cfun | Bound-parameter SQLite access |
 | `ui/css/load`, `ui/notification/send`, `ui/popover/*` | cfun | Chrome, toasts, popovers |
+| `editor/text`, `editor/cursor`, `editor/cursor/set`, `editor/insert`, `editor/delete`, `editor/history/push`, `editor/history/move` | cfun | Per-buffer input editor primitives |
+| `history/*` | Janet | Single history service in `runtime/history.janet` (see §13) |
 | `frame/layout/serialize` | cfun | Workspace snapshot source |
 | `verso -e '<expr>'` | CLI | Evaluate one expression over the socket |
 | `verso --status/--stop/--restart` | CLI | Daemon control |
@@ -1240,9 +1339,9 @@ means a `defcmd` entry in `commands/registry` (available to `M-x` and key bindin
 | SQLite DB | `VERSO_DB_PATH`, else `$XDG_DATA_HOME/verso/verso.db`, else `~/.local/share/verso/verso.db` (WAL) |
 | IPC socket | `--socket`, else `$XDG_RUNTIME_DIR/verso.sock`, else `/tmp/verso-<uid>.sock` |
 | Cover cache | `$XDG_CACHE_HOME/verso/covers/<doc-hash>.png` |
-| TTS cache | `:tts-audio-dir` or `$XDG_CACHE_HOME/verso/tts/<doc-hash>/` |
-| Yomitan dictionaries | `:yomitan-dict-dir`, default `$XDG_DATA_HOME/verso/yomitan` |
-| Comix cache/download | `:comix-cache-dir`, `:comix-download-dir` |
+| TTS cache | `:tts/audio-dir` or `$XDG_CACHE_HOME/verso/tts/<doc-hash>/` |
+| Yomitan dictionaries | `:yomitan/dict-dir`, default `$XDG_DATA_HOME/verso/yomitan` |
+| Comix cache/download | `:comix/cache-dir`, `:comix/download-dir` |
 | Startup log | 0600 temp file under `XDG_RUNTIME_DIR`, replayed on early daemon exit, then unlinked |
 
 ### Native cfuns by prefix
@@ -1263,6 +1362,7 @@ appended to its prefix, e.g. `frame` + `window/new` → `frame/window/new`.
 | `overlay` | `list/scroll`, `selection/move`, `selection/activate`, `history/prev`, `history/next`, `completion/accept`, `completion/refresh`, `input/focus`, `session/open`, `session/close`, `state/open?`, `items/set`, `meta/cycle`, `meta/style-set`, `width/set`, `layer/draw`, `state/get` |
 | `ui` | `headerline/set`, `progress/set`, `progress/ticks-set`, `progress/ticks-toggle`, `progress/colors-set`, `modeline/set`, `modeline/toggle`, `sidebar/set`, `sidebar/width-set`, `topbar/toggle`, `notification/send`, `css/load`, `popover/show`, `popover/hide`, `popover/scroll`, `audio-bar/set`, `audio-bar/on-action` |
 | `input` | `mode`, `clipboard/set`, `clipboard/get` |
+| `editor` | `text`, `cursor`, `cursor/set`, `insert`, `delete`, `home`, `end`, `history/push`, `history/move`, `clipboard/set-image` |
 | `completion` | `visible?`, `doc-visible?`, `move`, `accept`, `hide`, `show`, `doc-scroll` |
 | `sys` | `job/spawn`, `dir/scan`, `timer/set`, `timer/cancel`, `cli/opts` |
 | `db` | `sql/exec`, `sql/query` |
