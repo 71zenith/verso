@@ -529,9 +529,9 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
     Janet out = janet_wrap_nil();
     std::string yom_zip = std::string(VERSO_FIXTURES_DIR) + "/yomitan_sample.zip";
 
-    // v0.4 command-surface trim: exactly 136 registered commands (down from 150).
+    // Command surface: 137 after the 2.8 trim, plus the 3 comix commands.
     CHECK(vm.eval_string(
-        "(assert (= (length (keys commands/registry)) 136)) "
+        "(assert (= (length (keys commands/registry)) 137)) "
         "true",
         "<command-count>", &out, &err));
     CHECK(janet_truthy(out));

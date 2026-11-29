@@ -142,7 +142,7 @@
               (when (or (nil? info) (not= (info :kind) :comic) (not (get-opt :comic-disable-recolor true)))
                 (doc/recolor/set buf-id k))))
           (when-let [p (r :page)]
-            (doc/navigation/goto buf-id p (or (r :y-offset) 0.0)))
+            (doc/navigation/goto buf-id p))
           true)
         false))
     false))

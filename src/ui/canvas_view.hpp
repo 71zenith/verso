@@ -15,5 +15,6 @@ namespace lr {
 
 GtkWidget *lr_canvas_view_new(BufId buf_id, PaneId pane_id);
 void lr_canvas_view_invalidate(LispReadCanvasView *view);
+void lr_canvas_view_invalidate_all();
 
 } // namespace lr

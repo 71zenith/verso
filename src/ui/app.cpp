@@ -383,7 +383,7 @@ void App::sync_frame_panes(FrameId fid) {
     }
 }
 
-PaneId App::split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id) {
+PaneId App::split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id, double first_ratio) {
     Frame *f = nullptr;
     PaneNode *pn = find_pane(pane_id, &f);
     if (!pn || !f) return 0;
@@ -393,7 +393,7 @@ PaneId App::split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id) {
     }
     PaneId new_pid = next_handle_id();
     pane_to_frame_[new_pid] = f->id();
-    if (!f->panes().split_pane(pane_id, horizontal, new_pid, new_buf_id)) {
+    if (!f->panes().split_pane(pane_id, horizontal, new_pid, new_buf_id, first_ratio)) {
         pane_to_frame_.erase(new_pid);
         return 0;
     }
@@ -663,23 +663,16 @@ void App::detach_pane_from_buffer(PaneId pid, BufId bid) {
     }
 }
 
-void App::redraw_buffer_panes(BufId bid) {
-    auto *boxed = g_memdup2(&bid, sizeof(bid));
-    g_idle_add_once(+[](gpointer data) {
-        BufId id = 0;
-        std::memcpy(&id, data, sizeof(id));
-        g_free(data);
-        App::instance().redraw_buffer_panes_now(id);
-    }, boxed);
+void App::redraw_buffer_panes(BufId /*bid*/) {
+    g_idle_add_once(+[](gpointer) {
+        App::instance().redraw_all_windows();
+    }, nullptr);
 }
 
-void App::redraw_buffer_panes_now(BufId /*bid*/) {
+void App::redraw_all_windows() {
     if (quitting_) return;
-    for (auto &[fid, frame] : frames_) {
-        if (!frame) continue;
-        GtkWindow *win = frame->gtk_window();
-        if (GTK_IS_WINDOW(win)) gtk_widget_queue_draw(GTK_WIDGET(win));
-    }
+    lr::lr_doc_view_invalidate_all();
+    lr::lr_canvas_view_invalidate_all();
 }
 
 uint64_t App::ask_janet_id(const char *fn_name, Janet arg, const std::vector<uint64_t> &valid) {

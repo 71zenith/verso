@@ -60,7 +60,7 @@
       ];
       ttsBaker = pkgs.python312.pkgs.buildPythonApplication {
         pname = "verso-tts-baker";
-        version = "0.3.0";
+        version = "0.4.0";
         src = ./tools/verso_tts_baker;
         format = "pyproject";
         nativeBuildInputs = [ pkgs.python312.pkgs.hatchling ];
@@ -71,7 +71,7 @@
       };
       versoPkg = pkgs.stdenv.mkDerivation {
         pname = "verso";
-        version = "0.5.0";
+        version = "0.6.0";
         src = self;
 
         nativeBuildInputs = nativeDeps;
@@ -99,8 +99,8 @@
             --set-default TESSDATA_PREFIX "${pkgs.tesseract}/share/tessdata" \
             --set-default VERSO_RUNTIME_DIR "$out/share/verso/runtime" \
             --prefix LD_LIBRARY_PATH : "${pkgs.libpulseaudio}/lib" \
-            --prefix LD_LIBRARY_PATH : "${pkgs.curl-impersonate}/lib" \
-            --prefix LD_LIBRARY_PATH : "${pkgs.curl}/lib"
+            --prefix LD_LIBRARY_PATH : "${pkgs.curl}/lib" \
+            --prefix XDG_DATA_DIRS : "${pkgs.adwaita-icon-theme}/share"
         '';
 
         meta = with pkgs.lib; {
@@ -133,9 +133,7 @@
         shellHook = ''
           export TESSDATA_PREFIX="${pkgs.tesseract}/share/tessdata"
           export VERSO_RUNTIME_DIR="$PWD/runtime"
-          export CURL_IMPERSONATE_INCLUDE="${pkgs.curl-impersonate.dev}/include"
-          export CURL_IMPERSONATE_LIB="${pkgs.curl-impersonate}/lib/libcurl-impersonate.so"
-          export LD_LIBRARY_PATH="${pkgs.curl-impersonate}/lib:${pkgs.curl}/lib:${pkgs.libarchive}/lib${if builtins.getEnv "LD_LIBRARY_PATH" == "" then "" else ":" + builtins.getEnv "LD_LIBRARY_PATH"}"
+          export LD_LIBRARY_PATH="${pkgs.curl}/lib:${pkgs.libarchive}/lib${if builtins.getEnv "LD_LIBRARY_PATH" == "" then "" else ":" + builtins.getEnv "LD_LIBRARY_PATH"}"
         '';
       };
     };

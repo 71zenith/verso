@@ -25,6 +25,7 @@ enum class FitMode {
 
 GtkWidget *lr_doc_view_new(BufId buf_id, PaneId pane_id);
 void lr_doc_view_invalidate(LispReadDocView *view);
+void lr_doc_view_invalidate_all();
 void lr_doc_view_on_reloaded(LispReadDocView *view);
 void lr_doc_view_goto(LispReadDocView *view, int page_1b, double y_offset_ratio);
 void lr_doc_view_scroll(LispReadDocView *view, double dx, double dy, bool smooth);

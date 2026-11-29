@@ -861,9 +861,9 @@ REPL_POPUP=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
 test "$REPL_POPUP" = "true"
 echo "[PASS] repl/popup splits into a REPL pane; repl/toggle is in-place and restores the prior buffer"
 
-# 11b-3. Command-surface trim: 136 commands, no stale aliases, Janet-owned key policy.
+# 11b-3. Command-surface trim: 137 commands, no stale aliases, Janet-owned key policy.
 CMD_SURFACE=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
-  (assert (= (length (keys commands/registry)) 136))
+  (assert (= (length (keys commands/registry)) 137))
   (each removed [\"repl/toggle-window\" \"repl/toggle-pane\" \"repl/open-window\" \"repl/toggle-mode\"
                   \"doc/copy-selection\" \"vim/copy-visual\" \"theme/load\" \"theme/rotate\" \"theme/toggle\"
                   \"file/open-browser\" \"log/search-prompt\" \"log/search-next\" \"log/search-prev\" \"log/clear-search\"]
@@ -888,7 +888,7 @@ CMD_SURFACE=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
     (assert (nil? (get (curenv) stale)) (string \"Stale jargon binding: \" (string stale))))
   true)")
 test "$CMD_SURFACE" = "true"
-echo "[PASS] v0.4 command surface (136 cmds): stale aliases absent, Janet key hooks present, jargon-free bindings"
+echo "[PASS] v0.4 command surface (137 cmds): stale aliases absent, Janet key hooks present, jargon-free bindings"
 
 # 11c. New v0.4 primitive surface + key-hints reachability
 NEW_API=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
@@ -958,4 +958,4 @@ test "$QUIT_RES2" = "true"
 DAEMON_PID=""
 wait_daemon_gone
 echo "[PASS] buf/lifecycle/destroy fallback, error resilience & clean daemon shutdown"
-echo "ALL VERSO v0.4 E2E IPC + UI TESTS PASSED"
+echo "ALL VERSO 0.6 E2E IPC + UI TESTS PASSED"

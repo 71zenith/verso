@@ -104,7 +104,7 @@ struct TileKeyHash {
 
 class IDocBackend {
 public:
-    static constexpr int kTileSize = 512;
+    static constexpr int kTileSize = 2048;
     static constexpr size_t kMaxTileBytes = 160 * 1024 * 1024;
 
     virtual ~IDocBackend() = default;

@@ -301,7 +301,9 @@ namespace {
     fz_try(ctx) {
         fz_irect bbox = fz_make_irect(px0, py0, px1, py1);
         fz_matrix ctm = fz_pre_scale(fz_translate(-ox * zoom, -oy * zoom), zoom, zoom);
-        pix = fz_new_pixmap_with_bbox(ctx, fz_device_rgb(ctx), bbox, nullptr, 1);
+        // Opaque RGB avoids MuPDF's premultiplied-alpha edges, which GTK would
+        // reinterpret as straight RGBA and render as dark seams between tiles.
+        pix = fz_new_pixmap_with_bbox(ctx, fz_device_rgb(ctx), bbox, nullptr, 0);
         fz_clear_pixmap_with_value(ctx, pix, 0xff);
         dev = fz_new_draw_device(ctx, ctm, pix);
         fz_rect scissor = fz_transform_rect(fz_make_rect(px0, py0, px1, py1), fz_invert_matrix(ctm));
@@ -315,9 +317,14 @@ namespace {
         size_t total_bytes = row_bytes * static_cast<size_t>(out_h);
         auto *buf = static_cast<unsigned char *>(g_malloc(total_bytes));
         for (int row = 0; row < out_h; ++row) {
-            std::memcpy(buf + static_cast<size_t>(row) * row_bytes,
-                        pix->samples + static_cast<size_t>(row) * stride,
-                        row_bytes);
+            const auto *src = pix->samples + static_cast<size_t>(row) * stride;
+            auto *dst = buf + static_cast<size_t>(row) * row_bytes;
+            for (int x = 0; x < out_w; ++x) {
+                dst[x * 4 + 0] = src[x * 3 + 0];
+                dst[x * 4 + 1] = src[x * 3 + 1];
+                dst[x * 4 + 2] = src[x * 3 + 2];
+                dst[x * 4 + 3] = 255;
+            }
         }
         gbytes = g_bytes_new_take(buf, total_bytes);
     } fz_catch(ctx) {
@@ -1268,11 +1275,11 @@ void MuPdfDocState::search_async(const std::string &query,
 
                         RectF box = chars[static_cast<size_t>(c_start)].bbox;
                         for (int ci = c_start + 1; ci <= c_end; ++ci) {
-                            const auto &cb = chars[static_cast<size_t>(ci)].bbox;
-                            box.x0 = std::min(box.x0, cb.x0);
-                            box.y0 = std::min(box.y0, cb.y0);
-                            box.x1 = std::max(box.x1, cb.x1);
-                            box.y1 = std::max(box.y1, cb.y1);
+                            const auto &chbox = chars[static_cast<size_t>(ci)].bbox;
+                            box.x0 = std::min(box.x0, chbox.x0);
+                            box.y0 = std::min(box.y0, chbox.y0);
+                            box.x1 = std::max(box.x1, chbox.x1);
+                            box.y1 = std::max(box.y1, chbox.y1);
                         }
 
                         SearchHit h;

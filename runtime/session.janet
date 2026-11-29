@@ -54,7 +54,7 @@
             (let [k (keyword rc)]
               (when (not= k :none) (doc/recolor/set res k))))
           (when-let [p (get node :page)]
-            (doc/navigation/goto res p (or (get node :y-offset) 0.0)))))
+            (doc/navigation/goto res p))))
       ([_ _] nil))
 
     true

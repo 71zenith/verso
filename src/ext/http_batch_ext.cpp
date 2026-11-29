@@ -9,6 +9,7 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -107,23 +108,12 @@ static void cleanup_part(BatchItem &it) {
     it.part_path.clear();
 }
 
-static bool prepare_easy(BatchItem &it, CURLM *multi, const char *target,
-                         uint64_t job_id, bool impersonate) {
+static bool prepare_easy(BatchItem &it, CURLM *multi, uint64_t job_id) {
     it.easy = curl_easy_init();
     if (!it.easy) return false;
 
-    if (impersonate && target && *target) {
-        CURLcode rc = curl_easy_impersonate(it.easy, target, 0);
-        if (rc != CURLE_OK) {
-            curl_easy_cleanup(it.easy);
-            it.easy = nullptr;
-            return false;
-        }
-    }
-    // Plain libcurl mode: do not ask for compressed responses. Some CDNs
-    // reject browser-like Accept-Encoding; callers supply only the headers
-    // they actually want via each request's :headers.
-    if (impersonate) curl_easy_setopt(it.easy, CURLOPT_ACCEPT_ENCODING, "");
+    // Do not ask for compressed responses: some CDNs reject browser-like
+    // Accept-Encoding. Callers supply only the headers they want via :headers.
     curl_easy_setopt(it.easy, CURLOPT_URL, it.req.url.c_str());
     curl_easy_setopt(it.easy, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(it.easy, CURLOPT_PROTOCOLS_STR, "http,https");
@@ -239,13 +229,6 @@ extern "C" Janet cfun_http_batch_request(int32_t argc, Janet *argv) {
         if (auto v = jhelp::opt_number_field(opts, "retries")) retries = std::max(0, (int)*v);
         if (auto v = jhelp::opt_number_field(opts, "retry-delay-ms")) retry_delay = std::max(0L, (long)*v);
         if (auto v = jhelp::opt_number_field(opts, "start-delay-ms")) start_delay = std::max(0L, (long)*v);
-        bool impersonate = jhelp::opt_bool_field(opts, "impersonate").value_or(true);
-
-        // Copy the profile: a const char* into a local would dangle in the worker.
-        std::string profile = jhelp::opt_string_field(opts, "profile").value_or("chrome");
-        // Accept the same friendly aliases as http/request/send.
-        if (profile == "chrome") profile = "chrome124";
-        else if (profile == "safari") profile = "safari17_0";
 
         std::vector<BatchItem> items((size_t)count);
         for (int32_t i = 0; i < count; ++i) {
@@ -260,7 +243,11 @@ extern "C" Janet cfun_http_batch_request(int32_t argc, Janet *argv) {
             BatchItem &it = items[(size_t)i];
             it.req.url = *url;
             if (auto op = jhelp::opt_string_field(spec, "output-path")) it.req.output_path = *op;
-            if (auto m = jhelp::opt_string_field(spec, "method")) it.req.method = *m;
+            if (auto m = jhelp::opt_string_field(spec, "method")) {
+                it.req.method = *m;
+                std::transform(it.req.method.begin(), it.req.method.end(), it.req.method.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            }
             if (auto b = jhelp::opt_string_field(spec, "body")) it.req.body = *b;
             if (auto tm = jhelp::opt_number_field(spec, "timeout-ms")) {
                 it.req.timeout_ms = static_cast<long>(std::max(100.0, *tm));
@@ -276,7 +263,11 @@ extern "C" Janet cfun_http_batch_request(int32_t argc, Janet *argv) {
                     if (janet_checktype(kvs[k].key, JANET_NIL)) continue;
                     std::string name = jhelp::to_std_string(kvs[k].key);
                     std::string value = jhelp::to_std_string(kvs[k].value);
-                    if (!name.empty()) it.req.headers.push_back(name + ": " + value);
+                    if (!name.empty()) {
+                        std::string &h = it.req.headers.emplace_back(name);
+                        h += ": ";
+                        h += value;
+                    }
                 }
             }
         }
@@ -284,16 +275,17 @@ extern "C" Janet cfun_http_batch_request(int32_t argc, Janet *argv) {
         auto &store = MainCallbackStore::instance();
         uint64_t done_id = store.store(cb_val);
         uint64_t err_id = store.store(err_val);
+        uint64_t progress_id = store.store(jhelp::opt_field(opts, "on-progress"));
         uint64_t job_id = JobRegistry::instance().create_job("http-batch");
 
         App::instance().worker_pool().post_background(
-            [items = std::move(items), parallel, retries, retry_delay, start_delay, impersonate,
-             profile = std::move(profile), done_id, err_id, job_id]() mutable {
-                const char *target = profile.c_str();
+            [items = std::move(items), parallel, retries, retry_delay, start_delay,
+             done_id, err_id, progress_id, job_id]() mutable {
                 CURLM *multi = curl_multi_init();
                 if (!multi) {
                     JanetRoot cb = MainCallbackStore::instance().take(err_id);
                     MainCallbackStore::instance().take(done_id);
+                    MainCallbackStore::instance().take(progress_id);
                     WorkerPool::post_main([cb, job_id]() mutable {
                         if (JanetFunction *fn = cb.as_function()) {
                             Janet arg = jhelp::make_str("curl_multi_init failed");
@@ -317,7 +309,7 @@ extern "C" Janet cfun_http_batch_request(int32_t argc, Janet *argv) {
                     }
                     BatchItem &it = items[idx];
                     it.result.headers.clear();
-                    if (!prepare_easy(it, multi, target, job_id, impersonate)) {
+                    if (!prepare_easy(it, multi, job_id)) {
                         it.result.error = "failed to initialize request";
                         it.result.ok = false;
                         ++completed;
@@ -355,6 +347,18 @@ extern "C" Janet cfun_http_batch_request(int32_t argc, Janet *argv) {
                         } else {
                             if (it.result.ok && !it.req.output_path.empty()) publish_download(it);
                             ++completed;
+                            if (progress_id) {
+                                WorkerPool::post_main([progress_id, done = completed, total = n]() {
+                                    JanetRoot cb = MainCallbackStore::instance().get(progress_id);
+                                    if (JanetFunction *fn = cb.as_function()) {
+                                        Janet args[2] = {
+                                            janet_wrap_number((double)done),
+                                            janet_wrap_number((double)total)
+                                        };
+                                        JanetVm::instance().pcall(fn, 2, args);
+                                    }
+                                });
+                            }
                         }
                     }
                     // Never add/remove handles while walking libcurl's message queue.
@@ -388,12 +392,12 @@ extern "C" Janet cfun_http_batch_request(int32_t argc, Janet *argv) {
 
                 // Build Janet values on the main thread only.
                 WorkerPool::post_main([results = std::move(items), done_id, err_id,
-                                       job_id, fatal]() mutable {
+                                       progress_id, job_id, fatal]() mutable {
                     auto &s = MainCallbackStore::instance();
-                    s.erase(err_id);
+                    s.take(progress_id);
                     JanetRoot done_cb = s.take(done_id);
+                    JanetRoot err_cb = s.take(err_id);
                     if (fatal) {
-                        JanetRoot err_cb = s.take(err_id);
                         if (JanetFunction *fn = err_cb.as_function()) {
                             Janet arg = jhelp::make_str("http batch aborted");
                             JanetVm::instance().pcall(fn, 1, &arg);
@@ -447,8 +451,8 @@ const JanetReg http_batch_cfuns[] = {
      "(http/request-batch requests &opt opts)\n"
      "Bounded-parallel HTTP transfers via curl_multi with independent per-request retries.\n"
      "requests: array of {:url :output-path? :method? :body? :headers? :timeout-ms?}.\n"
-     "opts: {:parallel N :retries N :retry-delay-ms N :start-delay-ms N :profile str :impersonate bool :on-done (fn [results]) :on-error (fn [err])}.\n"
-     "With :impersonate false, plain libcurl is used (no browser fingerprint or Accept-Encoding).\n"
+     "opts: {:parallel N :retries N :retry-delay-ms N :start-delay-ms N :on-progress (fn [done total]) :on-done (fn [results]) :on-error (fn [err])}.\n"
+     "Uses system libcurl; no browser fingerprint or Accept-Encoding is injected.\n"
      "results is aligned with requests; each is {:status :headers :body|:path|:bytes} or {:error str}."},
     {nullptr, nullptr, nullptr},
 };

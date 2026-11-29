@@ -12,8 +12,9 @@ Usage:
   comix.py url URL                         # resolve any comix.to URL
 
 All commands print one line of JSON to stdout. Progress/errors go to stderr.
-The Janet plugin (runtime/plugins/comix.janet) is a self-contained reimplementation
-of this logic; this script is kept as a standalone reference/CLI.
+The signing key is derived at runtime from the site's public client bundle via
+keyderive.py, so key rotations need no code change. The Janet plugin
+(runtime/plugins/comix.janet) reimplements the same derivation.
 """
 
 import argparse
@@ -29,18 +30,13 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+import keyderive
+
 BASE = "https://comix.to"
 API = BASE + "/api/v1"
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
 
-# Material derived from comix.to's client bundle (apicore chunk). The site
-# derives the same 1088-byte key in the browser from static tables; embedding
-# it keeps the scraper dependency-free and avoids executing site JavaScript.
-KEY_B64 = (
-    "ZzMmlMEANFXj07QYf9xJfECU+HzmmCY99az0TlJUcmQ44Gw7iJXeDqPbYrNJRv8TmSZ6zwEp7496DP0qzbbwlECGTXYdU85Ggl+IOWeEyfrQlJGSQZNyluBeNOhMBbPizz6UW/srnWXX52nM2OoNGxqC7xiq8BvcB8a0r1m6RQc6LVTBeQoWNYz5C9LMwsBqImXV89Qpe2JKYS5I1WAKaMqcnzmWO55wPoj54K8n9HbdVUQRdR2+0lcnxCU4F+Fi8iriMfy/ysmDwQRoEtX9wcDPDKICplOtBYoGlFZuDC6ZzYVyeQCLfiOWbNTd+vGRhs4ilSZTBCSUGTOMY4/f6Otl7ysuxKUACF+jqj5kxWnSCC2htjPUZexh3UDrotV+76iJ+KNI0JzgPUQuPrAHkJBfIE9dHL3+7iF0H8rxDiNT2mxvlzFarZ8Dtn6MwgPB4CGoRgsk6/Um0IC2yUMzZzec1i/My2HF/BLYGEGwZFX5a/HBi1kfsWL1jX8X2g1hD4mtA6oeckV1VGkGAJbMNkjXZvFjaTf7g0LgJgckZpiJYeIeVmlGLujeDvKrd06LX2+4JC8HIyyQFdKDdG/SWht66xSlFkVgI1s7DZMe0utqyTXXTFpqQc2yRL6EP4vkXf/hQhGhn06t4k8Lyn3QNp/al/CKkJk8f6u7PTOad8Fl6s6kTTSPOIJHzxYbY/abWqdcTZJSQXCbvYj7IYlSLxnpxH+QY//h+61iuTAD6JmnqSNZGvi2+WBlSDfXWgm/27P+vPecnbM4wtAKbDYhPwuNXDk9SsClQqa1VC8Ir3MAznejiKbAKjlkMWWrFMU0UDdaWLm6ZbeAtU0GYuts0CReHJHmYCvLI42yBV/w4tlHnOtPQeFhv8lQWpnLhbLIUH0SdB2DxYq/kjVPHWoahydJ9dRQlYqAehdhnYItay+VdMuTlIsPJHmc3bqU92NxfOF7qFEImWbEbF4Sn4D81mUW2mkxzFufOaQkgDOWEi5UlnNfwXxb7LpUJ9fuZYB08MWfAUNPPKd3bbMP3UL2X1IedVvMMtQ16SvZpPVvLPScpStG73D1iLtdhkLc+9IrQjRpAly2YJn5ZDQPCiIM6uHpeePmwloe3B6UsVT1Li6nzgtHMkAjRmJg/qdV3DyPH78bbEe08h1nFzr1y/4voGEJ8RhFgdAkAvUC2SavAz39fiGP2yMJUlUV6RQVL6SMhPBVBvR/JxlGxM+XAp0kitl4EtLLGRa51i8Ysx2ecCumHiKTpjdQB88JZgV0QkrePIi22lYvodKGUDkWX0ot9/BVxW2sTScd2V8iZLb0oezc8JD77vj6rUF2L8Z52z8KrJ9DUaP+TdRDHfF0fsmBXpg9F5y2tG/EmfXh2mvzxi+8cwlcbm0rAHqN9saF8QmBXHqmc4er5Mj2HntTPWPCA780f91ZExabmlud58RWKmw="
-)
-KEY = base64.b64decode(KEY_B64)
 
 KCONST = [
     1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993,
@@ -119,9 +115,10 @@ def _b64encode(data):
 
 def make_token(url_path):
     """Route-scoped token appended as `_=` to API requests."""
-    first = _sha256_state(_words(KEY[0:32]), url_path.encode(), extra=64)
-    second = _sha256_state(_words(KEY[32:64]), first, extra=64)
-    return "fnu." + _b64encode(second)[:16]
+    key, kid = keyderive.load()
+    first = _sha256_state(_words(key[0:32]), url_path.encode(), extra=64)
+    second = _sha256_state(_words(key[32:64]), first, extra=64)
+    return kid + "." + _b64encode(second)[:16]
 
 
 def _decode_payload(s):
@@ -145,7 +142,7 @@ def decrypt(enc):
     if len(data) < 4:
         raise ValueError("protected response too short")
     rot = (data[2] << 8 | data[3]) % 1024
-    stream = KEY[64:1088]
+    stream = keyderive.load()[0][64:1088]
     stream = stream[rot:] + stream[:rot]
     words = len(data) // 4
     uw = list(struct.unpack("<%dI" % words, bytes(data[:words * 4])))
@@ -164,15 +161,29 @@ def request_json(path, params=None):
     # The site sorts keys and keeps brackets/spaces literal when signing.
     query = "&".join("%s=%s" % (k, v) for k, v in sorted(params.items()))
     signed = path + ("?" + query if query else "")
-    url = API + urllib.parse.quote(signed, safe="/?=&[]") + "&_=" + make_token(signed)
-    req = urllib.request.Request(url, headers={
+    req_headers = {
         "User-Agent": UA,
         "Accept": "application/json",
         "X-Requested-With": "XMLHttpRequest",
         "Referer": BASE + "/",
-    })
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read().decode("utf-8")
+    }
+    for attempt in range(2):
+        url = (API + urllib.parse.quote(signed, safe="/?=&[]")
+               + "&_=" + make_token(signed))
+        req = urllib.request.Request(url, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8")
+            break
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")
+            if exc.code == 403 and "key_retired" in body and attempt == 0:
+                # Site rotated its key: drop the cache and re-derive from the
+                # current bundle, then retry this request once.
+                keyderive.invalidate()
+                keyderive.load(refresh=True)
+                continue
+            raise RuntimeError("comix.to HTTP %d: %s" % (exc.code, body[:200]))
     obj = json.loads(raw)
     if isinstance(obj, dict) and "e" in obj and len(obj) == 1:
         obj = json.loads(decrypt(obj["e"]))

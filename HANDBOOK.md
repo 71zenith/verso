@@ -4,7 +4,7 @@
 > engine code. This handbook documents the language idioms, runtime modules, native subsystems,
 > configuration surfaces, and test suites that make up the application.
 >
-> **Scope:** verso 0.5 (`CMakeLists.txt`).
+> **Scope:** verso 0.6 (`CMakeLists.txt`).
 >
 > **Maintenance rule:** This document is the canonical technical reference for verso. Whenever
 > commands, options, APIs, or architecture change, update the matching section here directly.
@@ -657,9 +657,13 @@ colors); `*Library*` grid (series-grouped, with Calibre metadata merged in).
 - `discord.janet`: Discord Rich Presence activity tracking (`discord/toggle`, `discord/show-status`),
   1.5 s debounced updates on open/switch/page-turn/opt changes, and 30 s reconnect backoff.
 - `comix.janet`: comix.to reader — reproduces the site's signed API token and response stream
-  cipher with `crypto/hash/sha256` + `encoding/base64/*`, then downloads a chapter's pages into a cached CBZ
-  (`comix/search`, `comix/open-url`, `SPC m s` / `SPC m o`). Options: `:comix-cache-dir`,
-  `:comix-search-limit`, `:comix-chapter-limit`.
+  cipher with `crypto/hash/sha256` + `encoding/base64/*`, then downloads a chapter's pages into a CBZ
+  using native `curl_multi` batch transfers with per-page retries. Commands: `comix/search`,
+  `comix/open-url` (`SPC m s` / `SPC m o`), `comix/download-only` (`SPC m d`, saves to
+  `:comix-download-dir` without opening). Standalone: `(comix/download-to "6024431")`.
+  Downloads fill the frame progress bar in the theme's orange (`:base09`); a single notification
+  is shown when the download starts. Options: `:comix-cache-dir`, `:comix-download-dir`,
+  `:comix-search-limit`, `:comix-chapter-limit`, `:comix-parallelism`, `:comix-retries`.
 
 ---
 

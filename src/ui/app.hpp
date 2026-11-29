@@ -107,7 +107,7 @@ public:
     void set_current_frame(FrameId fid);
     void on_frame_destroyed(FrameId fid);
 
-    PaneId split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id);
+    PaneId split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id, double first_ratio = 0.5);
     bool close_pane(PaneId pane_id);
     bool close_other_panes(PaneId pane_id);
     void balance_panes(FrameId fid);
@@ -132,7 +132,7 @@ public:
     void attach_pane_to_buffer(PaneId pid, BufId bid);
     void detach_pane_from_buffer(PaneId pid, BufId bid);
     void redraw_buffer_panes(BufId bid);
-    void redraw_buffer_panes_now(BufId bid);
+    void redraw_all_windows();
 
     // Toast primitive only; Janet decides log/stderr routing.
     bool show_toast(const std::string &level, const std::string &msg, int timeout_ms);

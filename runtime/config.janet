@@ -81,22 +81,10 @@
 # ---------- Base16 Themes ----------
 
 (def config/default-base16
-  {:base00 "#121212"
-   :base01 "#1c1c1c"
-   :base02 "#2a2a2a"
-   :base03 "#3e3e3e"
-   :base04 "#9a9a9a"
-   :base05 "#e6e6e6"
-   :base06 "#ffffff"
-   :base07 "#00afaf"
-   :base08 "#5fd7d7"
-   :base09 "#ffaf00"
-   :base0A "#ff5f87"
-   :base0B "#5fafff"
-   :base0C "#cfcfcf"
-   :base0D "#5faf5f"
-   :base0E "#af87ff"
-   :base0F "#b8b8b8"})
+   {:base00 "#121212" :base01 "#1c1c1c" :base02 "#2a2a2a" :base03 "#3e3e3e"
+   :base04 "#9a9a9a" :base05 "#e6e6e6" :base06 "#ffffff" :base07 "#00afaf"
+   :base08 "#5fd7d7" :base09 "#ffaf00" :base0A "#ff5f87" :base0B "#5fafff"
+   :base0C "#cfcfcf" :base0D "#5faf5f" :base0E "#af87ff" :base0F "#b8b8b8"})
 
 (defn theme/register [name spec]
   (def k (keyword name))
@@ -158,7 +146,7 @@
   (def fs-counter (max 9 (min 13 (math/round (* sz-meta 0.72)))))
 
   # All colors live in :root once; rules reference them with var().
-  (def pal-keys [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
+                 (def pal-keys [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
                  :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F])
   (def root-props @{})
   (each k pal-keys
@@ -187,13 +175,8 @@
   (put root-props "--fs-toast" (string fs-toast "px"))
   (put root-props "--fs-audio-icon" (string fs-audio-icon "px"))
   (put root-props "--fs-counter" (string fs-counter "px"))
-  (def root-order [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
-                   :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F
-                   :audio-bg :audio-chip-bg :audio-border :audio-fg :audio-muted
-                   :audio-accent :audio-hover :audio-hover-fg
-                   :audio-min-h :audio-btn-w :audio-btn-h :audio-play-w :audio-speed-h
-                   :shadow-popup :shadow-panel :shadow-toast :shadow-audio
-                   :fs-small :fs-row :fs-meta-sm :fs-toast :fs-audio-icon :fs-counter])
+                   (def root-order [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07 :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F :audio-bg :audio-chip-bg :audio-border :audio-fg :audio-muted :audio-accent :audio-hover :audio-hover-fg
+                   :audio-min-h :audio-btn-w :audio-btn-h :audio-play-w :audio-speed-h :shadow-popup :shadow-panel :shadow-toast :shadow-audio :fs-small :fs-row :fs-meta-sm :fs-toast :fs-audio-icon :fs-counter])
   (def root-css
     (string ":root { "
             (string/join
@@ -218,95 +201,41 @@
   (def sw (max 180 (or (get-opt :sidebar-width) 260)))
 
   (string
-    root-css
-    "* { border-radius: 0px; outline-width: 0px; outline-style: none; }\n"
-    "entry:focus-within, entry:focus-visible, textview:focus-within, textview:focus-visible, button:focus-visible, row:focus-visible, flowboxchild:focus-visible { outline: none; box-shadow: none; }\n"
-    "entry selection, textview text selection, label selection { background-color: " b2 "; color: " b6 "; }\n"
-    "window.lr-window { background-color: " b0 "; color: " b5 "; font-family: " sans "; font-size: " sz-body "px; }\n"
-    ".lr-header-wrap { background-color: " b1 "; border-bottom: 1px solid " b2 "; }\n"
-    ".lr-topbar { background-color: " b1 "; padding: " (px (* 4 sc)) " " (px (* 12 sc)) "; min-height: " bar-h "px; }\n"
-    ".lr-topbar-title { font-family: " sans "; font-size: " sz-title "px; font-weight: 600; color: " b6 "; }\n"
-    ".lr-topbar-chapter { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; margin-left: 10px; }\n"
-    ".lr-sidebar { background-color: " b1 "; border-right: 1px solid " b2 "; min-width: " sw "px; padding: " (px (* 8 sc)) "; }\n"
-    ".lr-sidebar scrolledwindow, .lr-sidebar viewport { background-color: " b1 "; }\n"
-    ".lr-section-label { font-family: " sans "; font-size: var(--fs-small); font-weight: 600; letter-spacing: 0.08em; color: " b4 "; padding: 2px 4px 6px 4px; margin-bottom: 4px; border-bottom: 1px solid " b2 "; }\n"
-    ".lr-sidebar-list { background-color: " b1 "; color: " b5 "; }\n"
-    ".lr-sidebar-list row { background-color: " b1 "; font-family: " sans "; padding: " (px (* 4 sc)) " " (px (* 8 sc)) "; color: " b4 "; font-size: var(--fs-row); margin-bottom: 1px; border-left: 2px solid transparent; }\n"
-    ".lr-sidebar-list row:hover { background-color: " b2 "; color: " b6 "; }\n"
-    ".lr-sidebar-list row:selected { background-color: " b2 "; border-left: 2px solid " b7 "; color: " b6 "; font-weight: 500; }\n"
-    ".lr-sidebar-meta { font-family: " mono "; font-size: var(--fs-meta-sm); color: " b4 "; margin-left: 8px; }\n"
-    ".lr-pane-focused { border: 1px solid " b3 "; }\n"
-    ".lr-pane-unfocused { border: 1px solid " b1 "; }\n"
-    "paned > separator { background-color: " b2 "; min-width: 1px; min-height: 1px; }\n"
-    ".lr-modeline { background-color: " b1 "; border-top: 1px solid " b2 "; padding: " (px (* 4 sc)) " " (px (* 12 sc)) "; min-height: " (max 24 (- bar-h 2)) "px; }\n"
-    ".lr-modeline-label { font-family: " mono "; font-size: " sz-meta "px; color: " b5 "; }\n"
-    ".lr-modeline-right { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-repl-pane { background-color: " b0 "; padding: " (px (* 14 sc)) " " (px (* 18 sc)) "; border-top: none; }\n"
-    ".lr-repl-pane scrolledwindow, .lr-repl-pane viewport { background-color: transparent; }\n"
-    ".lr-repl-history { background-color: transparent; color: " b5 "; border: none; font-family: " mono "; font-size: " sz-mono "px; padding: 0px 0px " (px (* 10 sc)) " 0px; }\n"
-    ".lr-repl-history text { background-color: transparent; color: " b5 "; }\n"
-    ".lr-repl-prompt-bar { background-color: transparent; border: none; padding: " (px (* 10 sc)) " 0px 2px 0px; margin-top: " (px (* 8 sc)) "; }\n"
-    ".lr-repl-prompt-label { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b4 "; margin-right: 6px; }\n"
-    ".lr-repl-entry { background-color: transparent; color: " b6 "; border: none; box-shadow: none; font-family: " mono "; font-size: " sz-mono "px; min-height: 24px; }\n"
-    ".lr-completion-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 20px var(--shadow-popup); padding: 4px; }\n"
-    ".lr-completion-popup scrolledwindow, .lr-completion-popup viewport, .lr-completion-list { background-color: " b1 "; color: " b5 "; }\n"
-    ".lr-completion-list row { background-color: " b1 "; color: " b6 "; padding: 5px 10px; margin-bottom: 1px; }\n"
-    ".lr-completion-list row:hover, .lr-completion-list row:selected { background-color: " b2 "; color: " b6 "; }\n"
-    ".lr-completion-sym { font-family: " mono "; font-size: " sz-mono "px; font-weight: 500; color: " b6 "; }\n"
-    ".lr-completion-meta { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-completion-doc-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 20px var(--shadow-popup); padding: 10px 14px; }\n"
-    ".lr-completion-doc-popup scrolledwindow, .lr-completion-doc-popup viewport { background-color: transparent; }\n"
-    ".lr-completion-doc-title { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b6 "; }\n"
-    ".lr-completion-doc-kind { font-family: " sans "; font-size: var(--fs-small); font-weight: 600; color: " b7 "; margin-left: 8px; }\n"
-    ".lr-completion-doc-body { font-family: " sans "; font-size: " sz-meta "px; color: " b5 "; }\n"
-    ".lr-overlay-panel { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 12px 32px var(--shadow-panel); padding: " (px (* 10 sc)) " " (px (* 12 sc)) "; min-width: 560px; }\n"
-    ".lr-overlay-panel scrolledwindow, .lr-overlay-panel viewport, .lr-overlay-list { background-color: " b1 "; color: " b5 "; }\n"
-    ".lr-overlay-header { border-bottom: 1px solid " b2 "; padding-bottom: 6px; margin-bottom: 6px; }\n"
-    ".lr-overlay-header-compact { border-bottom: none; padding-bottom: 0px; margin-bottom: 0px; }\n"
-    ".lr-overlay-prompt { font-family: " sans "; font-size: " sz-title "px; font-weight: 600; color: " b6 "; margin-right: 8px; }\n"
-    ".lr-overlay-entry { background-color: " b0 "; color: " b6 "; border: 1px solid " b2 "; padding: " (px (* 6 sc)) " " (px (* 54 sc)) " " (px (* 6 sc)) " " (px (* 10 sc)) "; font-family: " mono "; font-size: var(--fs-row); }\n"
-    ".lr-overlay-entry-no-counter { padding-right: " (px (* 10 sc)) "; }\n"
-    ".lr-overlay-entry placeholder { color: " b4 "; opacity: 0.78; }\n"
-    ".lr-overlay-counter { font-family: " mono "; font-size: var(--fs-counter); color: " b4 "; margin-left: 6px; }\n"
-    ".lr-overlay-list row { background-color: " b1 "; padding: " (px (* 5 sc)) " " (px (* 10 sc)) "; margin-bottom: 1px; border-left: 2px solid transparent; }\n"
-    ".lr-overlay-list row:hover, .lr-overlay-list row:selected, .lr-overlay-row-active { background-color: " b2 "; border-left: 2px solid " b6 "; }\n"
-    ".lr-overlay-group { font-family: " sans "; font-size: var(--fs-small); font-weight: 600; color: " b4 "; letter-spacing: 0.08em; border-bottom: 1px solid " b2 "; padding: 6px 10px 2px 10px; margin-top: 2px; }\n"
-    ".lr-overlay-item-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 500; color: " b6 "; }\n"
-    ".lr-overlay-item-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-overlay-item-hint { font-family: " mono "; font-size: 10.5px; color: " b4 "; margin-left: 12px; }\n"
-    ".lr-wk-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b6 "; }\n"
-    ".lr-wk-prefix-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b7 "; }\n"
-    ".lr-wk-group { font-family: " sans "; font-size: " sz-mono "px; font-weight: 600; color: " b9 "; }\n"
-    ".lr-wk-desc { font-family: " sans "; font-size: " sz-mono "px; color: " b5 "; }\n"
-    ".lr-popover-card { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 10px 26px var(--shadow-panel); padding: " (px (* 14 sc)) " " (px (* 18 sc)) "; }\n"
-    ".lr-popover-card scrolledwindow, .lr-popover-card viewport { background-color: transparent; }\n"
-    ".lr-popover-text { font-family: " sans "; font-size: var(--fs-row); line-height: 1.45; color: " b5 "; }\n"
-    ".lr-toast { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 6px 18px var(--shadow-toast); padding: 8px 14px; color: " b5 "; font-family: " sans "; font-size: var(--fs-toast); }\n"
-    ".lr-toast-info { border-left: 3px solid " b7 "; }\n"
-    ".lr-toast-warn { border-left: 3px solid " b9 "; }\n"
-    ".lr-toast-error { border-left: 3px solid " bA "; }\n"
-    ".lr-text-scroll, .lr-text-scroll viewport { background-color: " b0 "; color: " b5 "; }\n"
-    ".lr-text-view { background-color: " b0 "; color: " b5 "; font-family: " mono "; font-size: " sz-log "px; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
-    ".lr-text-view text { background-color: " b0 "; color: " b5 "; }\n"
-    ".lr-list-view, .lr-grid-view, .lr-sectioned-grid, .lr-sectioned-list { background-color: " b0 "; color: " b5 "; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
-    ".lr-sectioned-grid, .lr-sectioned-list { padding-top: " (px (* 24 sc)) "; }\n"
-    ".lr-series-header { border-bottom: 1px solid " b2 "; padding-bottom: " (px (* 6 sc)) "; margin-top: " (px (* 6 sc)) "; }\n"
-    ".lr-series-title { font-family: " sans "; font-size: " (+ sz-title 1.5) "px; font-weight: 700; color: " b6 "; }\n"
-    ".lr-series-count { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-series-flow { background-color: " b0 "; }\n"
-    ".lr-series-flow flowboxchild { padding: 0px; background-color: transparent; }\n"
-    ".lr-list-card { background-color: " b1 "; border: 1px solid " b2 "; padding: " (px (* 8 sc)) " " (px (* 10 sc)) "; margin: " (px (* 4 sc)) "; }\n"
-    ".lr-list-view row:selected .lr-list-card, .lr-grid-view child:selected .lr-list-card, .lr-series-flow flowboxchild:selected .lr-list-card { background-color: " b2 "; border-color: " b9 "; }\n"
-    ".lr-list-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 600; color: " b6 "; }\n"
-    ".lr-list-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
-    ".lr-list-meta { font-family: " mono "; font-size: var(--fs-meta-sm); color: " b4 "; }\n"
-    ".lr-audio-bar { background-color: #000000; border: none; box-shadow: none; color: " b6 "; padding: 2px 0px; }\n"
-    ".lr-audio-btn { background-color: transparent; background-image: none; border: none; box-shadow: none; color: " b5 "; font-family: " sans "; font-size: 15px; min-width: 24px; min-height: 24px; padding: 0px 2px; }\n"
-    ".lr-audio-btn:hover { color: " b6 "; }\n"
-    ".lr-audio-btn.lr-audio-play { background-color: " b6 "; color: #000000; border-radius: 50%; min-width: 34px; min-height: 34px; padding: 0px; font-size: 16px; }\n"
-    ".lr-audio-btn.lr-audio-speed { color: " bB "; font-family: " mono "; font-size: 13px; min-width: 22px; }\n"
-    ".lr-audio-time { color: " b4 "; font-family: " mono "; font-size: 11px; min-width: 34px; }\n"
-    ".lr-audio-speaker { display: none; }\n"
+    root-css "* { border-radius: 0px; outline-width: 0px; outline-style: none; }\n" "entry:focus-within, entry:focus-visible, textview:focus-within, textview:focus-visible, button:focus-visible, row:focus-visible, flowboxchild:focus-visible { outline: none; box-shadow: none; }\n"
+    "entry selection, textview text selection, label selection { background-color: " b2 "; color: " b6 "; }\n" "window.lr-window { background-color: " b0 "; color: " b5 "; font-family: " sans "; font-size: " sz-body "px; }\n" ".lr-header-wrap { background-color: " b1 "; border-bottom: 1px solid " b2 "; }\n"
+    ".lr-topbar { background-color: " b1 "; padding: " (px (* 4 sc)) " " (px (* 12 sc)) "; min-height: " bar-h "px; }\n" ".lr-topbar-title { font-family: " sans "; font-size: " sz-title "px; font-weight: 600; color: " b6 "; }\n" ".lr-topbar-chapter { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; margin-left: 10px; }\n"
+    ".lr-sidebar { background-color: " b1 "; border-right: 1px solid " b2 "; min-width: " sw "px; padding: " (px (* 8 sc)) "; }\n" ".lr-sidebar scrolledwindow, .lr-sidebar viewport { background-color: " b1 "; }\n" ".lr-section-label { font-family: " sans "; font-size: var(--fs-small); font-weight: 600; letter-spacing: 0.08em; color: " b4 "; padding: 2px 4px 6px 4px; margin-bottom: 4px; border-bottom: 1px solid " b2 "; }\n"
+    ".lr-sidebar-list { background-color: " b1 "; color: " b5 "; }\n" ".lr-sidebar-list row { background-color: " b1 "; font-family: " sans "; padding: " (px (* 4 sc)) " " (px (* 8 sc)) "; color: " b4 "; font-size: var(--fs-row); margin-bottom: 1px; border-left: 2px solid transparent; }\n" ".lr-sidebar-list row:hover { background-color: " b2 "; color: " b6 "; }\n"
+    ".lr-sidebar-list row:selected { background-color: " b2 "; border-left: 2px solid " b7 "; color: " b6 "; font-weight: 500; }\n" ".lr-sidebar-meta { font-family: " mono "; font-size: var(--fs-meta-sm); color: " b4 "; margin-left: 8px; }\n" ".lr-pane-focused { border: 1px solid " b3 "; }\n"
+    ".lr-pane-unfocused { border: 1px solid " b1 "; }\n" "paned > separator { background-color: " b2 "; min-width: 1px; min-height: 1px; }\n" ".lr-modeline { background-color: " b1 "; border-top: 1px solid " b2 "; padding: " (px (* 4 sc)) " " (px (* 12 sc)) "; min-height: " (max 24 (- bar-h 2)) "px; }\n"
+    ".lr-modeline-label { font-family: " mono "; font-size: " sz-meta "px; color: " b5 "; }\n" ".lr-modeline-right { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n" ".lr-repl-pane { background-color: " b0 "; padding: " (px (* 14 sc)) " " (px (* 18 sc)) "; border-top: none; }\n"
+    ".lr-repl-pane scrolledwindow, .lr-repl-pane viewport { background-color: transparent; }\n" ".lr-repl-history { background-color: transparent; color: " b5 "; border: none; font-family: " mono "; font-size: " sz-mono "px; padding: 0px 0px " (px (* 10 sc)) " 0px; }\n" ".lr-repl-history text { background-color: transparent; color: " b5 "; }\n"
+    ".lr-repl-prompt-bar { background-color: transparent; border: none; padding: " (px (* 10 sc)) " 0px 2px 0px; margin-top: " (px (* 8 sc)) "; }\n" ".lr-repl-prompt-label { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b4 "; margin-right: 6px; }\n" ".lr-repl-entry { background-color: transparent; color: " b6 "; border: none; box-shadow: none; font-family: " mono "; font-size: " sz-mono "px; min-height: 24px; }\n"
+    ".lr-completion-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 20px var(--shadow-popup); padding: 4px; }\n" ".lr-completion-popup scrolledwindow, .lr-completion-popup viewport, .lr-completion-list { background-color: " b1 "; color: " b5 "; }\n" ".lr-completion-list row { background-color: " b1 "; color: " b6 "; padding: 5px 10px; margin-bottom: 1px; }\n"
+    ".lr-completion-list row:hover, .lr-completion-list row:selected { background-color: " b2 "; color: " b6 "; }\n" ".lr-completion-sym { font-family: " mono "; font-size: " sz-mono "px; font-weight: 500; color: " b6 "; }\n" ".lr-completion-meta { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
+    ".lr-completion-doc-popup { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 8px 20px var(--shadow-popup); padding: 10px 14px; }\n" ".lr-completion-doc-popup scrolledwindow, .lr-completion-doc-popup viewport { background-color: transparent; }\n" ".lr-completion-doc-title { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b6 "; }\n"
+    ".lr-completion-doc-kind { font-family: " sans "; font-size: var(--fs-small); font-weight: 600; color: " b7 "; margin-left: 8px; }\n" ".lr-completion-doc-body { font-family: " sans "; font-size: " sz-meta "px; color: " b5 "; }\n" ".lr-overlay-panel { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 12px 32px var(--shadow-panel); padding: " (px (* 10 sc)) " " (px (* 12 sc)) "; min-width: 560px; }\n"
+    ".lr-overlay-panel scrolledwindow, .lr-overlay-panel viewport, .lr-overlay-list { background-color: " b1 "; color: " b5 "; }\n" ".lr-overlay-header { border-bottom: 1px solid " b2 "; padding-bottom: 6px; margin-bottom: 6px; }\n" ".lr-overlay-header-compact { border-bottom: none; padding-bottom: 0px; margin-bottom: 0px; }\n"
+    ".lr-overlay-prompt { font-family: " sans "; font-size: " sz-title "px; font-weight: 600; color: " b6 "; margin-right: 8px; }\n" ".lr-overlay-entry { background-color: " b0 "; color: " b6 "; border: 1px solid " b2 "; padding: " (px (* 6 sc)) " " (px (* 54 sc)) " " (px (* 6 sc)) " " (px (* 10 sc)) "; font-family: " mono "; font-size: var(--fs-row); }\n" ".lr-overlay-entry-no-counter { padding-right: " (px (* 10 sc)) "; }\n"
+    ".lr-overlay-entry placeholder { color: " b4 "; opacity: 0.78; }\n" ".lr-overlay-counter { font-family: " mono "; font-size: var(--fs-counter); color: " b4 "; margin-left: 6px; }\n" ".lr-overlay-list row { background-color: " b1 "; padding: " (px (* 5 sc)) " " (px (* 10 sc)) "; margin-bottom: 1px; border-left: 2px solid transparent; }\n"
+    ".lr-overlay-list row:hover, .lr-overlay-list row:selected, .lr-overlay-row-active { background-color: " b2 "; border-left: 2px solid " b6 "; }\n" ".lr-overlay-group { font-family: " sans "; font-size: var(--fs-small); font-weight: 600; color: " b4 "; letter-spacing: 0.08em; border-bottom: 1px solid " b2 "; padding: 6px 10px 2px 10px; margin-top: 2px; }\n" ".lr-overlay-item-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 500; color: " b6 "; }\n"
+    ".lr-overlay-item-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n" ".lr-overlay-item-hint { font-family: " mono "; font-size: 10.5px; color: " b4 "; margin-left: 12px; }\n" ".lr-wk-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b6 "; }\n"
+    ".lr-wk-prefix-key { font-family: " mono "; font-size: " sz-mono "px; font-weight: 700; color: " b7 "; }\n" ".lr-wk-group { font-family: " sans "; font-size: " sz-mono "px; font-weight: 600; color: " b9 "; }\n" ".lr-wk-desc { font-family: " sans "; font-size: " sz-mono "px; color: " b5 "; }\n"
+    ".lr-popover-card { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 10px 26px var(--shadow-panel); padding: " (px (* 14 sc)) " " (px (* 18 sc)) "; }\n" ".lr-popover-card scrolledwindow, .lr-popover-card viewport { background-color: transparent; }\n" ".lr-popover-text { font-family: " sans "; font-size: var(--fs-row); line-height: 1.45; color: " b5 "; }\n"
+    ".lr-toast { background-color: " b1 "; border: 1px solid " b3 "; box-shadow: 0 6px 18px var(--shadow-toast); padding: 8px 14px; color: " b5 "; font-family: " sans "; font-size: var(--fs-toast); }\n" ".lr-toast-info { border-left: 3px solid " b7 "; }\n" ".lr-toast-warn { border-left: 3px solid " b9 "; }\n"
+    ".lr-toast-error { border-left: 3px solid " bA "; }\n" ".lr-text-scroll, .lr-text-scroll viewport { background-color: " b0 "; color: " b5 "; }\n" ".lr-text-view { background-color: " b0 "; color: " b5 "; font-family: " mono "; font-size: " sz-log "px; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n"
+    ".lr-text-view text { background-color: " b0 "; color: " b5 "; }\n" ".lr-list-view, .lr-grid-view, .lr-sectioned-grid, .lr-sectioned-list { background-color: " b0 "; color: " b5 "; padding: " (px (* 12 sc)) " " (px (* 16 sc)) "; }\n" ".lr-sectioned-grid, .lr-sectioned-list { padding-top: " (px (* 24 sc)) "; }\n"
+    ".lr-series-header { border-bottom: 1px solid " b2 "; padding-bottom: " (px (* 6 sc)) "; margin-top: " (px (* 6 sc)) "; }\n" ".lr-series-title { font-family: " sans "; font-size: " (+ sz-title 1.5) "px; font-weight: 700; color: " b6 "; }\n" ".lr-series-count { font-family: " mono "; font-size: " sz-meta "px; color: " b4 "; }\n"
+    ".lr-series-flow { background-color: " b0 "; }\n" ".lr-series-flow flowboxchild { padding: 0px; background-color: transparent; }\n" ".lr-list-card { background-color: " b1 "; border: 1px solid " b2 "; padding: " (px (* 8 sc)) " " (px (* 10 sc)) "; margin: " (px (* 4 sc)) "; }\n"
+    ".lr-list-view row:selected .lr-list-card, .lr-grid-view child:selected .lr-list-card, .lr-series-flow flowboxchild:selected .lr-list-card { background-color: " b2 "; border-color: " b9 "; }\n" ".lr-list-title { font-family: " sans "; font-size: " sz-body "px; font-weight: 600; color: " b6 "; }\n" ".lr-list-sub { font-family: " sans "; font-size: " sz-meta "px; color: " b4 "; }\n"
+    ".lr-list-meta { font-family: " mono "; font-size: var(--fs-meta-sm); color: " b4 "; }\n" ".lr-audio-bar { background-color: var(--audio-bg); border: 1px solid var(--audio-border); border-radius: 0px; box-shadow: 0 10px 28px var(--shadow-audio); color: var(--audio-fg); min-height: var(--audio-min-h); padding: " (px (* 6 sc)) " " (px (* 14 sc)) "; }\n"
+    ".lr-audio-btn { background-color: transparent; background-image: none; border: none; border-radius: 0px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-audio-icon); min-width: var(--audio-btn-w); min-height: var(--audio-btn-h); padding: 3px 9px; }\n"
+    ".lr-audio-btn:hover { background-color: var(--audio-hover); color: var(--audio-hover-fg); }\n"
+    ".lr-audio-btn.lr-audio-play { color: var(--audio-accent); font-weight: 700; min-width: var(--audio-play-w); }\n"
+    ".lr-audio-time { color: var(--audio-muted); font-family: " mono "; font-size: var(--fs-row); }\n"
+    ".lr-audio-speaker { background-color: var(--audio-chip-bg); border: 1px solid var(--audio-border); border-radius: 0px; color: var(--audio-accent); font-family: " sans "; font-size: var(--fs-row); font-weight: 600; padding: 2px 7px; }\n"
+    ".lr-audio-speed { background-color: var(--audio-chip-bg); background-image: none; border: 1px solid var(--audio-border); border-radius: 0px; box-shadow: none; color: var(--audio-fg); font-family: " mono "; font-size: var(--fs-row); min-height: var(--audio-speed-h); padding: 2px 9px; }\n"
+    ".lr-audio-speed:hover { background-color: var(--audio-hover); color: var(--audio-hover-fg); }\n"
     ".vr-hide-scrollbars scrollbar { min-width: 0px; min-height: 0px; opacity: 0; margin: 0px; padding: 0px; }\n"
     ".vr-hide-scrollbars scrollbar slider { min-width: 0px; min-height: 0px; }\n"))
 
@@ -443,42 +372,18 @@
   (merge config/default-base16 {:recolor :dark}))
 
 (define-theme :light
-  {:base00 "#F4F4F4"
-   :base01 "#EAEAEA"
-   :base02 "#D4D4D4"
-   :base03 "#B0B0B0"
-   :base04 "#4F4F4F"
-   :base05 "#181818"
-   :base06 "#000000"
-   :base07 "#007A7A"
-   :base08 "#006B8F"
-   :base09 "#B25900"
-   :base0A "#B02048"
-   :base0B "#1D5FB8"
-   :base0C "#9E2A6B"
-   :base0D "#2E7D32"
-   :base0E "#6A3FA0"
-   :base0F "#0E6B8F"
+   {:base00 "#F4F4F4" :base01 "#EAEAEA" :base02 "#D4D4D4" :base03 "#B0B0B0"
+   :base04 "#4F4F4F" :base05 "#181818" :base06 "#000000" :base07 "#007A7A"
+   :base08 "#006B8F" :base09 "#B25900" :base0A "#B02048" :base0B "#1D5FB8"
+   :base0C "#9E2A6B" :base0D "#2E7D32" :base0E "#6A3FA0" :base0F "#0E6B8F"
    :recolor :none})
 
 (define-theme :sepia
-  {:base00 "#F4ECD8"
-   :base01 "#EBE1C8"
-   :base02 "#DDD0B0"
-   :base03 "#B5A584"
-   :base04 "#5B4A38"
-   :base05 "#3B2F23"
-   :base06 "#241910"
-   :base07 "#007878"
-   :base08 "#286E75"
-   :base09 "#A65E00"
-   :base0A "#A8324C"
-   :base0B "#2D5F9A"
-   :base0C "#8F3A62"
-   :base0D "#3D6E3D"
-   :base0E "#6C458E"
-   :base0F "#2B6A88"
-   :recolor :sepia})
+   {:base00 "#F4ECD8" :base01 "#EBE1C8" :base02 "#DDD0B0"
+   :base03 "#B5A584" :base04 "#5B4A38" :base05 "#3B2F23" :base06 "#241910"
+   :base07 "#007878" :base08 "#286E75" :base09 "#A65E00" :base0A "#A8324C"
+   :base0B "#2D5F9A" :base0C "#8F3A62" :base0D "#3D6E3D" :base0E "#6C458E"
+   :base0F "#2B6A88" :recolor :sepia})
 
 # ---------- All v0.4 Standard Options ----------
 
@@ -551,6 +456,7 @@
 
 # 4b. REPL & Live Config
 (defopt :repl-welcome-message "REPL ready." {:doc "Greeting line displayed when a REPL session starts (empty disables banner)"})
+(defopt :repl-popup-ratio 0.7 {:doc "Fraction of the viewport kept for the document when REPL popup opens" :on-change nil})
 (defopt :repl-height 260 {:doc "Reserved height in pixels of the REPL popup pane" :on-change (fn [v] (when (number? v) (each fid (frame/window/list) (repl/display/height-set fid (math/round v)))))})
 
 # 5. EPUB Reflow & Typography
@@ -659,165 +565,51 @@
   (string cfg-home "/verso/init.janet"))
 
 (def config/default-init-template
-  ```# ~/.config/verso/init.janet — verso v0.4 configuration (reloaded via config/reload)
-# Call `(set-opt :key value)` to customize defaults cleanly.
-
-# ── 1. Theme & Base16 Colors ──────────────────────────────────────────────────
-# (set-opt :theme :dark)                           # :dark | :light | :sepia
-# (set-opt :toggle-themes [:dark :light])
-# (set-opt :dark-mode-contrast 1.0)                 # 0.5 .. 1.5
-# (set-opt :selection-color "")                     # Empty = default amber
-# (set-opt :hover-delay-ms 250)
-# (set-opt :ocr-min-drag 6)
-# (set-opt :ocr-fill-color "#ffaf0024")
-# (set-opt :ocr-border-color "#ffaf00f2")
-# (set-opt :base00 "#121212")                       # Viewport background (overrides default :theme)
-# (set-opt :base01 "#1c1c1c")                       # Bars, sidebar, cards, overlays
-# (set-opt :base02 "#2a2a2a")                       # Active rows, progress track, dividers
-# (set-opt :base03 "#3e3e3e")                       # Borders, muted icons, subtle rules
-# (set-opt :base04 "#9a9a9a")                       # Muted / secondary readable text
-# (set-opt :base05 "#e6e6e6")                       # Primary foreground text
-# (set-opt :base06 "#ffffff")                       # Bright emphasis / active titles
-# (set-opt :base07 "#00afaf")                       # Teal accent: active TOC, prefix key, toast
-# (set-opt :base08 "#5fd7d7")                       # Cyan accent: secondary counters
-# (set-opt :base09 "#ffaf00")                       # Amber accent: CARET, VISUAL, warnings
-# (set-opt :base0A "#ff5f87")                       # Red accent: error toasts
-# (set-opt :base0B "#5fafff")                       # Blue accent: progress bar, accents
-# (set-opt :base0C "#cfcfcf")                       # Soft light grey: minor chrome details
-# (set-opt :base0D "#5faf5f")                       # Green accent: subtle positive cues
-# (set-opt :base0E "#af87ff")                       # Purple accent: HINT
-# (set-opt :base0F "#b8b8b8")                       # Warm grey: secondary counters
-
-# ── 2. Typography & Spacing ───────────────────────────────────────────────────
-# (set-opt :ui-font-sans "Inter")
-# (set-opt :ui-font-mono "Helix Mono")
-# (set-opt :ui-font-size-title 14.5)
-# (set-opt :ui-font-size-body 13.5)
-# (set-opt :ui-font-size-meta 12)
-# (set-opt :ui-font-size-mono 12.5)
-# (set-opt :ui-log-font-size 16)
-# (set-opt :ui-font-size-small 11)                   # Section labels, group headers
-# (set-opt :ui-font-size-row 13)                     # Rows and popover text
-# (set-opt :ui-font-size-meta-small 11.5)            # Small metadata
-# (set-opt :ui-font-size-toast 14)                   # Toast text
-# (set-opt :ui-audio-icon-size 18)                   # Audio player button glyphs
-# (set-opt :ui-padding-scale 1.0)
-# (set-opt :ui-bar-height 28)
-# (set-opt :sidebar-width 260)
-# (set-opt :overlay-width 620)
-
-# ── 3. Chrome & Dashboard ─────────────────────────────────────────────────────
-# (set-opt :show-headerline true)
-# (set-opt :show-modeline true)
-# (set-opt :header-progress-mode :book)             # :book | :chapter
-# (set-opt :header-progress-ticks true)
-# (set-opt :headerline-format :default)
-# (set-opt :modeline-format :default)
-# (set-opt :startup-view :welcome)                  # :welcome | :library | :calibre | :session
-# (set-opt :dashboard-username "")                  # Empty reads $USER from environment
-# (set-opt :dashboard-accent-color "")              # Empty uses theme :base0B (#5fafff)
-
-# ── 4. Scrolling, Zoom & Page Layout ──────────────────────────────────────────
-# (set-opt :smooth-scroll true)
-# (set-opt :scroll-step 96)
-# (set-opt :move-screen-ratio 0.5)
-# (set-opt :default-fit-mode :best-fit)             # :best-fit | :fit-width | :fit-height | :fit-content | :original
-# (set-opt :zoom-step 1.15)
-# (set-opt :zoom-min 0.25)
-# (set-opt :zoom-max 5.0)
-# (set-opt :wheel-zoom-on-cursor true)
-
-# ── 4b. REPL ──────────────────────────────────────────────────────────────────
-# (set-opt :repl-welcome-message "REPL ready.")
-# (set-opt :repl-height 260)
-
-# ── 5. EPUB Layout ────────────────────────────────────────────────────────────
-# (set-opt :epub-page-width 680)
-# (set-opt :epub-page-height 900)
-# (set-opt :epub-font-size 16)
-# (set-opt :epub-font-family "serif")
-# (set-opt :epub-font-path "")                      # Path to .ttf / .otf font file
-# (set-opt :epub-line-height 1.5)
-# (set-opt :epub-margin-x "2rem")
-# (set-opt :epub-margin-y "1.5rem")
-# (set-opt :epub-text-align "left")
-# (set-opt :epub-ignore-publisher-css false)
-# (set-opt :epub-custom-css "")
-
-# ── 6. Comics (CBZ) ───────────────────────────────────────────────────────────
-# (set-opt :comic-disable-recolor true)
-# (set-opt :comic-default-fit-mode :best-fit)
-
-# ── 7. Search & Completion ────────────────────────────────────────────────────
-# (set-opt :search-case-mode :smart)                # :smart | :insensitive | :sensitive
-# (set-opt :search-regex false)
-# (set-opt :search-wrap true)
-# (set-opt :search-debounce-ms 200)
-# (set-opt :search-highlight-all true)
-# (set-opt :meta-style :compact)              # :full | :compact | :hidden
-# (set-opt :key-hints-delay-ms 280)
-
-# ── 8. Workspace Sessions, Auto-Reload & Zen ──────────────────────────────────
-# (set-opt :session-auto-restore false)
-# (set-opt :session-save-debounce-ms 1500)
-# (set-opt :auto-reload true)
-# (set-opt :auto-reload-debounce-ms 300)
-# (set-opt :zen-fullscreen true)
-
-# ── 9. Plugins, Yomitan, OCR & Analytics ──────────────────────────────────────
-# (set-opt :calibre-library-path "~/docs/books/kindle")   # Directory containing metadata.db
-# (set-opt :yomitan-dict-dir "~/.local/share/verso/yomitan")
-# (set-opt :yomitan-auto-download true)
-# (set-opt :yomitan-default-dicts @[
-#   {:id "jmdict-en" :name "JMdict (JA-EN)" :filename "JMdict_english_legacy.zip"
-#    :url "https://github.com/yomidevs/jmdict-yomitan/releases/latest/download/JMdict_english_legacy.zip"}
-#   {:id "kty-en-en" :name "Kaikki (EN-EN)" :filename "kty-en-en.zip"
-#    :url "https://pub-c3d38cca4dc2403b88934c56748f5144.r2.dev/releases/latest/kty-en-en.zip"}])
-# (set-opt :yomitan-auto-script-route true)
-# (set-opt :yomitan-max-results 8)
-# (set-opt :ocr-language "eng")
-# (set-opt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["「" "」"] ["『" "』"] ["«" "»"] ["‹" "›"]])
-# (set-opt :dialogue-dim-narration false)
-# (set-opt :analytics-min-dwell-sec 5)
-# (set-opt :analytics-max-dwell-sec 120)
-# (set-opt :default-pages-per-min 1.0)
-# (set-opt :magnifier-radius 120)                   # Circular lens radius (px)
-# (set-opt :magnifier-zoom 2.5)                     # Circular lens zoom multiplier
-# (set-opt :magnifier-border-width 2.0)             # Circular lens ring width (px)
-# (set-opt :magnifier-border-color nil)             # Hex color or nil for theme accent
-
-# ── 10. Discord Rich Presence ─────────────────────────────────────────────────
-# (set-opt :discord-rpc-enabled false)
-# (set-opt :discord-client-id "")                  # Discord Application Client ID
-# (set-opt :discord-show-title true)
-# (set-opt :discord-show-chapter true)
-# (set-opt :discord-show-page true)
-# (set-opt :discord-idle-text "On the dashboard")
-
-# ── 11. Offline Multi-Voice TTS ───────────────────────────────────────────────
-# (set-opt :tts-baker-cmd "verso-bake")
-# (set-opt :tts-audio-dir "")                      # Empty uses $XDG_CACHE_HOME/verso/tts
-# (set-opt :tts-db-path "")                        # Empty uses the default SQLite DB
-# (set-opt :tts-engine :pocket)                    # :pocket | :kitten
-# (set-opt :tts-model "")
-# (set-opt :tts-attribution-mode :llm)             # :llm | :heuristic | :narrator-only
-# (set-opt :tts-llm-endpoint "http://127.0.0.1:52625/v1")
-# (set-opt :tts-llm-model "")
+  ```
+# ~/.config/verso/init.janet — verso v0.4 configuration (reloaded via config/reload) # Call `(set-opt :key value)` to customize defaults cleanly.
+# (set-opt :theme :dark)                           # :dark | :light | :sepia # (set-opt :toggle-themes [:dark :light]) # (set-opt :dark-mode-contrast 1.0)                 # 0.5 .. 1.5
+# (set-opt :selection-color "")                     # Empty = default amber # (set-opt :hover-delay-ms 250) # (set-opt :ocr-min-drag 6) # (set-opt :ocr-fill-color "#ffaf0024")
+# (set-opt :ocr-border-color "#ffaf00f2") # (set-opt :base00 "#121212")                       # Viewport background (overrides default :theme)
+# (set-opt :base01 "#1c1c1c")                       # Bars, sidebar, cards, overlays # (set-opt :base02 "#2a2a2a")                       # Active rows, progress track, dividers
+# (set-opt :base03 "#3e3e3e")                       # Borders, muted icons, subtle rules # (set-opt :base04 "#9a9a9a")                       # Muted / secondary readable text
+# (set-opt :base05 "#e6e6e6")                       # Primary foreground text # (set-opt :base06 "#ffffff")                       # Bright emphasis / active titles
+# (set-opt :base07 "#00afaf")                       # Teal accent: active TOC, prefix key, toast # (set-opt :base08 "#5fd7d7")                       # Cyan accent: secondary counters
+# (set-opt :base09 "#ffaf00")                       # Amber accent: CARET, VISUAL, warnings # (set-opt :base0A "#ff5f87")                       # Red accent: error toasts
+# (set-opt :base0B "#5fafff")                       # Blue accent: progress bar, accents # (set-opt :base0C "#cfcfcf")                       # Soft light grey: minor chrome details
+# (set-opt :base0D "#5faf5f")                       # Green accent: subtle positive cues # (set-opt :base0E "#af87ff")                       # Purple accent: HINT
+# (set-opt :base0F "#b8b8b8")                       # Warm grey: secondary counters # (set-opt :ui-font-sans "Inter") # (set-opt :ui-font-mono "Helix Mono") # (set-opt :ui-font-size-title 14.5)
+# (set-opt :ui-font-size-body 13.5) # (set-opt :ui-font-size-meta 12) # (set-opt :ui-font-size-mono 12.5) # (set-opt :ui-log-font-size 16)
+# (set-opt :ui-font-size-small 11)                   # Section labels, group headers # (set-opt :ui-font-size-row 13)                     # Rows and popover text
+# (set-opt :ui-font-size-meta-small 11.5)            # Small metadata # (set-opt :ui-font-size-toast 14)                   # Toast text
+# (set-opt :ui-audio-icon-size 18)                   # Audio player button glyphs # (set-opt :ui-padding-scale 1.0) # (set-opt :ui-bar-height 28) # (set-opt :sidebar-width 260)
+# (set-opt :overlay-width 620) # (set-opt :show-headerline true) # (set-opt :show-modeline true) # (set-opt :header-progress-mode :book)             # :book | :chapter
+# (set-opt :header-progress-ticks true) # (set-opt :headerline-format :default) # (set-opt :modeline-format :default)
+# (set-opt :startup-view :welcome)                  # :welcome | :library | :calibre | :session # (set-opt :dashboard-username "")                  # Empty reads $USER from environment
+# (set-opt :dashboard-accent-color "")              # Empty uses theme :base0B (#5fafff) # (set-opt :smooth-scroll true) # (set-opt :scroll-step 96) # (set-opt :move-screen-ratio 0.5)
+# (set-opt :default-fit-mode :best-fit)             # :best-fit | :fit-width | :fit-height | :fit-content | :original # (set-opt :zoom-step 1.15) # (set-opt :zoom-min 0.25) # (set-opt :zoom-max 5.0)
+# (set-opt :wheel-zoom-on-cursor true) # (set-opt :repl-welcome-message "REPL ready.") # (set-opt :repl-height 260) # (set-opt :epub-page-width 680) # (set-opt :epub-page-height 900)
+# (set-opt :epub-font-size 16) # (set-opt :epub-font-family "serif") # (set-opt :epub-font-path "")                      # Path to .ttf / .otf font file # (set-opt :epub-line-height 1.5)
+# (set-opt :epub-margin-x "2rem") # (set-opt :epub-margin-y "1.5rem") # (set-opt :epub-text-align "left") # (set-opt :epub-ignore-publisher-css false) # (set-opt :epub-custom-css "")
+# (set-opt :comic-disable-recolor true) # (set-opt :comic-default-fit-mode :best-fit) # (set-opt :search-case-mode :smart)                # :smart | :insensitive | :sensitive
+# (set-opt :search-regex false) # (set-opt :search-wrap true) # (set-opt :search-debounce-ms 200) # (set-opt :search-highlight-all true)
+# (set-opt :meta-style :compact)              # :full | :compact | :hidden # (set-opt :key-hints-delay-ms 280) # (set-opt :session-auto-restore false) # (set-opt :session-save-debounce-ms 1500)
+# (set-opt :auto-reload true) # (set-opt :auto-reload-debounce-ms 300) # (set-opt :zen-fullscreen true) # (set-opt :calibre-library-path "~/docs/books/kindle")   # Directory containing metadata.db
+# (set-opt :yomitan-dict-dir "~/.local/share/verso/yomitan") # (set-opt :yomitan-auto-download true)
+# (set-opt :yomitan-default-dicts @[ #   {:id "jmdict-en" :name "JMdict (JA-EN)" :filename "JMdict_english_legacy.zip" #    :url "https://github.com/yomidevs/jmdict-yomitan/releases/latest/download/JMdict_english_legacy.zip"} #   {:id "kty-en-en" :name "Kaikki (EN-EN)" :filename "kty-en-en.zip" #    :url "https://pub-c3d38cca4dc2403b88934c56748f5144.r2.dev/releases/latest/kty-en-en.zip"}])
+# (set-opt :yomitan-auto-script-route true) # (set-opt :yomitan-max-results 8) # (set-opt :ocr-language "eng")
+# (set-opt :dialogue-quote-pairs @[["\"" "\""] ["“" "”"] ["「" "」"] ["『" "』"] ["«" "»"] ["‹" "›"]]) # (set-opt :dialogue-dim-narration false) # (set-opt :analytics-min-dwell-sec 5)
+# (set-opt :analytics-max-dwell-sec 120) # (set-opt :default-pages-per-min 1.0) # (set-opt :magnifier-radius 120)                   # Circular lens radius (px)
+# (set-opt :magnifier-zoom 2.5)                     # Circular lens zoom multiplier # (set-opt :magnifier-border-width 2.0)             # Circular lens ring width (px)
+# (set-opt :magnifier-border-color nil)             # Hex color or nil for theme accent # (set-opt :discord-rpc-enabled false)
+# (set-opt :discord-client-id "")                  # Discord Application Client ID # (set-opt :discord-show-title true) # (set-opt :discord-show-chapter true) # (set-opt :discord-show-page true)
+# (set-opt :discord-idle-text "On the dashboard") # (set-opt :tts-baker-cmd "verso-bake") # (set-opt :tts-audio-dir "")                      # Empty uses $XDG_CACHE_HOME/verso/tts
+# (set-opt :tts-db-path "")                        # Empty uses the default SQLite DB # (set-opt :tts-engine :pocket)                    # :pocket | :kitten # (set-opt :tts-model "")
+# (set-opt :tts-attribution-mode :llm)             # :llm | :heuristic | :narrator-only # (set-opt :tts-llm-endpoint "http://127.0.0.1:52625/v1") # (set-opt :tts-llm-model "")
 # (set-opt :tts-decision-model "")                 # Optional FLM decision model (e.g. "d3:mini")
-# (set-opt :tts-decision-endpoint "")              # Optional decision endpoint (empty uses :tts-llm-endpoint)
-# (set-opt :tts-narrator-voice "alba")
-# (set-opt :tts-default-speed 1.0)                 # 0.5 .. 3.0
-# (set-opt :tts-pause-dialogue-ms 180)
-# (set-opt :tts-pause-paragraph-ms 350)
-# (set-opt :tts-strict-llm false)
-# (set-opt :tts-reuse-spans false)
-# (set-opt :tts-span-cache true)
-# (set-opt :tts-dry-run false)
-# (set-opt :tts-force false)
-# (set-opt :tts-keep-attribution false)
-# (set-opt :tts-fresh-audio false)
-# (set-opt :tts-voice-pools @{:pocket @["alba" "fantine"] :kitten @["Eleanor" "Serena"]})
-# (set-opt :tts-speed-cycle @[1.0 1.25 1.5 1.75 2.0 0.75])
+# (set-opt :tts-decision-endpoint "")              # Optional decision endpoint (empty uses :tts-llm-endpoint) # (set-opt :tts-narrator-voice "alba")
+# (set-opt :tts-default-speed 1.0)                 # 0.5 .. 3.0 # (set-opt :tts-pause-dialogue-ms 180) # (set-opt :tts-pause-paragraph-ms 350) # (set-opt :tts-strict-llm false)
+# (set-opt :tts-reuse-spans false) # (set-opt :tts-span-cache true) # (set-opt :tts-dry-run false) # (set-opt :tts-force false) # (set-opt :tts-keep-attribution false)
+# (set-opt :tts-fresh-audio false) # (set-opt :tts-voice-pools @{:pocket @["alba" "fantine"] :kitten @["Eleanor" "Serena"]}) # (set-opt :tts-speed-cycle @[1.0 1.25 1.5 1.75 2.0 0.75])
 ```)
 
 (defn- mkdir-p [dir]

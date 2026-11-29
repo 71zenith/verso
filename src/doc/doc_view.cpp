@@ -1,4 +1,6 @@
 #include "doc/doc_view.hpp"
+
+#include <unordered_set>
 #include "core/worker_pool.hpp"
 #include "janet/helpers.hpp"
 #include "janet/vm.hpp"
@@ -1294,8 +1296,11 @@ static void lr_doc_view_size_allocate(GtkWidget *widget, int width, int height, 
     }
 }
 
+static std::unordered_set<LispReadDocView *> g_live_doc_views;
+
 static void lr_doc_view_finalize(GObject *obj) {
     auto *self = LR_DOC_VIEW(obj);
+    g_live_doc_views.erase(self);
     if (self->impl) {
         if (self->impl->tick_id != 0) {
             gtk_widget_remove_tick_callback(GTK_WIDGET(self), self->impl->tick_id);
@@ -1369,6 +1374,7 @@ namespace lr {
 
 GtkWidget *lr_doc_view_new(BufId buf_id, PaneId pane_id) {
     auto *view = LR_DOC_VIEW(g_object_new(LR_TYPE_DOC_VIEW, nullptr));
+    g_live_doc_views.insert(view);
     view->impl->buf_id = buf_id;
     view->impl->pane_id = pane_id;
     if (auto buf = App::instance().get_buffer(buf_id)) {
@@ -1388,6 +1394,12 @@ GtkWidget *lr_doc_view_new(BufId buf_id, PaneId pane_id) {
 void lr_doc_view_invalidate(LispReadDocView *view) {
     if (!view || !view->impl) return;
     gtk_widget_queue_draw(GTK_WIDGET(view));
+}
+
+void lr_doc_view_invalidate_all() {
+    for (auto *view : g_live_doc_views) {
+        if (GTK_IS_WIDGET(view)) gtk_widget_queue_draw(GTK_WIDGET(view));
+    }
 }
 
 void lr_doc_view_goto(LispReadDocView *view, int page_1b, double y_offset_ratio) {

@@ -286,13 +286,14 @@ extern "C" Janet cfun_frame_serialize(int32_t argc, Janet *argv) {
 // ---------- pane/* ----------
 
 extern "C" Janet cfun_pane_split(int32_t argc, Janet *argv) {
-    janet_arity(argc, 2, 3);
+    janet_arity(argc, 2, 4);
     PaneId pid = janet_getuinteger64(argv, 0);
     const char *dir = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
     BufId buf_id = (argc >= 3 && !janet_checktype(argv[2], JANET_NIL)) ? janet_getuinteger64(argv, 2) : 0;
+    double ratio = (argc >= 4 && !janet_checktype(argv[3], JANET_NIL)) ? janet_getnumber(argv, 3) : 0.5;
     return jhelp::safe_cfun([&]() -> Janet {
         bool horiz = std::string(dir ? dir : "") == "horizontal";
-        PaneId np = App::instance().split_pane(pid, horiz, buf_id);
+        PaneId np = App::instance().split_pane(pid, horiz, buf_id, ratio);
         return np ? jhelp::make_id(np) : janet_wrap_nil();
     });
 }
@@ -2721,7 +2722,7 @@ const JanetReg frame_test_cfuns[] = {
 };
 
 const JanetReg pane_cfuns[] = {
-    {"layout/split", cfun_pane_split, "(pane/layout/split pane-id :horizontal|:vertical &opt buf-id)"},
+    {"layout/split", cfun_pane_split, "(pane/layout/split pane-id :horizontal|:vertical &opt buf-id first-ratio)"},
     {"layout/close", cfun_pane_close, "(pane/layout/close pane-id)"},
     {"layout/close-others", cfun_pane_close_others, "(pane/layout/close-others pane-id)"},
     {"layout/balance", cfun_pane_balance, "(pane/layout/balance &opt frame-id)"},

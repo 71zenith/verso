@@ -38,7 +38,7 @@ struct OverlayItem {
 class OverlayPanel {
 public:
     OverlayPanel();
-    ~OverlayPanel();
+    ~OverlayPanel() = default;
 
     GtkWidget *widget() const { return root_; }
     bool is_open() const { return mode_ != OverlayMode::None; }

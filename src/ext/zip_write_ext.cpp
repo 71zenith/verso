@@ -117,7 +117,8 @@ static void write_zip(const std::string &path, const std::vector<ZipWriteEntry> 
         }
     }
     // zip_close writes the archive; release the unique_ptr first so it runs.
-    owner.release();
+    zip_t *owned = owner.release();
+    (void)owned;
     if (zip_close(za) != 0) {
         zip_discard(za);
         throw std::runtime_error("zip/archive/create: failed to finalize " + path);

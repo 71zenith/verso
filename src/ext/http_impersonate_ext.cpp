@@ -1,4 +1,4 @@
-// HTTP via curl-impersonate: fingerprint-only by default; link as a shared lib so its BoringSSL coexists with system OpenSSL.
+// http/request/send — async HTTP via system libcurl (OpenSSL).
 
 #include "ext/extensions.hpp"
 #include "core/jobs.hpp"
@@ -28,28 +28,6 @@
 namespace lr {
 namespace {
 
-// Profiles map to the linked curl-impersonate targets; extend here, not in Janet.
-struct Profile {
-    const char *name;
-    const char *curl_impersonate_target;
-};
-
-static const Profile kProfiles[] = {
-    {"chrome", "chrome124"},   // default: a recent Chrome target present in all builds
-    {"chrome124", "chrome124"},
-    {"chrome120", "chrome120"},
-    {"firefox", "firefox"},
-    {"firefox133", "firefox133"},
-    {"safari", "safari17_0"},
-};
-
-static const char *resolve_profile(const std::string &name) {
-    for (const auto &p : kProfiles) {
-        if (name == p.name) return p.curl_impersonate_target;
-    }
-    return nullptr;
-}
-
 // Mix entropy into .part paths: job ids alone are predictable.
 static std::string random_hex() {
     std::random_device rd;
@@ -72,7 +50,6 @@ struct AsyncCtx {
     std::string body;
     std::string output_path;
     long timeout_ms = 30000;
-    bool default_headers = false;
 };
 
 static size_t header_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
@@ -134,7 +111,7 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
         wc->bytes_written += static_cast<int64_t>(n);
     } else if (wc->body) {
         // Bound in-memory responses; downloads go straight to a file instead.
-        constexpr size_t kMaxBodyBytes = 64u * 1024u * 1024u;
+        constexpr size_t kMaxBodyBytes = size_t{64} * 1024 * 1024;
         if (wc->body->size() + n > kMaxBodyBytes) return 0;
         wc->body->append(ptr, n);
         wc->bytes_written += static_cast<int64_t>(n);
@@ -165,14 +142,8 @@ extern "C" Janet cfun_http_impersonate_request(int32_t argc, Janet *argv) {
         auto url_opt = jhelp::opt_string_field(opts, "url");
         if (!url_opt || url_opt->empty()) throw std::runtime_error("http/request/send: :url required");
 
-        auto profile_opt = jhelp::opt_string_field(opts, "profile");
-        std::string profile_name = profile_opt ? *profile_opt : "chrome";
-        const char *target = resolve_profile(profile_name);
-        if (!target) throw std::runtime_error("http/request/send: unknown profile " + profile_name);
-
         AsyncCtx ctx;
         ctx.url = *url_opt;
-        if (auto dh = jhelp::opt_bool_field(opts, "default-headers")) ctx.default_headers = *dh;
         if (auto m = jhelp::opt_string_field(opts, "method")) {
             ctx.method = *m;
             std::transform(ctx.method.begin(), ctx.method.end(), ctx.method.begin(),
@@ -202,7 +173,11 @@ extern "C" Janet cfun_http_impersonate_request(int32_t argc, Janet *argv) {
                 if (janet_checktype(kvs[i].key, JANET_NIL)) continue;
                 std::string k = jhelp::to_std_string(kvs[i].key);
                 std::string v = jhelp::to_std_string(kvs[i].value);
-                if (!k.empty()) ctx.headers.push_back(k + ": " + v);
+                if (!k.empty()) {
+                    std::string &h = ctx.headers.emplace_back(k);
+                    h += ": ";
+                    h += v;
+                }
             }
         }
 
@@ -211,8 +186,9 @@ extern "C" Janet cfun_http_impersonate_request(int32_t argc, Janet *argv) {
         ctx.on_error_id = store.store(jhelp::opt_field(opts, "on-error"));
         ctx.on_chunk_id = store.store(jhelp::opt_field(opts, "on-chunk"));
         ctx.job_id = JobRegistry::instance().create_job("http: " + ctx.url);
+        const auto job_id = ctx.job_id;
 
-        App::instance().worker_pool().post_background([ctx = std::move(ctx), target]() mutable {
+        App::instance().worker_pool().post_background([ctx = std::move(ctx)]() mutable {
             CURL *curl = curl_easy_init();
             if (!curl) {
                 fail_on_main(ctx.job_id, ctx.on_done_id, ctx.on_error_id, ctx.on_chunk_id,
@@ -220,16 +196,7 @@ extern "C" Janet cfun_http_impersonate_request(int32_t argc, Janet *argv) {
                 return;
             }
 
-            // Fingerprint-only by default; :default-headers opts into browser headers.
-            CURLcode rc = curl_easy_impersonate(curl, target, ctx.default_headers ? 1 : 0);
-            if (rc != CURLE_OK) {
-                std::string err = std::string("impersonation setup failed: ") + curl_easy_strerror(rc);
-                curl_easy_cleanup(curl);
-                fail_on_main(ctx.job_id, ctx.on_done_id, ctx.on_error_id, ctx.on_chunk_id, err);
-                return;
-            }
-
-            // CURLOPT_ACCEPT_ENCODING="" enables transparent decoding so handlers never see raw gzip/br/zstd.
+            // Transparently decode compressed responses so handlers never see raw gzip/br/zstd.
             curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
             curl_easy_setopt(curl, CURLOPT_URL, ctx.url.c_str());
             curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -298,7 +265,7 @@ extern "C" Janet cfun_http_impersonate_request(int32_t argc, Janet *argv) {
                 }
             }
 
-            rc = curl_easy_perform(curl);
+            CURLcode rc = curl_easy_perform(curl);
             long status = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 
@@ -346,10 +313,10 @@ extern "C" Janet cfun_http_impersonate_request(int32_t argc, Janet *argv) {
                                    body = std::move(body),
                                    resp_headers = std::move(resp_headers),
                                    is_download = !ctx.output_path.empty()]() {
-                auto &store = MainCallbackStore::instance();
-                store.erase(on_chunk_id);
-                JanetRoot done_cb = store.take(on_done_id);
-                JanetRoot err_cb = store.take(on_error_id);
+                auto &callbacks = MainCallbackStore::instance();
+                callbacks.erase(on_chunk_id);
+                JanetRoot done_cb = callbacks.take(on_done_id);
+                JanetRoot err_cb = callbacks.take(on_error_id);
 
                 if (!err.empty()) {
                     JobRegistry::instance().fail(job_id, err);
@@ -381,19 +348,17 @@ extern "C" Janet cfun_http_impersonate_request(int32_t argc, Janet *argv) {
             });
         });
 
-        return jhelp::make_id(ctx.job_id);
+        return jhelp::make_id(job_id);
     });
 }
 
 const JanetReg http_impersonate_cfuns[] = {
-    {"request/send", cfun_http_impersonate_request,     "(http/request/send opts)\nAsync HTTP request using a curl-impersonate browser TLS/HTTP fingerprint.\n"
-     "Opts: :url (required), :profile (default \"chrome\"), :method, :body,\n"
-     ":output-path, :timeout-ms (100..604800000, default 30000 / 300000 for\n"
-     "downloads), :headers (table), :default-headers (bool, default false),\n"
+    {"request/send", cfun_http_impersonate_request,
+     "(http/request/send opts)\nAsync HTTP request using system libcurl.\n"
+     "Opts: :url (required), :method, :body, :output-path, :timeout-ms\n"
+     "(100..604800000, default 30000 / 300000 for downloads), :headers (table),\n"
      ":on-chunk(str), :on-done(resp), :on-error(err).\n"
-     "By default only the fingerprint is applied: no browser Accept/User-Agent/\n"
-     "Accept-Encoding headers are injected. :default-headers true opts into the\n"
-     "browser default header set. Compressed responses are decoded transparently.\n"
+     "Compressed responses are decoded transparently.\n"
      "resp: {:status :headers :body} or {:status :path :bytes} for downloads."},
     {nullptr, nullptr, nullptr},
 };

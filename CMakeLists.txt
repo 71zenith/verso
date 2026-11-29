@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
-project(verso VERSION 0.5.0 LANGUAGES C CXX)
+set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+project(verso VERSION 0.6.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -89,6 +90,9 @@ target_include_directories(verso_core PUBLIC
 target_compile_options(verso_core PRIVATE
   -Wall
   -Wextra
+  -Wformat=2
+  -Wnull-dereference
+  -Wshadow
   -Wno-unused-parameter
 )
 

@@ -42,14 +42,15 @@ struct LayoutSnap {
 class PaneTree {
 public:
     PaneTree() = default;
-    ~PaneTree();
+    ~PaneTree() = default;
 
     void init_root(GtkWidget *workspace_box, FrameId frame_id, PaneId pane_id, BufId buf_id);
     PaneNode *find_pane(PaneId pane_id);
     PaneId first_pane_id() const;
     void collect_panes(std::vector<PaneId> &out) const;
 
-    bool split_pane(PaneId target_pane_id, bool horizontal_split, PaneId new_pane_id, BufId new_buf_id);
+    bool split_pane(PaneId target_pane_id, bool horizontal_split, PaneId new_pane_id, BufId new_buf_id,
+                    double first_ratio = 0.5);
     bool close_pane(PaneId target_pane_id, PaneId &fallback_focus);
     bool close_others(PaneId keep_pane_id);
     void balance();

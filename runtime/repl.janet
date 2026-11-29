@@ -245,7 +245,9 @@
   (def fid (frame/window/current))
   (def pid (pane/focus/current))
   (when (and fid pid buf-id)
-    (if-let [npid (pane/layout/split pid (or dir :horizontal))]
+    (def ratio (if (= (or dir :horizontal) :horizontal)
+                 (or (get-opt :repl-popup-ratio 0.7) 0.7) 0.5))
+    (if-let [npid (pane/layout/split pid (or dir :horizontal) nil ratio)]
       (do
         (pane/buffer/set npid buf-id)
         (pane/focus/id npid)

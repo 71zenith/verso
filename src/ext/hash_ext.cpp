@@ -45,7 +45,7 @@ static std::array<uint8_t, 32> sha256(const uint8_t *msg, size_t len,
         if (!state) {
             h[i] = kIV[i];
         } else {
-            const uint8_t *s = state + 4 * i;
+            const uint8_t *s = state + size_t{4} * i;
             h[i] = (uint32_t(s[0]) << 24) | (uint32_t(s[1]) << 16) |
                    (uint32_t(s[2]) << 8) | uint32_t(s[3]);
         }
@@ -61,9 +61,10 @@ static std::array<uint8_t, 32> sha256(const uint8_t *msg, size_t len,
     for (size_t off = 0; off < buf.size(); off += 64) {
         uint32_t w[64];
         for (int i = 0; i < 16; ++i) {
-            w[i] = (uint32_t(buf[off + 4 * i]) << 24) |
-                   (uint32_t(buf[off + 4 * i + 1]) << 16) |
-                   (uint32_t(buf[off + 4 * i + 2]) << 8) | uint32_t(buf[off + 4 * i + 3]);
+            const size_t base = off + size_t{4} * i;
+            w[i] = (uint32_t(buf[base]) << 24) |
+                   (uint32_t(buf[base + 1]) << 16) |
+                   (uint32_t(buf[base + 2]) << 8) | uint32_t(buf[base + 3]);
         }
         for (int i = 16; i < 64; ++i) {
             uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
@@ -87,10 +88,11 @@ static std::array<uint8_t, 32> sha256(const uint8_t *msg, size_t len,
     }
     std::array<uint8_t, 32> out{};
     for (int i = 0; i < 8; ++i) {
-        out[4 * i] = uint8_t(h[i] >> 24);
-        out[4 * i + 1] = uint8_t(h[i] >> 16);
-        out[4 * i + 2] = uint8_t(h[i] >> 8);
-        out[4 * i + 3] = uint8_t(h[i]);
+        const size_t base = size_t{4} * i;
+        out[base] = uint8_t(h[i] >> 24);
+        out[base + 1] = uint8_t(h[i] >> 16);
+        out[base + 2] = uint8_t(h[i] >> 8);
+        out[base + 3] = uint8_t(h[i]);
     }
     return out;
 }
@@ -129,7 +131,7 @@ static JanetBuffer *decode_hex(const uint8_t *s, int32_t len) {
 }
 
 
-enum class Alphabet { Standard, Url };
+enum class Alphabet : uint8_t { Standard, Url };
 
 static const char *alphabet_str(Alphabet a) {
     return a == Alphabet::Standard

@@ -6,7 +6,6 @@
 #include <gdk-pixbuf/gdk-pixbuf.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -14,7 +13,6 @@
 namespace lr {
 
 struct ListItemImpl {
-    std::string id;
     std::string section;
     std::string title;
     std::string sub;
@@ -26,7 +24,6 @@ struct ListItemImpl {
 };
 
 struct SectionBlock {
-    std::string name;
     GtkWidget *flow = nullptr;
     int start_flat = 0;
     int count = 0;
@@ -37,11 +34,9 @@ struct SectionCardRef {
     GtkWidget *child = nullptr;
     int section_idx = 0;
     int local_idx = 0;
-    guint flat_idx = 0;
 };
 
 struct ListViewImpl {
-    LispReadListView *widget = nullptr;
     BufId buf_id = 0;
     PaneId pane_id = 0;
 
@@ -479,7 +474,6 @@ void build_sectioned_view(ListViewImpl *impl, const BufferModel *buf, bool is_gr
 
         int sec_idx = static_cast<int>(impl->sections.size());
         SectionBlock blk;
-        blk.name = sec_name;
         blk.flow = flow;
         blk.start_flat = static_cast<int>(sec_start);
         blk.count = static_cast<int>(sec_items.size());
@@ -503,7 +497,6 @@ void build_sectioned_view(ListViewImpl *impl, const BufferModel *buf, bool is_gr
             cref.child = fbc ? GTK_WIDGET(fbc) : nullptr;
             cref.section_idx = sec_idx;
             cref.local_idx = local;
-            cref.flat_idx = flat;
             impl->section_cards.push_back(cref);
 
             g_object_unref(item);
@@ -654,7 +647,6 @@ static void lr_list_view_class_init(LispReadListViewClass *klass) {
 
 static void lr_list_view_init(LispReadListView *self) {
     self->impl = new lr::ListViewImpl();
-    self->impl->widget = self;
 
     gtk_orientable_set_orientation(GTK_ORIENTABLE(self), GTK_ORIENTATION_VERTICAL);
     gtk_widget_set_hexpand(GTK_WIDGET(self), TRUE);
@@ -672,7 +664,7 @@ static void lr_list_view_init(LispReadListView *self) {
 
 namespace lr {
 
-LispReadListItem *lr_list_item_new(const std::string &id,
+LispReadListItem *lr_list_item_new(const std::string & /*id*/,
                                    const std::string &title,
                                    const std::string &sub,
                                    const std::string &meta,
@@ -681,7 +673,6 @@ LispReadListItem *lr_list_item_new(const std::string &id,
                                    Janet raw_item,
                                    const std::string &section) {
     auto *item = LR_LIST_ITEM(g_object_new(LR_TYPE_LIST_ITEM, nullptr));
-    item->impl->id = id;
     item->impl->section = section;
     item->impl->title = title;
     item->impl->sub = sub;
@@ -702,11 +693,6 @@ GtkWidget *lr_list_view_new(BufId buf_id, PaneId pane_id) {
     view->impl->pane_id = pane_id;
     rebuild_inner_view(view->impl);
     return GTK_WIDGET(view);
-}
-
-void lr_list_view_sync_layout(LispReadListView *view) {
-    if (!view || !view->impl) return;
-    rebuild_inner_view(view->impl);
 }
 
 void lr_list_view_move_selection(LispReadListView *view, int delta) {

@@ -223,7 +223,6 @@ private:
     GtkWidget *audio_play_btn_ = nullptr;
     GtkWidget *audio_seek_area_ = nullptr;
     GtkWidget *audio_time_lbl_ = nullptr;
-    GtkWidget *audio_duration_lbl_ = nullptr;
     GtkWidget *audio_speaker_lbl_ = nullptr;
     GtkWidget *audio_speed_btn_ = nullptr;
     bool audio_bar_visible_ = false;

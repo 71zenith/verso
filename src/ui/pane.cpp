@@ -38,10 +38,6 @@ void replace_container_child(GtkWidget *parent_container, GtkWidget *old_child, 
 
 } // namespace
 
-PaneTree::~PaneTree() {
-    root_.reset();
-}
-
 std::unique_ptr<PaneNode> PaneTree::create_leaf(FrameId frame_id, PaneId pane_id, BufId buf_id) {
     auto leaf = std::make_unique<PaneNode>();
     leaf->is_leaf = true;
@@ -260,7 +256,8 @@ bool PaneTree::redo(PaneId &out_focus) {
     return true;
 }
 
-bool PaneTree::split_pane(PaneId target_pane_id, bool horizontal_split, PaneId new_pane_id, BufId new_buf_id) {
+bool PaneTree::split_pane(PaneId target_pane_id, bool horizontal_split, PaneId new_pane_id, BufId new_buf_id,
+                          double first_ratio) {
     push_undo();
     auto find_parent_and_split = [&](auto &self,
                                      std::unique_ptr<PaneNode> &slot,
@@ -309,7 +306,10 @@ bool PaneTree::split_pane(PaneId target_pane_id, bool horizontal_split, PaneId n
                 extent = horizontal_split ? dh : dw;
             }
         }
-        if (extent > 40) gtk_paned_set_position(GTK_PANED(split->paned), extent / 2);
+        if (extent > 40) {
+            double r = std::clamp(first_ratio, 0.1, 0.9);
+            gtk_paned_set_position(GTK_PANED(split->paned), std::clamp(static_cast<int>(extent * r), 80, std::max(80, extent - 80)));
+        }
 
         slot = std::move(split);
         replace_container_child(parent_container, nullptr, slot->paned, is_first_child);

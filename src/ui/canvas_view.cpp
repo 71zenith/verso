@@ -1,4 +1,6 @@
 #include "ui/canvas_view.hpp"
+
+#include <unordered_set>
 #include "core/worker_pool.hpp"
 #include "janet/helpers.hpp"
 #include "janet/vm.hpp"
@@ -190,7 +192,10 @@ static void lr_canvas_view_size_allocate(GtkWidget *widget, int width, int heigh
     }
 }
 
+static std::unordered_set<LispReadCanvasView *> g_live_canvas_views;
+
 static void lr_canvas_view_finalize(GObject *obj) {
+    g_live_canvas_views.erase(LR_CANVAS_VIEW(obj));
     auto *self = LR_CANVAS_VIEW(obj);
     delete self->impl;
     self->impl = nullptr;
@@ -229,12 +234,19 @@ GtkWidget *lr_canvas_view_new(BufId buf_id, PaneId pane_id) {
     auto *view = LR_CANVAS_VIEW(g_object_new(LR_TYPE_CANVAS_VIEW, nullptr));
     view->impl->buf_id = buf_id;
     view->impl->pane_id = pane_id;
+    g_live_canvas_views.insert(view);
     return GTK_WIDGET(view);
 }
 
 void lr_canvas_view_invalidate(LispReadCanvasView *view) {
     if (view && GTK_IS_WIDGET(view)) {
         gtk_widget_queue_draw(GTK_WIDGET(view));
+    }
+}
+
+void lr_canvas_view_invalidate_all() {
+    for (auto *view : g_live_canvas_views) {
+        if (GTK_IS_WIDGET(view)) gtk_widget_queue_draw(GTK_WIDGET(view));
     }
 }
 

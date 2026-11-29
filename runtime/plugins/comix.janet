@@ -8,17 +8,20 @@
 (import config :prefix "")
 
 # ---------------------------------------------------------------------------
-# Key material (1088 bytes derived from comix.to's client bundle)
+# Site identity and runtime-derived key state
 # ---------------------------------------------------------------------------
 
-(def comix/key-b64
-  "ZzMmlMEANFXj07QYf9xJfECU+HzmmCY99az0TlJUcmQ44Gw7iJXeDqPbYrNJRv8TmSZ6zwEp7496DP0qzbbwlECGTXYdU85Ggl+IOWeEyfrQlJGSQZNyluBeNOhMBbPizz6UW/srnWXX52nM2OoNGxqC7xiq8BvcB8a0r1m6RQc6LVTBeQoWNYz5C9LMwsBqImXV89Qpe2JKYS5I1WAKaMqcnzmWO55wPoj54K8n9HbdVUQRdR2+0lcnxCU4F+Fi8iriMfy/ysmDwQRoEtX9wcDPDKICplOtBYoGlFZuDC6ZzYVyeQCLfiOWbNTd+vGRhs4ilSZTBCSUGTOMY4/f6Otl7ysuxKUACF+jqj5kxWnSCC2htjPUZexh3UDrotV+76iJ+KNI0JzgPUQuPrAHkJBfIE9dHL3+7iF0H8rxDiNT2mxvlzFarZ8Dtn6MwgPB4CGoRgsk6/Um0IC2yUMzZzec1i/My2HF/BLYGEGwZFX5a/HBi1kfsWL1jX8X2g1hD4mtA6oeckV1VGkGAJbMNkjXZvFjaTf7g0LgJgckZpiJYeIeVmlGLujeDvKrd06LX2+4JC8HIyyQFdKDdG/SWht66xSlFkVgI1s7DZMe0utqyTXXTFpqQc2yRL6EP4vkXf/hQhGhn06t4k8Lyn3QNp/al/CKkJk8f6u7PTOad8Fl6s6kTTSPOIJHzxYbY/abWqdcTZJSQXCbvYj7IYlSLxnpxH+QY//h+61iuTAD6JmnqSNZGvi2+WBlSDfXWgm/27P+vPecnbM4wtAKbDYhPwuNXDk9SsClQqa1VC8Ir3MAznejiKbAKjlkMWWrFMU0UDdaWLm6ZbeAtU0GYuts0CReHJHmYCvLI42yBV/w4tlHnOtPQeFhv8lQWpnLhbLIUH0SdB2DxYq/kjVPHWoahydJ9dRQlYqAehdhnYItay+VdMuTlIsPJHmc3bqU92NxfOF7qFEImWbEbF4Sn4D81mUW2mkxzFufOaQkgDOWEi5UlnNfwXxb7LpUJ9fuZYB08MWfAUNPPKd3bbMP3UL2X1IedVvMMtQ16SvZpPVvLPScpStG73D1iLtdhkLc+9IrQjRpAly2YJn5ZDQPCiIM6uHpeePmwloe3B6UsVT1Li6nzgtHMkAjRmJg/qdV3DyPH78bbEe08h1nFzr1y/4voGEJ8RhFgdAkAvUC2SavAz39fiGP2yMJUlUV6RQVL6SMhPBVBvR/JxlGxM+XAp0kitl4EtLLGRa51i8Ysx2ecCumHiKTpjdQB88JZgV0QkrePIi22lYvodKGUDkWX0ot9/BVxW2sTScd2V8iZLb0oezc8JD77vj6rUF2L8Z52z8KrJ9DUaP+TdRDHfF0fsmBXpg9F5y2tG/EmfXh2mvzxi+8cwlcbm0rAHqN9saF8QmBXHqmc4er5Mj2HntTPWPCA780f91ZExabmlud58RWKmw=")
-
-(def comix/key (encoding/base64/decode comix/key-b64 {:alphabet :standard}))
 (def comix/api-base "https://comix.to/api/v1")
+(def comix/site-base "https://comix.to")
+(def comix/key-cache-file "~/.cache/verso/comix/key-cache.json")
 (def comix/ua
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
 (def comix/hex-digits "0123456789ABCDEF")
+
+(var comix/key nil)
+(var comix/kid nil)
+(var comix/key-waiters @[])
+(var comix/key-loading false)
 
 (defopt :comix-cache-dir "~/.cache/verso/comix"
         {:doc "Cache directory for downloaded comix.to CBZ chapters"})
@@ -30,6 +33,8 @@
         {:doc "Number of comix.to page images downloaded concurrently"})
 (defopt :comix-retries 3
         {:doc "Retries per failed comix.to page image before giving up"})
+(defopt :comix-download-dir "~/Downloads/comix"
+        {:doc "Directory for comix.to chapters saved without opening"})
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -124,6 +129,339 @@
      :on-select on-select}))
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Runtime key derivation. The site builds its 1088-byte key from shards in its
+# public JS bundle and rotates both key and token prefix on release. We derive
+# the same values from the live bundle and cache the result; a `key_retired`
+# response invalidates the cache and re-derives.
+# ---------------------------------------------------------------------------
+
+(defn- comix/hex-val [c]
+  (cond
+    (and (>= c 48) (<= c 57)) (- c 48)
+    (and (>= c 97) (<= c 102)) (+ (- c 97) 10)
+    (and (>= c 65) (<= c 70)) (+ (- c 65) 10)
+    true nil))
+
+(defn- comix/bundle-b64-decode [s]
+  # The bundle's alphabet is the standard one with upper/lower cases swapped.
+  (def out @"")
+  (var acc 0)
+  (var bits 0)
+  (each c s
+    (def v (cond
+             (and (>= c 97) (<= c 122)) (- c 97)
+             (and (>= c 65) (<= c 90)) (+ (- c 65) 26)
+             (and (>= c 48) (<= c 57)) (+ (- c 48) 52)
+             (= c 43) 62
+             (= c 47) 63
+             true nil))
+    (when (and (not (nil? v)) (>= v 0))
+      (set acc (bor (blshift acc 6) v))
+      (+= bits 6)
+      (when (>= bits 8)
+        (-= bits 8)
+        (buffer/push-byte out (band (brshift acc bits) 255)))))
+  (string out))
+
+(defn- comix/percent-decode [s]
+  (def out @"")
+  (var i 0)
+  (while (< i (length s))
+    (def c (get s i))
+    (if (and (= c 37) (< (+ i 2) (length s)))
+      (let [hi (comix/hex-val (get s (+ i 1)))
+            lo (comix/hex-val (get s (+ i 2)))]
+        (if (and hi lo)
+          (do (buffer/push-byte out (+ (* hi 16) lo)) (+= i 3))
+          (do (buffer/push-byte out c) (++ i))))
+      (do (buffer/push-byte out c) (++ i))))
+  (string out))
+
+(defn- comix/j-string [table idx]
+  (def k (- idx 175))
+  (if (and (>= k 0) (< k (length table)))
+    (comix/percent-decode (comix/bundle-b64-decode (get table k)))
+    ""))
+
+(defn- comix/parse-int-prefix [s]
+  (def out @"")
+  (var i 0)
+  (while (and (< i (length s)) (comix/digit? (get s i)))
+    (buffer/push-byte out (get s i))
+    (++ i))
+  (if (zero? (length out)) 0 (scan-number (string out))))
+
+(defn- comix/match-end [s start open close]
+  (var depth 0)
+  (var i start)
+  (var result nil)
+  (while (and (< i (length s)) (nil? result))
+    (def c (get s i))
+    (cond
+      (= c open) (++ depth)
+      (= c close) (do (-- depth) (when (zero? depth) (set result i))))
+    (++ i))
+  result)
+
+(defn comix/parse-string-table [js]
+  (def start (string/find "function e()" js))
+  (when (nil? start) (error "comix.to bundle: no string table"))
+  (def open (string/find "{" js start))
+  (def close (comix/match-end js open 123 125))
+  (when (nil? close) (error "comix.to bundle: bad string table"))
+  (def body (string/slice js start (+ close 1)))
+  (def a (string/find "const uz=[" body))
+  (def b (string/find "];return" body))
+  (when (or (nil? a) (nil? b)) (error "comix.to bundle: no string array"))
+  (json/value/decode (string/slice body (+ a (length "const uz=[")) b)))
+
+(defn- comix/rotated-table [js]
+  (var table (comix/parse-string-table js))
+  (def idx @[647 1400 952 935 1003 1115 1356 509 799 1296])
+  (var found false)
+  (for _ 0 (+ (length table) 1)
+    (def nums (map (fn [i] (comix/parse-int-prefix (comix/j-string table i))) idx))
+    (def value
+      (+ (* (nums 0) (/ (nums 1) 2))
+         (- (/ (nums 2) 3)) (- (/ (nums 3) 4))
+         (- (* (/ (nums 4) 5) (/ (nums 5) 6)))
+         (- (* (/ (nums 6) 7) (/ (nums 7) 8)))
+         (/ (nums 8) 9) (/ (nums 9) 10)))
+    (when (< (math/abs (- value 139951)) 0.000001)
+      (set found true)
+      (break))
+    (array/push table (array/remove table 0)))
+  (unless found (error "comix.to bundle: checksum not found"))
+  table)
+
+(defn- comix/number-after [s token]
+  (when-let [i (string/find token s)]
+    (def start (+ i (length token)))
+    (var end start)
+    (while (and (< end (length s)) (comix/digit? (get s end))) (++ end))
+    (if (> end start) (scan-number (string/slice s start end)) nil)))
+
+(defn- comix/extract-shards [js jstr]
+  (def shards @{})
+  (var pos 0)
+  (while (set pos (string/find "Bj[d4(" js pos))
+    (def close (string/find ")" js pos))
+    (when close
+      (def kidx (scan-number (string/slice js (+ pos (length "Bj[d4(")) close)))
+      (def eq (string/find "=" js close))
+      (when eq
+        (def rest (string/slice js (+ eq 1)))
+        (cond
+          (string/has-prefix? "[" rest)
+          (let [end (comix/match-end rest 0 91 93)]
+            (when end
+              (def vals (map scan-number (filter |(not (empty? (string/trim $)))
+                                              (string/split "," (string/slice rest 1 end)))))
+              (put shards kidx vals)
+              (set pos (+ eq 1 end 1))))
+          (string/has-prefix? "d4(" rest)
+          (let [end (string/find ")" rest)]
+            (when end
+              (put shards kidx (jstr (scan-number (string/slice rest 3 end))))
+              (set pos (+ eq 1 end 1))))
+          true
+          (set pos (+ eq 1))))))
+  shards)
+
+(defn- comix/extract-objects [js jstr]
+  (def objs @{})
+  (var pos 0)
+  (while (set pos (string/find ".id=d4(" js pos))
+    (def close (string/find ")" js pos))
+    (when close
+      (var s (- pos 1))
+      (while (and (>= s 0)
+                  (let [c (get js s)]
+                    (or (comix/digit? c)
+                        (and (>= c 97) (<= c 122))
+                        (and (>= c 65) (<= c 90))
+                        (= c 95))))
+        (-- s))
+      (def name (string/slice js (+ s 1) pos))
+      (def seg-end (or (string/find ";" js close) (length js)))
+      (def seg (string/slice js close seg-end))
+      (def off (comix/number-after seg "d4(369)]="))
+      (def mask (comix/number-after seg "d4(1375)]="))
+      (def mode (comix/number-after seg "d4(1098)]="))
+      (when (and (not (nil? off)) (not (nil? mask)) (not (nil? mode)))
+        (put objs name [(jstr (scan-number (string/slice js (+ pos (length ".id=d4(")) close)))
+                         off mask mode]))
+      (set pos seg-end)))
+  objs)
+
+(defn comix/derive-key [js]
+  (def table (comix/rotated-table js))
+  (defn jstr [i] (comix/j-string table i))
+  (def shards (comix/extract-shards js jstr))
+  (def objs (comix/extract-objects js jstr))
+  (def by-id @{})
+  (eachp [k v] shards (put by-id (jstr k) v))
+  (def ci (string/find "var Cj=[" js))
+  (when (nil? ci) (error "comix.to bundle: no shard list"))
+  (def cj-end (string/find "]" js ci))
+  (def order (filter |(has-key? objs $)
+                      (map string/trim
+                           (string/split "," (string/slice js (+ ci (length "var Cj=[")) cj-end)))))
+  (def key (buffer/new-filled 1088 0))
+  (each name order
+    (def [ident off mask mode] (get objs name))
+    (when-let [arr (get by-id ident)]
+      (def xs (cond
+                (= mode 1) (map |(- $ 33) arr)
+                (= mode 2) (array/slice arr 1)
+                true arr))
+      (var k off)
+      (each b xs
+        (when (< k 1088)
+          (put key k (band (bxor b mask) 255))
+          (++ k)))))
+  (var kid nil)
+  (var pos 0)
+  (while (set pos (string/find "ep[d4(" js pos))
+    (def close (string/find ")" js pos))
+    (when close
+      (when (= (jstr (scan-number (string/slice js (+ pos (length "ep[d4(")) close))) "kid")
+        (def eq (string/find "=" js close))
+        (when eq
+          (def rest (string/slice js (+ eq 1)))
+          (when (string/has-prefix? "d4(" rest)
+            (def end (string/find ")" rest))
+            (when end
+              (set kid (jstr (scan-number (string/slice rest 3 end))))))))
+      (set pos close)))
+  (unless kid (error "comix.to bundle: no token prefix"))
+  @[key kid])
+
+(defn- comix/get-text [url cb]
+  (try
+    (http/request/send
+      {:method :get
+       :url url
+       :timeout-ms 30000
+       :headers @{"User-Agent" comix/ua}
+       :on-done (fn [r]
+                  (def status (or (get r :status) 0))
+                  (if (and (>= status 200) (< status 300))
+                    (cb (get r :body))
+                    (cb nil)))
+       :on-error (fn [_] (cb nil))})
+    ([_ _] (cb nil))))
+
+(defn comix/derive-remote [cb]
+  (comix/get-text comix/site-base
+    (fn [home]
+      (if (nil? home)
+        (cb nil)
+        (let [mi (string/find "type=\"module\"" home)
+              si (if mi (string/find "src=\"" home mi) nil)]
+          (if (nil? si)
+            (cb nil)
+            (let [s0 (+ si (length "src=\""))
+                  e0 (string/find "\"" home s0)
+                  path (string/slice home s0 e0)
+                  main-url (if (string/has-prefix? "/" path)
+                             (string comix/site-base path)
+                             path)]
+              (comix/get-text main-url
+                (fn [mainjs]
+                  (if (nil? mainjs)
+                    (cb nil)
+                    (if-let [ai (string/find "apicore-" mainjs)]
+                      (do
+                        (var q (- ai 1))
+                        (while (and (>= q 0)
+                                    (not (or (= (get mainjs q) 34) (= (get mainjs q) 39))))
+                          (-- q))
+                        (def dotjs (string/find ".js" mainjs ai))
+                        (var end dotjs)
+                        (while (and end (< end (length mainjs))
+                                    (not (or (= (get mainjs end) 34) (= (get mainjs end) 39))))
+                          (++ end))
+                        (def chunk (string/slice mainjs (+ q 1) end))
+                        (def slash (comix/last-index-of main-url 47))
+                        (def base (string/slice main-url 0 (+ slash 1)))
+                        (comix/get-text (string base chunk)
+                          (fn [apicore]
+                            (if apicore
+                              (try (cb (comix/derive-key apicore)) ([_ _] (cb nil)))
+                              (cb nil)))))
+                      (cb nil))))))))))))
+
+(defn- comix/key-cache-path []
+  (comix/expand-dir comix/key-cache-file))
+
+(defn- comix/save-key-cache []
+  (try
+    (do
+      (def path (comix/key-cache-path))
+    (def slash (comix/last-index-of path 47))
+    (when slash (comix/ensure-dir (string/slice path 0 slash)))
+    (spit path
+          (string/format "%j" @{:key (string (encoding/base64/encode comix/key {:alphabet :standard}))
+                                :kid comix/kid})))
+    ([_ _] nil)))
+
+(defn- comix/load-key-cache []
+  (try
+    (do
+      (def obj (json/value/decode (slurp (comix/key-cache-path))))
+    (def key (encoding/base64/decode (string (get obj :key)) {:alphabet :standard}))
+    (def kid (string (get obj :kid)))
+      (when (and (= (length key) 1088) (> (length kid) 0))
+        @[key kid]))
+    ([_ _] nil)))
+
+(defn- comix/notify-waiters [err]
+  (def waiters comix/key-waiters)
+  (set comix/key-waiters @[])
+  (each waiter waiters (waiter err)))
+
+(defn- comix/finish-key [result]
+  (set comix/key-loading false)
+  (if result
+    (do
+      (set comix/key (result 0))
+      (set comix/kid (result 1))
+      (comix/save-key-cache)
+      (comix/notify-waiters nil))
+    (do
+      (set comix/key nil)
+      (set comix/kid nil)
+      (comix/notify-waiters "could not derive comix.to key"))))
+
+(defn- comix/load-key []
+  (set comix/key-loading true)
+  (if-let [cached (comix/load-key-cache)]
+    (comix/finish-key cached)
+    (comix/derive-remote (fn [result] (comix/finish-key result)))))
+
+(defn- comix/with-key [cb]
+  (if comix/key
+    (cb nil)
+    (do
+      (array/push comix/key-waiters cb)
+      (unless comix/key-loading (comix/load-key)))))
+
+(defn- comix/refresh-key [cb]
+  (try (os/rm (comix/key-cache-path)) ([_ _] nil))
+  (set comix/key nil)
+  (set comix/kid nil)
+  (comix/derive-remote
+    (fn [result]
+      (if result
+        (do
+          (set comix/key (result 0))
+          (set comix/kid (result 1))
+          (comix/save-key-cache)
+          (cb nil))
+        (cb "could not refresh comix.to key")))))
+
 # Signed URLs and response decryption
 # ---------------------------------------------------------------------------
 
@@ -135,7 +473,7 @@
   (def second-hex (crypto/hash/sha256 first-raw (buffer/slice comix/key 32 64) 64))
   (def second-raw (encoding/base64/decode second-hex {:alphabet :hex}))
   (def encoded (string (encoding/base64/encode second-raw {:alphabet :url :padding false})))
-  (string "fnu." (string/slice encoded 0 16)))
+  (string comix/kid "." (string/slice encoded 0 16)))
 
 (defn comix/decrypt
   "Decrypt a protected `{\"e\": \"...\"}` comix.to response into JSON text."
@@ -222,26 +560,40 @@
   "GET a comix.to v1 API path; calls (callback result err).
   PAIRS is an array of `[key value]` tuples; keys are sorted before signing."
   [path pairs callback]
-  (def signed (comix/signed-url path pairs))
-  (def sep (if (string/find "?" signed) "&_=" "?_="))
-  (def url (string comix/api-base (comix/url-encode signed) sep (comix/token signed)))
-  (try
-    (http/request/send
-      {:method :get
-       :url url
-       :timeout-ms 30000
-       :headers @{"Accept" "application/json"
-                  "User-Agent" comix/ua
-                  "X-Requested-With" "XMLHttpRequest"
-                  "Referer" "https://comix.to/"}
-       :on-done (fn [resp]
-                  (def status (or (get resp :status) 0))
-                  (if (or (< status 200) (>= status 300))
-                    (callback nil (string "comix.to HTTP " status))
-                    (comix/handle-body (or (get resp :body) "") callback)))
-       :on-error (fn [e] (callback nil (string "comix.to request: " e)))})
-    ([e _] (callback nil (string "comix.to request: " e)))))
-
+  (comix/with-key
+    (fn [key-err]
+      (if key-err
+        (callback nil (string "comix.to key: " key-err))
+        (let [signed (comix/signed-url path pairs)
+              sep (if (string/find "?" signed) "&_=" "?_=")
+              url (string comix/api-base (comix/url-encode signed) sep (comix/token signed))]
+          (defn send-request [attempt]
+            (try
+              (http/request/send
+                {:method :get
+                 :url url
+                 :timeout-ms 30000
+                 :headers @{"Accept" "application/json"
+                            "User-Agent" comix/ua
+                            "X-Requested-With" "XMLHttpRequest"
+                            "Referer" "https://comix.to/"}
+                 :on-done (fn [resp]
+                            (def status (or (get resp :status) 0))
+                            (def body (or (get resp :body) ""))
+                            (if (and (= status 403)
+                                     (string/find "key_retired" body)
+                                     (= attempt 0))
+                              (comix/refresh-key
+                                (fn [err]
+                                  (if err
+                                    (callback nil (string "comix.to key: " err))
+                                    (send-request 1))))
+                              (if (or (< status 200) (>= status 300))
+                                (callback nil (string "comix.to HTTP " status))
+                                (comix/handle-body body callback))))
+                 :on-error (fn [e] (callback nil (string "comix.to request: " e)))})
+              ([e _] (callback nil (string "comix.to request: " e)))))
+          (send-request 0))))))
 # ---------------------------------------------------------------------------
 # CBZ download and open
 # ---------------------------------------------------------------------------
@@ -257,9 +609,9 @@
   (try (os/rmdir chapter-dir) ([_ _] nil)))
 
 (defn comix/download-chapter
-  "Download chapter CID into a cached CBZ and open it.
-  Optional callback receives (path err)."
-  [cid &opt callback]
+  "Download chapter CID into a CBZ. Optional callback receives (path err).
+  When SAVE-ONLY is true, save to :comix-download-dir without opening."
+  [cid &opt callback save-only]
   (def cid-str (string cid))
   (comix/api
     (string "/chapters/" cid-str)
@@ -277,16 +629,22 @@
               (ui/notification/send :error "comix.to: chapter has no pages")
               (when callback (callback nil "chapter has no pages")))
             (do
-              (def dir (comix/cache-dir))
+              (def dir (if save-only
+                         (comix/expand-dir (get-opt :comix-download-dir "~/Downloads/comix"))
+                         (comix/cache-dir)))
               (comix/ensure-dir dir)
               (def num (string/replace-all "." "_"
                                            (string (or (get result :number) "0"))))
               (def cbz (string dir "/chapter_" rid "_" num ".cbz"))
               (if (comix/file-exists? cbz)
                 (do
-                  (ui/notification/send :info (string "Opening cached comix.to chapter " rid)
-                             {:timeout-ms 2000})
-                  (comix/open-cbz cbz)
+                  (if save-only
+                    (ui/notification/send :info (string "comix.to chapter saved: " cbz)
+                               {:timeout-ms 2500})
+                    (do
+                      (ui/notification/send :info (string "Opening cached comix.to chapter " rid)
+                                 {:timeout-ms 2000})
+                      (comix/open-cbz cbz)))
                   (when callback (callback cbz nil)))
                 (let [chapter-dir (string dir "/" rid)
                       entries @[]
@@ -304,7 +662,7 @@
                     (array/push entries @{:name name :path path})
                     # Image CDNs reject browser-like Accept headers, so send
                     # only a browser UA (the batch helper injects no headers).
-                    (array/push requests @{:method :get
+                    (array/push requests @{:method "GET"
                                            :url url
                                            :output-path path
                                            :timeout-ms 120000
@@ -329,31 +687,49 @@
                                    false))]
                             (when renamed?
                               (comix/cleanup-pages chapter-dir entries)
-                              (ui/notification/send :info
-                                         (string/format "comix.to: opened %d pages"
-                                                        (length entries))
-                                         {:timeout-ms 2500})
-                              (comix/open-cbz cbz)
+                              (if save-only
+                                (ui/notification/send :info
+                                           (string "comix.to chapter saved: " cbz)
+                                           {:timeout-ms 2500})
+                                (do
+                                  (ui/notification/send :info
+                                             (string/format "comix.to: opened %d pages"
+                                                            (length entries))
+                                             {:timeout-ms 2500})
+                                  (comix/open-cbz cbz)))
                               (when callback (callback cbz nil))))))))
                   # Native curl_multi transfers with an independent retry
                   # budget per page. Site specifics stay in Janet; the helper
                   # only knows URLs, output paths and limits.
+                  # One start notification; progress is shown by the frame's
+                  # progress bar, filled with the theme's orange (:base09).
+                  (def fid (frame/window/current))
+                  (def pal (theme/palette))
+                  (defn progress-color []
+                    (when fid
+                      (ui/progress/colors-set fid (pal :base02) (pal :base09) (pal :base09))))
+                  (defn progress-reset []
+                    (when fid
+                      (ui/progress/set fid 0.0)
+                      (ui/progress/colors-set fid (pal :base02) (pal :base0B) (pal :base07))))
+                  (progress-color)
                   (ui/notification/send :info
-                             (string/format "Downloading %d comix.to pages (%d at a time, %d retries)"
-                                            (length pages) parallel (get-opt :comix-retries 3))
-                             {:timeout-ms 2500})
+                             (string/format "Downloading %d comix.to pages"
+                                            (length pages))
+                             {:timeout-ms 2000})
                   (http/request-batch requests
                     {:parallel parallel
                      :retries (get-opt :comix-retries 3)
                      :retry-delay-ms 300
-                     # Image CDNs rate-limit impersonated TLS fingerprints;
-                     # plain libcurl with only our UA is both faster and reliable.
-                     :impersonate false
+                     :on-progress (fn [done total]
+                                    (when fid
+                                      (ui/progress/set fid (/ done total))))
                      :on-done (fn [results]
                                 (var first-err nil)
                                 (each r results
                                   (when (and (nil? first-err) (get r :error))
                                     (set first-err (string "comix.to page: " (get r :error)))))
+                                (progress-reset)
                                 (if first-err
                                   (do
                                     (ui/notification/send :error first-err)
@@ -361,12 +737,13 @@
                                     (when callback (callback nil first-err)))
                                   (finish-zip)))
                      :on-error (fn [e]
+                                 (progress-reset)
                                  (def msg (string "comix.to batch: " e))
                                  (ui/notification/send :error msg)
                                  (comix/cleanup-pages chapter-dir entries)
                                  (when callback (callback nil msg)))}))))))))))
 
-(defn- comix/chapters-picker [hid title]
+(defn- comix/chapters-picker [hid title &opt save-only]
   (ui/notification/send :info (string "Fetching comix.to chapters: " (or title hid))
              {:timeout-ms 2000})
   (comix/api
@@ -397,11 +774,11 @@
               (fn [sel]
                 (cond
                   (and (bytes? sel) (comix/digits-only? (string sel)))
-                  (comix/download-chapter (string sel))
+                  (comix/download-chapter (string sel) nil save-only)
 
                   (or (table? sel) (struct? sel))
                   (when-let [cid (get sel :cid)]
-                    (unless (empty? cid) (comix/download-chapter cid)))
+                    (unless (empty? cid) (comix/download-chapter cid nil save-only)))
 
                   true nil)))))))))
 
@@ -467,5 +844,28 @@
                         (comix/digits-only? raw)
                         (comix/download-chapter raw)
 
+                        true
+                        (ui/notification/send :error "Not a comix.to URL or chapter id")))))}))
+
+# Standalone/REPL entry point: `verso -e '(comix/download-to "6024431")'`.
+(defn comix/download-to [cid &opt callback]
+  (comix/download-chapter cid callback true))
+
+(defcmd comix/download-only "Download a comix.to chapter to the download folder without opening" []
+  (overlay/session/open
+    {:mode :picker
+     :preset :compact
+     :placeholder "comix.to URL or chapter id (download only)"
+     :items @[]
+     :on-select (fn [sel]
+                  (def raw (string/trim (if (string? sel) sel (get sel :title ""))))
+                  (unless (empty? raw)
+                    (if-let [cid (comix/chapter-in-url raw)]
+                      (comix/download-chapter cid nil true)
+                      (cond
+                        (string/find "/title/" raw)
+                        (comix/chapters-picker (comix/hid-from-url raw) raw true)
+                        (comix/digits-only? raw)
+                        (comix/download-chapter raw nil true)
                         true
                         (ui/notification/send :error "Not a comix.to URL or chapter id")))))}))

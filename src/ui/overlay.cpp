@@ -107,10 +107,6 @@ OverlayPanel::OverlayPanel() {
     gtk_widget_add_controller(entry_, key_ctrl);
 }
 
-OverlayPanel::~OverlayPanel() {
-    items_.clear();
-}
-
 const char *OverlayPanel::mode_keyword() const {
     switch (mode_) {
     case OverlayMode::Search: return "search";

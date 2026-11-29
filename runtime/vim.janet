@@ -671,32 +671,17 @@
 # prefixes and describe-key state are still unwound correctly.
 
 (defmode :caret-mode
-  {:keymap @{"h" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b (- c))))
-             "l" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b c)))
-             "j" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b 1))))
-             "k" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b -1))))
-             "w" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b 1))))
-             "b" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b -1))))
-             "0" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b false)))
-             "$" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b true)))
-             "v" "vim/toggle-caret"
-             "ESC" "vim/exit-modes"
-             "C-g" "vim/exit-modes"}
+    {:keymap @{"h" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b (- c)))) "l" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b c))) "j" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b 1))))
+    "k" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b -1)))) "w" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b 1)))) "b" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b -1))))
+    "0" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b false))) "$" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b true))) "v" "vim/toggle-caret"
+    "ESC" "vim/exit-modes" "C-g" "vim/exit-modes"}
    :modeline "CARET"})
 
 (defmode :visual-mode
-  {:keymap @{"h" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b (- c))))
-             "l" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b c)))
-             "j" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b 1))))
-             "k" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b -1))))
-             "w" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b 1))))
-             "b" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b -1))))
-             "0" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b false)))
-             "$" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b true)))
-             "y" "copy"
-             "v" "vim/exit-modes"
-             "ESC" "vim/exit-modes"
-             "C-g" "vim/exit-modes"}
+    {:keymap @{"h" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b (- c)))) "l" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b c))) "j" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b 1))))
+    "k" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b -1)))) "w" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b 1)))) "b" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b -1))))
+    "0" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b false))) "$" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b true))) "y" "copy"
+    "v" "vim/exit-modes" "ESC" "vim/exit-modes" "C-g" "vim/exit-modes"}
    :modeline "VISUAL"})
 
 # ---------- Hint-Jump Mode (link labels) ----------
@@ -891,59 +876,24 @@
 # ---------- Document Major Modes ----------
 
 (def- doc-common-keymap
-  @{"j" "doc/scroll-down"
-    "k" "doc/scroll-up"
-    "h" "doc/scroll-left"
-    "l" "doc/scroll-right"
-    "d" "doc/scroll-half-down"
-    "u" "doc/scroll-half-up"
-    "C-d" "doc/scroll-half-down"
-    "C-u" "doc/scroll-half-up"
-    "C-f" "doc/next-page"
-    "C-b" "doc/prev-page"
-    "BS" "doc/scroll-half-up"
-    "DOWN" "doc/scroll-down"
-    "UP" "doc/scroll-up"
-    "LEFT" "doc/scroll-left"
-    "RIGHT" "doc/scroll-right"
-    "PGDN" "doc/next-page"
-    "PGUP" "doc/prev-page"
-    "HOME" "doc/goto-top"
-    "END" (fn [_ _] (doc/goto-bottom nil))
-    "TAB" "ui/toggle-toc"
-    "J" "doc/next-page"
-    "K" "doc/prev-page"
-    "]" "doc/next-chapter"
-    "[" "doc/prev-chapter"
-    "C-o" "jump/back"
-    "C-i" "jump/forward"
-    "g" @{"g" "doc/goto-top"
-          "k" "smart/peek-or-lookup"
-          :_label "+goto"}
-    "G" (fn [_ _] (doc/goto-bottom modes/*explicit-count*))
-    "+" "doc/zoom-in"
-    "=" "doc/zoom-in"
-    "-" "doc/zoom-out"
-    "_" "doc/zoom-out"
-    "0" "doc/zoom-reset"
-    "s" "doc/fit-width"
-    "W" "doc/fit-width"
-    "a" "doc/fit-best"
-    "f" "hint/activate"
-    "F" "hint/activate"
-    ";" "hint/activate"
-    "H" "doc/fit-height"
-    "c" "doc/fit-content"
-    "z" @{"r" "doc/zoom-reset" :_label "+zoom"}
-    "r" "doc/reload-active"
-    "C-r" "doc/recolor-dark"
-    "m" "magnifier/toggle"
-    "v" "vim/toggle-caret"
-    "y" "copy"
-    "/" "completion/open-search"
-    "n" "completion/search-next"
-    "N" "completion/search-prev"
-    "ESC" "vim/exit-modes"})
+    @{"j" "doc/scroll-down" "k" "doc/scroll-up" "h" "doc/scroll-left"
+    "l" "doc/scroll-right" "d" "doc/scroll-half-down" "u" "doc/scroll-half-up"
+    "C-d" "doc/scroll-half-down" "C-u" "doc/scroll-half-up" "C-f" "doc/next-page"
+    "C-b" "doc/prev-page" "BS" "doc/scroll-half-up" "DOWN" "doc/scroll-down"
+    "UP" "doc/scroll-up" "LEFT" "doc/scroll-left" "RIGHT" "doc/scroll-right"
+    "PGDN" "doc/next-page" "PGUP" "doc/prev-page" "HOME" "doc/goto-top"
+    "END" (fn [_ _] (doc/goto-bottom nil)) "TAB" "ui/toggle-toc" "J" "doc/next-page"
+    "K" "doc/prev-page" "]" "doc/next-chapter" "[" "doc/prev-chapter"
+    "C-o" "jump/back" "C-i" "jump/forward" "g" @{"g" "doc/goto-top"
+    "k" "smart/peek-or-lookup" :_label "+goto"} "G" (fn [_ _] (doc/goto-bottom modes/*explicit-count*))
+    "+" "doc/zoom-in" "=" "doc/zoom-in" "-" "doc/zoom-out"
+    "_" "doc/zoom-out" "0" "doc/zoom-reset" "s" "doc/fit-width"
+    "W" "doc/fit-width" "a" "doc/fit-best" "f" "hint/activate"
+    "F" "hint/activate" ";" "hint/activate" "H" "doc/fit-height"
+    "c" "doc/fit-content" "z" @{"r" "doc/zoom-reset" :_label "+zoom"} "r" "doc/reload-active"
+    "C-r" "doc/recolor-dark" "m" "magnifier/toggle" "v" "vim/toggle-caret"
+    "y" "copy" "/" "completion/open-search" "n" "completion/search-next"
+    "N" "completion/search-prev" "ESC" "vim/exit-modes"})
 
 (defmode :pdf-mode
   {:keymap (merge @{} doc-common-keymap)
@@ -1027,181 +977,67 @@
     :_label "+window"})
 
 (def leader-map
-  @{"SPC" "command-prompt"
-    "," "completion/open-unified-switcher"
-    "<" "completion/open-all-buffers"
-    "/" "completion/open-search"
-    ":" "eval/expression"
-    "f" @{"f" "file/open-portal"
-          "l" "library/open"
-          "r" "completion/open-recents"
-          "R" "config/reload"
-          "e" "doc/reload-active"
-          :_label "+file"}
-    "b" @{"b" "completion/open-buffers"
-          "a" "completion/open-all-buffers"
-          "k" "buf/kill"
-          "n" "buf/next"
-          "p" "buf/prev"
-          "w" "welcome/open"
-          :_label "+buffer"}
-    "w" @{"h" "pane/focus-left"
-          "j" "pane/focus-down"
-          "k" "pane/focus-up"
-          "l" "pane/focus-right"
-          "H" "pane/swap-left"
-          "J" "pane/swap-down"
-          "K" "pane/swap-up"
-          "L" "pane/swap-right"
-          "v" "pane/split-vertical"
-          "s" "pane/split-horizontal"
-          "c" "pane/close-current"
-          "q" "pane/close-current"
-          "o" "pane/maximize"
-          "=" "pane/layout/balance"
-          ">" "pane/resize-wider"
-          "<" "pane/resize-narrower"
-          "+" "pane/resize-taller"
-          "-" "pane/resize-shorter"
-          "u" "pane/layout/undo"
-          "U" "pane/layout/redo"
-          "C-r" "pane/layout/redo"
-          "n" "frame/new-window"
-          :_label "+window"}
-    "t" @{"t" "ui/toggle-toc"
-          "j" "completion/open-toc-jump"
-          "d" "doc/recolor-dark"
-          "s" "doc/recolor-sepia"
-          "c" "theme/select"
-          "P" "ui/toggle-progress"
-          "q" "dialogue/toggle"
-          "m" "magnifier/toggle"
-          "D" "discord/toggle"
-          "z" "ui/toggle-zen"
-          "r" "repl/toggle"
-          :_label "+toggle"}
-    "s" @{"s" "completion/open-search"
-          "b" "completion/open-bookmarks"
-          "m" "bookmark/add"
-          "y" "completion/open-clipboard-ring"
-          "p" "footnote/peek-at-point"
-          "c" "completion/clear-search"
-          :_label "+search"}
-    "d" @{"d" "yomitan/lookup-at-point"
-          "i" "yomitan/import-file"
-          "D" "yomitan/download-prompt"
-          "u" "yomitan/download-defaults"
-          "o" "ocr/run-page"
-          "r" "ocr/run-region"
-          "O" "ocr/run-document"
-          :_label "+dict"}
-    "m" @{"s" "comix/search"
-          "o" "comix/open-url"
-          :_label "+comix"}
-    "r" @{"b" "repl/popup"
-          "e" "eval/expression"
-          :_label "+repl"}
-    "h" @{"l" "log/open"
-          "a" "analytics/open"
-          "k" "help/describe-key"
-          "b" "help/bindings"
-          :_label "+help"}
-    "a" @{"p" "tts/toggle-play"
-          "s" "tts/stop"
-          "b" "tts/bake-chapter"
-          "B" "tts/bake-book"
-          "c" "tts/cast-editor"
-          "j" "tts/chapter-picker"
-          "h" "tts/seek-back"
-          "l" "tts/seek-forward"
-          "+" "tts/speed-up"
-          "-" "tts/speed-down"
-          "v" "tts/toggle-bar"
-          "r" "tts/rebake"
-          "R" "tts/recast"
-          "i" "tts/inspect"
-          "e" "tts/export"
-          "V" "tts/voices"
-          "S" "tts/status"
-          "L" "tts/library"
-          "d" "tts/doctor"
-          "x" "tts/clear"
-          :_label "+audio"}
-     "Q" @{"s" "session/save"
-           "r" "session/restore"
-           :_label "+session"}
-    :_label "+leader"})
+    @{"SPC" "command-prompt" "," "completion/open-unified-switcher" "<" "completion/open-all-buffers"
+    "/" "completion/open-search" ":" "eval/expression" "f" @{"f" "file/open-portal"
+    "l" "library/open" "r" "completion/open-recents" "R" "config/reload"
+    "e" "doc/reload-active" :_label "+file"} "b" @{"b" "completion/open-buffers"
+    "a" "completion/open-all-buffers" "k" "buf/kill" "n" "buf/next"
+    "p" "buf/prev" "w" "welcome/open" :_label "+buffer"}
+    "w" @{"h" "pane/focus-left" "j" "pane/focus-down" "k" "pane/focus-up"
+    "l" "pane/focus-right" "H" "pane/swap-left" "J" "pane/swap-down"
+    "K" "pane/swap-up" "L" "pane/swap-right" "v" "pane/split-vertical"
+    "s" "pane/split-horizontal" "c" "pane/close-current" "q" "pane/close-current"
+    "o" "pane/maximize" "=" "pane/layout/balance" ">" "pane/resize-wider"
+    "<" "pane/resize-narrower" "+" "pane/resize-taller" "-" "pane/resize-shorter"
+    "u" "pane/layout/undo" "U" "pane/layout/redo" "C-r" "pane/layout/redo"
+    "n" "frame/new-window" :_label "+window"} "t" @{"t" "ui/toggle-toc"
+    "j" "completion/open-toc-jump" "d" "doc/recolor-dark" "s" "doc/recolor-sepia"
+    "c" "theme/select" "P" "ui/toggle-progress" "q" "dialogue/toggle"
+    "m" "magnifier/toggle" "D" "discord/toggle" "z" "ui/toggle-zen"
+    "r" "repl/toggle" :_label "+toggle"} "s" @{"s" "completion/open-search"
+    "b" "completion/open-bookmarks" "m" "bookmark/add" "y" "completion/open-clipboard-ring"
+    "p" "footnote/peek-at-point" "c" "completion/clear-search" :_label "+search"}
+    "d" @{"d" "yomitan/lookup-at-point" "i" "yomitan/import-file" "D" "yomitan/download-prompt"
+    "u" "yomitan/download-defaults" "o" "ocr/run-page" "r" "ocr/run-region"
+    "O" "ocr/run-document" :_label "+dict"} "m" @{"s" "comix/search"
+    "o" "comix/open-url" "d" "comix/download-only" :_label "+comix"} "r" @{"b" "repl/popup"
+    "e" "eval/expression" :_label "+repl"} "h" @{"l" "log/open"
+    "a" "analytics/open" "k" "help/describe-key" "b" "help/bindings"
+    :_label "+help"} "a" @{"p" "tts/toggle-play" "s" "tts/stop"
+    "b" "tts/bake-chapter" "B" "tts/bake-book" "c" "tts/cast-editor"
+    "j" "tts/chapter-picker" "h" "tts/seek-back" "l" "tts/seek-forward"
+    "+" "tts/speed-up" "-" "tts/speed-down" "v" "tts/toggle-bar"
+    "r" "tts/rebake" "R" "tts/recast" "i" "tts/inspect"
+    "e" "tts/export" "V" "tts/voices" "S" "tts/status"
+    "L" "tts/library" "d" "tts/doctor" "x" "tts/clear"
+    :_label "+audio"} "Q" @{"s" "session/save" "r" "session/restore"
+    :_label "+session"} :_label "+leader"})
 
 (put modes/global-map "SPC" leader-map)
 
 # Register command key hints for the command prompt & help/bindings
-(commands/set-key-hint "command-prompt" "SPC SPC")
-(commands/set-key-hint "completion/open-unified-switcher" "SPC ,")
-(commands/set-key-hint "completion/open-all-buffers" "SPC <")
-(commands/set-key-hint "completion/open-search" "/ | SPC s s")
-(commands/set-key-hint "file/open-portal" "SPC f f")
-(commands/set-key-hint "library/open" "SPC f l")
-(commands/set-key-hint "completion/open-recents" "SPC f r")
-(commands/set-key-hint "config/reload" "SPC f R")
-(commands/set-key-hint "doc/reload-active" "SPC f e")
-(commands/set-key-hint "completion/open-buffers" "SPC b b")
-(commands/set-key-hint "buf/kill" "SPC b k")
-(commands/set-key-hint "welcome/open" "SPC b w")
-(commands/set-key-hint "frame/new-window" "SPC w n")
-(commands/set-key-hint "ui/toggle-toc" "SPC t t")
-(commands/set-key-hint "completion/open-toc-jump" "SPC t j")
-(commands/set-key-hint "dialogue/toggle" "SPC t q")
-(commands/set-key-hint "magnifier/toggle" "m | SPC t m")
-(commands/set-key-hint "discord/toggle" "SPC t D")
-(commands/set-key-hint "ui/toggle-zen" "SPC t z | F11")
-(commands/set-key-hint "repl/toggle" "SPC t r")
-(commands/set-key-hint "bookmark/add" "SPC s m")
-(commands/set-key-hint "footnote/peek-at-point" "SPC s p")
-(commands/set-key-hint "completion/clear-search" "SPC s c")
-(commands/set-key-hint "doc/next-page" "J | PGDN")
-(commands/set-key-hint "doc/prev-page" "K | PGUP")
-(commands/set-key-hint "smart/peek-or-lookup" "g k")
-(commands/set-key-hint "yomitan/lookup-at-point" "SPC d d")
-(commands/set-key-hint "yomitan/import-file" "SPC d i")
-(commands/set-key-hint "yomitan/download-prompt" "SPC d D")
-(commands/set-key-hint "yomitan/download-defaults" "SPC d u")
-(commands/set-key-hint "comix/search" "SPC m s")
-(commands/set-key-hint "comix/open-url" "SPC m o")
+(commands/set-key-hint "command-prompt" "SPC SPC") (commands/set-key-hint "completion/open-unified-switcher" "SPC ,") (commands/set-key-hint "completion/open-all-buffers" "SPC <")
+(commands/set-key-hint "completion/open-search" "/ | SPC s s") (commands/set-key-hint "file/open-portal" "SPC f f") (commands/set-key-hint "library/open" "SPC f l")
+(commands/set-key-hint "completion/open-recents" "SPC f r") (commands/set-key-hint "config/reload" "SPC f R") (commands/set-key-hint "doc/reload-active" "SPC f e")
+(commands/set-key-hint "completion/open-buffers" "SPC b b") (commands/set-key-hint "buf/kill" "SPC b k") (commands/set-key-hint "welcome/open" "SPC b w")
+(commands/set-key-hint "frame/new-window" "SPC w n") (commands/set-key-hint "ui/toggle-toc" "SPC t t") (commands/set-key-hint "completion/open-toc-jump" "SPC t j")
+(commands/set-key-hint "dialogue/toggle" "SPC t q") (commands/set-key-hint "magnifier/toggle" "m | SPC t m") (commands/set-key-hint "discord/toggle" "SPC t D")
+(commands/set-key-hint "ui/toggle-zen" "SPC t z | F11") (commands/set-key-hint "repl/toggle" "SPC t r") (commands/set-key-hint "bookmark/add" "SPC s m")
+(commands/set-key-hint "footnote/peek-at-point" "SPC s p") (commands/set-key-hint "completion/clear-search" "SPC s c") (commands/set-key-hint "doc/next-page" "J | PGDN")
+(commands/set-key-hint "doc/prev-page" "K | PGUP") (commands/set-key-hint "smart/peek-or-lookup" "g k") (commands/set-key-hint "yomitan/lookup-at-point" "SPC d d")
+(commands/set-key-hint "yomitan/import-file" "SPC d i") (commands/set-key-hint "yomitan/download-prompt" "SPC d D") (commands/set-key-hint "yomitan/download-defaults" "SPC d u")
+(commands/set-key-hint "comix/search" "SPC m s") (commands/set-key-hint "comix/open-url" "SPC m o") (commands/set-key-hint "comix/download-only" "SPC m d")
 (commands/set-key-hint "doc/fit-width" "s | W")
-(commands/set-key-hint "doc/fit-best" "a")
-(commands/set-key-hint "hint/activate" "f | ;")
-(commands/set-key-hint "ocr/run-page" "SPC d o")
-(commands/set-key-hint "ocr/run-region" "SPC d r")
-(commands/set-key-hint "log/open" "SPC h l")
-(commands/set-key-hint "analytics/open" "SPC h a")
-(commands/set-key-hint "pane/resize-wider" "SPC w > | M-RIGHT")
-(commands/set-key-hint "pane/resize-narrower" "SPC w < | M-LEFT")
-(commands/set-key-hint "pane/resize-taller" "SPC w + | M-UP")
-(commands/set-key-hint "pane/resize-shorter" "SPC w - | M-DOWN")
-(commands/set-key-hint "eval/expression" "M-: | SPC :")
-(commands/set-key-hint "repl/popup" "SPC r b")
-(commands/set-key-hint "help/describe-key" "SPC h k")
-(commands/set-key-hint "help/bindings" "SPC h b")
-(commands/set-key-hint "tts/toggle-play" "SPC a p")
-(commands/set-key-hint "tts/stop" "SPC a s")
-(commands/set-key-hint "tts/bake-chapter" "SPC a b")
-(commands/set-key-hint "tts/bake-book" "SPC a B")
-(commands/set-key-hint "tts/cast-editor" "SPC a c")
-(commands/set-key-hint "tts/chapter-picker" "SPC a j")
-(commands/set-key-hint "tts/seek-back" "SPC a h")
-(commands/set-key-hint "tts/seek-forward" "SPC a l")
-(commands/set-key-hint "tts/speed-up" "SPC a +")
-(commands/set-key-hint "tts/speed-down" "SPC a -")
-(commands/set-key-hint "tts/toggle-bar" "SPC a v")
-(commands/set-key-hint "tts/rebake" "SPC a r")
-(commands/set-key-hint "tts/recast" "SPC a R")
-(commands/set-key-hint "tts/inspect" "SPC a i")
-(commands/set-key-hint "tts/export" "SPC a e")
-(commands/set-key-hint "tts/voices" "SPC a V")
-(commands/set-key-hint "tts/status" "SPC a S")
-(commands/set-key-hint "tts/library" "SPC a L")
-(commands/set-key-hint "tts/doctor" "SPC a d")
-(commands/set-key-hint "tts/clear" "SPC a x")
-(commands/set-key-hint "session/save" "SPC Q s")
-(commands/set-key-hint "session/restore" "SPC Q r")
+(commands/set-key-hint "doc/fit-best" "a") (commands/set-key-hint "hint/activate" "f | ;") (commands/set-key-hint "ocr/run-page" "SPC d o")
+(commands/set-key-hint "ocr/run-region" "SPC d r") (commands/set-key-hint "log/open" "SPC h l") (commands/set-key-hint "analytics/open" "SPC h a")
+(commands/set-key-hint "pane/resize-wider" "SPC w > | M-RIGHT") (commands/set-key-hint "pane/resize-narrower" "SPC w < | M-LEFT") (commands/set-key-hint "pane/resize-taller" "SPC w + | M-UP")
+(commands/set-key-hint "pane/resize-shorter" "SPC w - | M-DOWN") (commands/set-key-hint "eval/expression" "M-: | SPC :") (commands/set-key-hint "repl/popup" "SPC r b")
+(commands/set-key-hint "help/describe-key" "SPC h k") (commands/set-key-hint "help/bindings" "SPC h b") (commands/set-key-hint "tts/toggle-play" "SPC a p")
+(commands/set-key-hint "tts/stop" "SPC a s") (commands/set-key-hint "tts/bake-chapter" "SPC a b") (commands/set-key-hint "tts/bake-book" "SPC a B")
+(commands/set-key-hint "tts/cast-editor" "SPC a c") (commands/set-key-hint "tts/chapter-picker" "SPC a j") (commands/set-key-hint "tts/seek-back" "SPC a h")
+(commands/set-key-hint "tts/seek-forward" "SPC a l") (commands/set-key-hint "tts/speed-up" "SPC a +") (commands/set-key-hint "tts/speed-down" "SPC a -")
+(commands/set-key-hint "tts/toggle-bar" "SPC a v") (commands/set-key-hint "tts/rebake" "SPC a r") (commands/set-key-hint "tts/recast" "SPC a R")
+(commands/set-key-hint "tts/inspect" "SPC a i") (commands/set-key-hint "tts/export" "SPC a e") (commands/set-key-hint "tts/voices" "SPC a V")
+(commands/set-key-hint "tts/status" "SPC a S") (commands/set-key-hint "tts/library" "SPC a L") (commands/set-key-hint "tts/doctor" "SPC a d")
+(commands/set-key-hint "tts/clear" "SPC a x") (commands/set-key-hint "session/save" "SPC Q s") (commands/set-key-hint "session/restore" "SPC Q r")
 (commands/set-key-hint "copy" "y | C-c")
