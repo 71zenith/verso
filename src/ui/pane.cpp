@@ -13,14 +13,22 @@ namespace lr {
 
 namespace {
 
-void on_text_click(GtkGestureClick * /*g*/, int /*n*/, double /*x*/, double /*y*/, gpointer user_data) {
-    PaneId pid = reinterpret_cast<uintptr_t>(user_data);
+void on_pane_click(GtkGestureClick * /*g*/, int /*n*/, double /*x*/, double /*y*/, gpointer user_data) {
+    PaneId pid = static_cast<PaneId>(reinterpret_cast<uintptr_t>(user_data));
     App::instance().focus_pane_by_id(pid);
 }
 
-void on_leaf_click(GtkGestureClick * /*g*/, int /*n*/, double /*x*/, double /*y*/, gpointer user_data) {
-    PaneId pid = reinterpret_cast<uintptr_t>(user_data);
-    App::instance().focus_pane_by_id(pid);
+void redraw_view_widget(GtkWidget *widget) {
+    if (!widget) return;
+    if (LR_IS_DOC_VIEW(widget)) {
+        lr_doc_view_invalidate(LR_DOC_VIEW(widget));
+    } else if (LR_IS_CANVAS_VIEW(widget)) {
+        lr_canvas_view_invalidate(LR_CANVAS_VIEW(widget));
+    } else if (LR_IS_LIST_VIEW(widget)) {
+        gtk_widget_queue_resize(widget);
+    } else {
+        gtk_widget_queue_draw(widget);
+    }
 }
 
 void replace_container_child(GtkWidget *parent_container, GtkWidget *old_child, GtkWidget *new_child, bool is_first_child) {
@@ -51,7 +59,7 @@ std::unique_ptr<PaneNode> PaneTree::create_leaf(FrameId frame_id, PaneId pane_id
     gtk_widget_add_css_class(leaf->leaf_box, "lr-pane-unfocused");
 
     GtkGesture *click = gtk_gesture_click_new();
-    g_signal_connect(click, "pressed", G_CALLBACK(on_leaf_click), reinterpret_cast<gpointer>(static_cast<uintptr_t>(pane_id)));
+    g_signal_connect(click, "pressed", G_CALLBACK(on_pane_click), reinterpret_cast<gpointer>(static_cast<uintptr_t>(pane_id)));
     gtk_widget_add_controller(leaf->leaf_box, GTK_EVENT_CONTROLLER(click));
 
     attach_view_to_leaf(leaf.get(), buf_id);
@@ -105,7 +113,7 @@ void PaneTree::attach_view_to_leaf(PaneNode *leaf, BufId buf_id) {
         gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(tv), GTK_WRAP_WORD_CHAR);
         gtk_widget_add_css_class(tv, "lr-text-view");
         GtkGesture *click = gtk_gesture_click_new();
-        g_signal_connect(click, "pressed", G_CALLBACK(on_text_click), reinterpret_cast<gpointer>(static_cast<uintptr_t>(leaf->pane_id)));
+        g_signal_connect(click, "pressed", G_CALLBACK(on_pane_click), reinterpret_cast<gpointer>(static_cast<uintptr_t>(leaf->pane_id)));
         gtk_widget_add_controller(tv, GTK_EVENT_CONTROLLER(click));
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), tv);
         leaf->view_widget = scrolled;
@@ -481,46 +489,23 @@ bool PaneTree::resize_pane(PaneId pane_id, const std::string &dir, int delta_px)
     return false;
 }
 
-bool PaneTree::set_split_ratio(PaneId pane_id, double ratio) {
-    std::vector<SplitAncestor> chain;
-    if (!collect_ancestors(root_.get(), pane_id, chain) || chain.empty()) {
-        return false;
-    }
-    PaneNode *sp = chain.front().split;
-    if (!sp || !sp->paned) return false;
-    int total = (sp->orientation == GTK_ORIENTATION_HORIZONTAL)
-                    ? gtk_widget_get_width(sp->paned)
-                    : gtk_widget_get_height(sp->paned);
-    if (total <= 160) total = 800;
-    double r = std::clamp(ratio, 0.1, 0.9);
-    int next_pos = std::clamp(static_cast<int>(std::llround(r * total)), 80, std::max(80, total - 80));
-    push_undo();
-    gtk_paned_set_position(GTK_PANED(sp->paned), next_pos);
-    gtk_widget_queue_resize(sp->paned);
-    return true;
-}
-
 void PaneTree::redraw_all() {
     auto rec = [&](auto &self, PaneNode *n) -> void {
         if (!n) return;
         if (n->is_leaf) {
-            if (n->view_widget) {
-                if (LR_IS_DOC_VIEW(n->view_widget)) {
-                    lr_doc_view_invalidate(LR_DOC_VIEW(n->view_widget));
-                } else if (LR_IS_CANVAS_VIEW(n->view_widget)) {
-                    lr_canvas_view_invalidate(LR_CANVAS_VIEW(n->view_widget));
-                } else if (LR_IS_LIST_VIEW(n->view_widget)) {
-                    gtk_widget_queue_resize(n->view_widget);
-                } else {
-                    gtk_widget_queue_draw(n->view_widget);
-                }
-            }
+            redraw_view_widget(n->view_widget);
             return;
         }
         self(self, n->first.get());
         self(self, n->second.get());
     };
     rec(rec, root_.get());
+}
+
+void PaneTree::redraw_pane(PaneId pane_id) {
+    if (PaneNode *pn = find_pane(pane_id)) {
+        redraw_view_widget(pn->view_widget);
+    }
 }
 
 PaneId PaneTree::find_neighbor(PaneId current_pane_id, const std::string &dir) {

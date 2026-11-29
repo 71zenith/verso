@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Robustness regressions: malformed IPC inputs, untrusted numbers, bounded resources.
+# Table-driven: every assertion contributes to FAIL, which is the script's exit code.
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,53 +19,99 @@ export VERSO_AUDIO_NULL=1
 export VERSO_NO_AUTO_DOWNLOAD=1
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
 
+FAIL=0
+
 cleanup() {
   set +e
-  "$BIN" --no-spawn --socket "$SOCK" -e "(ipc/daemon/quit)" >/dev/null 2>&1
+  "$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)" >/dev/null 2>&1
   for _ in $(seq 1 40); do
     pgrep -f -- "--daemon-child --socket $SOCK" >/dev/null 2>&1 || break
     sleep 0.05
   done
   pkill -9 -f -- "--daemon-child --socket $SOCK" 2>/dev/null
+  if [ -f "$TMP_ROOT/janet-errors.log" ]; then
+    cp "$TMP_ROOT/janet-errors.log" /tmp/verso-janet-errors.log 2>/dev/null || true
+  fi
   rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT
 
 "$BIN" --daemon --socket "$SOCK" >"$TMP_ROOT/daemon.out" 2>"$TMP_ROOT/daemon.err" &
+
+ev() { timeout 15 "$BIN" --client --socket "$SOCK" -e "$1" 2>&1; }
+
+# The daemon's *Log* buffer is the authoritative record of Janet errors raised
+# by native callbacks (those do not reach the thin client's stdout). Dump the
+# tail of it whenever an assertion fails, to a dedicated file and to stderr.
+dump_janet_log() {
+  local tag="$1" logfile="$TMP_ROOT/janet-errors.log"
+  {
+    echo "=== $tag: *Log* buffer ==="
+    "$BIN" --client --socket "$SOCK" -e '(log/get-text)' 2>&1 | tail -40
+    echo "=== end *Log* buffer ==="
+  } >>"$logfile" 2>&1
+  tail -45 "$logfile" >&2 || true
+}
+
+# Daemon readiness is an assertion, not a best-effort loop: a dead daemon must
+# fail the suite instead of making every subsequent `ev` time out "successfully".
+DAEMON_READY=1
 for _ in $(seq 1 120); do
-  "$BIN" --no-spawn --socket "$SOCK" -e true >/dev/null 2>&1 && break
+  if ev 'true' >/dev/null 2>&1; then DAEMON_READY=0; break; fi
   sleep 0.05
 done
-
-ev() { timeout 15 "$BIN" --no-spawn --socket "$SOCK" -e "$1" 2>&1; }
+if [ "$DAEMON_READY" -ne 0 ]; then
+  echo "FAIL: verso daemon did not become ready at $SOCK"
+  echo "--- daemon.out ---"; cat "$TMP_ROOT/daemon.out" 2>/dev/null
+  echo "--- daemon.err ---"; cat "$TMP_ROOT/daemon.err" 2>/dev/null
+  exit 1
+fi
 
 assert_no_crash() {
   local tag="$1" code="$2" out rc
-  out=$(ev "$code")
+  out=$(ev "$code" | head -c 4096)
   rc=$?
-  if [ $rc -eq 124 ]; then echo "FAIL [$tag] timed out"; return 1; fi
+  if [ $rc -eq 124 ]; then echo "FAIL [$tag] timed out"; dump_janet_log "$tag"; return 1; fi
   if echo "$out" | grep -qiE 'segmentation|core dumped|assertion .* failed'; then
-    echo "FAIL [$tag] crash marker: $out"; return 1
+    echo "FAIL [$tag] crash marker: $out"; dump_janet_log "$tag"; return 1
   fi
-  if ! ev 'true' >/dev/null 2>&1; then echo "FAIL [$tag] daemon died"; return 1; fi
+  if ! ev 'true' >/dev/null 2>&1; then echo "FAIL [$tag] daemon died"; dump_janet_log "$tag"; return 1; fi
   echo "PASS [$tag]"
+  return 0
 }
 
-assert_no_crash nil-args            '(do (doc/lifecycle/open nil) (pane/layout/split nil :horizontal) (pane/buffer/set (pane/focus/current) nil) true)'
-assert_no_crash bad-indices         "(do (def b (doc/lifecycle/open \"$FIXTURES/sample.pdf\")) (doc/navigation/goto b -5) (doc/navigation/goto b 999999999) (doc/navigation/goto b 1 \"bad\") true)"
-assert_no_crash bad-zoom            "(do (def b (doc/lifecycle/open \"$FIXTURES/sample.pdf\")) (doc/zoom/set b 1e309) (doc/zoom/set b -100) (doc/zoom/set b 0) true)"
-assert_no_crash huge-scroll         "(do (def b (doc/lifecycle/open \"$FIXTURES/sample.pdf\")) (doc/navigation/scroll b 0 1e30 {:smooth false}) true)"
-assert_no_crash bad-audio-state     '(do (def f (frame/window/current)) (ui/audio-bar/set f nil) (ui/audio-bar/set f {:pos-ms "x" :duration-ms @[] :speed :bad}) true)'
-assert_no_crash bad-json           '(json/value/decode "{definitely not json")'
-assert_no_crash bad-zip            '(zip/archive/list "/nonexistent/nope.zip")'
-assert_no_crash bad-b64            '(encoding/base64/decode "!!!not base64!!!")'
-assert_no_crash bad-sql            '(db/sql/query "this is not sql")'
-assert_no_crash unknown-commands   '(do (commands/run "no/such/command") (hook/run :no-such-hook) true)'
-assert_no_crash deep-recursion     '((fn f [n] (if (> n 0) (f (- n 1)) :done)) 10000)'
-assert_no_crash huge-log-line      '(log/append :info (string/repeat "x" 200000))'
-assert_no_crash batch-huge-numbers '(try (http/request-batch @[{:url "http://127.0.0.1:1/" :timeout-ms 1e300 :retry-delay-ms 1e300 :start-delay-ms 1e300}]) ([_] :rejected))'
-assert_no_crash batch-huge-parallel '(try (http/request-batch @[{:url "http://127.0.0.1:1/"}] {:parallel 1e9}) ([_] :rejected))'
-assert_no_crash batch-crlf-header  '(try (http/request-batch @[{:url "http://127.0.0.1:1/" :headers {:X "a\r\nHost: evil"}}]) ([_] :rejected))'
-assert_no_crash bad-image-dimensions '(try (img/texture/load "'$FIXTURES'/sample.png" {:width 1e300} (fn [_])) ([_] :rejected))'
+# tag | Janet expression
+declare -a TAGS=() CODES=()
+add() { TAGS+=("$1"); CODES+=("$2"); }
 
-echo "ALL ROBUSTNESS TESTS PASSED"
+add nil-args '(do (doc/lifecycle/open nil) (pane/layout/split nil :horizontal) (pane/buffer/set (pane/focus/current) nil) true)'
+add bad-indices "(do (def b (doc/lifecycle/open \"$FIXTURES/sample.pdf\")) (doc/navigation/goto b -5) (doc/navigation/goto b 999999999) (doc/navigation/goto b 1 \"bad\") true)"
+add bad-zoom "(do (def b (doc/lifecycle/open \"$FIXTURES/sample.pdf\")) (doc/zoom/set b 1e309) (doc/zoom/set b -100) (doc/zoom/set b 0) true)"
+add huge-scroll "(do (def b (doc/lifecycle/open \"$FIXTURES/sample.pdf\")) (doc/navigation/scroll b 0 1e30 {:smooth false}) true)"
+add bad-audio-state '(do (def f (frame/window/current)) (ui/audio-bar/set f nil) (ui/audio-bar/set f {:pos-ms "x" :duration-ms @[] :speed :bad}) true)'
+add bad-json '(json/value/decode "{definitely not json")'
+# Replaces the old zip/archive/list probe (cfun removed); still exercises an
+# untrusted path through a surviving document API.
+add bad-path '(try (doc/lifecycle/open "/nonexistent/nope.pdf") ([_] :rejected))'
+add bad-b64 '(encoding/base64/decode "!!!not base64!!!")'
+add bad-sql '(db/sql/query "this is not sql")'
+add unknown-commands '(do (commands/run "no/such/command") (hook/run :no-such-hook) true)'
+add deep-recursion '((fn f [n] (if (> n 0) (f (- n 1)) :done)) 10000)'
+# Replaces the old img/texture/load dimensions probe (cfun removed) with a
+# bounded-nesting decode probe on the surviving JSON decoder.
+add deep-json '(try (json/value/decode (string/repeat "[" 5000)) ([_] :rejected))'
+add huge-log-line '(log/append :info (string/repeat "x" 200000))'
+add batch-huge-numbers '(try (http/request-batch @[{:url "http://127.0.0.1:1/" :timeout-ms 1e300 :retry-delay-ms 1e300 :start-delay-ms 1e300}]) ([_] :rejected))'
+add batch-huge-parallel '(try (http/request-batch @[{:url "http://127.0.0.1:1/"}] {:parallel 1e9}) ([_] :rejected))'
+add batch-crlf-header '(try (http/request-batch @[{:url "http://127.0.0.1:1/" :headers {:X "a\r\nHost: evil"}}]) ([_] :rejected))'
+
+for i in "${!TAGS[@]}"; do
+  assert_no_crash "${TAGS[$i]}" "${CODES[$i]}" || FAIL=1
+done
+
+if [ "$FAIL" -eq 0 ]; then
+  echo "ALL ROBUSTNESS TESTS PASSED"
+else
+  echo "ROBUSTNESS TESTS FAILED"
+fi
+exit "$FAIL"

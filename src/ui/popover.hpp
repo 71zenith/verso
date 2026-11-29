@@ -39,7 +39,6 @@ public:
     double scroll_value() const;
     void current_rect(int &x, int &y, int &w, int &h) const;
     int max_width() const { return max_w_; }
-    bool is_selectable() const;
 
     // Called from GtkOverlay::get-child-position
     bool compute_position(GtkOverlay *overlay, GdkRectangle *alloc);

@@ -13,7 +13,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -399,7 +398,7 @@ private:
     std::string client_id_;
     std::string sock_path_;
     std::string last_error_;
-    std::atomic<uint64_t> nonce_{0};
+    uint64_t nonce_ = 0; // only touched under mu_
 };
 
 void post_bool_cb(uint64_t cb_id, bool ok, const std::string &err) {
@@ -457,7 +456,9 @@ extern "C" Janet cfun_discord_set_activity(int32_t argc, Janet *argv) {
     return jhelp::safe_cfun([&]() -> Janet {
         std::string details = jhelp::opt_string_field(opts, "details").value_or("");
         std::string state = jhelp::opt_string_field(opts, "state").value_or("");
-        int64_t start_ts = static_cast<int64_t>(jhelp::opt_number_field(opts, "start-ts").value_or(0.0));
+        int64_t start_ts = static_cast<int64_t>(jhelp::bounded_number(
+            jhelp::opt_number_field(opts, "start-ts").value_or(0.0),
+            0.0, 4.0e18, 0.0));
         std::string large_img = jhelp::opt_string_field(opts, "large-image").value_or("");
         std::string large_text = jhelp::opt_string_field(opts, "large-text").value_or("");
         std::string small_img = jhelp::opt_string_field(opts, "small-image").value_or("");

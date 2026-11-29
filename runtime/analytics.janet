@@ -4,6 +4,7 @@
 (import commands :prefix "")
 (import config :prefix "")
 (import storage :prefix "")
+(import util :prefix "")
 
 (var analytics/buf-id nil)
 (var analytics/active-session nil)
@@ -70,16 +71,7 @@
       @[doc-hash (or title "") (or total-pages 0) dur (or page 1) (+ ts dur)]))
   dur)
 
-(defn analytics/avg-sec-per-page [doc-hash]
-  (def fallback (/ 60.0 (max 0.1 (or (get-opt :default-pages-per-min) 1.0))))
-  (if (and doc-hash (not (empty? doc-hash)))
-    (let [rows (db/sql/query
-                 "SELECT total_sec, filtered_pages FROM book_stats WHERE doc_hash = ?1;"
-                 @[doc-hash])]
-      (if (and (> (length rows) 0) (> (get (rows 0) :filtered_pages 0) 0))
-        (/ (get (rows 0) :total_sec 0) (max 1 (get (rows 0) :filtered_pages 0)))
-        fallback))
-    fallback))
+
 
 (defn analytics/global-sec-per-page []
   (def rows (db/sql/query "SELECT COALESCE(SUM(total_sec), 0) AS s, COALESCE(SUM(filtered_pages), 0) AS p FROM book_stats;"))
@@ -286,7 +278,7 @@
     (canvas/render/draw target ops)))
 
 (defn analytics/buffer-id []
-  (unless (and analytics/buf-id (find |(= $ analytics/buf-id) (buf/lifecycle/list)))
+  (unless (util/buf-alive? analytics/buf-id)
     (set analytics/buf-id (buf/lifecycle/create :canvas {:title "*Analytics*" :internal true})))
   analytics/buf-id)
 

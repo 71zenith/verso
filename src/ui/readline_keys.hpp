@@ -31,32 +31,21 @@ inline bool is_word_codepoint(gunichar uc) {
 inline size_t word_backward_byte(const std::string &s, size_t pos_byte, bool whitespace_delim) {
     const char *base = s.c_str();
     const char *cur = base + std::min(pos_byte, s.size());
-    if (whitespace_delim) {
-        while (cur > base) {
-            const char *prev = g_utf8_find_prev_char(base, cur);
-            if (!prev) break;
-            if (!g_unichar_isspace(g_utf8_get_char(prev))) break;
-            cur = prev;
-        }
-        while (cur > base) {
-            const char *prev = g_utf8_find_prev_char(base, cur);
-            if (!prev) break;
-            if (g_unichar_isspace(g_utf8_get_char(prev))) break;
-            cur = prev;
-        }
-    } else {
-        while (cur > base) {
-            const char *prev = g_utf8_find_prev_char(base, cur);
-            if (!prev) break;
-            if (is_word_codepoint(g_utf8_get_char(prev))) break;
-            cur = prev;
-        }
-        while (cur > base) {
-            const char *prev = g_utf8_find_prev_char(base, cur);
-            if (!prev) break;
-            if (!is_word_codepoint(g_utf8_get_char(prev))) break;
-            cur = prev;
-        }
+    // Ctrl-W treats whitespace as the delimiter; Alt-B treats non-word chars as
+    // the delimiter. Both cases skip trailing delimiters, then the word itself.
+    auto is_delim = [whitespace_delim](gunichar uc) {
+        return whitespace_delim ? g_unichar_isspace(uc) != FALSE
+                                : !is_word_codepoint(uc);
+    };
+    while (cur > base) {
+        const char *prev = g_utf8_find_prev_char(base, cur);
+        if (!prev || !is_delim(g_utf8_get_char(prev))) break;
+        cur = prev;
+    }
+    while (cur > base) {
+        const char *prev = g_utf8_find_prev_char(base, cur);
+        if (!prev || is_delim(g_utf8_get_char(prev))) break;
+        cur = prev;
     }
     return static_cast<size_t>(cur - base);
 }

@@ -266,11 +266,15 @@ bool IpcServer::start(const std::filesystem::path &sock_path, std::string &err_o
         listen_fd_ = -1;
         return false;
     }
+    // The path is ours as soon as bind() succeeds; every later failure must
+    // unlink it, not leave a stale socket behind.
+    owns_socket_ = true;
 
     if (::listen(listen_fd_, 32) < 0) {
         err_out = "listen() failed: " + std::string(std::strerror(errno));
         ::close(listen_fd_);
         listen_fd_ = -1;
+        stop();
         return false;
     }
 
@@ -279,12 +283,10 @@ bool IpcServer::start(const std::filesystem::path &sock_path, std::string &err_o
         err_out = "failed to watch listening socket";
         ::close(listen_fd_);
         listen_fd_ = -1;
-        owns_socket_ = true; // the path was bound; stop() unlinks it
         stop();
         return false;
     }
     source_id_ = src;
-    owns_socket_ = true;
     return true;
 }
 
@@ -340,6 +342,89 @@ void IpcServer::handle_accept() {
 
 namespace {
 
+constexpr size_t kMaxStartupLogBytes = size_t{64} * 1024;
+
+// mkstemp() creates the file with 0600 permissions. Prefer XDG_RUNTIME_DIR,
+// falling back to /tmp if it is missing or not writable.
+int create_startup_log(std::string &path_out) {
+    const char *rt = std::getenv("XDG_RUNTIME_DIR");
+    const char *dirs[2] = {rt && *rt ? rt : nullptr, "/tmp"};
+    for (const char *dir : dirs) {
+        if (!dir) continue;
+        std::string tmpl = std::string(dir) + "/verso-daemon-XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        int fd = ::mkstemp(buf.data());
+        if (fd >= 0) {
+            path_out = buf.data();
+            return fd;
+        }
+    }
+    return -1;
+}
+
+// Best-effort stderr write: tolerate EINTR and partial writes, never spin.
+void write_stderr(const char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = ::write(STDERR_FILENO, data + sent, len - sent);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+// Reads at most the final kMaxStartupLogBytes bytes of the log. O_NONBLOCK and
+// the fixed size cap keep this bounded even if the file changes or is not regular.
+std::string read_startup_log_tail(const std::string &path) {
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return {};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        ::close(fd);
+        return {};
+    }
+    const off_t max_bytes = static_cast<off_t>(kMaxStartupLogBytes);
+    off_t skip = st.st_size > max_bytes ? st.st_size - max_bytes : 0;
+    if (skip > 0 && ::lseek(fd, skip, SEEK_SET) < 0) {
+        ::close(fd);
+        return {};
+    }
+    std::string out;
+    char buf[4096];
+    while (out.size() < kMaxStartupLogBytes) {
+        size_t want = kMaxStartupLogBytes - out.size();
+        if (want > sizeof(buf)) want = sizeof(buf);
+        ssize_t n = ::read(fd, buf, want);
+        if (n > 0) {
+            out.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    ::close(fd);
+    return out;
+}
+
+// Surfaces whatever the daemon wrote before failing, then cleans up the log.
+void report_and_clear_startup_log(const std::string &path) {
+    if (path.empty()) return;
+    std::string tail = read_startup_log_tail(path);
+    if (!tail.empty()) {
+        const char header[] = "verso: daemon startup log:\n";
+        write_stderr(header, sizeof(header) - 1);
+        write_stderr(tail.data(), tail.size());
+        if (tail.back() != '\n') write_stderr("\n", 1);
+    }
+    ::unlink(path.c_str());
+}
+
 // Spawn detached daemon, wait for its socket, and reap early exits.
 int spawn_and_wait_daemon(const std::filesystem::path &sock_path,
                           const std::filesystem::path &self_exe,
@@ -347,21 +432,34 @@ int spawn_and_wait_daemon(const std::filesystem::path &sock_path,
                           int max_polls,
                           int poll_ms,
                           int *out_connected_fd = nullptr) {
+    std::string log_path;
+    int log_fd = create_startup_log(log_path);
+    if (log_fd < 0) {
+        std::fprintf(stderr, "verso: warning: cannot create daemon startup log: %s\n",
+                     std::strerror(errno));
+    }
+
     pid_t pid = ::fork();
     if (pid < 0) {
         std::fprintf(stderr, "verso: fork() failed while starting daemon: %s\n", std::strerror(errno));
+        if (log_fd > STDERR_FILENO) ::close(log_fd);
+        if (!log_path.empty()) ::unlink(log_path.c_str());
         return 1;
     }
     if (pid == 0) {
         ::setsid();
         // Detach stdio or $(verso -e ...) hangs waiting for inherited pipes.
+        // Stderr goes to the log so startup failures are visible to the caller.
+        bool log_attached = false;
+        if (log_fd >= 0) log_attached = ::dup2(log_fd, STDERR_FILENO) >= 0;
         int devnull = ::open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             ::dup2(devnull, STDIN_FILENO);
             ::dup2(devnull, STDOUT_FILENO);
-            ::dup2(devnull, STDERR_FILENO);
+            if (!log_attached) ::dup2(devnull, STDERR_FILENO);
             if (devnull > STDERR_FILENO) ::close(devnull);
         }
+        if (log_fd > STDERR_FILENO) ::close(log_fd);
         std::string exe = self_exe.empty() ? "verso" : self_exe.string();
         std::string sock_str = sock_path.string();
         std::vector<const char *> argv;
@@ -374,8 +472,14 @@ int spawn_and_wait_daemon(const std::filesystem::path &sock_path,
         }
         argv.push_back(nullptr);
         ::execvp(exe.c_str(), const_cast<char *const *>(argv.data()));
+        int exec_errno = errno;
+        std::string msg = "verso: failed to exec daemon '" + exe + "': " +
+                          std::strerror(exec_errno) + "\n";
+        write_stderr(msg.data(), msg.size());
         _exit(127);
     }
+
+    if (log_fd > STDERR_FILENO) ::close(log_fd);
 
     for (int i = 0; i < max_polls; ++i) {
         int status = 0;
@@ -383,11 +487,13 @@ int spawn_and_wait_daemon(const std::filesystem::path &sock_path,
         if (w == pid) {
             int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
             std::fprintf(stderr, "verso: daemon exited prematurely during startup (code %d)\n", code);
+            report_and_clear_startup_log(log_path);
             return code != 0 ? code : 1;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
         int fd = connect_unix(sock_path);
         if (fd >= 0) {
+            if (!log_path.empty()) ::unlink(log_path.c_str());
             if (out_connected_fd) {
                 *out_connected_fd = fd;
             } else {
@@ -401,9 +507,11 @@ int spawn_and_wait_daemon(const std::filesystem::path &sock_path,
     if (::waitpid(pid, &status, WNOHANG) == pid) {
         int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
         std::fprintf(stderr, "verso: daemon exited prematurely during startup (code %d)\n", code);
+        report_and_clear_startup_log(log_path);
         return code != 0 ? code : 1;
     }
     std::fprintf(stderr, "verso: timed out waiting for daemon at %s\n", sock_path.c_str());
+    report_and_clear_startup_log(log_path);
     return 1;
 }
 
@@ -438,13 +546,12 @@ bool send_quit_and_wait(const std::filesystem::path &sock_path) {
 
 int IpcClient::run_client(const std::filesystem::path &sock_path,
                           const std::filesystem::path &self_exe,
-                          bool allow_spawn,
+                          bool client_only,
                           const std::string &eval_expr,
                           const std::vector<std::string> &files,
-                          const std::vector<std::string> &daemon_args,
-                          const std::vector<std::string> &load_files) {
+                          const std::vector<std::string> &daemon_args) {
     int fd = connect_unix(sock_path);
-    if (fd < 0 && allow_spawn && (errno == ENOENT || errno == ECONNREFUSED)) {
+    if (fd < 0 && !client_only && (errno == ENOENT || errno == ECONNREFUSED)) {
         int spawn_rc = spawn_and_wait_daemon(sock_path, self_exe, daemon_args, 150, 20, &fd);
         if (spawn_rc != 0) {
             return spawn_rc;
@@ -461,20 +568,10 @@ int IpcClient::run_client(const std::filesystem::path &sock_path,
     std::string act_tok = act_tok_env ? act_tok_env : "";
     std::string tok_lit = "\"" + jhelp::escape_janet_string(act_tok) + "\"";
 
-    std::string load_prefix;
-    for (const auto &lf : load_files) {
-        std::error_code ec;
-        auto abs = std::filesystem::weakly_canonical(lf, ec);
-        std::string p = ec ? lf : abs.string();
-        load_prefix += "(dofile \"" + jhelp::escape_janet_string(p) + "\") ";
-    }
-
     std::string payload;
     if (!eval_expr.empty()) {
         if (!act_tok.empty()) {
-            payload = "(do (ipc/set-activation-token " + tok_lit + ") " + load_prefix + eval_expr + ")";
-        } else if (!load_prefix.empty()) {
-            payload = "(do " + load_prefix + eval_expr + ")";
+            payload = "(do (ipc/set-activation-token " + tok_lit + ") " + eval_expr + ")";
         } else {
             payload = eval_expr;
         }
@@ -488,9 +585,7 @@ int IpcClient::run_client(const std::filesystem::path &sock_path,
             open_call += "\"" + jhelp::escape_janet_string(p) + "\"";
         }
         open_call += "] " + tok_lit + ")";
-        payload = load_prefix.empty() ? open_call : ("(do " + load_prefix + open_call + ")");
-    } else if (!load_prefix.empty()) {
-        payload = "(do " + load_prefix + "(ipc/open-default " + tok_lit + "))";
+        payload = open_call;
     } else {
         payload = "(ipc/open-default " + tok_lit + ")";
     }
@@ -573,11 +668,17 @@ int IpcClient::check_status(const std::filesystem::path &sock_path) {
     }
     const std::string ping = ":ok";
     bool ok = write_all(fd, ping.data(), ping.size());
+    int write_errno = ok ? 0 : errno;
     ::shutdown(fd, SHUT_WR);
     char drain[64];
     while (ok && ::read(fd, drain, sizeof(drain)) > 0) {
     }
     ::close(fd);
+    if (!ok) {
+        std::fprintf(stderr, "verso: failed to write status request to daemon at %s: %s\n",
+                     sock_path.c_str(), std::strerror(write_errno ? write_errno : EIO));
+        return 1;
+    }
     std::printf("verso: daemon running at %s\n", sock_path.c_str());
     return 0;
 }

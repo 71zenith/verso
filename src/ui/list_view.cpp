@@ -2,6 +2,7 @@
 #include "core/worker_pool.hpp"
 #include "ui/app.hpp"
 #include "ui/buffer.hpp"
+#include "ui/widget_helpers.hpp"
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
 
@@ -114,16 +115,9 @@ void card_widgets_free(gpointer data) {
 
 void draw_card_progress(GtkDrawingArea * /*area*/, cairo_t *cr, int width, int height, gpointer user_data) {
     auto *cw = static_cast<CardWidgets *>(user_data);
-    cairo_set_source_rgba(cr, 0.2275, 0.2275, 0.2275, 1.0); // base02 #3a3a3a
-    cairo_rectangle(cr, 0, 0, width, height);
-    cairo_fill(cr);
-
-    double frac = std::clamp(cw->progress, 0.0, 1.0);
-    if (frac > 0.0) {
-        cairo_set_source_rgba(cr, 0.3725, 0.6863, 1.0, 1.0); // base0B #5fafff
-        cairo_rectangle(cr, 0, 0, std::max(1.0, width * frac), height);
-        cairo_fill(cr);
-    }
+    draw_progress_fraction(cr, width, height, cw->progress,
+                           RgbaColor{0.2275f, 0.2275f, 0.2275f, 1.0f}, // base02 #3a3a3a
+                           RgbaColor{0.3725f, 0.6863f, 1.0f, 1.0f});   // base0B #5fafff
 }
 
 void start_async_thumb(LispReadListItem *item, GtkWidget *pic_widget, CardWidgets *cw, uint64_t expected_gen, int target_h) {
@@ -361,15 +355,7 @@ void select_section_flat_index(ListViewImpl *impl, guint flat_idx, bool scroll_i
         GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(impl->scrolled));
         graphene_rect_t b{};
         if (vadj && gtk_widget_compute_bounds(ref.child, impl->sectioned_root, &b)) {
-            double val = gtk_adjustment_get_value(vadj);
-            double page = gtk_adjustment_get_page_size(vadj);
-            if (page > 1.0) {
-                if (b.origin.y < val) {
-                    gtk_adjustment_set_value(vadj, std::max(0.0, static_cast<double>(b.origin.y) - 24.0));
-                } else if (b.origin.y + b.size.height > val + page) {
-                    gtk_adjustment_set_value(vadj, std::max(0.0, static_cast<double>(b.origin.y + b.size.height) - page + 16.0));
-                }
-            }
+            ensure_adjustment_visible(vadj, b.origin.y, b.size.height, 24.0, 16.0);
         }
     }
     emit_select_pos(impl, clamped);
@@ -774,9 +760,8 @@ void lr_list_view_select_index(LispReadListView *view, int index) {
         int clamped = std::clamp(resolved, 0, n - 1);
         select_section_flat_index(view->impl, static_cast<guint>(clamped), true);
         if (clamped == 0 && view->impl->scrolled) {
-            if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(view->impl->scrolled))) {
-                gtk_adjustment_set_value(vadj, gtk_adjustment_get_lower(vadj));
-            }
+            scroll_adjustment_to_start(gtk_scrolled_window_get_vadjustment(
+                GTK_SCROLLED_WINDOW(view->impl->scrolled)));
         }
         return;
     }
@@ -797,13 +782,8 @@ void lr_list_view_scroll_page(LispReadListView *view, double pages) {
     if (!view || !view->impl || !view->impl->scrolled) return;
     GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(view->impl->scrolled));
     if (!vadj) return;
-    double lower = gtk_adjustment_get_lower(vadj);
-    double upper = gtk_adjustment_get_upper(vadj);
     double page = gtk_adjustment_get_page_size(vadj);
-    double max_val = std::max(lower, upper - page);
-    double step = std::max(80.0, page) * pages;
-    double cur = gtk_adjustment_get_value(vadj);
-    gtk_adjustment_set_value(vadj, std::clamp(cur + step, lower, max_val));
+    scroll_adjustment_by(vadj, std::max(80.0, page) * pages);
 
     // Also advance selection proportionally so Vim navigation stays synchronized with viewport.
     if (view->impl->active_sectioned && !view->impl->section_cards.empty()) {
@@ -830,9 +810,8 @@ void lr_list_view_jump_section(LispReadListView *view, int delta) {
     int target_flat = secs[static_cast<size_t>(target_sec)].start_flat;
     select_section_flat_index(view->impl, static_cast<guint>(target_flat), true);
     if (target_sec == 0 && view->impl->scrolled) {
-        if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(view->impl->scrolled))) {
-            gtk_adjustment_set_value(vadj, gtk_adjustment_get_lower(vadj));
-        }
+        scroll_adjustment_to_start(gtk_scrolled_window_get_vadjustment(
+            GTK_SCROLLED_WINDOW(view->impl->scrolled)));
     }
 }
 

@@ -7,6 +7,7 @@
 (import storage :prefix "")
 (import log :prefix "")
 (import overlay :prefix "")
+(import util :prefix "")
 
 (def completion/search-state @{})
 (var completion/search-timer nil)
@@ -456,7 +457,7 @@
                    (+= seq-id 1)
                    (unless accepted
                      (put completion/search-state bid nil)
-                     (doc/navigation/goto bid orig-page)
+                     (doc/navigation/goto bid orig-page orig-y)
                      (overlay/layer/draw bid :search @[])
                      (hook/run :on-header-refresh)))})))
 
@@ -508,7 +509,7 @@
                       (doc/navigation/goto bid (item :page))))
        :on-close (fn []
                    (unless accepted
-                     (doc/navigation/goto bid orig-page)))})))
+                     (doc/navigation/goto bid orig-page orig-y)))})))
 
 (defcmd completion/open-bookmarks "Open bookmarks picker" []
   (prompt :done
@@ -573,19 +574,13 @@
       (string/has-suffix? ".cbz" lo)
       (string/has-suffix? ".zip" lo)))
 
-(defn- expand-home [p]
-  (def s (string/trim (string (or p ""))))
-  (if (or (= s "~") (string/has-prefix? "~/" s))
-    (string (or (os/getenv "HOME") "") (string/slice s 1))
-    s))
-
 (defn file/open-browser [&opt start-dir]
   (def bid (cur-buf))
   (def doc-dir
     (when (and bid (= (buf/state/type bid) :document))
       (when-let [info (doc/state/info bid) p (info :path)]
         (path-dirname p))))
-  (def raw-dir (expand-home (or start-dir doc-dir (os/getenv "HOME") "/")))
+  (def raw-dir (util/expand-home (or start-dir doc-dir (os/getenv "HOME") "/")))
   (def dir
     (if (= :directory ((or (os/stat raw-dir) {}) :mode))
       (if (= raw-dir "/") "/" (string/trimr raw-dir "/"))
@@ -661,7 +656,7 @@
                         (open-fn (item :path) pid)))
 
                     (string? item)
-                    (let [p (expand-home (string/trim item))
+                    (let [p (util/expand-home (string/trim item))
                           full (if (string/has-prefix? "/" p) p (if (= dir "/") (string "/" p) (string dir "/" p)))
                           st (try (os/stat full) ([_ _] nil))]
                       (cond
@@ -672,5 +667,3 @@
                           (completion/record-usage "file" full)
                           ((or commands/open-path (dyn :verso/open-path) doc/lifecycle/open) full pid))))))}))
 
-(defcmd completion/cycle-meta "Cycle annotation detail (full/compact/hidden)" []
-  (overlay/meta/cycle))

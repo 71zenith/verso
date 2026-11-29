@@ -6,6 +6,7 @@
 (import hooks :prefix "")
 (import commands :prefix "")
 (import config :prefix "")
+(import util :prefix "")
 
 # ---------------------------------------------------------------------------
 # Site identity and runtime-derived key state
@@ -40,23 +41,8 @@
 # Small helpers
 # ---------------------------------------------------------------------------
 
-(defn- comix/expand-dir [raw]
-  (def p (string/trim (string (or raw ""))))
-  (if (string/has-prefix? "~/" p)
-    (string (or (os/getenv "HOME") "") (string/slice p 1))
-    p))
-
 (defn- comix/cache-dir []
-  (comix/expand-dir (get-opt :comix-cache-dir "~/.cache/verso/comix")))
-
-(defn- comix/ensure-dir [dir]
-  (var cur (if (string/has-prefix? "/" dir) "/" ""))
-  (each part (string/split "/" dir)
-    (unless (empty? part)
-      (set cur (cond (= cur "/") (string "/" part)
-                     (empty? cur) part
-                     (string cur "/" part)))
-      (unless (os/stat cur) (try (os/mkdir cur) ([_ _] nil))))))
+  (util/expand-home (get-opt :comix-cache-dir "~/.cache/verso/comix")))
 
 (defn- comix/pad4 [n]
   (def s (string n))
@@ -128,7 +114,6 @@
      :items items
      :on-select on-select}))
 
-# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # Runtime key derivation. The site builds its 1088-byte key from shards in its
 # public JS bundle and rotates both key and token prefix on release. We derive
@@ -394,14 +379,14 @@
                       (cb nil))))))))))))
 
 (defn- comix/key-cache-path []
-  (comix/expand-dir comix/key-cache-file))
+  (util/expand-home comix/key-cache-file))
 
 (defn- comix/save-key-cache []
   (try
     (do
       (def path (comix/key-cache-path))
     (def slash (comix/last-index-of path 47))
-    (when slash (comix/ensure-dir (string/slice path 0 slash)))
+    (when slash (util/mkdir-p (string/slice path 0 slash)))
     (spit path
           (string/format "%j" @{:key (string (encoding/base64/encode comix/key {:alphabet :standard}))
                                 :kid comix/kid})))
@@ -462,6 +447,7 @@
           (cb nil))
         (cb "could not refresh comix.to key")))))
 
+# ---------------------------------------------------------------------------
 # Signed URLs and response decryption
 # ---------------------------------------------------------------------------
 
@@ -630,9 +616,9 @@
               (when callback (callback nil "chapter has no pages")))
             (do
               (def dir (if save-only
-                         (comix/expand-dir (get-opt :comix-download-dir "~/Downloads/comix"))
+                         (util/expand-home (get-opt :comix-download-dir "~/Downloads/comix"))
                          (comix/cache-dir)))
-              (comix/ensure-dir dir)
+              (util/mkdir-p dir)
               (def num (string/replace-all "." "_"
                                            (string (or (get result :number) "0"))))
               (def cbz (string dir "/chapter_" rid "_" num ".cbz"))
@@ -651,7 +637,7 @@
                       opt-parallel (get-opt :comix-parallelism 8)
                       parallel (min (if (number? opt-parallel) (max 1 (math/floor opt-parallel)) 8)
                                     (length pages))]
-                  (comix/ensure-dir chapter-dir)
+                  (util/mkdir-p chapter-dir)
                   # Pre-build entries and request specs in page order: completion
                   # order must not affect the order of images inside the CBZ.
                   (def requests @[])

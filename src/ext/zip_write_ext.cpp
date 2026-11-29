@@ -116,22 +116,12 @@ static void write_zip(const std::string &path, const std::vector<ZipWriteEntry> 
             throw std::runtime_error("zip/archive/create: cannot add entry " + e.name);
         }
     }
-    // zip_close writes the archive; release the unique_ptr first so it runs.
-    zip_t *owned = owner.release();
-    (void)owned;
+    // zip_close writes the archive; release the guard first so it cannot discard it.
+    (void)owner.release();
     if (zip_close(za) != 0) {
         zip_discard(za);
         throw std::runtime_error("zip/archive/create: failed to finalize " + path);
     }
-}
-
-static void call_main(uint64_t cb_id, Janet result, Janet err) {
-    if (cb_id == 0) return;
-    JanetRoot root = MainCallbackStore::instance().take(cb_id);
-    JanetFunction *fn = root.as_function();
-    if (!fn) return;
-    Janet args[2] = {result, err};
-    JanetVm::instance().pcall(fn, 2, args);
 }
 
 extern "C" Janet cfun_zip_create(int32_t argc, Janet *argv) {
@@ -163,9 +153,14 @@ extern "C" Janet cfun_zip_create(int32_t argc, Janet *argv) {
                     err = e.what();
                 }
                 WorkerPool::post_main([cb_id, ok, err = std::move(err)]() {
-                    Janet result = ok ? janet_wrap_true() : janet_wrap_nil();
-                    Janet err_val = err.empty() ? janet_wrap_nil() : jhelp::make_str(err);
-                    call_main(cb_id, result, err_val);
+                    JanetRoot root = MainCallbackStore::instance().take(cb_id);
+                    if (JanetFunction *fn = root.as_function()) {
+                        Janet args[2] = {
+                            ok ? janet_wrap_true() : janet_wrap_nil(),
+                            err.empty() ? janet_wrap_nil() : jhelp::make_str(err),
+                        };
+                        JanetVm::instance().pcall(fn, 2, args);
+                    }
                 });
             });
         return janet_wrap_true();

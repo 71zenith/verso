@@ -92,6 +92,10 @@ public:
     void report_error(const std::string &err);
 
     bool pcall(JanetFunction *fn, int32_t argc, const Janet *argv, Janet *out = nullptr, std::string *err_out = nullptr);
+    // Resolve a global binding (e.g. "hook/run") and call it. Returns false when the
+    // binding is absent or not a function; used to collapse repeated hook-dispatch boilerplate.
+    bool call_global(const char *name, int32_t argc, const Janet *argv,
+                     Janet *out = nullptr, std::string *err_out = nullptr);
     bool eval_string(const std::string &code,
                      const std::string &source_name,
                      Janet *out = nullptr,

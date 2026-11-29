@@ -13,11 +13,9 @@
 #include <glib-unix.h>
 
 #include <algorithm>
-#include <cstring>
 #include <csignal>
 #include <cstdio>
 #include <memory>
-#include <mutex>
 
 namespace lr {
 
@@ -49,39 +47,14 @@ void App::load_css(const std::string &css) {
     }
 }
 
-bool App::run_startup_scripts(std::string &err_out) {
-    auto &vm = JanetVm::instance();
-    for (const auto &lf : launch_opts_.load_files) {
-        std::filesystem::path p(lf);
-        if (!std::filesystem::exists(p)) {
-            err_out = "load file not found: " + lf;
-            return false;
-        }
-        if (!vm.eval_file(p, nullptr, &err_out)) {
-            return false;
-        }
-    }
-    if (!launch_opts_.eval_expr.empty()) {
-        Janet out = janet_wrap_nil();
-        if (!vm.eval_string(launch_opts_.eval_expr, "<cli-eval>", &out, &err_out, /*report=*/false)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 void App::call_hook_safe(const char *hook_name, const std::vector<Janet> &args) {
     auto &vm = JanetVm::instance();
     if (!vm.env()) return;
-    Janet binding = janet_wrap_nil();
-    if (janet_resolve(vm.env(), janet_csymbol("hook/run"), &binding) != JANET_BINDING_NONE &&
-        janet_checktype(binding, JANET_FUNCTION)) {
-        std::vector<Janet> full;
-        full.reserve(args.size() + 1);
-        full.push_back(janet_ckeywordv(hook_name));
-        full.insert(full.end(), args.begin(), args.end());
-        vm.pcall(janet_unwrap_function(binding), static_cast<int32_t>(full.size()), full.data());
-    }
+    std::vector<Janet> full;
+    full.reserve(args.size() + 1);
+    full.push_back(janet_ckeywordv(hook_name));
+    full.insert(full.end(), args.begin(), args.end());
+    vm.call_global("hook/run", static_cast<int32_t>(full.size()), full.data());
 }
 
 void App::on_app_activate(GtkApplication *gtk_app, gpointer user_data) {
@@ -134,7 +107,7 @@ void App::on_app_activate(GtkApplication *gtk_app, gpointer user_data) {
     if (!vm.load_runtime(self->runtime_dir_, &rt_err)) {
         std::fprintf(stderr,
                      "verso: fatal Janet error during startup:\n%s\n"
-                     "(Use -q / --no-init-file to start without user config)\n",
+                     "(Check runtime/init.janet and your init file; --init-file <path> selects an alternate config)\n",
                      rt_err.c_str());
         self->exit_code_ = 2; // distinct from transient failures so systemd will not restart forever
         self->quit();
@@ -160,15 +133,6 @@ void App::on_app_activate(GtkApplication *gtk_app, gpointer user_data) {
     }
 
     self->call_hook_safe("on-daemon-start", {});
-
-    std::string script_err;
-    if (!self->run_startup_scripts(script_err)) {
-        std::fprintf(stderr, "verso: startup script error: %s\n", script_err.c_str());
-        self->exit_code_ = 1;
-        self->quit();
-        return;
-    }
-
 }
 
 int App::run_gtk_lifecycle(const std::filesystem::path &sock_path,
@@ -459,18 +423,6 @@ bool App::resize_pane_dir(PaneId pane_id, const std::string &dir, int delta_px) 
     return true;
 }
 
-bool App::set_pane_ratio(PaneId pane_id, double ratio) {
-    Frame *f = nullptr;
-    if (!find_pane(pane_id, &f) || !f) return false;
-    if (!f->panes().set_split_ratio(pane_id, ratio)) return false;
-    FrameId fid = f->id();
-    WorkerPool::post_main([this, fid]() {
-        redraw_frame_panes(fid);
-        call_hook_safe("on-header-refresh", {});
-    });
-    return true;
-}
-
 void App::redraw_frame_panes(FrameId fid) {
     Frame *f = get_frame(fid);
     if (!f) return;
@@ -607,24 +559,18 @@ bool App::destroy_buffer(BufId bid) {
     buffers_.erase(it);
     std::erase(buffer_order_, bid);
     if (!affected_panes.empty()) {
-        std::vector<uint64_t> candidates;
-        for (BufId b : buffer_order_) if (b != bid) candidates.push_back(b);
+        std::vector<uint64_t> candidates(buffer_order_.begin(), buffer_order_.end());
         BufId replacement = static_cast<BufId>(ask_janet_id("buf/replacement",
                                                           jhelp::make_id(bid), candidates));
         // buf/replacement is a no-op; buf/on-last-closed materializes *Library* when no buffers remain.
         if (replacement == 0 && candidates.empty()) {
             auto &vm = JanetVm::instance();
-            Janet fn = janet_wrap_nil();
-            if (vm.env() &&
-                janet_resolve(vm.env(), janet_csymbol("buf/on-last-closed"), &fn) != JANET_BINDING_NONE &&
-                janet_checktype(fn, JANET_FUNCTION)) {
-                Janet out = janet_wrap_nil();
-                Janet arg = jhelp::make_id(bid);
-                if (vm.pcall(janet_unwrap_function(fn), 1, &arg, &out) &&
-                    janet_checktype(out, JANET_NUMBER)) {
-                    BufId hook_bid = static_cast<BufId>(janet_unwrap_number(out));
-                    if (hook_bid > 0 && get_buffer(hook_bid)) replacement = hook_bid;
-                }
+            Janet out = janet_wrap_nil();
+            Janet arg = jhelp::make_id(bid);
+            if (vm.call_global("buf/on-last-closed", 1, &arg, &out) &&
+                janet_checktype(out, JANET_NUMBER)) {
+                BufId hook_bid = static_cast<BufId>(janet_unwrap_number(out));
+                if (hook_bid > 0 && get_buffer(hook_bid)) replacement = hook_bid;
             }
         }
         // Reuse an existing buffer rather than creating an empty one.
@@ -633,8 +579,13 @@ bool App::destroy_buffer(BufId bid) {
         }
         if (replacement != 0) {
             for (PaneId pid : affected_panes) {
-                set_pane_buf(pid, replacement);
+                Frame *f = nullptr;
+                if (!find_pane(pid, &f) || !f) continue;
+                f->panes().set_pane_buffer(pid, replacement);
+                if (f->focused_pane() == pid) f->set_focused_pane(pid);
             }
+            // One switch notification for the whole replacement, not one per pane.
+            call_hook_safe("on-buf-switch", {jhelp::make_id(replacement)});
         }
     }
 
@@ -667,26 +618,36 @@ void App::detach_pane_from_buffer(PaneId pid, BufId bid) {
     }
 }
 
-void App::redraw_buffer_panes(BufId /*bid*/) {
-    g_idle_add_once(+[](gpointer) {
-        App::instance().redraw_all_windows();
-    }, nullptr);
-}
-
 void App::redraw_all_windows() {
     if (quitting_) return;
-    lr::lr_doc_view_invalidate_all();
-    lr::lr_canvas_view_invalidate_all();
+    lr_doc_view_invalidate_all();
+    lr_canvas_view_invalidate_all();
+}
+
+void App::redraw_buffer_panes(BufId bid) {
+    // Many tile completions can arrive for the same buffer. Coalesce them into a
+    // single idle redraw of the live view set: holding a raw GtkWidget pointer
+    // across the idle would be a use-after-free when a pane closes meanwhile.
+    bool schedule = false;
+    {
+        std::lock_guard lk(redraw_mu_);
+        schedule = pending_redraws_.insert(bid).second;
+    }
+    if (!schedule) return;
+    WorkerPool::post_main([this]() {
+        {
+            std::lock_guard lk(redraw_mu_);
+            pending_redraws_.clear();
+        }
+        redraw_all_windows();
+    });
 }
 
 uint64_t App::ask_janet_id(const char *fn_name, Janet arg, const std::vector<uint64_t> &valid) {
     auto &vm = JanetVm::instance();
     if (!vm.env()) return 0;
-    Janet fn = janet_wrap_nil();
-    if (janet_resolve(vm.env(), janet_csymbol(fn_name), &fn) == JANET_BINDING_NONE ||
-        !janet_checktype(fn, JANET_FUNCTION)) return 0;
     Janet out = janet_wrap_nil();
-    if (!vm.pcall(janet_unwrap_function(fn), 1, &arg, &out) || !janet_checktype(out, JANET_NUMBER)) return 0;
+    if (!vm.call_global(fn_name, 1, &arg, &out) || !janet_checktype(out, JANET_NUMBER)) return 0;
     double n = janet_unwrap_number(out);
     if (!std::isfinite(n) || n < 0 || n > (double)std::numeric_limits<uint64_t>::max()) return 0;
     uint64_t id = static_cast<uint64_t>(n);
@@ -698,14 +659,10 @@ void App::log_to_janet(const std::string &level, const std::string &msg) {
     if (notifying_) return;
     auto &vm = JanetVm::instance();
     if (!vm.env()) return;
-    Janet fn = janet_wrap_nil();
-    if (janet_resolve(vm.env(), janet_csymbol("log/append"), &fn) != JANET_BINDING_NONE &&
-        janet_checktype(fn, JANET_FUNCTION)) {
-        notifying_ = true;
-        Janet argv[2] = {janet_ckeywordv(level.c_str()), jhelp::make_str(msg)};
-        vm.pcall(janet_unwrap_function(fn), 2, argv);
-        notifying_ = false;
-    }
+    notifying_ = true;
+    Janet argv[2] = {janet_ckeywordv(level.c_str()), jhelp::make_str(msg)};
+    vm.call_global("log/append", 2, argv);
+    notifying_ = false;
 }
 
 bool App::show_toast(const std::string &level, const std::string &msg, int timeout_ms) {
@@ -760,41 +717,24 @@ void App::clipboard_get_async(Janet callback) {
 }
 
 namespace {
-// Heap-owned, refcounted state: the async callback may outlive the caller.
+// Shared state survives a late callback; the async user_data owns one shared_ptr
+// reference and the caller owns another, so neither side can dangle.
 struct SyncClipboardState {
-    std::mutex mu;
     bool finished = false;
-    bool cancelled = false;
     std::string text;
 };
 
-struct SyncClipboardHolder {
-    std::shared_ptr<SyncClipboardState> state;
-};
-
 void on_sync_clipboard_ready(GObject *src, GAsyncResult *res, gpointer user_data) {
-    std::unique_ptr<SyncClipboardHolder> holder(static_cast<SyncClipboardHolder *>(user_data));
-    auto state = holder->state; // keep the state alive until the callback returns
+    std::unique_ptr<std::shared_ptr<SyncClipboardState>> state(
+        static_cast<std::shared_ptr<SyncClipboardState> *>(user_data));
     GError *err = nullptr;
     char *txt = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(src), res, &err);
     if (err) g_error_free(err);
-    {
-        std::lock_guard<std::mutex> lk(state->mu);
-        if (!state->cancelled) {
-            if (txt) state->text = txt;
-            state->finished = true;
-        }
+    if (txt && !(*state)->finished) {
+        (*state)->text = txt;
+        (*state)->finished = true;
     }
     if (txt) g_free(txt);
-}
-
-gboolean clipboard_sync_deadline(gpointer user_data) {
-    auto *state = static_cast<SyncClipboardState *>(user_data);
-    {
-        std::lock_guard<std::mutex> lk(state->mu);
-        if (!state->finished) state->cancelled = true;
-    }
-    return G_SOURCE_REMOVE;
 }
 } // namespace
 
@@ -804,28 +744,32 @@ std::string App::clipboard_get_sync() {
     GdkClipboard *cb = gdk_display_get_clipboard(disp);
     if (!cb) return {};
 
+    // Everything below runs on the GTK main thread (including nested iteration),
+    // so no mutex or cancel flag is needed. Cancelling the read at the deadline
+    // makes GDK complete the async call, which always releases its user_data.
     auto state = std::make_shared<SyncClipboardState>();
-    auto *holder = new SyncClipboardHolder{state};
-    gdk_clipboard_read_text_async(cb, nullptr, on_sync_clipboard_ready, holder);
+    GCancellable *cancellable = g_cancellable_new();
+    gdk_clipboard_read_text_async(cb, cancellable, on_sync_clipboard_ready,
+                                  new std::shared_ptr<SyncClipboardState>(state));
+    // Our cancellable reference is transferred to the timeout source.
+    guint deadline_id = g_timeout_add_full(
+        G_PRIORITY_DEFAULT, 1000,
+        [](gpointer ud) -> gboolean {
+            g_cancellable_cancel(static_cast<GCancellable *>(ud));
+            return G_SOURCE_CONTINUE; // removed explicitly below; avoids id reuse
+        },
+        cancellable,
+        [](gpointer ud) { g_object_unref(static_cast<GCancellable *>(ud)); });
 
-    // Deadline guarantees nested iteration makes progress if the owner never answers.
-    guint deadline_id = g_timeout_add(1000, clipboard_sync_deadline, state.get());
-    for (int spins = 0; spins < 50; ++spins) {
-        {
-            std::lock_guard<std::mutex> lk(state->mu);
-            if (state->finished || state->cancelled) break;
-        }
+    for (int spins = 0; spins < 50 && !state->finished; ++spins) {
         g_main_context_iteration(nullptr, TRUE);
     }
     if (deadline_id != 0) g_source_remove(deadline_id);
-
-    std::string out;
-    {
-        std::lock_guard<std::mutex> lk(state->mu);
-        state->cancelled = true; // any late callback must not write into the result
-        out = state->text;
+    // Drain the cancellation completion so the callback's heap user_data is freed.
+    for (int spins = 0; spins < 20 && !state->finished; ++spins) {
+        g_main_context_iteration(nullptr, FALSE);
     }
-    return out;
+    return state->text;
 }
 
 TexId App::register_texture(GdkTexture *tex) {

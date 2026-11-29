@@ -3,24 +3,23 @@
 (import commands :prefix "")
 (import config :prefix "")
 (import log :prefix "")
+(import util :prefix "")
 (var yomitan/last-hover nil)
 (var yomitan/auto-running false)
 (var yomitan/schema-initialized false)
 (var yomitan/internal-has-meta nil)
 (def yomitan/lookup-cache @{})
-(defn yomitan/preload-async
-"Warm Yomitan SQLite tables and index paths at startup with db/sql/query." [&opt callback]
-(def started (os/clock)) (var dicts 0) (var terms 0) (try (do (if (> (or (get (first (db/sql/query
-"SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='yomitan_dicts';")) :n 0)) 0)
-(set dicts (or (get (first (db/sql/query "SELECT COUNT(*) AS n FROM yomitan_dicts;")) :n 0) 0)))
-(if (> (or (get (first (db/sql/query
-"SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='yomitan_terms';")) :n 0)) 0)
-(do (set terms (or (get (first (db/sql/query "SELECT COUNT(*) AS n FROM yomitan_terms;")) :n 0) 0))
-(db/sql/query "SELECT COUNT(*) AS n FROM yomitan_terms WHERE LOWER(expression) = '__verso_warmup__';")
-(when (> (or (get (first (db/sql/query
-"SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND name='idx_yt_read_lo';")) :n 0)) 0)
-(db/sql/query "SELECT COUNT(*) AS n FROM yomitan_terms WHERE LOWER(reading) = '__verso_warmup__';")))))
-([_ _] nil))
+(defn yomitan/preload
+"Collect Yomitan table counts at startup with a single query. `init-schema`
+has already run before :on-daemon-start, so the tables always exist here."
+[&opt callback]
+(def started (os/clock)) (var dicts 0) (var terms 0)
+(try (when-let [row (first (db/sql/query
+  "SELECT (SELECT COUNT(*) FROM yomitan_dicts) AS dicts,
+          (SELECT COUNT(*) FROM yomitan_terms) AS terms;"))]
+  (set dicts (or (get row :dicts) 0))
+  (set terms (or (get row :terms) 0)))
+  ([_ _] nil))
 (def result @{:dicts dicts :terms terms :elapsed-ms (math/round (* 1000 (- (os/clock) started)))})
 (when callback (callback result)) result)
 (defn yomitan/invalidate-cache [] (table/clear yomitan/lookup-cache)
@@ -65,58 +64,8 @@
          installed_at INTEGER NOT NULL
        );")
 (set yomitan/schema-initialized true)))
-(defn- pango-escape [s] (->> (string (or s "")) (string/replace-all "&" "&amp;")
-(string/replace-all "<" "&lt;") (string/replace-all ">" "&gt;") (string/replace-all "\"" "&quot;")))
-(defn- flatten-glossary [val out] (cond (string? val) (when (not (empty? (string/trim val)))
-(array/push out (string/trim val))) (or (array? val) (tuple? val)) (each sub val
-(flatten-glossary sub out)) (or (table? val) (struct? val))
-(when-let [c (or (get val :content) (get val :text))] (flatten-glossary c out))))
-(defn- extract-glossary-text [gval] (def parts @[]) (flatten-glossary gval parts)
-(string/join parts "; "))
-(defn yomitan/import-zip "Import a Yomitan .zip dictionary archive into SQLite yomitan_* tables."
-[zip-path] (yomitan/init-schema) (def entries (zip/archive/list zip-path))
-(def has-index (find |(= ($ :name) "index.json") entries)) (unless has-index
-(error (string "Invalid Yomitan archive (missing index.json): " zip-path)))
-(def idx-raw (zip/entry/read zip-path "index.json")) (def idx-meta (json/value/decode idx-raw))
-(def title (or (get idx-meta :title) zip-path)) (def rev (string (or (get idx-meta :revision) "")))
-(def fmt (or (get idx-meta :format) 3)) (db/sql/exec "BEGIN TRANSACTION;") (var dict-id nil)
-(var term-count 0) (var meta-count 0) (try (do (db/sql/exec
-"INSERT INTO yomitan_dicts(title, revision, format, imported_at)
-         VALUES(?1, ?2, ?3, ?4)
-         ON CONFLICT(title) DO UPDATE SET revision=excluded.revision, format=excluded.format, imported_at=excluded.imported_at;"
-@[title rev fmt (os/time)])
-(def drow (db/sql/query "SELECT id FROM yomitan_dicts WHERE title = ?1;" @[title]))
-(set dict-id (get (drow 0) :id))
-(db/sql/exec "DELETE FROM yomitan_terms WHERE dict_id = ?1;" @[dict-id])
-(db/sql/exec "DELETE FROM yomitan_meta WHERE dict_id = ?1;" @[dict-id]) (each e entries
-(def nm (e :name)) (cond (string/has-prefix? "term_bank_" nm)
-(let [rows (json/value/decode (zip/entry/read zip-path nm))] (when (or (array? rows) (tuple? rows))
-(each row rows (when (and (or (array? row) (tuple? row)) (>= (length row) 6))
-(def expr (string (row 0))) (def rd (string (or (row 1) ""))) (def tags (string (or (row 2) "")))
-(def rules (string (or (row 3) ""))) (def sc (if (number? (row 4)) (row 4) 0))
-(def gl (extract-glossary-text (row 5))) (db/sql/exec
-"INSERT INTO yomitan_terms(dict_id, expression, reading, tags, rules, score, glossary)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);"
-@[dict-id expr rd tags rules sc gl]) (+= term-count 1))))) (string/has-prefix? "term_meta_bank_" nm)
-(let [rows (json/value/decode (zip/entry/read zip-path nm))] (when (or (array? rows) (tuple? rows))
-(each row rows (when (and (or (array? row) (tuple? row)) (>= (length row) 3))
-(def expr (string (row 0))) (def mode (string (row 1))) (def payload (json/value/encode (row 2)))
-(db/sql/exec "INSERT INTO yomitan_meta(dict_id, expression, mode, data)
-                     VALUES(?1, ?2, ?3, ?4);"
-@[dict-id expr mode payload]) (+= meta-count 1))))))) (db/sql/exec "COMMIT;")
-(ui/notification/send :info (string/format "Imported Yomitan '%s': %d terms, %d meta" title term-count meta-count)
-{:timeout-ms 2500}) @{:title title :terms term-count :meta meta-count}) ([err _fib]
-(try (db/sql/exec "ROLLBACK;") ([_ _] nil))
-(ui/notification/send :error (string "Yomitan import failed: " err)) (error err))))
-(defn- yomitan/expand-dir [raw] (def p (string/trim (string (or raw ""))))
-(if (or (= p "~") (string/has-prefix? "~/" p))
-(string (or (os/getenv "HOME") "") (string/slice p 1)) p))
-(defn- ensure-dir-p [dir] (var cur (if (string/has-prefix? "/" dir) "/" ""))
-(each part (string/split "/" dir) (unless (empty? part)
-(set cur (cond (= cur "/") (string "/" part) (empty? cur) part (string cur "/" part)))
-(unless (os/stat cur) (try (os/mkdir cur) ([_ _] nil))))))
 (defn yomitan/download-zip [url &opt dest-name on-done] (yomitan/init-schema)
-(def dir (yomitan/expand-dir (get-opt :yomitan-dict-dir))) (ensure-dir-p dir)
+(def dir (util/expand-home (get-opt :yomitan-dict-dir))) (util/mkdir-p dir)
 (def fname (or dest-name "downloaded-yomitan.zip")) (def out-path (string dir "/" fname))
 (ui/notification/send :info (string "Downloading Yomitan zip: " fname) {:timeout-ms 2500})
 (http/request/send {:method :get :url url :output-path out-path :timeout-ms 300000
@@ -145,7 +94,7 @@ pending (filter (fn [s] (and (or force (not (dict-installed? (s :id))))
 (set yomitan/auto-running false) (when on-all-done (on-all-done results))) (let [spec (pending idx)
 did (string (or (spec :id) (string "dict-" idx))) nm (string (or (spec :name) did))
 fnm (string (or (spec :filename) (string did ".zip")))
-dir (yomitan/expand-dir (get-opt :yomitan-dict-dir)) zpath (string dir "/" fnm)] (ensure-dir-p dir)
+dir (util/expand-home (get-opt :yomitan-dict-dir)) zpath (string dir "/" fnm)] (util/mkdir-p dir)
 (defn finish-entry [imp err] (yomitan/invalidate-cache) (if err
 (ui/notification/send :warn (string "Yomitan " nm ": " err) {:timeout-ms 3000})
 (let [ttl (string (or (when imp (get imp :title)) nm))] (db/sql/exec
@@ -222,21 +171,21 @@ dir (yomitan/expand-dir (get-opt :yomitan-dict-dir)) zpath (string dir "/" fnm)]
 (def lines (string/split "\n" (string/trim (or raw-gloss ""))))
 (def clean (filter |(not (empty? (string/trim $))) lines)) (cond (empty? clean) ""
 (= (length clean) 1)
-(string "<span foreground=\"" (pal :base05) "\">" (pango-escape (clean 0)) "</span>") true
+(string "<span foreground=\"" (pal :base05) "\">" (util/pango-escape (clean 0)) "</span>") true
 (string/join (seq [i :range [0 (length clean)]]
 (string "<span foreground=\"" (pal :base04) "\">" (+ i 1) ".</span> "
-"<span foreground=\"" (pal :base05) "\">" (pango-escape (string/trim (clean i))) "</span>")) "\n")))
+"<span foreground=\"" (pal :base05) "\">" (util/pango-escape (string/trim (clean i))) "</span>")) "\n")))
 (defn- render-yomitan-popover [buf-id bbox page results max-res pal]
 (def info (doc/state/info buf-id)) (def p (or page (when info (info :page)) 1)) (def blocks @[])
-(def dim (fn [s] (string "<span foreground=\"" (pal :base04) "\">" (pango-escape s) "</span>")))
+(def dim (fn [s] (string "<span foreground=\"" (pal :base04) "\">" (util/pango-escape s) "</span>")))
 (each r (array/slice results 0 (min max-res (length results)))
 (def rd (if (empty? (or (r :reading) "")) ""
-(string "  <span foreground=\"" (pal :base07) "\">[" (pango-escape (r :reading)) "]</span>")))
+(string "  <span foreground=\"" (pal :base07) "\">[" (util/pango-escape (r :reading)) "]</span>")))
 (def tg (if (empty? (or (r :tags) "")) ""
-(string "  <span foreground=\"" (pal :base09) "\" size=\"smaller\">" (pango-escape (r :tags)) "</span>")))
+(string "  <span foreground=\"" (pal :base09) "\" size=\"smaller\">" (util/pango-escape (r :tags)) "</span>")))
 (def dict-s (if (empty? (or (r :dict_title) "")) ""
-(string "  <span foreground=\"" (pal :base04) "\" size=\"smaller\">· " (pango-escape (r :dict_title)) "</span>")))
-(def hdr (string "<span foreground=\"" (pal :base06) "\" size=\"large\"><b>" (pango-escape (r :expression)) "</b></span>" rd tg dict-s))
+(string "  <span foreground=\"" (pal :base04) "\" size=\"smaller\">· " (util/pango-escape (r :dict_title)) "</span>")))
+(def hdr (string "<span foreground=\"" (pal :base06) "\" size=\"large\"><b>" (util/pango-escape (r :expression)) "</b></span>" rd tg dict-s))
 (var meta-line "") (when (> (length (or (r :meta) @[])) 0)
 (def ms (map |(string ($ :mode) ": " ($ :data)) (r :meta)))
 (set meta-line (string "\n" (dim (string/join ms "  ·  ")))))

@@ -49,16 +49,14 @@ std::filesystem::path resolve_runtime_dir(const std::filesystem::path &self_exe)
 void print_usage() {
     std::printf(
         "Usage: verso [OPTIONS] [FILES...]\n"
-        "  --daemon               Start the IPC server in the background\n"
+        "  --daemon                Start the IPC server in the background\n"
         "  --restart               Stop running daemon (if any) and start a fresh one\n"
-        "  --stop, --kill-daemon   Stop the running daemon gracefully\n"
+        "  --stop                  Stop the running daemon gracefully\n"
         "  --status                Check whether daemon is running on --socket\n"
         "  --init-file <path>      Load alternate init.janet config file\n"
-        "  --debug-init            Enable verbose diagnostics during Janet init\n"
-        "  -l, --load <file>       Load Janet script file on startup\n"
         "  -e, --eval <expr>       Evaluate Janet S-expression\n"
         "  --socket <path>         Unix domain socket path\n"
-        "  --no-spawn              Fail instead of spawning daemon when unreachable\n"
+        "  --client                Fail instead of spawning daemon when unreachable\n"
         "  --version               Print version and exit\n"
         "  -h, --help              Show this help\n");
 }
@@ -71,7 +69,7 @@ int main(int argc, char **argv) {
     bool restart_mode = false;
     bool stop_mode = false;
     bool status_mode = false;
-    bool allow_spawn = true;
+    bool client_only = false;
     std::filesystem::path sock_path = lr::default_socket_path();
     lr::AppLaunchOpts opts;
 
@@ -85,7 +83,7 @@ int main(int argc, char **argv) {
             restart_mode = true;
         } else if (i == 1 && arg == "restart" && !std::filesystem::exists(arg)) {
             restart_mode = true;
-        } else if (arg == "--stop" || arg == "--kill-daemon") {
+        } else if (arg == "--stop") {
             stop_mode = true;
         } else if (i == 1 && arg == "stop" && !std::filesystem::exists(arg)) {
             stop_mode = true;
@@ -95,14 +93,10 @@ int main(int argc, char **argv) {
             status_mode = true;
         } else if ((arg == "--init-file" || arg == "--config") && i + 1 < argc) {
             opts.init_file = argv[++i];
-        } else if (arg == "--debug-init") {
-            opts.debug_init = true;
-        } else if (arg == "--no-spawn") {
-            allow_spawn = false;
+        } else if (arg == "--client") {
+            client_only = true;
         } else if (arg == "--socket" && i + 1 < argc) {
             sock_path = argv[++i];
-        } else if ((arg == "-l" || arg == "--load") && i + 1 < argc) {
-            opts.load_files.push_back(argv[++i]);
         } else if ((arg == "-e" || arg == "--eval") && i + 1 < argc) {
             opts.eval_expr = argv[++i];
         } else if (arg == "--version") {
@@ -124,7 +118,6 @@ int main(int argc, char **argv) {
         daemon_args.push_back("--init-file");
         daemon_args.push_back(opts.init_file.string());
     }
-    if (opts.debug_init) daemon_args.push_back("--debug-init");
 
     // Control-only flags are handled before the daemon launch decision.
     if (status_mode) {
@@ -134,14 +127,14 @@ int main(int argc, char **argv) {
         return lr::IpcClient::stop_daemon(sock_path);
     }
     if (daemon_start || restart_mode) {
-        if (!allow_spawn) {
-            std::fprintf(stderr, "verso: --no-spawn cannot be combined with --daemon/--restart\n");
+        if (client_only) {
+            std::fprintf(stderr, "verso: --client cannot be combined with --daemon/--restart\n");
             return 2;
         }
         int rc = daemon_start ? lr::IpcClient::start_daemon_bg(sock_path, self_exe, daemon_args)
                               : lr::IpcClient::restart_daemon(sock_path, self_exe, daemon_args);
         if (rc != 0) return rc;
-        if (daemon_start || (opts.eval_expr.empty() && opts.load_files.empty() && opts.files.empty())) {
+        if (daemon_start || (opts.eval_expr.empty() && opts.files.empty())) {
             if (restart_mode) std::printf("verso: server restarted\n");
             return 0;
         }
@@ -150,6 +143,6 @@ int main(int argc, char **argv) {
         return lr::App::instance().run_daemon(sock_path, rt_dir, opts);
     }
 
-    return lr::IpcClient::run_client(sock_path, self_exe, allow_spawn, opts.eval_expr, opts.files,
-                                     daemon_args, opts.load_files);
+    return lr::IpcClient::run_client(sock_path, self_exe, client_only, opts.eval_expr, opts.files,
+                                     daemon_args);
 }

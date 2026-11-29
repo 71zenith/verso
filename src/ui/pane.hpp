@@ -55,8 +55,8 @@ public:
     bool close_others(PaneId keep_pane_id);
     void balance();
     bool resize_pane(PaneId pane_id, const std::string &dir, int delta_px = 64);
-    bool set_split_ratio(PaneId pane_id, double ratio);
     void redraw_all();
+    void redraw_pane(PaneId pane_id);
 
     PaneId find_neighbor(PaneId current_pane_id, const std::string &dir);
     bool swap_panes(PaneId a, PaneId b);

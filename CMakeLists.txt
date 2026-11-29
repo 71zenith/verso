@@ -66,6 +66,7 @@ add_library(verso_core STATIC
   src/core/database.cpp
   src/core/jobs.cpp
   src/core/ipc.cpp
+  src/core/dir_scan.cpp
   src/janet/vm.cpp
   src/janet/bindings.cpp
   src/doc/mupdf_doc.cpp
@@ -79,7 +80,7 @@ add_library(verso_core STATIC
   src/ui/canvas_view.cpp
   src/ui/list_view.cpp
   src/ui/app.cpp
-  src/ext/http_impersonate_ext.cpp
+  src/ext/http_ext.cpp
   src/ext/http_batch_ext.cpp
   src/ext/json_ext.cpp
   src/ext/fs_watch_ext.cpp

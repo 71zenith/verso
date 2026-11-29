@@ -4,6 +4,7 @@
 (import commands :prefix "")
 (import config :prefix "")
 (import log :prefix "")
+(import util :prefix "")
 
 (var footnote/last-tex-id nil)
 (var footnote/last-hover nil) # {:buf-id :word :bbox}
@@ -26,11 +27,6 @@
   (def src-page (or anchor-page (get link :src-page) (when info (info :page)) 1))
   (def bbox (or anchor-bbox (get link :bbox) [40 60 120 80]))
   (def pal (theme/palette))
-  (defn pango-esc [s]
-    (->> (string (or s ""))
-         (string/replace-all "&" "&amp;")
-         (string/replace-all "<" "&lt;")
-         (string/replace-all ">" "&gt;")))
   (if (or (nil? dest-page) (<= dest-page 0))
     (ui/notification/send :info (string "Link: " (or (link :uri) (link :target) "")) {:timeout-ms 2000})
     (if (and info (not (info :reflowable)))
@@ -63,7 +59,7 @@
                        :text (string "<span foreground=\"" (pal :base06) "\"><b>Page " dest-page "</b></span>  "
                                       "<span foreground=\"" (pal :base04) "\">· double-click to jump</span>\n\n"
                                       "<span foreground=\"" (pal :base05) "\">"
-                                      (pango-esc (if (empty? txt) (string "(" meta-or-err ")") txt))
+                                      (util/pango-escape (if (empty? txt) (string "(" meta-or-err ")") txt))
                                       "</span>")
                        :max-w 620}))))
               (when tex-id (try (img/texture/free tex-id) ([_ _] nil)))))))
@@ -74,7 +70,7 @@
            :markup true
            :text (string "<span foreground=\"" (pal :base06) "\"><b>Page " dest-page "</b></span>  "
                          "<span foreground=\"" (pal :base04) "\">· double-click to jump</span>\n\n"
-                         "<span foreground=\"" (pal :base05) "\">" (pango-esc txt) "</span>")
+                         "<span foreground=\"" (pal :base05) "\">" (util/pango-escape txt) "</span>")
            :max-w 620})))))
 
 (defn footnote/find-link-at [buf-id page &opt bbox]

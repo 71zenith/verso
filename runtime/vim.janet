@@ -269,41 +269,28 @@
 (defcmd doc/fit-content "Trim horizontal margins & fit text column" []
   (when-let [bid (cur-buf)] (doc/view/fit bid :fit-content) (ui/refresh-chrome)))
 
-(defcmd doc/recolor-dark "Toggle GPU dark-mode recoloring" []
+(defn- toggle-recolor
+  "Toggle one GPU recolor mode (`:dark` or `:sepia`) on the active document."
+  [recolor-kw]
   (when-let [bid (cur-buf)
              _is-doc (= (buf/state/type bid) :document)]
     (def info (doc/state/info bid))
     (if (and info (= (info :kind) :comic) (true? (get-opt :comic-disable-recolor true)))
       (ui/notification/send :info "Recolor disabled for CBZ comics" {:timeout-ms 1200})
-      (do
-        (mode/disable bid :sepia-mode)
-        (if (= (get info :recolor) :dark)
+      (let [on-mode (if (= recolor-kw :dark) :dark-mode :sepia-mode)
+            off-mode (if (= recolor-kw :dark) :sepia-mode :dark-mode)
+            pal (theme/palette (if (= recolor-kw :dark) nil :sepia))
+            contrast (or (get-opt :dark-mode-contrast) 1.0)]
+        (mode/disable bid off-mode)
+        (if (= (get info :recolor) recolor-kw)
+          (do (mode/disable bid on-mode) (doc/recolor/set bid :none))
           (do
-            (mode/disable bid :dark-mode)
-            (doc/recolor/set bid :none))
-          (do
-            (mode/enable bid :dark-mode)
-            (let [pal (theme/palette)
-                  contrast (or (get-opt :dark-mode-contrast) 1.0)]
-              (doc/recolor/set bid :dark {:bg (pal :base00) :fg (pal :base05) :contrast contrast}))))))))
+            (mode/enable bid on-mode)
+            (doc/recolor/set bid recolor-kw
+                             {:bg (pal :base00) :fg (pal :base05) :contrast contrast})))))))
 
-(defcmd doc/recolor-sepia "Toggle GPU sepia-mode recoloring" []
-  (when-let [bid (cur-buf)
-             _is-doc (= (buf/state/type bid) :document)]
-    (def info (doc/state/info bid))
-    (if (and info (= (info :kind) :comic) (true? (get-opt :comic-disable-recolor true)))
-      (ui/notification/send :info "Recolor disabled for CBZ comics" {:timeout-ms 1200})
-      (do
-        (mode/disable bid :dark-mode)
-        (if (= (get info :recolor) :sepia)
-          (do
-            (mode/disable bid :sepia-mode)
-            (doc/recolor/set bid :none))
-          (do
-            (mode/enable bid :sepia-mode)
-            (let [pal (theme/palette :sepia)
-                  contrast (or (get-opt :dark-mode-contrast) 1.0)]
-              (doc/recolor/set bid :sepia {:bg (pal :base00) :fg (pal :base05) :contrast contrast}))))))))
+(defcmd doc/recolor-dark "Toggle GPU dark-mode recoloring" [] (toggle-recolor :dark))
+(defcmd doc/recolor-sepia "Toggle GPU sepia-mode recoloring" [] (toggle-recolor :sepia))
 
 # ---------- Window / Frame / Pane Commands (SPC w) ----------
 
@@ -428,17 +415,6 @@
         (file/open-browser)))))
 
 (defcmd ui/toggle-toc "Toggle left TOC sidebar" [] (ui/toggle-toc-sidebar))
-(defcmd ui/toggle-statusline "Toggle bottom modeline visibility" []
-  (when-let [fid (cur-fid)
-             bid (cur-buf)
-             _reader (= (buf/state/type bid) :document)]
-    (ui/modeline/toggle fid)))
-(defcmd ui/toggle-headerline "Toggle top headerbar visibility" []
-  (when-let [fid (cur-fid)
-             bid (cur-buf)
-             _reader (= (buf/state/type bid) :document)]
-    (ui/topbar/toggle fid)))
-
 (defcmd ui/toggle-progress "Toggle header progress bar between :book and :chapter" []
   (def cur (keyword (get-opt :header-progress-mode :book)))
   (def nxt (if (= cur :book) :chapter :book))
@@ -670,18 +646,27 @@
 # Vim-mode exits remain in the normal dispatch-key keymaps so that pending
 # prefixes and describe-key state are still unwound correctly.
 
+# CARET and VISUAL share the same character/line/word navigation keys.
+(def- caret-nav-keymap
+  @{"h" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b (- c))))
+    "l" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b c)))
+    "j" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b 1))))
+    "k" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b -1))))
+    "w" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b 1))))
+    "b" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b -1))))
+    "0" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b false)))
+    "$" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b true)))})
+
 (defmode :caret-mode
-    {:keymap @{"h" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b (- c)))) "l" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b c))) "j" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b 1))))
-    "k" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b -1)))) "w" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b 1)))) "b" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b -1))))
-    "0" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b false))) "$" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b true))) "v" "vim/toggle-caret"
-    "ESC" "vim/exit-modes" "C-g" "vim/exit-modes"}
+  {:keymap (merge caret-nav-keymap
+                  @{"v" "vim/toggle-caret"
+                    "ESC" "vim/exit-modes" "C-g" "vim/exit-modes"})
    :modeline "CARET"})
 
 (defmode :visual-mode
-    {:keymap @{"h" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b (- c)))) "l" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b c))) "j" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b 1))))
-    "k" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b -1)))) "w" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b 1)))) "b" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b -1))))
-    "0" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b false))) "$" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b true))) "y" "copy"
-    "v" "vim/exit-modes" "ESC" "vim/exit-modes" "C-g" "vim/exit-modes"}
+  {:keymap (merge caret-nav-keymap
+                  @{"y" "copy"
+                    "v" "vim/exit-modes" "ESC" "vim/exit-modes" "C-g" "vim/exit-modes"})
    :modeline "VISUAL"})
 
 # ---------- Hint-Jump Mode (link labels) ----------
@@ -1015,29 +1000,35 @@
 
 (put modes/global-map "SPC" leader-map)
 
-# Register command key hints for the command prompt & help/bindings
-(commands/set-key-hint "command-prompt" "SPC SPC") (commands/set-key-hint "completion/open-unified-switcher" "SPC ,") (commands/set-key-hint "completion/open-all-buffers" "SPC <")
-(commands/set-key-hint "completion/open-search" "/ | SPC s s") (commands/set-key-hint "file/open-portal" "SPC f f") (commands/set-key-hint "library/open" "SPC f l")
-(commands/set-key-hint "completion/open-recents" "SPC f r") (commands/set-key-hint "config/reload" "SPC f R") (commands/set-key-hint "doc/reload-active" "SPC f e")
-(commands/set-key-hint "completion/open-buffers" "SPC b b") (commands/set-key-hint "buf/kill" "SPC b k") (commands/set-key-hint "welcome/open" "SPC b w")
-(commands/set-key-hint "frame/new-window" "SPC w n") (commands/set-key-hint "ui/toggle-toc" "SPC t t") (commands/set-key-hint "completion/open-toc-jump" "SPC t j")
-(commands/set-key-hint "dialogue/toggle" "SPC t q") (commands/set-key-hint "magnifier/toggle" "m | SPC t m") (commands/set-key-hint "discord/toggle" "SPC t D")
-(commands/set-key-hint "ui/toggle-zen" "SPC t z | F11") (commands/set-key-hint "repl/toggle" "SPC t r") (commands/set-key-hint "bookmark/add" "SPC s m")
-(commands/set-key-hint "footnote/peek-at-point" "SPC s p") (commands/set-key-hint "completion/clear-search" "SPC s c") (commands/set-key-hint "doc/next-page" "J | PGDN")
-(commands/set-key-hint "doc/prev-page" "K | PGUP") (commands/set-key-hint "smart/peek-or-lookup" "g k") (commands/set-key-hint "yomitan/lookup-at-point" "SPC d d")
-(commands/set-key-hint "yomitan/import-file" "SPC d i") (commands/set-key-hint "yomitan/download-prompt" "SPC d D") (commands/set-key-hint "yomitan/download-defaults" "SPC d u")
-(commands/set-key-hint "comix/search" "SPC m s") (commands/set-key-hint "comix/open-url" "SPC m o") (commands/set-key-hint "comix/download-only" "SPC m d")
+# Derive SPC key hints from the leader map instead of restating every path.
+(defn- register-leader-hints [kmap prefix]
+  (eachp [k v] kmap
+    (when (string? k)
+      (def path (if (empty? prefix) k (string prefix " " k)))
+      (if (or (table? v) (struct? v))
+        (register-leader-hints v path)
+        (when (or (string? v) (symbol? v) (keyword? v))
+          (def name (string v))
+          (def hint (string "SPC " path))
+          (def old (get commands/key-hints name))
+          (when (or (nil? old) (not (string/find hint old)))
+            (commands/set-key-hint name (if old (string old " | " hint) hint))))))))
+
+(register-leader-hints leader-map "")
+
+# Hints for keys that do not come from the SPC leader tree.
+(commands/set-key-hint "completion/open-search" "/ | SPC / | SPC s s")
+(commands/set-key-hint "magnifier/toggle" "m | SPC t m")
+(commands/set-key-hint "ui/toggle-zen" "SPC t z | F11")
+(commands/set-key-hint "doc/next-page" "J | PGDN")
+(commands/set-key-hint "doc/prev-page" "K | PGUP")
+(commands/set-key-hint "smart/peek-or-lookup" "g k")
 (commands/set-key-hint "doc/fit-width" "s | W")
-(commands/set-key-hint "doc/fit-best" "a") (commands/set-key-hint "hint/activate" "f | ;") (commands/set-key-hint "ocr/run-page" "SPC d o")
-(commands/set-key-hint "ocr/run-region" "SPC d r") (commands/set-key-hint "log/open" "SPC h l") (commands/set-key-hint "analytics/open" "SPC h a")
-(commands/set-key-hint "pane/resize-wider" "SPC w > | M-RIGHT") (commands/set-key-hint "pane/resize-narrower" "SPC w < | M-LEFT") (commands/set-key-hint "pane/resize-taller" "SPC w + | M-UP")
-(commands/set-key-hint "pane/resize-shorter" "SPC w - | M-DOWN") (commands/set-key-hint "eval/expression" "M-: | SPC :") (commands/set-key-hint "repl/popup" "SPC r b")
-(commands/set-key-hint "help/describe-key" "SPC h k") (commands/set-key-hint "help/bindings" "SPC h b") (commands/set-key-hint "tts/toggle-play" "SPC a p")
-(commands/set-key-hint "tts/stop" "SPC a s") (commands/set-key-hint "tts/bake-chapter" "SPC a b") (commands/set-key-hint "tts/bake-book" "SPC a B")
-(commands/set-key-hint "tts/cast-editor" "SPC a c") (commands/set-key-hint "tts/chapter-picker" "SPC a j") (commands/set-key-hint "tts/seek-back" "SPC a h")
-(commands/set-key-hint "tts/seek-forward" "SPC a l") (commands/set-key-hint "tts/speed-up" "SPC a +") (commands/set-key-hint "tts/speed-down" "SPC a -")
-(commands/set-key-hint "tts/toggle-bar" "SPC a v") (commands/set-key-hint "tts/rebake" "SPC a r") (commands/set-key-hint "tts/recast" "SPC a R")
-(commands/set-key-hint "tts/inspect" "SPC a i") (commands/set-key-hint "tts/export" "SPC a e") (commands/set-key-hint "tts/voices" "SPC a V")
-(commands/set-key-hint "tts/status" "SPC a S") (commands/set-key-hint "tts/library" "SPC a L") (commands/set-key-hint "tts/doctor" "SPC a d")
-(commands/set-key-hint "tts/clear" "SPC a x") (commands/set-key-hint "session/save" "SPC Q s") (commands/set-key-hint "session/restore" "SPC Q r")
+(commands/set-key-hint "doc/fit-best" "a")
+(commands/set-key-hint "hint/activate" "f | ;")
+(commands/set-key-hint "pane/resize-wider" "SPC w > | M-RIGHT")
+(commands/set-key-hint "pane/resize-narrower" "SPC w < | M-LEFT")
+(commands/set-key-hint "pane/resize-taller" "SPC w + | M-UP")
+(commands/set-key-hint "pane/resize-shorter" "SPC w - | M-DOWN")
+(commands/set-key-hint "eval/expression" "M-: | SPC :")
 (commands/set-key-hint "copy" "y | C-c")

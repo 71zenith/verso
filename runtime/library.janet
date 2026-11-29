@@ -7,6 +7,7 @@
 (import storage :prefix "")
 (import analytics :prefix "")
 (import completion :prefix "")
+(import util :prefix "")
 
 (var library/buf-id nil)
 (var library/layout :grid)
@@ -26,21 +27,13 @@
                 (string (or (os/getenv "HOME") "") "/.cache")))
   (string base "/verso/covers"))
 
-(defn- ensure-dir [dir]
-  (var cur (if (string/has-prefix? "/" dir) "/" ""))
-  (each p (string/split "/" dir)
-    (unless (empty? p)
-      (set cur (cond (= cur "/") (string "/" p) (empty? cur) p (string cur "/" p)))
-      (unless (os/stat cur)
-        (try (os/mkdir cur) ([_ _] nil))))))
-
 (defn- format-book-item [row]
   (def path (get row :path ""))
   (def title (let [t (or (get row :title) "")] (if (empty? t) path t)))
   (def author (or (get row :author) ""))
   (def total (or (get row :total_pages) (get row :total-pages) 0))
   (def page (or (get row :page) 1))
-  (def doc-hash (get row :hash (when (not (empty? path)) (crypto/hash/xxhash path))))
+  (def doc-hash (get row :hash (when (not (empty? path)) (util/doc-hash path))))
   (def prog (if (> total 0) (min 1.0 (max 0.0 (/ page total))) 0.0))
   (def pct-str (if (> total 0) (string/format "%d%%" (math/round (* 100 prog))) ""))
   (def eta (if (and doc-hash (> total 0)) (analytics/book-eta doc-hash page total) ""))
@@ -64,7 +57,7 @@
       (when (and (not (empty? path))
                  (= :file ((or (os/stat path) {}) :mode))
                  (not (get library/pending-covers path)))
-        (ensure-dir cov-dir)
+        (util/mkdir-p cov-dir)
         (put library/pending-covers path true)
         (doc/cover/extract path cov-cache 220
           (fn [ok _out]
@@ -240,7 +233,7 @@
    :modeline "LIB"})
 
 (defn library/ensure-buffer []
-  (def alive? (and library/buf-id (find |(= $ library/buf-id) (buf/lifecycle/list))))
+  (def alive? (util/buf-alive? library/buf-id))
   (unless alive?
     (set library/buf-id (buf/lifecycle/create :grid {:title "*Library*" :internal true}))
     (list/layout/set library/buf-id (library/layout-kind library/layout) {:cols 4 :thumb-h 190})

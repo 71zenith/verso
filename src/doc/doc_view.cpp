@@ -1,6 +1,5 @@
 #include "doc/doc_view.hpp"
 
-#include <unordered_set>
 #include "core/worker_pool.hpp"
 #include "janet/helpers.hpp"
 #include "janet/vm.hpp"
@@ -9,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 #include <vector>
 
 namespace lr {
@@ -84,25 +84,13 @@ namespace {
 constexpr double kPageGap = 14.0;
 constexpr double kPadY = 18.0;
 
-// Reject non-finite input: std::clamp preserves NaN, which poisons render/scroll math.
-double finite_clamp(double v, double lo, double hi) {
-    if (!std::isfinite(v)) return lo;
-    return std::clamp(v, lo, hi);
-}
-
+// finite_clamp / bounded_dim are shared in doc/doc_backend.hpp as
+// doc_finite_clamp / doc_bounded_dim.
 int bounded_bucket(double v, int lo, int hi) {
     if (!std::isfinite(v)) return lo;
     if (v <= lo) return lo;
     if (v >= hi) return hi;
     return std::clamp(static_cast<int>(std::round(v)), lo, hi);
-}
-
-int bounded_dim(double size, double zoom) {
-    if (!std::isfinite(size) || !std::isfinite(zoom) || size <= 0.0 || zoom <= 0.0) return 1;
-    double v = std::ceil(size * zoom);
-    double cap = 16777216.0; // keeps (dim + kTileSize) well inside int range
-    if (v > cap) return static_cast<int>(cap);
-    return std::max(1, static_cast<int>(v));
 }
 
 void call_janet_cmd(const char *cmd_name) {
@@ -176,10 +164,10 @@ void clamp_scroll(DocViewImpl *impl, const BufferModel *buf) {
     double max_y = std::max(0.0, impl->total_height - static_cast<double>(vh));
     double max_x = std::max(0.0, impl->max_page_width + 32.0 - static_cast<double>(vw));
 
-    impl->scroll_y = finite_clamp(impl->scroll_y, 0.0, max_y);
-    impl->target_y = finite_clamp(impl->target_y, 0.0, max_y);
-    impl->scroll_x = finite_clamp(impl->scroll_x, 0.0, max_x);
-    impl->target_x = finite_clamp(impl->target_x, 0.0, max_x);
+    impl->scroll_y = doc_finite_clamp(impl->scroll_y, 0.0, max_y);
+    impl->target_y = doc_finite_clamp(impl->target_y, 0.0, max_y);
+    impl->scroll_x = doc_finite_clamp(impl->scroll_x, 0.0, max_x);
+    impl->target_x = doc_finite_clamp(impl->target_x, 0.0, max_x);
 }
 
 void update_current_page_from_scroll(DocViewImpl *impl, const BufferModel *buf) {
@@ -492,23 +480,22 @@ void draw_page_layers(DocViewImpl *impl, const BufferModel *buf, GtkSnapshot *sn
 
 bool push_doc_recolor(GtkSnapshot *snapshot, const BufferModel *buf) {
     if (!buf || buf->doc_recolor == DocRecolorMode::None) return false;
-    float c = std::clamp(buf->recolor_contrast, 0.5f, 1.5f);
-    float eff_fg_r = std::clamp(buf->recolor_bg.r - (buf->recolor_bg.r - buf->recolor_fg.r) * c, 0.0f, 1.0f);
-    float eff_fg_g = std::clamp(buf->recolor_bg.g - (buf->recolor_bg.g - buf->recolor_fg.g) * c, 0.0f, 1.0f);
-    float eff_fg_b = std::clamp(buf->recolor_bg.b - (buf->recolor_bg.b - buf->recolor_fg.b) * c, 0.0f, 1.0f);
-    float dr = buf->recolor_bg.r - eff_fg_r;
-    float dg = buf->recolor_bg.g - eff_fg_g;
-    float db = buf->recolor_bg.b - eff_fg_b;
+    // One source of truth for the colour math; the CPU path in bindings.cpp
+    // calls compute_doc_recolor_params() with the same bg/fg/contrast.
+    const DocRecolorParams p = compute_doc_recolor_params(
+        buf->recolor_bg.r, buf->recolor_bg.g, buf->recolor_bg.b,
+        buf->recolor_fg.r, buf->recolor_fg.g, buf->recolor_fg.b,
+        buf->recolor_contrast);
     float m_floats[16] = {
-        dr, 0.0f, 0.0f, 0.0f,
-        0.0f, dg, 0.0f, 0.0f,
-        0.0f, 0.0f, db, 0.0f,
+        p.scale_r, 0.0f, 0.0f, 0.0f,
+        0.0f, p.scale_g, 0.0f, 0.0f,
+        0.0f, 0.0f, p.scale_b, 0.0f,
         0.0f, 0.0f, 0.0f, 1.0f,
     };
     graphene_matrix_t matrix;
     graphene_matrix_init_from_float(&matrix, m_floats);
     graphene_vec4_t offset;
-    graphene_vec4_init(&offset, eff_fg_r, eff_fg_g, eff_fg_b, 0.0f);
+    graphene_vec4_init(&offset, p.offset_r, p.offset_g, p.offset_b, 0.0f);
     gtk_snapshot_push_color_matrix(snapshot, &matrix, &offset);
     return true;
 }
@@ -520,8 +507,8 @@ void draw_single_page(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot
     int scale_bucket = bounded_bucket(phys_zoom * 100.0, 10, 1600);
     float zoom_f = static_cast<float>(scale_bucket) / 100.0f;
 
-    int full_phys_w = bounded_dim(r.x1 - r.x0, zoom_f);
-    int full_phys_h = bounded_dim(r.y1 - r.y0, zoom_f);
+    int full_phys_w = doc_bounded_dim(r.x1 - r.x0, zoom_f);
+    int full_phys_h = doc_bounded_dim(r.y1 - r.y0, zoom_f);
 
     double disp_w = snap_phys(static_cast<double>(full_phys_w) / s_scale, s_scale);
     double disp_h = snap_phys(static_cast<double>(full_phys_h) / s_scale, s_scale);
@@ -680,8 +667,8 @@ void draw_magnifier(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot, 
         page_screen_origin(impl, buf, p, ox, oy);
         RectF r = buf->doc->page_rect(p);
 
-        int base_phys_w = bounded_dim(r.x1 - r.x0, base_zoom_f);
-        int base_phys_h = bounded_dim(r.y1 - r.y0, base_zoom_f);
+        int base_phys_w = doc_bounded_dim(r.x1 - r.x0, base_zoom_f);
+        int base_phys_h = doc_bounded_dim(r.y1 - r.y0, base_zoom_f);
         double disp_w = snap_phys(static_cast<double>(base_phys_w) / s_scale, s_scale);
         double disp_h = snap_phys(static_cast<double>(base_phys_h) / s_scale, s_scale);
 
@@ -713,8 +700,8 @@ void draw_magnifier(DocViewImpl *impl, BufferModel *buf, GtkSnapshot *snapshot, 
             clip_x0, clip_y0, clip_x1, clip_y1, redraw_cb);
 
         if (mag_bucket != base_bucket) {
-            int mag_phys_w = bounded_dim(r.x1 - r.x0, mag_zoom_f);
-            int mag_phys_h = bounded_dim(r.y1 - r.y0, mag_zoom_f);
+            int mag_phys_w = doc_bounded_dim(r.x1 - r.x0, mag_zoom_f);
+            int mag_phys_h = doc_bounded_dim(r.y1 - r.y0, mag_zoom_f);
             draw_magnified_tiles_pass(
                 buf, snapshot, p, mag_bucket, mag_phys_w, mag_phys_h,
                 mag_ox, mag_oy, mag_disp_w, mag_disp_h,
@@ -940,10 +927,10 @@ bool finish_region_selection(DocViewImpl *impl, double x0, double y0, double x1,
         gtk_widget_queue_draw(GTK_WIDGET(impl->widget));
         return false;
     }
-    float dx0 = finite_clamp((rx0 - ox) / z, pr.x0, pr.x1);
-    float dy0 = finite_clamp((ry0 - oy) / z, pr.y0, pr.y1);
-    float dx1 = finite_clamp((rx1 - ox) / z, pr.x0, pr.x1);
-    float dy1 = finite_clamp((ry1 - oy) / z, pr.y0, pr.y1);
+    float dx0 = doc_finite_clamp((rx0 - ox) / z, pr.x0, pr.x1);
+    float dy0 = doc_finite_clamp((ry0 - oy) / z, pr.y0, pr.y1);
+    float dx1 = doc_finite_clamp((rx1 - ox) / z, pr.x0, pr.x1);
+    float dy1 = doc_finite_clamp((ry1 - oy) / z, pr.y0, pr.y1);
     if (dx1 <= dx0 || dy1 <= dy0) {
         // Still armed: the caller can retry with a larger drag.
         impl->region_dragging = false;
@@ -1382,7 +1369,7 @@ GtkWidget *lr_doc_view_new(BufId buf_id, PaneId pane_id) {
     g_live_doc_views.insert(view);
     if (auto buf = App::instance().get_buffer(buf_id)) {
         view->impl->current_page = std::max(1, buf->default_page);
-        view->impl->zoom = finite_clamp(buf->default_zoom, 0.25, 5.0);
+        view->impl->zoom = doc_finite_clamp(buf->default_zoom, 0.25, 5.0);
         rebuild_layout_if_needed(view->impl, buf.get());
         if (buf->doc && !view->impl->page_y_offsets.empty()) {
             int idx = std::clamp(view->impl->current_page - 1, 0,
@@ -1401,7 +1388,7 @@ void lr_doc_view_invalidate(LispReadDocView *view) {
 
 void lr_doc_view_invalidate_all() {
     for (auto *view : g_live_doc_views) {
-        if (GTK_IS_WIDGET(view) && view->impl) gtk_widget_queue_draw(GTK_WIDGET(view));
+        if (view && view->impl && GTK_IS_WIDGET(view)) gtk_widget_queue_draw(GTK_WIDGET(view));
     }
 }
 
@@ -1421,7 +1408,7 @@ void lr_doc_view_goto(LispReadDocView *view, int page_1b, double y_offset_ratio)
     if (!impl->page_y_offsets.empty()) {
         RectF r = buf->doc->page_rect(p);
         double ph = (r.y1 - r.y0) * impl->zoom;
-        double py = impl->page_y_offsets[static_cast<size_t>(p - 1)] + finite_clamp(y_offset_ratio, 0.0, 1.0) * ph;
+        double py = impl->page_y_offsets[static_cast<size_t>(p - 1)] + doc_finite_clamp(y_offset_ratio, 0.0, 1.0) * ph;
         impl->scroll_y = impl->target_y = py;
     }
 
@@ -1497,7 +1484,7 @@ void lr_doc_view_set_zoom_anchored(LispReadDocView *view, double zoom, double an
     auto buf = get_buf(impl);
     if (!buf || !buf->doc || buf->doc->page_count() <= 0) return;
 
-    double new_zoom = finite_clamp(zoom, App::instance().zoom_min(), App::instance().zoom_max());
+    double new_zoom = doc_finite_clamp(zoom, App::instance().zoom_min(), App::instance().zoom_max());
     double old_zoom = impl->zoom;
     if (std::abs(new_zoom - old_zoom) < 1e-4) return;
 
@@ -1555,7 +1542,7 @@ static void apply_fit_for_size(DocViewImpl *impl, BufferModel *buf, FitMode mode
         int cur_idx = std::clamp(impl->current_page - 1, 0, static_cast<int>(impl->page_y_offsets.size()) - 1);
         double old_page_top = impl->page_y_offsets[static_cast<size_t>(cur_idx)];
         double old_page_h = std::max(1.0, ph * impl->zoom);
-        page_frac = finite_clamp((impl->scroll_y - old_page_top) / old_page_h, 0.0, 0.99);
+        page_frac = doc_finite_clamp((impl->scroll_y - old_page_top) / old_page_h, 0.0, 0.99);
     }
 
     double zmin = App::instance().zoom_min();
@@ -1568,25 +1555,25 @@ static void apply_fit_for_size(DocViewImpl *impl, BufferModel *buf, FitMode mode
         target_zoom = 1.0;
         break;
     case FitMode::FitWidth:
-        target_zoom = finite_clamp((vw - 24.0) / pw, zmin, zmax);
+        target_zoom = doc_finite_clamp((vw - 24.0) / pw, zmin, zmax);
         break;
     case FitMode::FitHeight:
-        target_zoom = finite_clamp((vh - 24.0) / ph, zmin, zmax);
+        target_zoom = doc_finite_clamp((vh - 24.0) / ph, zmin, zmax);
         break;
     case FitMode::BestFit:
-        target_zoom = finite_clamp(std::min((vw - 24.0) / pw, (vh - 24.0) / ph), zmin, zmax);
+        target_zoom = doc_finite_clamp(std::min((vw - 24.0) / pw, (vh - 24.0) / ph), zmin, zmax);
         break;
     case FitMode::FitContent: {
         RectF cb = buf->doc->page_content_bbox(impl->current_page);
         double cw = std::max(20.0, static_cast<double>(cb.x1 - cb.x0));
-        target_zoom = finite_clamp((vw - 24.0) / cw, zmin, zmax);
+        target_zoom = doc_finite_clamp((vw - 24.0) / cw, zmin, zmax);
         double left_pad = std::max(0.0, static_cast<double>(cb.x0 - pr.x0) * target_zoom);
         target_scroll_x = std::max(0.0, left_pad + 16.0 - 12.0);
         break;
     }
     }
 
-    impl->zoom = finite_clamp(target_zoom, zmin, zmax);
+    impl->zoom = doc_finite_clamp(target_zoom, zmin, zmax);
     buf->default_zoom = impl->zoom;
     stop_scroll_motion(impl);
     rebuild_layout_if_needed(impl, buf);

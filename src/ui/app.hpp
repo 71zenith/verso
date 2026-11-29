@@ -14,8 +14,10 @@
 #include <cmath>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace lr {
@@ -33,10 +35,8 @@ struct WatchEntry {
 };
 
 struct AppLaunchOpts {
-    bool debug_init = false;
     std::filesystem::path init_file;
     std::string eval_expr;
-    std::vector<std::string> load_files;
     std::vector<std::string> files;
 };
 
@@ -112,7 +112,6 @@ public:
     bool close_other_panes(PaneId pane_id);
     void balance_panes(FrameId fid);
     bool resize_pane_dir(PaneId pane_id, const std::string &dir, int delta_px);
-    bool set_pane_ratio(PaneId pane_id, double ratio);
     void redraw_frame_panes(FrameId fid);
     bool focus_pane_dir(FrameId fid, const std::string &dir);
     bool swap_pane_dir(FrameId fid, const std::string &dir);
@@ -162,7 +161,6 @@ private:
     int run_gtk_lifecycle(const std::filesystem::path &sock_path,
                           const std::filesystem::path &runtime_dir,
                           const AppLaunchOpts &opts);
-    bool run_startup_scripts(std::string &err_out);
     static void on_app_activate(GtkApplication *gtk_app, gpointer user_data);
     void init_css();
     void call_hook_safe(const char *hook_name, const std::vector<Janet> &args);
@@ -207,6 +205,9 @@ private:
 
     std::unordered_map<BufId, std::shared_ptr<BufferModel>> buffers_;
     std::vector<BufId> buffer_order_;
+    // Coalesces tile/texture redraw requests; guarded because workers also post.
+    std::mutex redraw_mu_;
+    std::unordered_set<BufId> pending_redraws_;
     std::unordered_map<PaneId, FrameId> pane_to_frame_;
 
     std::unordered_map<TexId, GdkTexture *> textures_;

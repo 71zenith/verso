@@ -3,19 +3,13 @@
 (import hooks :prefix "")
 (import commands :prefix "")
 (import config :prefix "")
+(import util :prefix "")
 
 (var welcome/buf-id nil)
 (def welcome/accent-slots [:base07 :base08 :base09 :base0A :base0B :base0D :base0E])
 (var welcome/last-accent-slot nil)
 (var welcome/current-accent nil)
 (var welcome/rng (math/rng (string (os/time) ":" (os/clock))))
-
-(defn- pango-escape [s]
-  (->> (string (or s ""))
-       (string/replace-all "&" "&amp;")
-       (string/replace-all "<" "&lt;")
-       (string/replace-all ">" "&gt;")
-       (string/replace-all "\"" "&quot;")))
 
 (defn- clean-font-name [s fallback]
   (def raw (->> (string (or s ""))
@@ -74,7 +68,7 @@
 
     (def greeting-markup
       (string "<span foreground=\"" (pal :base05) "\">Hello, </span>"
-              "<span foreground=\"" (pango-escape accent) "\">" (pango-escape uname) "</span>"))
+              "<span foreground=\"" (util/pango-escape accent) "\">" (util/pango-escape uname) "</span>"))
 
     (def ops
       @[[:clear (pal :base00)]
@@ -83,7 +77,7 @@
     (canvas/render/draw target ops)))
 
 (defn welcome/ensure-buffer []
-  (def alive? (and welcome/buf-id (find |(= $ welcome/buf-id) (buf/lifecycle/list))))
+  (def alive? (util/buf-alive? welcome/buf-id))
   (unless alive?
     (set welcome/buf-id (buf/lifecycle/create :canvas {:title "*Welcome*" :internal true})))
   (welcome/draw welcome/buf-id)
@@ -91,11 +85,11 @@
 
 (defcmd welcome/open "Open minimal *Welcome* dashboard" []
   (def bid (welcome/ensure-buffer))
-  (welcome/pick-next-accent)
+  # :on-buf-switch advances the accent once when the buffer actually becomes
+  # current; calling pick-next-accent here as well advanced it twice.
   (when-let [fid (frame/window/current)
              pid (frame/focus/pane fid)]
     (pane/buffer/set pid bid))
-  (welcome/draw bid)
   bid)
 
 (hook/add :on-canvas-resize :welcome-resize

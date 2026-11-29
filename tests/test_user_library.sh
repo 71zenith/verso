@@ -4,6 +4,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/build/verso"
 CALIBRE_DIR="$HOME/docs/books/Kindle"
+[[ -f "$CALIBRE_DIR/metadata.db" ]] || CALIBRE_DIR="$HOME/docs/books/kindle"
 CBZ_DIR="$(find "$HOME/dl" -maxdepth 1 -type d -iname '*chainsaw*' 2>/dev/null | head -1)"
 CBZ_FILE="$(find "$CBZ_DIR" -maxdepth 1 -type f -iname '*.cbz' 2>/dev/null | sort | head -1)"
 
@@ -20,14 +21,25 @@ export VERSO_AUDIO_NULL=1 VERSO_NO_AUTO_DOWNLOAD=1 VERSO_TEST_MODE=1
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
 SHOTS="$T/shots"; mkdir -p "$SHOTS"
 
+cleanup() {
+    set +e
+    "$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)" >/dev/null 2>&1
+    if [[ -n "${PID:-}" ]]; then
+        kill "$PID" 2>/dev/null || true
+        wait "$PID" 2>/dev/null || true
+    fi
+    rm -rf "$T"
+}
+trap cleanup EXIT
+
 ev() {
     local out
-    out=$("$BIN" --no-spawn --socket "$SOCK" -e "$1" 2>&1)
+    out=$("$BIN" --client --socket "$SOCK" -e "$1" 2>&1)
     echo "$out" | tail -3
     if echo "$out" | grep -qE '^(ERROR:|.*assert failure)'; then return 1; fi
     return 0
 }
-ready() { for _ in $(seq 1 120); do "$BIN" --no-spawn --socket "$SOCK" -e true >/dev/null 2>&1 && return 0; sleep 0.05; done; return 1; }
+ready() { for _ in $(seq 1 120); do "$BIN" --client --socket "$SOCK" -e true >/dev/null 2>&1 && return 0; sleep 0.05; done; return 1; }
 
 "$BIN" --daemon --socket "$SOCK" >"$T/daemon.out" 2>"$T/daemon.err" & PID=$!
 ready || { echo "FAIL: daemon not ready"; exit 1; }
@@ -56,8 +68,5 @@ ev "(test/frame/screenshot (frame/window/current) \"$SHOTS/cbz.png\")" >/dev/nul
 echo "[PASS] CBZ hjkl/J/K simulated; screenshot saved"
 
 ev '(ipc/daemon/quit)' >/dev/null 2>&1
-sleep 0.3
-kill "$PID" 2>/dev/null || true
-wait "$PID" 2>/dev/null || true
 echo "SHOTS=$SHOTS"
 echo "ALL USER-LIBRARY TESTS PASSED"

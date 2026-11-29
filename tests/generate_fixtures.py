@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate v0.3 test fixtures for verso in build/test_fixtures."""
+"""Generate verso test fixtures in build/test_fixtures."""
 
 import json
 import shutil
@@ -44,7 +44,9 @@ def write_pdf(path: Path, objects: dict[int, bytes], title: str) -> None:
     buf.extend(f"xref\n0 {max_id + 1}\n".encode("ascii"))
     buf.extend(b"0000000000 65535 f \n")
     for oid in range(1, max_id + 1):
-        buf.extend(f"{offsets[oid]:010d} 00000 n \n".encode("ascii"))
+        # Object numbers need not be contiguous: emit a free entry for gaps.
+        offset, kind = (offsets[oid], "n") if oid in offsets else (0, "f")
+        buf.extend(f"{offset:010d} 00000 {kind} \n".encode("ascii"))
 
     buf.extend(
         (
@@ -129,7 +131,9 @@ def read_ppm_rgb(ppm_bytes: bytes):
         while pos < len(ppm_bytes) and not chr(ppm_bytes[pos]).isspace():
             pos += 1
         tokens.append(ppm_bytes[start:pos].decode("ascii"))
-    pos += 1  # single whitespace separator before binary RGB data
+    # The header and binary data may be separated by any run of whitespace.
+    while pos < len(ppm_bytes) and chr(ppm_bytes[pos]).isspace():
+        pos += 1
     w, h = int(tokens[1]), int(tokens[2])
     return w, h, ppm_bytes[pos : pos + w * h * 3]
 
@@ -359,7 +363,7 @@ def main() -> None:
     make_ocr_fixtures(OUT_DIR / "ocr_sample.png", OUT_DIR / "ocr_sample.pdf")
     make_yomitan_zip(OUT_DIR / "yomitan_sample.zip")
     make_calibre_mock(OUT_DIR / "calibre_mock", sample_pdf)
-    print(f"Generated v0.3 fixtures in {OUT_DIR}")
+    print(f"Generated verso test fixtures in {OUT_DIR}")
 
 
 if __name__ == "__main__":

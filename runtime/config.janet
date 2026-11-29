@@ -1,8 +1,9 @@
-# runtime/config.janet — v0.4 Options, Base16 :dark/:light/:sepia Themes, Fonts & init.janet
+# runtime/config.janet — Options, Base16 :dark/:light/:sepia Themes, Fonts & init.janet
 
 (import hooks :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
+(import util :prefix "")
 
 (def config/options @{})
 (def config/values @{})
@@ -11,6 +12,7 @@
   [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
    :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F])
 (def config/user-color-overrides @{})
+(def config/init-changed @{})
 (var config/default-theme :dark)
 (var config/loading-init false)
 
@@ -53,6 +55,10 @@
   (def k (keyword name))
   (def eff-val (if (= k :theme) (theme/canonical-name val) val))
   (put config/values k eff-val)
+  # Remember what the user init file touched so on-change callbacks can be
+  # fired exactly once after it finishes loading (see config/apply-init-opts).
+  (when config/loading-init
+    (put config/init-changed k true))
   (when (= k :theme)
     (when config/loading-init
       (set config/default-theme eff-val)))
@@ -116,18 +122,6 @@
 
 (defn- px [val] (string (math/round val) "px"))
 
-(defn- valid-css-color [col fallback]
-  (def c (if (string? col) col ""))
-  (var ok (and (= (length c) 7) (= (c 0) 35)))
-  (when ok
-    (for i 1 7
-      (def ch (c i))
-      (unless (or (and (>= ch 48) (<= ch 57))
-                  (and (>= ch 97) (<= ch 102))
-                  (and (>= ch 65) (<= ch 70)))
-        (set ok false))))
-  (if ok c fallback))
-
 (defn- css-font-stack [val default-stack generic]
   (def raw (string/trim (string (or val ""))))
   (cond
@@ -136,8 +130,6 @@
     (or (= raw "monospace") (= raw "sans-serif") (= raw "serif")) raw
     true (string "\"" raw "\", " generic)))
 
-(var config/last-css "")
-
 (defn config/build-theme-css [&opt theme-kw]
   "Emit only CSS custom properties. Structural rules live in src/ui/theme.css."
   (def p (theme/palette theme-kw))
@@ -145,38 +137,44 @@
   (each k [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
            :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F]
     (put root-props (string "--" k)
-         (valid-css-color (get p k) (get config/default-base16 k))))
+         (util/valid-css-color (get p k) (get config/default-base16 k))))
   (each [k slot] @[["--audio-bg" :base01] ["--audio-chip-bg" :base01]
                    ["--audio-border" :base03] ["--audio-fg" :base05]
                    ["--audio-muted" :base04] ["--audio-accent" :base09]
                    ["--audio-hover" :base02] ["--audio-hover-fg" :base06]]
-    (put root-props k (valid-css-color (get p slot) (get config/default-base16 slot))))
-  (each [k v] @[["--audio-min-h" "48px"] ["--audio-btn-w" "36px"]
-                 ["--audio-btn-h" "34px"] ["--audio-play-w" "42px"]
-                 ["--audio-speed-h" "26px"]
-                 ["--shadow-popup" "rgba(0,0,0,0.72)"] ["--shadow-panel" "rgba(0,0,0,0.78)"]
-                 ["--shadow-toast" "rgba(0,0,0,0.65)"] ["--shadow-audio" "rgba(0,0,0,0.6)"]]
+    (put root-props k (util/valid-css-color (get p slot) (get config/default-base16 slot))))
+  (each [k v] @[["--audio-min-h" "40px"] ["--audio-btn-w" "36px"]
+                  ["--audio-btn-h" "34px"] ["--audio-play-w" "42px"]
+                  ["--audio-speed-h" "26px"]]
     (put root-props k v))
-  (each [k opt fallback] @[["--fs-small" :ui-font-size-small 11]
-                          ["--fs-row" :ui-font-size-row 13]
-                          ["--fs-meta-sm" :ui-font-size-meta-small 11.5]
-                          ["--fs-toast" :ui-font-size-toast 14]
-                          ["--fs-audio-icon" :ui-audio-icon-size 18]]
+  (each [k v] @[["--shadow-popup" "rgba(0,0,0,0.72)"] ["--shadow-panel" "rgba(0,0,0,0.78)"]
+                  ["--shadow-toast" "rgba(0,0,0,0.65)"] ["--shadow-audio" "rgba(0,0,0,0.6)"]]
+    (put root-props k v))
+  (each [k opt fallback] @[["--fs-text" :ui-font-size-text 13.5]
+                          ["--fs-meta" :ui-font-size-meta 12]
+                          ["--fs-hint" :ui-font-size-hint 10.5]
+                          ["--icon-size" :ui-icon-size 18]]
     (put root-props k (string (or (get-opt opt) fallback) "px")))
-  (def sz-meta (or (get-opt :ui-font-size-meta) 12))
-  (put root-props "--fs-counter" (string (max 9 (min 13 (math/round (* sz-meta 0.72)))) "px"))
+  (def sz-hint (or (get-opt :ui-font-size-hint) 10.5))
+  (put root-props "--fs-counter" (string (max 9 (min 13 (math/round (* sz-hint 0.72)))) "px"))
+  (def pad-scale (max 0 (min 3 (or (get-opt :ui-padding-scale) 1.0))))
+  (def sp-bases [1 2 3 4 5 6 7 8 9 10 12 14 16 18 24 54])
+  (each n sp-bases
+    (put root-props (string "--sp-" n)
+         (string (math/round (* n pad-scale)) "px")))
+  (put root-props "--bar-h" (string (or (get-opt :ui-bar-height) 28) "px"))
   (put root-props "--font-sans" (css-font-stack (get-opt :ui-font-sans) "\"Inter\", \"Google Sans\", \"IBM Plex Sans\", sans-serif" "sans-serif"))
   (put root-props "--font-mono" (css-font-stack (get-opt :ui-font-mono) "\"Helix Mono\", \"IBM Plex Mono\", monospace" "monospace"))
+  (def order @[:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
+               :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F
+               :audio-bg :audio-chip-bg :audio-border :audio-fg :audio-muted :audio-accent
+               :audio-hover :audio-hover-fg :audio-min-h :audio-btn-w :audio-btn-h
+               :audio-play-w :audio-speed-h :shadow-popup :shadow-panel :shadow-toast
+               :shadow-audio :bar-h :fs-text :fs-meta :fs-hint
+               :icon-size :fs-counter :font-sans :font-mono])
+  (each n sp-bases (array/push order (keyword (string "sp-" n))))
   (string ":root { "
-          (string/join (map |(string "--" $ ": " (get root-props (string "--" $)) ";")
-                            [:base00 :base01 :base02 :base03 :base04 :base05 :base06 :base07
-                             :base08 :base09 :base0A :base0B :base0C :base0D :base0E :base0F
-                             :audio-bg :audio-chip-bg :audio-border :audio-fg :audio-muted :audio-accent
-                             :audio-hover :audio-hover-fg :audio-min-h :audio-btn-w :audio-btn-h
-                             :audio-play-w :audio-speed-h :shadow-popup :shadow-panel :shadow-toast
-                             :shadow-audio :fs-small :fs-row :fs-meta-sm :fs-toast :fs-audio-icon
-                             :fs-counter :font-sans :font-mono])
-                       " ")
+          (string/join (map |(string "--" $ ": " (get root-props (string "--" $)) ";") order) " ")
           " }\n"))
 
 (defn theme/apply-to-buffer [buf-id &opt theme-kw]
@@ -209,7 +207,6 @@
       (when config/loading-init
         (set config/default-theme k))
       (def css (config/build-theme-css k))
-      (set config/last-css css)
       (ui/css/load css)
       (def pal (theme/palette k))
       (each fid (frame/window/list)
@@ -226,33 +223,6 @@
     (do
       (ui/notification/send :warn (string "Unknown theme: " k))
       nil)))
-
-(defn theme/toggle []
-  (def raw-pair (get-opt :toggle-themes [:dark :light]))
-  (def pair (map theme/canonical-name raw-pair))
-  (def cur (theme/canonical-name (get-opt :theme :dark)))
-  (def nxt
-    (if (empty? pair)
-      (if (= cur :dark) :light :dark)
-      (do
-        (var idx nil)
-        (for i 0 (length pair)
-          (when (= (pair i) cur)
-            (set idx i)))
-        (if idx
-          (pair (mod (+ idx 1) (length pair)))
-          (pair 0)))))
-  (theme/load nxt))
-
-(defn theme/rotate []
-  (def names (sort (map keyword (keys theme/registry)) |(< (string $0) (string $1))))
-  (when (> (length names) 0)
-    (def cur (theme/canonical-name (get-opt :theme :dark)))
-    (var idx 0)
-    (for i 0 (length names)
-      (when (= (names i) cur)
-        (set idx (+ i 1))))
-    (theme/load (names (mod idx (length names))))))
 
 # ---------- EPUB Layout & @font-face Builder ----------
 
@@ -325,7 +295,7 @@
    :base0B "#2D5F9A" :base0C "#8F3A62" :base0D "#3D6E3D" :base0E "#6C458E"
    :base0F "#2B6A88" :recolor :sepia})
 
-# ---------- All v0.4 Standard Options ----------
+# ---------- All Standard Options ----------
 
 (defn- refresh-theme-soon [_] (theme/load (get-opt :theme :dark) true))
 (defn- sync-view-opts [_]
@@ -340,7 +310,6 @@
 (eachp [k v] config/default-base16
   (config/register-opt k v {:doc (string "Base16 color slot " k) :on-change refresh-theme-soon}))
 (defopt :theme :dark {:doc "Active theme (:dark, :light, :sepia, or custom)" :on-change (fn [v] (theme/load v true))})
-(defopt :toggle-themes [:dark :light] {:doc "Pair of themes used by the internal theme toggle helper"})
 (defopt :dark-mode-contrast 1.0 {:doc "GPU recolor contrast factor (0.5 to 1.5)" :on-change refresh-theme-soon})
 (defopt :selection-color "" {:doc "Optional hex color for selection/caret highlights (empty uses default amber)"
                              :on-change (fn [v]
@@ -358,18 +327,13 @@
 # 2. Typography & Spacing
 (defopt :ui-font-sans "\"Inter\", \"Google Sans\", \"IBM Plex Sans\", sans-serif" {:doc "Sans-serif font stack for UI content" :on-change refresh-theme-soon})
 (defopt :ui-font-mono "\"Helix Mono\", \"IBM Plex Mono\", monospace" {:doc "Monospace font stack for technical chrome" :on-change refresh-theme-soon})
-(defopt :ui-font-size-title 14.5 {:doc "Header & section title font size (px)" :on-change refresh-theme-soon})
-(defopt :ui-font-size-body 13.5 {:doc "Primary UI item & popover font size (px)" :on-change refresh-theme-soon})
-(defopt :ui-font-size-meta 12 {:doc "Metadata, modeline & secondary text size (px)" :on-change refresh-theme-soon})
-(defopt :ui-font-size-mono 12.5 {:doc "REPL & key-hints monospace size (px)" :on-change refresh-theme-soon})
-(defopt :ui-log-font-size 16 {:doc "Font size in pixels for *Log* and text buffers" :on-change refresh-theme-soon})
-(defopt :ui-font-size-small 11 {:doc "Small UI label font size (section labels, group headers)" :on-change refresh-theme-soon})
-(defopt :ui-font-size-row 13 {:doc "Row and popover text font size" :on-change refresh-theme-soon})
-(defopt :ui-font-size-meta-small 11.5 {:doc "Small metadata font size" :on-change refresh-theme-soon})
-(defopt :ui-font-size-toast 14 {:doc "Toast text font size" :on-change refresh-theme-soon})
-(defopt :ui-audio-icon-size 18 {:doc "Audio player button glyph font size" :on-change refresh-theme-soon})
+(defopt :ui-font-size-text 13.5 {:doc "Primary text: titles, rows, REPL, log, series headings (px)" :on-change refresh-theme-soon})
+(defopt :ui-font-size-meta 12 {:doc "Secondary / metadata text size (px)" :on-change refresh-theme-soon})
+(defopt :ui-font-size-hint 10.5 {:doc "Hints, small labels and counters (px)" :on-change refresh-theme-soon})
+(defopt :ui-icon-size 18 {:doc "Icon and glyph size (px)" :on-change refresh-theme-soon})
+(defopt :ui-bar-height 28 {:doc "Headerline and modeline minimum height (px)" :on-change refresh-theme-soon})
 (defopt :ui-padding-scale 1.0 {:doc "Global multiplier for UI padding and spacing" :on-change refresh-theme-soon})
-(defopt :ui-bar-height 28 {:doc "Top headerline & bottom modeline min height (px)" :on-change refresh-theme-soon})
+
 (defopt :sidebar-width 260 {:doc "TOC sidebar width in pixels" :on-change refresh-theme-soon})
 (defopt :overlay-width 620 {:doc "Default overlay picker width in pixels" :on-change (fn [v] (overlay/width/set (max 480 v)))})
 
@@ -380,7 +344,7 @@
 (defopt :header-progress-ticks true {:doc "Show chapter boundary tick marks on progress bar" :on-change (fn [_] (hook/run :on-header-refresh))})
 (defopt :headerline-format :default {:doc "Headerline layout preset (:default or custom fn)"})
 (defopt :modeline-format :default {:doc "Modeline layout preset (:default or custom fn)"})
-(defopt :startup-view :welcome {:doc "Initial buffer on bare startup (:welcome, :library, :calibre, or :session)"})
+(defopt :startup-view :welcome {:doc "Initial buffer on bare startup (:welcome, :library, or :session)"})
 (defopt :dashboard-username "" {:doc "Override username in *Welcome* dashboard (empty reads $USER)"})
 (defopt :dashboard-accent-color "" {:doc "Optional fixed hex accent color for welcome dashboard (empty uses theme :base0B)"})
 
@@ -432,7 +396,7 @@
 (defopt :auto-reload-debounce-ms 300 {:doc "Debounce delay for file auto-reload (ms)"})
 (defopt :zen-fullscreen true {:doc "Toggle OS window fullscreen when entering zen-mode"})
 
-# 9. Plugins & Paths (Yomitan-only)
+# 9. Plugins & Paths
 (defopt :calibre-library-path "~/docs/books/kindle" {:doc "Directory containing Calibre metadata.db"})
 (defopt :yomitan-dict-dir
   (string (or (os/getenv "XDG_DATA_HOME") (string (or (os/getenv "HOME") "") "/.local/share")) "/verso/yomitan")
@@ -460,6 +424,10 @@
 (defopt :magnifier-zoom 2.5 {:doc "Circular magnifier magnification multiplier"})
 (defopt :magnifier-border-width 2.0 {:doc "Circular magnifier outline border width (px)"})
 (defopt :magnifier-border-color nil {:doc "Optional fixed hex outline color for circular magnifier (nil uses theme accent)"})
+(defopt :image-default-dir "" {:doc "Default directory/file opened by image/open when no path is given"})
+(defopt :image-zoom-step 1.25 {:doc "Multiplicative zoom step for image/zoom-in and image/zoom-out"})
+(defopt :image-pan-step 80 {:doc "Pixels pans move per image/pan-* command"})
+(defopt :image-cache-limit 24 {:doc "Maximum number of cached image textures before LRU eviction"})
 
 # 10. Discord Rich Presence
 (defopt :discord-rpc-enabled false {:doc "Enable Discord Rich Presence IPC client" :on-change (fn [v] (hook/run :on-discord-opt-change :discord-rpc-enabled v))})
@@ -484,7 +452,6 @@
 (defopt :tts-default-speed 1.0 {:doc "Default TTS playback speed factor (0.5 .. 3.0)"})
 (defopt :tts-pause-dialogue-ms 180 {:doc "Pause duration before/after dialogue turns (ms)"})
 (defopt :tts-pause-paragraph-ms 350 {:doc "Pause duration between paragraphs (ms)"})
-(defopt :tts-strict-llm false {:doc "Abort instead of heuristic fallback when FastFlowLM fails"})
 (defopt :tts-reuse-spans false {:doc "Reuse saved FLM attribution spans instead of re-attributing"})
 (defopt :tts-span-cache true {:doc "Cache synthesized per-sentence span audio"})
 (defopt :tts-dry-run false {:doc "Segment and attribute only; do not synthesize audio"})
@@ -506,10 +473,9 @@
 
 (def config/default-init-template
   ```
-# ~/.config/verso/init.janet — verso v0.4 configuration (reloaded via config/reload)
+# ~/.config/verso/init.janet — verso configuration (reloaded via config/reload)
 # Call `(set-opt :key value)` to customize defaults cleanly.
 # (set-opt :theme :dark)                           # :dark | :light | :sepia
-# (set-opt :toggle-themes [:dark :light])
 # (set-opt :dark-mode-contrast 1.0)                 # 0.5 .. 1.5
 # (set-opt :selection-color "")                     # Empty = default amber
 # (set-opt :hover-delay-ms 250)
@@ -534,18 +500,12 @@
 # (set-opt :base0F "#b8b8b8")                       # Warm grey: secondary counters
 # (set-opt :ui-font-sans "Inter")
 # (set-opt :ui-font-mono "Helix Mono")
-# (set-opt :ui-font-size-title 14.5)
-# (set-opt :ui-font-size-body 13.5)
-# (set-opt :ui-font-size-meta 12)
-# (set-opt :ui-font-size-mono 12.5)
-# (set-opt :ui-log-font-size 16)
-# (set-opt :ui-font-size-small 11)                   # Section labels, group headers
-# (set-opt :ui-font-size-row 13)                     # Rows and popover text
-# (set-opt :ui-font-size-meta-small 11.5)            # Small metadata
-# (set-opt :ui-font-size-toast 14)                   # Toast text
-# (set-opt :ui-audio-icon-size 18)                   # Audio player button glyphs
-# (set-opt :ui-padding-scale 1.0)
-# (set-opt :ui-bar-height 28)
+# (set-opt :ui-font-size-text 13.5)                  # Titles, rows, REPL, log, series
+# (set-opt :ui-font-size-meta 12)                    # Metadata & secondary text
+# (set-opt :ui-font-size-hint 10.5)                  # Hints, small labels, counters
+# (set-opt :ui-icon-size 18)                         # Icons and glyphs
+# (set-opt :ui-bar-height 28)                        # Headerline & modeline height
+# (set-opt :ui-padding-scale 1.0)                    # Global padding / spacing multiplier
 # (set-opt :sidebar-width 260)
 # (set-opt :overlay-width 620)
 # (set-opt :show-headerline true)
@@ -554,7 +514,7 @@
 # (set-opt :header-progress-ticks true)
 # (set-opt :headerline-format :default)
 # (set-opt :modeline-format :default)
-# (set-opt :startup-view :welcome)                  # :welcome | :library | :calibre | :session
+# (set-opt :startup-view :welcome)                  # :welcome | :library | :session
 # (set-opt :dashboard-username "")                  # Empty reads $USER from environment
 # (set-opt :dashboard-accent-color "")              # Empty uses theme :base0B (#5fafff)
 # (set-opt :smooth-scroll true)
@@ -612,6 +572,10 @@
 # (set-opt :magnifier-zoom 2.5)                     # Circular lens zoom multiplier
 # (set-opt :magnifier-border-width 2.0)             # Circular lens ring width (px)
 # (set-opt :magnifier-border-color nil)             # Hex color or nil for theme accent
+# (set-opt :image-default-dir "")                   # Default dir/file for image/open
+# (set-opt :image-zoom-step 1.25)                   # Multiplicative zoom step
+# (set-opt :image-pan-step 80)                      # Pan distance in pixels
+# (set-opt :image-cache-limit 24)                   # Max cached textures (LRU eviction)
 # (set-opt :discord-rpc-enabled false)
 # (set-opt :discord-client-id "")                  # Discord Application Client ID
 # (set-opt :discord-show-title true)
@@ -632,7 +596,6 @@
 # (set-opt :tts-default-speed 1.0)                 # 0.5 .. 3.0
 # (set-opt :tts-pause-dialogue-ms 180)
 # (set-opt :tts-pause-paragraph-ms 350)
-# (set-opt :tts-strict-llm false)
 # (set-opt :tts-reuse-spans false)
 # (set-opt :tts-span-cache true)
 # (set-opt :tts-dry-run false)
@@ -643,20 +606,12 @@
 # (set-opt :tts-speed-cycle @[1.0 1.25 1.5 1.75 2.0 0.75])
 ```)
 
-(defn- mkdir-p [dir]
-  (var cur (if (string/has-prefix? "/" dir) "/" ""))
-  (each p (string/split "/" dir)
-    (unless (empty? p)
-      (set cur (cond (= cur "/") (string "/" p) (empty? cur) p (string cur "/" p)))
-      (unless (os/stat cur)
-        (try (os/mkdir cur) ([_ _] nil))))))
-
 (defn config/ensure-default-init [&opt target-path]
   (def path (or target-path (config/user-init-path)))
   (when (nil? (os/stat path))
     (def slash-idx (last (or (string/find-all "/" path) @[])))
     (when slash-idx
-      (mkdir-p (string/slice path 0 slash-idx)))
+      (util/mkdir-p (string/slice path 0 slash-idx)))
     (let [body (if (string/has-suffix? "\n" config/default-init-template)
                  config/default-init-template
                  (string config/default-init-template "\n"))]
@@ -665,6 +620,7 @@
 
 (defn config/eval-user-init [path]
   (table/clear config/user-color-overrides)
+  (table/clear config/init-changed)
   (table/clear config/values)
   (each [k spec] (pairs config/options)
     (put config/values k (spec :default)))
@@ -673,12 +629,29 @@
   (defer (set config/loading-init false)
     (dofile path)))
 
+(defn config/apply-init-opts
+  "Fire on-change callbacks for options set by the user init file. Callbacks are
+   suppressed while `loading-init` is true, so native setters would otherwise
+   never see those values. Theme/CSS options are skipped here because the caller
+   reloads the theme once, after all options have been applied."
+  []
+  (each [k _] (pairs config/init-changed)
+    (when-let [spec (get config/options k)
+               cb (spec :on-change)]
+      (unless (= cb refresh-theme-soon)
+        (try
+          (cb (get-opt k))
+          ([err _fib]
+           (ui/notification/send :error (string "Option " k " handler error: " err)))))))
+  (table/clear config/init-changed))
+
 (defcmd config/reload "Reload user ~/.config/verso/init.janet" []
   (def p (config/user-init-path))
   (if (= :file ((or (os/stat p) {}) :mode))
     (try
       (do
         (config/eval-user-init p)
+        (config/apply-init-opts)
         (theme/load (get-opt :theme :dark) true)
         (sync-view-opts nil)
         (overlay/width/set (numeric-opt :overlay-width 620 480 4096))

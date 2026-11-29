@@ -1,13 +1,11 @@
 #pragma once
 
 #include "doc/doc_backend.hpp"
+#include "doc/tile_cache.hpp"
 
-#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace lr {
@@ -26,8 +24,6 @@ public:
 
     CbzBackend(const CbzBackend &) = delete;
     CbzBackend &operator=(const CbzBackend &) = delete;
-
-    static int natural_compare(const std::string &a, const std::string &b);
 
     DocKind kind() const override { return DocKind::Comic; }
     const std::string &path() const override { return path_; }
@@ -63,29 +59,14 @@ public:
 private:
     CbzBackend() = default;
 
-    struct TileEntry {
-        TileKey key;
-        GdkTexture *texture = nullptr;
-        size_t bytes = 0;
-    };
-
-    void evict_tiles_if_needed();
-
     std::string path_;
     std::string title_;
     mutable std::mutex mu_;
     std::vector<CbzPageEntry> pages_;
     uint64_t layout_gen_ = 1;
 
-    // Main-thread only tile cache
-    std::list<TileEntry> tile_lru_;
-    std::unordered_map<TileKey, std::list<TileEntry>::iterator, TileKeyHash> tile_map_;
-    std::unordered_set<TileKey, TileKeyHash> in_flight_;
-    // Failed tiles stay failed per generation to avoid a redraw/re-request loop.
-    std::unordered_set<TileKey, TileKeyHash> failed_tiles_;
-    // clear_tiles() bumps this so stale jobs cannot mutate the new cache.
-    uint64_t tile_epoch_ = 0;
-    size_t tile_bytes_used_ = 0;
+    // Main-thread only; protected against stale completions by its epoch.
+    TileCache tiles_{kMaxTileBytes};
 };
 
 } // namespace lr

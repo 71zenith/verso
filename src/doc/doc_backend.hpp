@@ -2,15 +2,76 @@
 
 #include <gdk/gdk.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lr {
 
 class WorkerPool;
+
+// Shared, allocation-light helpers used by both document backends and the view.
+// These live here so the rendering paths do not each carry their own copy.
+inline double doc_finite_clamp(double v, double lo, double hi) {
+    if (!std::isfinite(v)) return lo;
+    return std::clamp(v, lo, hi);
+}
+
+inline int doc_bounded_dim(double size, double zoom) {
+    if (!std::isfinite(size) || !std::isfinite(zoom) || size <= 0.0 || zoom <= 0.0) return 1;
+    double v = std::ceil(size * zoom);
+    constexpr double cap = 16777216.0; // keeps (dim + kTileSize) well inside int range
+    if (v > cap) return static_cast<int>(cap);
+    return std::max(1, static_cast<int>(v));
+}
+
+inline std::string doc_ascii_lower(std::string_view sv) {
+    std::string out(sv);
+    for (char &c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+// The colour math shared by the GPU color-matrix path (doc_view.cpp) and the
+// CPU pixel path (doc/region/render in bindings.cpp).  `offset_*` is the
+// effective foreground (the additive term) and `scale_*` is the per-channel
+// gain (background minus effective foreground), matching out = offset + scale*in.
+struct DocRecolorParams {
+    float offset_r = 0.0f, offset_g = 0.0f, offset_b = 0.0f;
+    float scale_r = 1.0f, scale_g = 1.0f, scale_b = 1.0f;
+};
+
+inline DocRecolorParams compute_doc_recolor_params(float bg_r, float bg_g, float bg_b,
+                                                   float fg_r, float fg_g, float fg_b,
+                                                   float contrast) {
+    const float c = std::clamp(contrast, 0.5f, 1.5f);
+    DocRecolorParams p;
+    p.offset_r = std::clamp(bg_r - (bg_r - fg_r) * c, 0.0f, 1.0f);
+    p.offset_g = std::clamp(bg_g - (bg_g - fg_g) * c, 0.0f, 1.0f);
+    p.offset_b = std::clamp(bg_b - (bg_b - fg_b) * c, 0.0f, 1.0f);
+    p.scale_r = bg_r - p.offset_r;
+    p.scale_g = bg_g - p.offset_g;
+    p.scale_b = bg_b - p.offset_b;
+    return p;
+}
+
+// Applies the same params to tightly packed RGBA bytes (doc/region/render path).
+inline void apply_doc_recolor_rgba(unsigned char *pixels, size_t nbytes,
+                                   const DocRecolorParams &p) {
+    for (size_t i = 0; i + 3 < nbytes; i += 4) {
+        float r = static_cast<float>(pixels[i + 0]) / 255.0f;
+        float g = static_cast<float>(pixels[i + 1]) / 255.0f;
+        float b = static_cast<float>(pixels[i + 2]) / 255.0f;
+        pixels[i + 0] = static_cast<unsigned char>(std::clamp(p.offset_r + p.scale_r * r, 0.0f, 1.0f) * 255.0f);
+        pixels[i + 1] = static_cast<unsigned char>(std::clamp(p.offset_g + p.scale_g * g, 0.0f, 1.0f) * 255.0f);
+        pixels[i + 2] = static_cast<unsigned char>(std::clamp(p.offset_b + p.scale_b * b, 0.0f, 1.0f) * 255.0f);
+    }
+}
 
 enum class DocKind {
     Pdf,

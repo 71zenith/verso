@@ -95,6 +95,7 @@
             (try
               (do
                 (def existing-frames (frame/window/list))
+                (def restored-frames @[])
                 (for i 0 (length fspecs)
                   (def fspec (fspecs i))
                   (def fid
@@ -103,6 +104,7 @@
                       (frame/window/new {:title "verso"
                                   :width (or (get fspec :width) 1360)
                                   :height (or (get fspec :height) 860)})))
+                  (array/push restored-frames fid)
                   (def root-pid (first (frame/layout/panes fid)))
                   (when root-pid
                     (pane/layout/close-others root-pid)
@@ -110,7 +112,15 @@
                     (when tree
                       (def focus-pid (restore-tree root-pid tree (get fspec :focused-pane) doc-cache))
                       (when focus-pid (pane/focus/id focus-pid)))))
-                (when-let [cf (first (frame/window/list))]
+                # Frame ids are regenerated on restore, so locate the saved
+                # current frame by its serialized id and focus the frame that
+                # was restored at that same position.
+                (def saved-cur (get snap :current-frame))
+                (var cur-idx 0)
+                (for i 0 (length fspecs)
+                  (when (= (get (fspecs i) :frame-id) saved-cur)
+                    (set cur-idx i)))
+                (when-let [cf (get restored-frames cur-idx)]
                   (frame/window/focus cf))
                 (unless quiet
                   (ui/notification/send :info "Workspace session restored" {:timeout-ms 1500}))

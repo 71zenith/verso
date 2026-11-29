@@ -7,7 +7,7 @@ obfuscation, and can download a chapter into a CBZ for verso to open.
 Usage:
   comix.py search QUERY [--limit N] [--page N]
   comix.py chapters TITLE_URL_OR_HID [--page N] [--limit N] [--group ID]
-  comix.py chapter CHAPTER_ID [--json] [--download OUT.cbz]
+  comix.py chapter CHAPTER_ID [--no-pages] [--download OUT.cbz]
   comix.py title TITLE_URL_OR_HID          # metadata from the SSR page
   comix.py url URL                         # resolve any comix.to URL
 
@@ -52,10 +52,13 @@ KCONST = [
     2428436474, 2756734187, 3204031479, 3329325298,
 ]
 
-B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-B64DEC = {c: i for i, c in enumerate(B64)}
-B64DEC["+"] = 62
-B64DEC["/"] = 63
+# Only the site itself and its CDN subdomains may be contacted. Page image
+# URLs arrive in a remote API response, so they are untrusted input.
+ALLOWED_HOSTS = ("comix.to",)
+ALLOWED_HOST_SUFFIXES = (".comix.to",)
+# Path/identifier segments must be plain path components: no traversal, no
+# slashes or backslashes, no escapes, no control characters.
+SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 def _rotr(x, n):
@@ -99,18 +102,8 @@ def _words(bs):
 
 
 def _b64encode(data):
-    out = []
-    for i in range(0, len(data) - 2, 3):
-        n = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2]
-        out += [B64[n >> 18], B64[(n >> 12) & 63], B64[(n >> 6) & 63], B64[n & 63]]
-    rem = len(data) % 3
-    if rem == 1:
-        n = data[-1] << 16
-        out += [B64[n >> 18], B64[(n >> 12) & 63]]
-    elif rem == 2:
-        n = (data[-2] << 8) | data[-1]
-        out += [B64[n >> 18], B64[(n >> 12) & 63], B64[(n >> 6) & 63]]
-    return "".join(out)
+    """URL-safe base64 without padding, as used by the request token."""
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
 def make_token(url_path):
@@ -122,18 +115,75 @@ def make_token(url_path):
 
 
 def _decode_payload(s):
-    out = bytearray(2)  # first two output bytes are reserved by the site codec
-    acc = bits = 0
-    for ch in s:
-        v = B64DEC.get(ch, -1)
-        if v < 0:
-            continue
-        acc = (acc << 6) | v
-        bits += 6
-        if bits >= 8:
-            bits -= 8
-            out.append((acc >> bits) & 0xFF)
-    return bytes(out)
+    """Decode the site's (possibly URL-safe) base64, keeping its 2-byte prefix."""
+    # The site emits both alphabets over time; accept either. Whitespace was
+    # ignored by the old bit-by-bit decoder, so keep ignoring it here.
+    s = "".join(s.split()).translate(str.maketrans("-_", "+/"))
+    return b"\x00\x00" + base64.b64decode(s + "=" * (-len(s) % 4), validate=True)
+
+
+def _safe_segment(value, label):
+    """Validate one path/identifier segment before interpolating it into a URL."""
+    value = str(value or "")
+    if not value or not value.strip(".") or not SEGMENT_RE.fullmatch(value):
+        raise ValueError("invalid %s: %r" % (label, value))
+    return value
+
+
+def _safe_path(path):
+    """Validate an API path whose segments are separated by '/'."""
+    path = str(path or "")
+    if not path.startswith("/"):
+        raise ValueError("invalid API path: %r" % path)
+    for seg in path.split("/")[1:]:
+        if seg:
+            _safe_segment(seg, "API path segment")
+    return path
+
+
+def check_fetch_url(url, what="URL"):
+    """Reject anything but a plain HTTPS request to comix.to or its CDN hosts."""
+    if not isinstance(url, str):
+        raise ValueError("invalid %s: %r" % (what, url))
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower().rstrip(".")
+    if parts.scheme != "https" or not host or parts.username or parts.password:
+        raise ValueError("refusing non-HTTPS or malformed %s: %r" % (what, url))
+    if not any(host == h or host.endswith(h) for h in
+               ALLOWED_HOSTS + ALLOWED_HOST_SUFFIXES):
+        raise ValueError("refusing %s host: %s" % (what, host))
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("invalid port in %s: %r" % (what, url))
+    if port not in (None, 443):
+        raise ValueError("refusing non-standard port in %s: %r" % (what, url))
+    return url
+
+
+class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """Apply the same URL checks to every hop, not just the first request."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_fetch_url(newurl, "redirect URL")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirect())
+
+
+def guarded_response(req, timeout):
+    """Open a validated HTTPS request and return the live response object."""
+    if isinstance(req, str):
+        req = urllib.request.Request(req)
+    check_fetch_url(req.full_url)
+    resp = _OPENER.open(req, timeout=timeout)
+    try:
+        check_fetch_url(resp.geturl(), "final URL")
+    except Exception:
+        resp.close()
+        raise
+    return resp
 
 
 def decrypt(enc):
@@ -157,10 +207,14 @@ def decrypt(enc):
 
 def request_json(path, params=None):
     """GET an API path. `path` must start with '/' and exclude the /api/v1 prefix."""
+    path = _safe_path(path)
     params = dict(params or {})
-    # The site sorts keys and keeps brackets/spaces literal when signing.
-    query = "&".join("%s=%s" % (k, v) for k, v in sorted(params.items()))
-    signed = path + ("?" + query if query else "")
+    items = sorted(params.items())
+    # Signing keeps the original (unencoded) key/value text, including literal
+    # brackets and spaces. urlencode builds the actual URL and escapes '&' and
+    # '=' inside values so they cannot inject extra query parameters.
+    signed = path + ("?" + "&".join("%s=%s" % kv for kv in items) if items else "")
+    query = urllib.parse.urlencode(items, quote_via=urllib.parse.quote, safe="/[]")
     req_headers = {
         "User-Agent": UA,
         "Accept": "application/json",
@@ -168,19 +222,17 @@ def request_json(path, params=None):
         "Referer": BASE + "/",
     }
     for attempt in range(2):
-        url = (API + urllib.parse.quote(signed, safe="/?=&[]")
-               + "&_=" + make_token(signed))
+        url = API + path + ("?" + query if query else "") + "&_=" + make_token(signed)
         req = urllib.request.Request(url, headers=req_headers)
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with guarded_response(req, timeout=30) as resp:
                 raw = resp.read().decode("utf-8")
             break
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")
             if exc.code == 403 and "key_retired" in body and attempt == 0:
-                # Site rotated its key: drop the cache and re-derive from the
-                # current bundle, then retry this request once.
-                keyderive.invalidate()
+                # Site rotated its key: re-derive from the current bundle and
+                # retry once. load(refresh=True) already replaces the cache.
                 keyderive.load(refresh=True)
                 continue
             raise RuntimeError("comix.to HTTP %d: %s" % (exc.code, body[:200]))
@@ -194,7 +246,7 @@ def request_json(path, params=None):
 
 def html(url):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with guarded_response(req, timeout=30) as resp:
         return resp.read().decode("utf-8", "replace")
 
 
@@ -204,21 +256,23 @@ def parse_hid(value):
     if not value:
         return ""
     m = re.search(r"/title/([a-z0-9]+)", value, re.I)
-    return m.group(1).lower() if m else value.lower()
+    hid = m.group(1).lower() if m else value.lower()
+    return _safe_segment(hid, "title id")
 
 
 def parse_chapter_id(value):
     m = re.search(r"/title/[^/]+/(\d+)-chapter", value or "")
-    return m.group(1) if m else value
+    return _safe_segment(m.group(1) if m else value, "chapter id")
 
 
 def search(query, limit=20, page=1, sort="relevance:desc"):
+    sort_key, _, sort_dir = sort.partition(":")
     obj = request_json("/manga", {
         "content_rating[0]": "safe",
         "content_rating[1]": "suggestive",
         "keyword": query,
         "limit": limit,
-        "order[%s]" % sort.split(":")[0]: sort.split(":")[1],
+        "order[%s]" % sort_key: sort_dir or "desc",
         "page": page,
     })
     result = obj.get("result") or {}
@@ -308,41 +362,47 @@ def download_cbz(chapter_id, out_path=None, progress=True):
         "chapter_%s_%s.cbz" % (info.get("id"), str(num).replace(".", "_")))
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     tmpdir = tempfile.mkdtemp(prefix="comix-")
-    names = []
-    for i, page in enumerate(pages, 1):
-        src = page["url"]
-        ext = os.path.splitext(urllib.parse.urlparse(src).path)[1].lower()
-        if ext not in (".jpg", ".jpeg", ".png", ".webp"):
-            ext = ".webp"
-        name = "%04d%s" % (i, ext)
-        path = os.path.join(tmpdir, name)
-        # These image CDNs reject requests carrying a browser-like `Accept`
-        # header; a plain request is what works.
-        req = urllib.request.Request(src, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=60) as resp, open(path, "wb") as fh:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                fh.write(chunk)
-        names.append((name, path))
-        if progress:
-            print("page %d/%d" % (i, len(pages)), file=sys.stderr)
     tmpcbz = out + ".part.%d" % os.getpid()
-    with zipfile.ZipFile(tmpcbz, "w", zipfile.ZIP_STORED) as zf:
-        for name, path in names:
-            zf.write(path, name)
-    os.replace(tmpcbz, out)
-    for _, path in names:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+    names = []
     try:
-        os.rmdir(tmpdir)
-    except OSError:
-        pass
-    return {"path": out, "cbz": out, "pages": len(pages), "chapter": num,
+        for i, page in enumerate(pages, 1):
+            src = check_fetch_url(page["url"], "page URL")
+            ext = os.path.splitext(urllib.parse.urlparse(src).path)[1].lower()
+            if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+                ext = ".webp"
+            name = "%04d%s" % (i, ext)
+            path = os.path.join(tmpdir, name)
+            names.append((name, path))
+            # These image CDNs reject requests carrying a browser-like `Accept`
+            # header; a plain request is what works.
+            req = urllib.request.Request(src, headers={"User-Agent": UA})
+            with guarded_response(req, timeout=60) as resp, open(path, "wb") as fh:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+            if progress:
+                print("page %d/%d" % (i, len(pages)), file=sys.stderr)
+        with zipfile.ZipFile(tmpcbz, "w", zipfile.ZIP_STORED) as zf:
+            for name, path in names:
+                zf.write(path, name)
+        os.replace(tmpcbz, out)  # atomic rename: readers never see a partial CBZ
+    finally:
+        for _, path in names:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        for leftover in (tmpcbz, tmpdir):
+            try:
+                if os.path.isdir(leftover):
+                    os.rmdir(leftover)
+                else:
+                    os.unlink(leftover)
+            except OSError:
+                pass
+    return {"path": out, "pages": len(pages), "chapter": num,
             "title": info.get("title"), "mangaId": info.get("mangaId"),
             "id": info.get("id")}
 
@@ -403,8 +463,6 @@ def main():
                 out = {"kind": "chapter", "id": u, "info": chapter(u)}
             else:
                 out = {"kind": "unknown", "id": u}
-        else:
-            ap.error("unknown command")
         print(json.dumps(out, ensure_ascii=False))
     except Exception as exc:
         print(json.dumps({"error": str(exc)}))

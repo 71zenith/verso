@@ -5,7 +5,6 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <regex>
@@ -198,18 +197,13 @@ namespace {
     return p0;
 }
 
-[[gnu::noinline]] fz_display_list *fz_build_display_list_safe(fz_context *ctx, fz_document *doc, int page_0b, RectF *out_mb) {
+[[gnu::noinline]] fz_display_list *fz_build_display_list_safe(fz_context *ctx, fz_document *doc, int page_0b) {
     fz_display_list *volatile dl = nullptr;
     fz_page *volatile page = nullptr;
     fz_device *volatile dev = nullptr;
-    volatile float x0 = 0.0f, y0 = 0.0f, x1 = 595.0f, y1 = 842.0f;
     fz_try(ctx) {
         page = fz_load_page(ctx, doc, page_0b);
         fz_rect mb = fz_bound_page(ctx, page);
-        x0 = mb.x0;
-        y0 = mb.y0;
-        x1 = mb.x1;
-        y1 = mb.y1;
         dl = fz_new_display_list(ctx, mb);
         dev = fz_new_list_device(ctx, dl);
         fz_run_page(ctx, page, dev, fz_identity, nullptr);
@@ -222,7 +216,6 @@ namespace {
     }
     if (dev) fz_drop_device(ctx, dev);
     if (page) fz_drop_page(ctx, page);
-    if (out_mb) *out_mb = {x0, y0, x1, y1};
     return dl;
 }
 
@@ -237,29 +230,6 @@ namespace {
     return st;
 }
 
-[[gnu::noinline]] bool fz_apply_epub_css_safe(fz_context *ctx,
-                                              fz_document *doc,
-                                              const char *css,
-                                              float lw,
-                                              float lh,
-                                              float lem,
-                                              int use_doc_css,
-                                              char *err_buf,
-                                              size_t err_cap) {
-    volatile bool ok = true;
-    fz_try(ctx) {
-        fz_set_user_css(ctx, css);
-        fz_set_use_document_css(ctx, use_doc_css);
-        if (fz_is_document_reflowable(ctx, doc)) {
-            fz_layout_document(ctx, doc, lw, lh, lem);
-        }
-    } fz_catch(ctx) {
-        ok = false;
-        std::snprintf(err_buf, err_cap, "%s", fz_caught_message(ctx));
-    }
-    return ok;
-}
-
 [[gnu::noinline]] fz_document *fz_reload_doc_safe(fz_context *ctx,
                                                   const char *path,
                                                   const char *user_css,
@@ -268,10 +238,13 @@ namespace {
                                                   size_t err_cap) {
     fz_document *volatile doc = nullptr;
     fz_try(ctx) {
+        // The publisher-CSS preference must be applied even when no custom CSS
+        // is set: MuPDF otherwise defaults to true in the freshly cloned ctx,
+        // disagreeing with use_doc_css_ after a reload.
         if (user_css && *user_css) {
             fz_set_user_css(ctx, user_css);
-            fz_set_use_document_css(ctx, use_doc_css);
         }
+        fz_set_use_document_css(ctx, use_doc_css);
         doc = fz_open_document(ctx, path);
     } fz_catch(ctx) {
         doc = nullptr;
@@ -418,28 +391,36 @@ void build_toc_recursive(fz_context *ctx, fz_document *doc, fz_outline *node, st
     }
 }
 
-std::string ascii_lower(std::string_view sv) {
-    std::string out(sv);
-    for (char &c : out) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+// Shared helpers (doc_finite_clamp / doc_bounded_dim / doc_ascii_lower) live in
+// doc/doc_backend.hpp so the MuPDF, CBZ and view paths use one definition.
+
+// Single acceptance predicate for open and reload alike: an empty document is
+// a valid document and must remain reloadable (M3 in the audit).
+bool acceptable_page_count(int n) { return n >= 0; }
+
+// libstdc++'s std::regex is a backtracking engine: a short but pathological
+// pattern (e.g. "(a+)+$") can peg a worker forever.  We cannot impose a true
+// step budget through std::regex, so reject overly long/complex patterns up
+// front (M16 in the audit).
+constexpr size_t kMaxRegexPatternLen = 256;
+bool regex_pattern_too_complex(const std::string &pat) {
+    if (pat.size() > kMaxRegexPatternLen) return true;
+    int groups = 0;
+    int quantifiers = 0;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        const char c = pat[i];
+        if (c == '(' && ++groups > 32) return true;
+        if (c == '*' || c == '+' || c == '{') {
+            if (++quantifiers > 32) return true;
+            // A quantifier applied to a group is the classic exponential
+            // backtrack shape. `?` is allowed (lazy quantifiers are linear).
+            if (i > 0 && pat[i - 1] == ')') return true;
+        }
     }
-    return out;
+    return false;
 }
 
 // std::clamp does not reject NaN, and casting a NaN/huge double to int is UB.
-double finite_clamp(double v, double lo, double hi) {
-    if (!std::isfinite(v)) return lo;
-    return std::clamp(v, lo, hi);
-}
-
-int bounded_dim(double size, double zoom) {
-    if (!std::isfinite(size) || !std::isfinite(zoom) || size <= 0.0 || zoom <= 0.0) return 1;
-    double v = std::ceil(size * zoom);
-    double cap = 16777216.0;
-    if (v > cap) return static_cast<int>(cap);
-    return std::max(1, static_cast<int>(v));
-}
-
 int bounded_offset(double v) {
     if (!std::isfinite(v)) return 0;
     double cap = 16777216.0;
@@ -536,24 +517,87 @@ void MuPdfDocState::clear_doc_caches_locked() {
     }
     dl_lru_.clear();
     stext_lru_.clear();
+    links_lru_.clear();
     content_bbox_cache_.clear();
     page_label_cache_.clear();
 }
 
 void MuPdfDocState::clear_tiles() {
-    for (auto &entry : tile_lru_) {
-        if (entry.texture) {
-            g_object_unref(entry.texture);
-            entry.texture = nullptr;
+    // clear() bumps the epoch so in-flight jobs discard stale results.
+    tiles_.clear();
+}
+
+MuPdfDocState::ReloadPrepared MuPdfDocState::prepare_reload(const std::string &path,
+                                                            const std::string &css,
+                                                            const std::string &password,
+                                                            bool use_doc_css,
+                                                            float epub_w,
+                                                            float epub_h,
+                                                            float epub_em,
+                                                            std::string &err_out) {
+    ReloadPrepared prep;
+    fz_context *base = MuPdfGlobal::instance().base_ctx();
+    fz_context *tmp_ctx = base ? fz_clone_context(base) : nullptr;
+    if (!tmp_ctx) {
+        err_out = "failed cloning MuPDF context";
+        return prep;
+    }
+    char err_buf[512] = {0};
+    fz_document *tmp_doc = fz_reload_doc_safe(tmp_ctx, path.c_str(), css.c_str(),
+                                              use_doc_css ? 1 : 0, err_buf, sizeof(err_buf));
+    if (!tmp_doc) {
+        err_out = err_buf[0] ? err_buf : "reload failed";
+        fz_drop_context(tmp_ctx);
+        return prep;
+    }
+    if (fz_needs_password_safe(tmp_ctx, tmp_doc) != 0) {
+        if (password.empty() || fz_authenticate_password_safe(tmp_ctx, tmp_doc, password.c_str()) <= 0) {
+            err_out = "reloaded document requires password";
+            fz_drop_document(tmp_ctx, tmp_doc);
+            fz_drop_context(tmp_ctx);
+            return prep;
         }
     }
-    tile_lru_.clear();
-    tile_map_.clear();
-    // Epoch bump makes in-flight jobs discard results instead of writing stale caches.
-    ++tile_epoch_;
-    in_flight_.clear();
-    failed_tiles_.clear();
-    tile_bytes_used_ = 0;
+
+    char title_buf[512] = {0};
+    int n_pages = 0, is_reflow = 0;
+    if (!fz_load_meta_safe(tmp_ctx, tmp_doc, epub_w, epub_h, epub_em, &n_pages, &is_reflow,
+                           title_buf, sizeof(title_buf), err_buf, sizeof(err_buf)) ||
+        !acceptable_page_count(n_pages)) {
+        err_out = err_buf[0] ? err_buf : "reloaded document is invalid";
+        fz_drop_document(tmp_ctx, tmp_doc);
+        fz_drop_context(tmp_ctx);
+        return prep;
+    }
+
+    prep.ctx = tmp_ctx;
+    prep.doc = tmp_doc;
+    prep.reflowable = (is_reflow != 0);
+    prep.page_count = n_pages;
+    prep.title = title_buf[0] ? title_buf : std::filesystem::path(path).filename().string();
+    prep.rects.resize(static_cast<size_t>(n_pages), RectF{0, 0, 595.0f, 842.0f});
+    for (int i = 0; i < n_pages; ++i) {
+        prep.rects[static_cast<size_t>(i)] = fz_bound_page_safe(tmp_ctx, tmp_doc, i);
+    }
+    return prep;
+}
+
+void MuPdfDocState::install_reload_locked(ReloadPrepared &&prepared) {
+    // Caller holds doc_mu_. Caches must be dropped while the old doc_ctx_ is
+    // still alive (stext pages belong to it).
+    clear_doc_caches_locked();
+    if (doc_ && doc_ctx_) fz_drop_document(doc_ctx_, doc_);
+    if (doc_ctx_) fz_drop_context(doc_ctx_);
+    doc_ctx_ = prepared.ctx;
+    doc_ = prepared.doc;
+    prepared.ctx = nullptr;
+    prepared.doc = nullptr;
+    needs_password_ = false;
+    reflowable_ = prepared.reflowable;
+    page_count_ = prepared.page_count;
+    title_ = std::move(prepared.title);
+    page_rects_ = std::move(prepared.rects);
+    ++layout_gen_;
 }
 
 std::shared_ptr<MuPdfDocState> MuPdfDocState::open(const std::string &path, std::string &err_out) {
@@ -631,6 +675,10 @@ bool MuPdfDocState::load_metadata_and_pages_locked(std::string &err_out) {
         return false;
     }
 
+    if (!acceptable_page_count(n_pages)) {
+        err_out = "document has an invalid page count";
+        return false;
+    }
     reflowable_ = (is_reflow != 0);
     page_count_ = std::max(0, n_pages);
     if (title_buf[0] != '\0') {
@@ -662,64 +710,14 @@ bool MuPdfDocState::reload(std::string &err_out) {
         eem = epub_em_;
     }
 
-    fz_context *base = MuPdfGlobal::instance().base_ctx();
-    fz_context *tmp_ctx = base ? fz_clone_context(base) : nullptr;
-    if (!tmp_ctx) {
-        err_out = "failed cloning MuPDF context";
-        return false;
-    }
-    char err_buf[512] = {0};
-    fz_document *tmp_doc = fz_reload_doc_safe(tmp_ctx, path_copy.c_str(), css_copy.c_str(), use_doc ? 1 : 0, err_buf, sizeof(err_buf));
-    if (!tmp_doc) {
-        err_out = err_buf[0] ? err_buf : "reload failed";
-        fz_drop_context(tmp_ctx);
-        return false;
-    }
-    if (fz_needs_password_safe(tmp_ctx, tmp_doc) != 0) {
-        if (pw_copy.empty() || fz_authenticate_password_safe(tmp_ctx, tmp_doc, pw_copy.c_str()) <= 0) {
-            err_out = "reloaded document requires password";
-            fz_drop_document(tmp_ctx, tmp_doc);
-            fz_drop_context(tmp_ctx);
-            return false;
-        }
-    }
+    ReloadPrepared prepared = prepare_reload(path_copy, css_copy, pw_copy, use_doc, ew, eh, eem, err_out);
+    if (!prepared) return false;
 
-    char title_buf[512] = {0};
-    int n_pages = 0, is_reflow = 0;
-    if (!fz_load_meta_safe(tmp_ctx, tmp_doc, ew, eh, eem, &n_pages, &is_reflow,
-                           title_buf, sizeof(title_buf), err_buf, sizeof(err_buf)) ||
-        n_pages <= 0) {
-        err_out = err_buf[0] ? err_buf : "reloaded document is invalid or empty";
-        fz_drop_document(tmp_ctx, tmp_doc);
-        fz_drop_context(tmp_ctx);
-        return false;
-    }
-
-    std::vector<RectF> next_rects(static_cast<size_t>(n_pages), RectF{0, 0, 595.0f, 842.0f});
-    for (int i = 0; i < n_pages; ++i) {
-        next_rects[static_cast<size_t>(i)] = fz_bound_page_safe(tmp_ctx, tmp_doc, i);
-    }
-
+    // Called on the main thread: invalidate tiles before exposing the new generation.
     clear_tiles();
     {
         std::lock_guard lk(doc_mu_);
-        clear_doc_caches_locked();
-        if (doc_ && doc_ctx_) {
-            fz_drop_document(doc_ctx_, doc_);
-            doc_ = nullptr;
-        }
-        if (doc_ctx_) {
-            fz_drop_context(doc_ctx_);
-            doc_ctx_ = nullptr;
-        }
-        doc_ctx_ = tmp_ctx;
-        doc_ = tmp_doc;
-        needs_password_ = false;
-        reflowable_ = (is_reflow != 0);
-        page_count_ = n_pages;
-        if (title_buf[0] != '\0') title_ = title_buf;
-        page_rects_ = std::move(next_rects);
-        ++layout_gen_;
+        install_reload_locked(std::move(prepared));
     }
     return true;
 }
@@ -742,62 +740,19 @@ void MuPdfDocState::reload_async(WorkerPool &pool, std::function<void(bool ok, s
 
     pool.post_background([self, path_copy, css_copy, pw_copy, use_doc, ew, eh, eem, cb = std::move(cb)]() mutable {
         std::string err_out;
-        bool ok = false;
-        fz_context *base = MuPdfGlobal::instance().base_ctx();
-        fz_context *tmp_ctx = base ? fz_clone_context(base) : nullptr;
-        if (!tmp_ctx) {
-            err_out = "failed cloning MuPDF context";
-        } else {
-            char err_buf[512] = {0};
-            fz_document *tmp_doc = fz_reload_doc_safe(tmp_ctx, path_copy.c_str(), css_copy.c_str(), use_doc ? 1 : 0, err_buf, sizeof(err_buf));
-            if (!tmp_doc) {
-                err_out = err_buf[0] ? err_buf : "reload failed";
-                fz_drop_context(tmp_ctx);
-            } else {
-                bool auth_ok = true;
-                if (fz_needs_password_safe(tmp_ctx, tmp_doc) != 0) {
-                    if (pw_copy.empty() || fz_authenticate_password_safe(tmp_ctx, tmp_doc, pw_copy.c_str()) <= 0) {
-                        auth_ok = false;
-                        err_out = "reloaded document requires password";
-                    }
-                }
-                char title_buf[512] = {0};
-                int n_pages = 0, is_reflow = 0;
-                if (auth_ok &&
-                    fz_load_meta_safe(tmp_ctx, tmp_doc, ew, eh, eem, &n_pages, &is_reflow,
-                                      title_buf, sizeof(title_buf), err_buf, sizeof(err_buf)) &&
-                    n_pages > 0) {
-                    std::vector<RectF> next_rects(static_cast<size_t>(n_pages), RectF{0, 0, 595.0f, 842.0f});
-                    for (int i = 0; i < n_pages; ++i) {
-                        next_rects[static_cast<size_t>(i)] = fz_bound_page_safe(tmp_ctx, tmp_doc, i);
-                    }
-                    std::lock_guard lk(self->doc_mu_);
-                    self->clear_doc_caches_locked();
-                    if (self->doc_ && self->doc_ctx_) {
-                        fz_drop_document(self->doc_ctx_, self->doc_);
-                    }
-                    if (self->doc_ctx_) {
-                        fz_drop_context(self->doc_ctx_);
-                    }
-                    self->doc_ctx_ = tmp_ctx;
-                    self->doc_ = tmp_doc;
-                    self->needs_password_ = false;
-                    self->reflowable_ = (is_reflow != 0);
-                    self->page_count_ = n_pages;
-                    if (title_buf[0] != '\0') self->title_ = title_buf;
-                    self->page_rects_ = std::move(next_rects);
-                    ++self->layout_gen_;
-                    ok = true;
-                } else {
-                    if (err_out.empty()) err_out = err_buf[0] ? err_buf : "reloaded document is invalid";
-                    fz_drop_document(tmp_ctx, tmp_doc);
-                    fz_drop_context(tmp_ctx);
-                }
-            }
-        }
+        ReloadPrepared prepared = self->prepare_reload(
+            path_copy, css_copy, pw_copy, use_doc, ew, eh, eem, err_out);
+        const bool ok = static_cast<bool>(prepared);
 
-        WorkerPool::post_main([self, ok, err_out = std::move(err_out), cb = std::move(cb)]() mutable {
-            if (ok) self->clear_tiles();
+        // State swap + tile invalidation happen together on the main thread.
+        // Intervening redraws can never see a new generation with an old cache.
+        WorkerPool::post_main([self, prepared = std::move(prepared), ok,
+                               err_out = std::move(err_out), cb = std::move(cb)]() mutable {
+            if (ok) {
+                self->clear_tiles();
+                std::lock_guard lk(self->doc_mu_);
+                self->install_reload_locked(std::move(prepared));
+            }
             if (cb) cb(ok, err_out);
         });
     });
@@ -873,12 +828,17 @@ std::vector<TocNode> MuPdfDocState::toc() const {
     return result;
 }
 
-std::vector<DocLink> MuPdfDocState::links(int page_1b) const {
-    std::lock_guard lk(doc_mu_);
-    std::vector<DocLink> out;
-    if (!doc_ || !doc_ctx_ || page_1b < 1 || page_1b > page_count_) return out;
+const std::vector<DocLink> *MuPdfDocState::get_links_locked(int page_0b) {
+    for (auto it = links_lru_.begin(); it != links_lru_.end(); ++it) {
+        if (it->page_0b == page_0b) {
+            links_lru_.splice(links_lru_.begin(), links_lru_, it);
+            return &it->links;
+        }
+    }
+    if (!doc_ || !doc_ctx_ || page_0b < 0 || page_0b >= page_count_) return nullptr;
 
-    fz_link *head = fz_load_links_safe(doc_ctx_, doc_, page_1b - 1);
+    std::vector<DocLink> out;
+    fz_link *head = fz_load_links_safe(doc_ctx_, doc_, page_0b);
     for (fz_link *l = head; l != nullptr; l = l->next) {
         DocLink item;
         item.x0 = l->rect.x0;
@@ -898,10 +858,21 @@ std::vector<DocLink> MuPdfDocState::links(int page_1b) const {
         }
         out.push_back(std::move(item));
     }
-    if (head) {
-        fz_drop_link(doc_ctx_, head);
-    }
-    return out;
+    if (head) fz_drop_link(doc_ctx_, head);
+
+    links_lru_.push_front(CachedLinks{page_0b, std::move(out)});
+    while (links_lru_.size() > kMaxLinkPages) links_lru_.pop_back();
+    return &links_lru_.front().links;
+}
+
+std::vector<DocLink> MuPdfDocState::links(int page_1b) const {
+    std::lock_guard lk(doc_mu_);
+    if (page_1b < 1 || page_1b > page_count_) return {};
+    // links_lru_ is dropped on every reload/CSS layout change, so the cached
+    // vector is always for the current layout generation. Decoding links once
+    // per page avoids re-walking MuPDF links on every hover/click (M6).
+    const auto *cached = const_cast<MuPdfDocState *>(this)->get_links_locked(page_1b - 1);
+    return cached ? *cached : std::vector<DocLink>{};
 }
 
 fz_display_list *MuPdfDocState::get_display_list_locked(int page_0b) {
@@ -915,11 +886,10 @@ fz_display_list *MuPdfDocState::get_display_list_locked(int page_0b) {
     // Always use the base context for display lists so reload cannot free a live list.
     fz_context *dl_ctx = MuPdfGlobal::instance().base_ctx();
     if (!dl_ctx || !doc_ctx_ || !doc_) return nullptr;
-    RectF mb{};
-    fz_display_list *dl = fz_build_display_list_safe(dl_ctx, doc_, page_0b, &mb);
+    fz_display_list *dl = fz_build_display_list_safe(dl_ctx, doc_, page_0b);
     if (!dl) return nullptr;
 
-    dl_lru_.push_front(CachedDisplayList{page_0b, dl, mb});
+    dl_lru_.push_front(CachedDisplayList{page_0b, dl});
     while (dl_lru_.size() > kMaxDisplayLists) {
         auto &back = dl_lru_.back();
         if (back.list) fz_drop_display_list(dl_ctx, back.list);
@@ -1215,7 +1185,7 @@ void MuPdfDocState::search_async(const std::string &query,
 
             std::regex rx;
             bool rx_valid = false;
-            if (opts.regex) {
+            if (opts.regex && !regex_pattern_too_complex(query)) {
                 try {
                     auto flags = std::regex::ECMAScript | std::regex::optimize;
                     if (!case_sensitive) flags |= std::regex::icase;
@@ -1226,7 +1196,7 @@ void MuPdfDocState::search_async(const std::string &query,
                 }
             }
 
-            std::string needle = case_sensitive ? query : ascii_lower(query);
+            std::string needle = case_sensitive ? query : doc_ascii_lower(query);
 
             // Snapshot each page under doc_mu_ briefly; match outside the lock to keep UI responsive.
             int page_count = 0;
@@ -1305,7 +1275,7 @@ void MuPdfDocState::search_async(const std::string &query,
                             if (results.size() >= 1500) break;
                         }
                     } else {
-                        std::string hay = case_sensitive ? page_str : ascii_lower(page_str);
+                        std::string hay = case_sensitive ? page_str : doc_ascii_lower(page_str);
                         size_t pos = 0;
                         while ((pos = hay.find(needle, pos)) != std::string::npos) {
                             add_match(pos, pos + needle.size());
@@ -1330,55 +1300,37 @@ void MuPdfDocState::set_epub_css_async(const std::string &css,
                                        WorkerPool &pool,
                                        std::function<void(bool ok, std::string err)> cb) {
     auto self = shared_from_this();
-    pool.post_background([self, css, layout_w, layout_h, layout_em, use_document_css, cb = std::move(cb)]() mutable {
-        std::string err;
-        bool ok = false;
-        {
-            std::lock_guard lk(self->doc_mu_);
-            if (!self->doc_ctx_ || !self->doc_) {
-                err = "document unavailable";
-            } else {
-                const std::string prev_css = self->user_css_;
-                const float prev_w = self->epub_w_;
-                const float prev_h = self->epub_h_;
-                const float prev_em = self->epub_em_;
-                const bool prev_use_doc = self->use_doc_css_;
+    std::string path_copy, pw_copy;
+    {
+        std::lock_guard lk(self->doc_mu_);
+        path_copy = self->path_;
+        pw_copy = self->password_;
+    }
 
-                char err_buf[512] = {0};
-                if (!fz_apply_epub_css_safe(self->doc_ctx_, self->doc_, css.c_str(),
-                                            layout_w, layout_h, layout_em,
-                                            use_document_css ? 1 : 0,
-                                            err_buf, sizeof(err_buf))) {
-                    err = err_buf[0] ? err_buf : "EPUB CSS layout failed";
-                } else {
-                    // Commit layout state only after MuPDF accepts the new CSS.
-                    self->user_css_ = css;
-                    self->epub_w_ = layout_w;
-                    self->epub_h_ = layout_h;
-                    self->epub_em_ = layout_em;
-                    self->use_doc_css_ = use_document_css;
-                    self->clear_doc_caches_locked();
-                    if (self->load_metadata_and_pages_locked(err)) {
-                        ++self->layout_gen_;
-                        ok = true;
-                    } else {
-                        char rollback_err[512] = {0};
-                        fz_apply_epub_css_safe(self->doc_ctx_, self->doc_, prev_css.c_str(),
-                                               prev_w, prev_h, prev_em, prev_use_doc ? 1 : 0,
-                                               rollback_err, sizeof(rollback_err));
-                        self->user_css_ = prev_css;
-                        self->epub_w_ = prev_w;
-                        self->epub_h_ = prev_h;
-                        self->epub_em_ = prev_em;
-                        self->use_doc_css_ = prev_use_doc;
-                        self->clear_doc_caches_locked();
-                        if (err.empty()) err = "EPUB CSS layout failed";
-                    }
-                }
+    pool.post_background([self, css, layout_w, layout_h, layout_em, use_document_css,
+                          path_copy, pw_copy, cb = std::move(cb)]() mutable {
+        std::string err;
+        // Reopen the document with the requested CSS/layout instead of mutating
+        // the live one. This makes failure self-rolling-back: the live document
+        // is untouched, so there is no rejected CSS to roll back (H9), and the
+        // CSS settings, document and tile cache all change together on main.
+        ReloadPrepared prepared = self->prepare_reload(
+            path_copy, css, pw_copy, use_document_css, layout_w, layout_h, layout_em, err);
+        const bool ok = static_cast<bool>(prepared);
+
+        WorkerPool::post_main([self, css, layout_w, layout_h, layout_em, use_document_css,
+                               prepared = std::move(prepared), ok, err = std::move(err),
+                               cb = std::move(cb)]() mutable {
+            if (ok) {
+                self->clear_tiles();
+                std::lock_guard lk(self->doc_mu_);
+                self->user_css_ = css;
+                self->epub_w_ = layout_w;
+                self->epub_h_ = layout_h;
+                self->epub_em_ = layout_em;
+                self->use_doc_css_ = use_document_css;
+                self->install_reload_locked(std::move(prepared));
             }
-        }
-        WorkerPool::post_main([self, ok, err = std::move(err), cb = std::move(cb)]() mutable {
-            if (ok) self->clear_tiles();
             if (cb) cb(ok, err);
         });
     });
@@ -1414,7 +1366,7 @@ void MuPdfDocState::render_region_async(int page_1b,
         if (!dl || !ctx || !dl_ctx) {
             err = "render-region: invalid page or display list";
         } else {
-            float zoom = static_cast<float>(finite_clamp(scale, 0.5, 4.0));
+            float zoom = static_cast<float>(doc_finite_clamp(scale, 0.5, 4.0));
             bool finite_rect = std::isfinite(pr.x0) && std::isfinite(pr.y0) &&
                                std::isfinite(pr.x1) && std::isfinite(pr.y1) &&
                                std::isfinite(bbox.x0) && std::isfinite(bbox.y0) &&
@@ -1477,9 +1429,9 @@ bool MuPdfDocState::render_page_rgba_sync(int page_1b,
         pr = page_rects_[static_cast<size_t>(page_1b - 1)];
     }
 
-    float zoom = static_cast<float>(finite_clamp(static_cast<double>(dpi) / 72.0, 1.0, 5.0));
-    int pw = bounded_dim(pr.x1 - pr.x0, zoom);
-    int ph = bounded_dim(pr.y1 - pr.y0, zoom);
+    float zoom = static_cast<float>(doc_finite_clamp(static_cast<double>(dpi) / 72.0, 1.0, 5.0));
+    int pw = doc_bounded_dim(pr.x1 - pr.x0, zoom);
+    int ph = doc_bounded_dim(pr.y1 - pr.y0, zoom);
     GBytes *gb = fz_render_tile_safe(ctx, dl, pr, zoom, 0, 0, pw, ph);
 
     {
@@ -1521,19 +1473,6 @@ void MuPdfDocState::extract_cover_async(const std::string &src_path,
     });
 }
 
-void MuPdfDocState::evict_tiles_if_needed() {
-    while (tile_bytes_used_ > kMaxTileBytes && !tile_lru_.empty()) {
-        auto &back = tile_lru_.back();
-        tile_map_.erase(back.key);
-        tile_bytes_used_ -= back.bytes;
-        if (back.texture) {
-            g_object_unref(back.texture);
-            back.texture = nullptr;
-        }
-        tile_lru_.pop_back();
-    }
-}
-
 GdkTexture *MuPdfDocState::get_or_request_tile(int page_1b,
                                                 int scale_bucket,
                                                 int tile_x,
@@ -1552,17 +1491,11 @@ GdkTexture *MuPdfDocState::get_or_request_tile(int page_1b,
     TileKey key{gen, page_1b - 1, scale_bucket, tile_x, tile_y};
 
     // Cache terminal failures per key to avoid a 100% CPU re-request loop.
-    if (failed_tiles_.contains(key)) return nullptr;
-    if (auto it = tile_map_.find(key); it != tile_map_.end()) {
-        tile_lru_.splice(tile_lru_.begin(), tile_lru_, it->second);
-        return it->second->texture;
-    }
+    if (tiles_.is_failed(key)) return nullptr;
+    if (GdkTexture *cached = tiles_.lookup(key)) return cached;
 
-    if (in_flight_.contains(key)) {
-        return nullptr;
-    }
-    in_flight_.insert(key);
-    const uint64_t epoch = tile_epoch_;
+    if (tiles_.is_in_flight(key)) return nullptr;
+    const uint64_t epoch = tiles_.begin_request(key);
 
     auto self = shared_from_this();
     pool.post_background([self, key, epoch, on_ready = std::move(on_ready)]() mutable {
@@ -1592,8 +1525,8 @@ GdkTexture *MuPdfDocState::get_or_request_tile(int page_1b,
 
         if (active && dl && ctx) {
             float zoom = static_cast<float>(key.scale_bucket) / 100.0f;
-            int full_w = bounded_dim(pr.x1 - pr.x0, zoom);
-            int full_h = bounded_dim(pr.y1 - pr.y0, zoom);
+            int full_w = doc_bounded_dim(pr.x1 - pr.x0, zoom);
+            int full_h = doc_bounded_dim(pr.y1 - pr.y0, zoom);
             int64_t px0_64 = static_cast<int64_t>(key.tile_x) * kTileSize;
             int64_t py0_64 = static_cast<int64_t>(key.tile_y) * kTileSize;
             if (px0_64 >= 0 && py0_64 >= 0 && px0_64 < full_w && py0_64 < full_h) {
@@ -1615,11 +1548,11 @@ GdkTexture *MuPdfDocState::get_or_request_tile(int page_1b,
         WorkerPool::post_main([self, key, gbytes, out_w, out_h, epoch,
                                on_ready = std::move(on_ready)]() mutable {
             // Epoch mismatch: clear_tiles() ran mid-job, so discard the result.
-            if (epoch != self->tile_epoch_) {
+            if (epoch != self->tiles_.epoch()) {
                 if (gbytes) g_bytes_unref(gbytes);
                 return;
             }
-            self->in_flight_.erase(key);
+            self->tiles_.finish_request(key);
 
             bool ok = gbytes && out_w > 0 && out_h > 0 && key.gen == self->layout_gen();
             if (ok) {
@@ -1629,23 +1562,14 @@ GdkTexture *MuPdfDocState::get_or_request_tile(int page_1b,
                     ok = false;
                 } else {
                     size_t nbytes = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4;
-                    if (auto old = self->tile_map_.find(key); old != self->tile_map_.end()) {
-                        self->tile_bytes_used_ -= old->second->bytes;
-                        if (old->second->texture) g_object_unref(old->second->texture);
-                        self->tile_lru_.erase(old->second);
-                        self->tile_map_.erase(old);
-                    }
-                    self->tile_lru_.push_front(TileEntry{key, tex, nbytes});
-                    self->tile_map_[key] = self->tile_lru_.begin();
-                    self->tile_bytes_used_ += nbytes;
-                    self->evict_tiles_if_needed();
+                    self->tiles_.insert(key, tex, nbytes);
                 }
             }
             if (gbytes) g_bytes_unref(gbytes);
 
             if (!ok) {
                 // No on_ready on failure: a redraw would re-request this tile immediately.
-                self->failed_tiles_.insert(key);
+                self->tiles_.mark_failed(key);
                 return;
             }
             if (on_ready) on_ready();

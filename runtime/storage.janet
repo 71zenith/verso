@@ -1,8 +1,9 @@
-# runtime/storage.janet — SQLite WAL Persistence, Bookmarks, Quickmarks & Debounced Auto-Reload
+# runtime/storage.janet — SQLite WAL Persistence, Bookmarks & Debounced Auto-Reload
 
 (import hooks :prefix "")
 (import commands :prefix "")
 (import config :prefix "")
+(import util :prefix "")
 
 (def storage/doc-hashes @{})
 (def storage/file-watches @{})
@@ -44,14 +45,6 @@
        created_at INTEGER NOT NULL
      );")
   (db/sql/exec
-    "CREATE TABLE IF NOT EXISTS quickmarks (
-       doc_hash TEXT NOT NULL,
-       mark TEXT NOT NULL,
-       page INTEGER NOT NULL,
-       y_offset REAL NOT NULL DEFAULT 0.0,
-       PRIMARY KEY (doc_hash, mark)
-     );")
-  (db/sql/exec
     "CREATE TABLE IF NOT EXISTS clipboard_ring (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        doc_hash TEXT,
@@ -84,14 +77,22 @@
 (defn storage/doc-hash [buf-id]
   (or (get storage/doc-hashes buf-id)
       (when-let [info (doc/state/info buf-id)
-                 path (info :path)]
-        (def h (crypto/hash/xxhash path))
+                 path (info :path)
+                 h (util/doc-hash path)]
         (put storage/doc-hashes buf-id h)
         h)))
 
 (defn storage/upsert-library-book [path title &opt author series tags thumb-path total-pages]
   (when (and path (not (empty? path)))
     (def now (os/time))
+    (def old (db/sql/query "SELECT title, author, tags FROM library_books WHERE path = ?1;" @[path]))
+    (def fts-row @[(or title path) (or author "") (or tags "") path])
+    (def fts-changed?
+      (or (empty? old)
+          (let [r (old 0)]
+            (or (not= (or (r :title) path) (or title path))
+                (not= (or (r :author) "") (or author ""))
+                (not= (or (r :tags) "") (or tags ""))))))
     (db/sql/exec
       "INSERT INTO library_books(path, title, author, series, tags, thumb_path, total_pages, added_at)
        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -103,10 +104,13 @@
          thumb_path=CASE WHEN excluded.thumb_path != '' THEN excluded.thumb_path ELSE library_books.thumb_path END,
          total_pages=CASE WHEN excluded.total_pages > 0 THEN excluded.total_pages ELSE library_books.total_pages END;"
       @[path (or title path) (or author "") (or series "") (or tags "") (or thumb-path "") (or total-pages 0) now])
-    (db/sql/exec "DELETE FROM library_fts WHERE path = ?1;" @[path])
-    (db/sql/exec
-      "INSERT INTO library_fts(title, author, tags, path) VALUES(?1, ?2, ?3, ?4);"
-      @[(or title path) (or author "") (or tags "") path])))
+    # FTS rows are only rewritten when the indexed metadata actually changes;
+    # page turns call this with empty metadata and must not delete/reinsert it.
+    (when fts-changed?
+      (db/sql/exec "DELETE FROM library_fts WHERE path = ?1;" @[path])
+      (db/sql/exec
+        "INSERT INTO library_fts(title, author, tags, path) VALUES(?1, ?2, ?3, ?4);"
+        fts-row))))
 
 (defn storage/save-session [buf-id]
   (when-let [info (doc/state/info buf-id)
@@ -181,19 +185,6 @@
      LIMIT ?1;"
     @[(or limit 100)]))
 
-(defn storage/set-quickmark [buf-id mark-char]
-  (when-let [info (doc/state/info buf-id)
-             h (storage/doc-hash buf-id)]
-    (db/sql/exec
-      "INSERT INTO quickmarks(doc_hash, mark, page, y_offset) VALUES(?1, ?2, ?3, ?4)
-       ON CONFLICT(doc_hash, mark) DO UPDATE SET page=excluded.page, y_offset=excluded.y_offset;"
-      @[h mark-char (info :page) (info :y-offset)])))
-
-(defn storage/get-quickmark [buf-id mark-char]
-  (when-let [h (storage/doc-hash buf-id)]
-    (def rows (db/sql/query "SELECT page, y_offset FROM quickmarks WHERE doc_hash = ?1 AND mark = ?2;" @[h mark-char]))
-    (when (> (length rows) 0) (rows 0))))
-
 (defn storage/ring/record [buf-id page text]
   (when (and text (not (empty? text)))
     (def h (if buf-id (or (storage/doc-hash buf-id) "") ""))
@@ -205,7 +196,7 @@
   (db/sql/query "SELECT id, doc_hash, page, text, created_at FROM clipboard_ring ORDER BY id DESC LIMIT 100;"))
 
 (defn storage/reload-buffer [buf-id &opt cb]
-  (when (and buf-id (find |(= $ buf-id) (buf/lifecycle/list)) (= (buf/state/type buf-id) :document))
+  (when (and (util/buf-alive? buf-id) (= (buf/state/type buf-id) :document))
     (doc/lifecycle/reload buf-id
       (fn [ok err]
         (if ok
@@ -253,9 +244,7 @@
                             (get-opt :comic-default-fit-mode :best-fit)
                             (get-opt :default-fit-mode :best-fit))))
       (doc/view/fit buf-id fmode)
-      (def sync-zoom (get (or (doc/state/info buf-id) {}) :zoom 1.0))
-      (theme/apply-to-buffer buf-id)
-      )
+      (theme/apply-to-buffer buf-id))
     (try
       (let [wid (fs/watch/set path
                   (fn [_p ev]
@@ -280,6 +269,7 @@
   (fn [buf-id _path]
     (cancel-pending-page-save buf-id)
     (storage/save-session buf-id)
+    (put storage/doc-hashes buf-id nil)
     (when-let [tid (get storage/reload-timers buf-id)]
       (sys/timer/cancel tid)
       (put storage/reload-timers buf-id nil))

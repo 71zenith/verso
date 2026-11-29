@@ -1,6 +1,5 @@
 #include "ui/canvas_view.hpp"
 
-#include <unordered_set>
 #include "core/worker_pool.hpp"
 #include "janet/helpers.hpp"
 #include "janet/vm.hpp"
@@ -9,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 namespace lr {
 
@@ -31,34 +31,10 @@ namespace lr {
 
 namespace {
 
-void on_canvas_click(GtkGestureClick * /*gesture*/, int /*n_press*/, double x, double y, gpointer user_data) {
+void on_canvas_click(GtkGestureClick * /*gesture*/, int /*n_press*/, double /*x*/, double /*y*/, gpointer user_data) {
     auto *impl = static_cast<CanvasViewImpl *>(user_data);
     App::instance().focus_pane_by_id(impl->pane_id);
     gtk_widget_grab_focus(GTK_WIDGET(impl->widget));
-
-    auto buf = App::instance().get_buffer(impl->buf_id);
-    if (!buf) return;
-    if (JanetFunction *fn = buf->canvas_on_click.as_function()) {
-        Janet argv[3] = {
-            janet_wrap_number(x),
-            janet_wrap_number(y),
-            janet_wrap_number(1),
-        };
-        JanetVm::instance().pcall(fn, 3, argv);
-    }
-}
-
-void on_canvas_hover(GtkEventControllerMotion * /*ctrl*/, double x, double y, gpointer user_data) {
-    auto *impl = static_cast<CanvasViewImpl *>(user_data);
-    auto buf = App::instance().get_buffer(impl->buf_id);
-    if (!buf) return;
-    if (JanetFunction *fn = buf->canvas_on_hover.as_function()) {
-        Janet argv[2] = {
-            janet_wrap_number(x),
-            janet_wrap_number(y),
-        };
-        JanetVm::instance().pcall(fn, 2, argv);
-    }
 }
 
 } // namespace
@@ -174,19 +150,13 @@ static void lr_canvas_view_size_allocate(GtkWidget *widget, int width, int heigh
         if (changed && width > 10 && height > 10) {
             lr::BufId bid = buf->id;
             lr::WorkerPool::post_main([bid, width, height]() {
-                auto &vm = lr::JanetVm::instance();
-                if (!vm.env()) return;
-                Janet fn = janet_wrap_nil();
-                if (janet_resolve(vm.env(), janet_csymbol("hook/run"), &fn) != JANET_BINDING_NONE &&
-                    janet_checktype(fn, JANET_FUNCTION)) {
-                    Janet argv[4] = {
-                        janet_ckeywordv("on-canvas-resize"),
-                        lr::jhelp::make_id(bid),
-                        janet_wrap_number(width),
-                        janet_wrap_number(height),
-                    };
-                    vm.pcall(janet_unwrap_function(fn), 4, argv);
-                }
+                Janet argv[4] = {
+                    janet_ckeywordv("on-canvas-resize"),
+                    lr::jhelp::make_id(bid),
+                    janet_wrap_number(width),
+                    janet_wrap_number(height),
+                };
+                lr::JanetVm::instance().call_global("hook/run", 4, argv);
             });
         }
     }
@@ -222,10 +192,6 @@ static void lr_canvas_view_init(LispReadCanvasView *self) {
     GtkGesture *click = gtk_gesture_click_new();
     g_signal_connect(click, "pressed", G_CALLBACK(lr::on_canvas_click), self->impl);
     gtk_widget_add_controller(w, GTK_EVENT_CONTROLLER(click));
-
-    GtkEventController *motion = gtk_event_controller_motion_new();
-    g_signal_connect(motion, "motion", G_CALLBACK(lr::on_canvas_hover), self->impl);
-    gtk_widget_add_controller(w, motion);
 }
 
 namespace lr {

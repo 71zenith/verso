@@ -44,11 +44,10 @@ class IpcClient {
 public:
     static int run_client(const std::filesystem::path &sock_path,
                           const std::filesystem::path &self_exe,
-                          bool allow_spawn,
+                          bool client_only,
                           const std::string &eval_expr,
                           const std::vector<std::string> &files,
-                          const std::vector<std::string> &daemon_args = {},
-                          const std::vector<std::string> &load_files = {});
+                          const std::vector<std::string> &daemon_args = {});
     static int restart_daemon(const std::filesystem::path &sock_path,
                               const std::filesystem::path &self_exe,
                               const std::vector<std::string> &daemon_args = {});

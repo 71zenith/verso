@@ -12,8 +12,11 @@ namespace lr {
 
 namespace {
 
-Janet yyjson_to_janet(yyjson_val *val) {
+Janet yyjson_to_janet(yyjson_val *val, int depth = 0) {
     if (!val) return janet_wrap_nil();
+    if (depth > 128) {
+        throw std::runtime_error("json/value/decode: maximum nesting depth exceeded");
+    }
     switch (yyjson_get_type(val)) {
     case YYJSON_TYPE_NULL:
         return janet_wrap_nil();
@@ -38,7 +41,7 @@ Janet yyjson_to_janet(yyjson_val *val) {
         yyjson_arr_iter it = yyjson_arr_iter_with(val);
         yyjson_val *elem = nullptr;
         while ((elem = yyjson_arr_iter_next(&it)) != nullptr) {
-            janet_array_push(arr, yyjson_to_janet(elem));
+            janet_array_push(arr, yyjson_to_janet(elem, depth + 1));
         }
         return janet_wrap_array(arr);
     }
@@ -51,7 +54,7 @@ Janet yyjson_to_janet(yyjson_val *val) {
             const char *ks = yyjson_get_str(k);
             size_t kl = yyjson_get_len(k);
             Janet jk = janet_keywordv(reinterpret_cast<const uint8_t *>(ks ? ks : ""), static_cast<int32_t>(kl));
-            janet_table_put(tbl, jk, yyjson_to_janet(v));
+            janet_table_put(tbl, jk, yyjson_to_janet(v, depth + 1));
         }
         return janet_wrap_table(tbl);
     }
@@ -137,9 +140,14 @@ extern "C" Janet cfun_json_decode(int32_t argc, Janet *argv) {
         if (!doc) {
             throw std::runtime_error(std::string("json/value/decode error: ") + (err.msg ? err.msg : "invalid JSON"));
         }
-        Janet out = yyjson_to_janet(yyjson_doc_get_root(doc));
-        yyjson_doc_free(doc);
-        return out;
+        try {
+            Janet out = yyjson_to_janet(yyjson_doc_get_root(doc));
+            yyjson_doc_free(doc);
+            return out;
+        } catch (...) {
+            yyjson_doc_free(doc);
+            throw;
+        }
     });
 }
 

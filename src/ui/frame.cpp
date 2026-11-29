@@ -5,6 +5,8 @@
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
 #include "ui/readline_keys.hpp"
+#include "ui/ui_helpers.hpp"
+#include "ui/widget_helpers.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -37,52 +39,9 @@ std::string normalize_key_event(guint keyval, GdkModifierType state) {
   bool alt = (state & GDK_ALT_MASK) != 0;
 
   std::string base;
-  switch (keyval) {
-  case GDK_KEY_space:
-    base = "SPC";
-    break;
-  case GDK_KEY_Escape:
-    base = "ESC";
-    break;
-  case GDK_KEY_Return:
-  case GDK_KEY_KP_Enter:
-    base = "RET";
-    break;
-  case GDK_KEY_Tab:
-  case GDK_KEY_ISO_Left_Tab:
-    base = "TAB";
-    break;
-  case GDK_KEY_BackSpace:
-    base = "BS";
-    break;
-  case GDK_KEY_Delete:
-    base = "DEL";
-    break;
-  case GDK_KEY_Up:
-    base = "UP";
-    break;
-  case GDK_KEY_Down:
-    base = "DOWN";
-    break;
-  case GDK_KEY_Left:
-    base = "LEFT";
-    break;
-  case GDK_KEY_Right:
-    base = "RIGHT";
-    break;
-  case GDK_KEY_Home:
-    base = "HOME";
-    break;
-  case GDK_KEY_End:
-    base = "END";
-    break;
-  case GDK_KEY_Page_Up:
-    base = "PGUP";
-    break;
-  case GDK_KEY_Page_Down:
-    base = "PGDN";
-    break;
-  default: {
+  if (const char *special = special_key_name(keyval)) {
+    base = special;
+  } else {
     guint32 uc = gdk_keyval_to_unicode(keyval);
     if (uc >= 32 && uc != 127) {
       if ((ctrl || alt) && uc >= 'A' && uc <= 'Z') {
@@ -96,8 +55,6 @@ std::string normalize_key_event(guint keyval, GdkModifierType state) {
       if (name)
         base = name;
     }
-    break;
-  }
   }
 
   if (base.empty())
@@ -131,16 +88,19 @@ std::string normalize_overlay_key_event(guint keyval, GdkModifierType state) {
 
 namespace {
 
-bool is_sym_char(char c) {
-  unsigned char u = static_cast<unsigned char>(c);
-  return std::isalnum(u) || c == ':' || c == '-' || c == '_' || c == '/' ||
-         c == '*' || c == '?' || c == '!' || c == '+' || c == '<' || c == '>' ||
-         c == '=';
-}
+// Floating audio bar placement. These only describe the space *around* the
+// bar inside the overlay; the bar's height is driven by its content and the
+// CSS min-height (--audio-min-h), never by a fixed ceiling here.
+constexpr int kAudioBarMinH = 40;   // matches --audio-min-h in theme CSS
+constexpr int kAudioBarMinW = 420;
+constexpr int kAudioBarMaxW = 960;
+constexpr int kAudioBarFallbackW = 620;
+constexpr int kAudioBarGap = 52;    // keep the bar >=50px above the modeline
+constexpr int kOverlayEdgePad = 12; // keep overlay children off the edges
 
 bool is_sym_codepoint(gunichar cp) {
   // Completion tokens are ASCII; non-ASCII codepoints end the token.
-  return cp < 0x80 && is_sym_char(static_cast<char>(cp));
+  return cp < 0x80 && is_eval_sym_char(static_cast<char>(cp));
 }
 
 } // namespace
@@ -168,38 +128,14 @@ bool parse_key_str(const std::string &key_str, guint &keyval_out,
     return false;
 
   bool shift = (state_bits & GDK_SHIFT_MASK) != 0;
-  if (rem == "SPC")
-    keyval_out = GDK_KEY_space;
-  else if (rem == "ESC")
-    keyval_out = GDK_KEY_Escape;
-  else if (rem == "RET")
-    keyval_out = GDK_KEY_Return;
-  else if (rem == "TAB")
-    keyval_out = shift ? GDK_KEY_ISO_Left_Tab : GDK_KEY_Tab;
-  else if (rem == "ISO_Left_Tab") {
+  if (rem == "ISO_Left_Tab") {
     keyval_out = GDK_KEY_ISO_Left_Tab;
     state_bits |= GDK_SHIFT_MASK;
-  } else if (rem == "BS")
-    keyval_out = GDK_KEY_BackSpace;
-  else if (rem == "DEL")
-    keyval_out = GDK_KEY_Delete;
-  else if (rem == "UP")
-    keyval_out = GDK_KEY_Up;
-  else if (rem == "DOWN")
-    keyval_out = GDK_KEY_Down;
-  else if (rem == "LEFT")
-    keyval_out = GDK_KEY_Left;
-  else if (rem == "RIGHT")
-    keyval_out = GDK_KEY_Right;
-  else if (rem == "HOME")
-    keyval_out = GDK_KEY_Home;
-  else if (rem == "END")
-    keyval_out = GDK_KEY_End;
-  else if (rem == "PGUP")
-    keyval_out = GDK_KEY_Page_Up;
-  else if (rem == "PGDN")
-    keyval_out = GDK_KEY_Page_Down;
-  else {
+  } else if (guint special = special_keyval_for_name(rem)) {
+    keyval_out = special;
+    if (rem == "TAB" && shift)
+      keyval_out = GDK_KEY_ISO_Left_Tab;
+  } else {
     const char *p = rem.c_str();
     const char *next = g_utf8_next_char(p);
     if (next && *next == '\0') {
@@ -227,6 +163,10 @@ Frame::~Frame() {
   if (destroy_idle_id_ != 0) {
     g_source_remove(destroy_idle_id_);
     destroy_idle_id_ = 0;
+  }
+  if (size_notify_idle_id_ != 0) {
+    g_source_remove(size_notify_idle_id_);
+    size_notify_idle_id_ = 0;
   }
   destroying_ = true;
   if (audio_bar_cb_id_ != 0) {
@@ -342,71 +282,81 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
                                                &repl_init_end, FALSE);
 
   panes_.init_root(workspace_box_, id_, initial_pane, initial_buf);
-  panes_.update_focus_styles(focused_pane_);  // Compact float audio player, centered above the bottom chrome
-audio_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_widget_add_css_class(audio_bar_, "lr-audio-bar");
-    gtk_widget_set_halign(audio_bar_, GTK_ALIGN_CENTER);
-    gtk_widget_set_valign(audio_bar_, GTK_ALIGN_END);
-    gtk_widget_set_margin_bottom(audio_bar_, 52);
-    gtk_widget_set_visible(audio_bar_, FALSE);
+  panes_.update_focus_styles(focused_pane_);
 
-    GtkWidget *audio_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
-    auto make_audio_btn = [&](const char *glyph, const char *act, const char *tip) -> GtkWidget * {
-        GtkWidget *b = gtk_button_new_with_label(glyph);
-        gtk_widget_add_css_class(b, "lr-audio-btn");
-        gtk_widget_set_focusable(b, FALSE);
-        gtk_widget_set_tooltip_text(b, tip);
-        g_object_set_data(G_OBJECT(b), "lr-audio-act", const_cast<char *>(act));
-        g_signal_connect(b, "clicked", G_CALLBACK(on_audio_btn_clicked), this);
-        gtk_box_append(GTK_BOX(audio_btns), b);
-        return b;
-    };
-    make_audio_btn("|◀", "prev-chapter", "Previous chapter");
-    make_audio_btn("«", "skip-back", "Skip back 10s");
-    audio_play_btn_ = make_audio_btn("▶", "play-pause", "Play / Pause");
-    gtk_widget_add_css_class(audio_play_btn_, "lr-audio-play");
-    make_audio_btn("»", "skip-fwd", "Skip forward 10s");
-    make_audio_btn("■", "stop", "Stop");
-    gtk_box_append(GTK_BOX(audio_bar_), audio_btns);
+  // Compact float audio player, centered above the bottom chrome.
+  audio_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_add_css_class(audio_bar_, "lr-audio-bar");
+  gtk_widget_set_halign(audio_bar_, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign(audio_bar_, GTK_ALIGN_END);
+  gtk_widget_set_visible(audio_bar_, FALSE);
 
-    audio_seek_area_ = gtk_drawing_area_new();
-    gtk_widget_set_hexpand(audio_seek_area_, TRUE);
-    gtk_widget_set_valign(audio_seek_area_, GTK_ALIGN_CENTER);
-    gtk_widget_set_size_request(audio_seek_area_, 180, 26);
-    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(audio_seek_area_), draw_audio_seekbar, this, nullptr);
+  GtkWidget *audio_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+  auto make_audio_btn = [&](const char *glyph, const char *act,
+                            const char *tip) -> GtkWidget * {
+    GtkWidget *b = gtk_button_new_with_label(glyph);
+    gtk_widget_add_css_class(b, "lr-audio-btn");
+    gtk_widget_set_focusable(b, FALSE);
+    gtk_widget_set_tooltip_text(b, tip);
+    g_object_set_data(G_OBJECT(b), "lr-audio-act", const_cast<char *>(act));
+    g_signal_connect(b, "clicked", G_CALLBACK(on_audio_btn_clicked), this);
+    gtk_box_append(GTK_BOX(audio_btns), b);
+    return b;
+  };
+  make_audio_btn("«", "skip-back", "Skip back 10s");
+  audio_play_btn_ = make_audio_btn("▶", "play-pause", "Play / Pause");
+  gtk_widget_add_css_class(audio_play_btn_, "lr-audio-play");
+  make_audio_btn("»", "skip-fwd", "Skip forward 10s");
+  gtk_box_append(GTK_BOX(audio_bar_), audio_btns);
 
-    GtkGesture *seek_click = gtk_gesture_click_new();
-    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(seek_click), GDK_BUTTON_PRIMARY);
-    g_signal_connect(seek_click, "pressed", G_CALLBACK(on_audio_seek_pressed), this);
-    gtk_widget_add_controller(audio_seek_area_, GTK_EVENT_CONTROLLER(seek_click));
+  audio_seek_area_ = gtk_drawing_area_new();
+  gtk_widget_set_hexpand(audio_seek_area_, TRUE);
+  gtk_widget_set_valign(audio_seek_area_, GTK_ALIGN_CENTER);
+  gtk_widget_set_size_request(audio_seek_area_, 180, 26);
+  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(audio_seek_area_),
+                                 draw_audio_seekbar, this, nullptr);
 
-    GtkGesture *seek_drag = gtk_gesture_drag_new();
-    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(seek_drag), GDK_BUTTON_PRIMARY);
-    g_signal_connect(seek_drag, "drag-begin", G_CALLBACK(on_audio_seek_drag_begin), this);
-    g_signal_connect(seek_drag, "drag-update", G_CALLBACK(on_audio_seek_drag_update), this);
-    g_signal_connect(seek_drag, "drag-end", G_CALLBACK(on_audio_seek_drag_end), this);
-    gtk_widget_add_controller(audio_seek_area_, GTK_EVENT_CONTROLLER(seek_drag));
-    gtk_box_append(GTK_BOX(audio_bar_), audio_seek_area_);
+  GtkGesture *seek_click = gtk_gesture_click_new();
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(seek_click),
+                                GDK_BUTTON_PRIMARY);
+  g_signal_connect(seek_click, "pressed", G_CALLBACK(on_audio_seek_pressed),
+                   this);
+  gtk_widget_add_controller(audio_seek_area_,
+                            GTK_EVENT_CONTROLLER(seek_click));
 
-    GtkWidget *audio_right = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    audio_time_lbl_ = gtk_label_new("00:00 / 00:00");
-    gtk_widget_add_css_class(audio_time_lbl_, "lr-audio-time");
-    gtk_box_append(GTK_BOX(audio_right), audio_time_lbl_);
+  GtkGesture *seek_drag = gtk_gesture_drag_new();
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(seek_drag),
+                                GDK_BUTTON_PRIMARY);
+  g_signal_connect(seek_drag, "drag-begin",
+                   G_CALLBACK(on_audio_seek_drag_begin), this);
+  g_signal_connect(seek_drag, "drag-update",
+                   G_CALLBACK(on_audio_seek_drag_update), this);
+  g_signal_connect(seek_drag, "drag-end", G_CALLBACK(on_audio_seek_drag_end),
+                   this);
+  gtk_widget_add_controller(audio_seek_area_, GTK_EVENT_CONTROLLER(seek_drag));
+  gtk_box_append(GTK_BOX(audio_bar_), audio_seek_area_);
 
-    audio_speaker_lbl_ = gtk_label_new("");
-    gtk_widget_add_css_class(audio_speaker_lbl_, "lr-audio-speaker");
-    gtk_widget_set_visible(audio_speaker_lbl_, FALSE);
-    gtk_box_append(GTK_BOX(audio_right), audio_speaker_lbl_);
+  GtkWidget *audio_right = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+  audio_time_lbl_ = gtk_label_new("00:00 / 00:00");
+  gtk_widget_add_css_class(audio_time_lbl_, "lr-audio-time");
+  gtk_box_append(GTK_BOX(audio_right), audio_time_lbl_);
 
-    audio_speed_btn_ = gtk_button_new_with_label("1.0x");
-    gtk_widget_add_css_class(audio_speed_btn_, "lr-audio-speed");
-    gtk_widget_set_focusable(audio_speed_btn_, FALSE);
-    gtk_widget_set_tooltip_text(audio_speed_btn_, "Cycle playback speed");
-    g_object_set_data(G_OBJECT(audio_speed_btn_), "lr-audio-act", const_cast<char *>("cycle-speed"));
-    g_signal_connect(audio_speed_btn_, "clicked", G_CALLBACK(on_audio_btn_clicked), this);
-    gtk_box_append(GTK_BOX(audio_right), audio_speed_btn_);
-    gtk_box_append(GTK_BOX(audio_bar_), audio_right);
-    gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), audio_bar_);
+  audio_speaker_lbl_ = gtk_label_new("");
+  gtk_widget_add_css_class(audio_speaker_lbl_, "lr-audio-speaker");
+  gtk_widget_set_visible(audio_speaker_lbl_, FALSE);
+  gtk_box_append(GTK_BOX(audio_right), audio_speaker_lbl_);
+
+  audio_speed_btn_ = gtk_button_new_with_label("1.0x");
+  gtk_widget_add_css_class(audio_speed_btn_, "lr-audio-speed");
+  gtk_widget_set_focusable(audio_speed_btn_, FALSE);
+  gtk_widget_set_tooltip_text(audio_speed_btn_, "Cycle playback speed");
+  g_object_set_data(G_OBJECT(audio_speed_btn_), "lr-audio-act",
+                    const_cast<char *>("cycle-speed"));
+  g_signal_connect(audio_speed_btn_, "clicked",
+                   G_CALLBACK(on_audio_btn_clicked), this);
+  gtk_box_append(GTK_BOX(audio_right), audio_speed_btn_);
+  gtk_box_append(GTK_BOX(audio_bar_), audio_right);
+  gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), audio_bar_);
 
   modeline_box_ = gtk_center_box_new();
   gtk_widget_add_css_class(modeline_box_, "lr-modeline");
@@ -543,18 +493,8 @@ audio_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 void Frame::draw_progress_bar(GtkDrawingArea * /*area*/, cairo_t *cr, int width,
                               int height, gpointer user_data) {
   auto *self = static_cast<Frame *>(user_data);
-  cairo_set_source_rgba(cr, self->prog_track_.r, self->prog_track_.g,
-                        self->prog_track_.b, self->prog_track_.a);
-  cairo_rectangle(cr, 0, 0, width, height);
-  cairo_fill(cr);
-
-  double frac = std::clamp(self->progress_fraction_, 0.0, 1.0);
-  if (frac > 0.0) {
-    cairo_set_source_rgba(cr, self->prog_fill_.r, self->prog_fill_.g,
-                          self->prog_fill_.b, self->prog_fill_.a);
-    cairo_rectangle(cr, 0, 0, std::max(1.0, width * frac), height);
-    cairo_fill(cr);
-  }
+  draw_progress_fraction(cr, width, height, self->progress_fraction_,
+                         self->prog_track_, self->prog_fill_);
 
   if (self->show_progress_ticks_) {
     cairo_set_source_rgba(cr, self->prog_tick_.r, self->prog_tick_.g,
@@ -569,6 +509,30 @@ void Frame::draw_progress_bar(GtkDrawingArea * /*area*/, cairo_t *cr, int width,
   }
 }
 
+Frame::OverlayRect Frame::completion_anchor_rect(GtkWidget *overlay,
+                                                 GtkWidget *popup,
+                                                 GtkWidget *entry) {
+  int ow = gtk_widget_get_width(overlay);
+  int oh = gtk_widget_get_height(overlay);
+  GtkRequisition min_r{}, nat_r{};
+  gtk_widget_get_preferred_size(popup, &min_r, &nat_r);
+  OverlayRect r;
+  r.w = std::clamp(nat_r.width > 0 ? nat_r.width + 16 : 280, 260,
+                   std::max(260, std::min(620, ow - 40)));
+  r.h = std::clamp(nat_r.height > 0 ? nat_r.height : 120, 32, 220);
+  r.x = 36;
+  r.y = std::max(16, oh - r.h - 4);
+  if (entry) {
+    graphene_rect_t eb{};
+    if (gtk_widget_compute_bounds(entry, overlay, &eb)) {
+      r.x = std::clamp(static_cast<int>(eb.origin.x), 12,
+                       std::max(12, ow - r.w - 12));
+      r.y = std::max(16, static_cast<int>(eb.origin.y) - r.h - 6);
+    }
+  }
+  return r;
+}
+
 gboolean Frame::get_overlay_child_position(GtkOverlay *overlay,
                                            GtkWidget *widget,
                                            GdkRectangle *alloc,
@@ -578,48 +542,22 @@ gboolean Frame::get_overlay_child_position(GtkOverlay *overlay,
     return self->popover_->compute_position(overlay, alloc) ? TRUE : FALSE;
   }
   if (widget == self->completion_popup_ && self->completion_visible_) {
-    int ow = gtk_widget_get_width(GTK_WIDGET(overlay));
-    int oh = gtk_widget_get_height(GTK_WIDGET(overlay));
-    GtkRequisition min_r{}, nat_r{};
-    gtk_widget_get_preferred_size(self->completion_popup_, &min_r, &nat_r);
-    int w = std::clamp(nat_r.width > 0 ? nat_r.width + 16 : 280, 260,
-                       std::max(260, std::min(620, ow - 40)));
-    int h = std::clamp(nat_r.height > 0 ? nat_r.height : 120, 32, 220);
-    int x = 36;
-    int y = std::max(16, oh - h - 4);
-    if (GtkWidget *ew = self->active_repl_entry_widget()) {
-      graphene_rect_t eb{};
-      if (gtk_widget_compute_bounds(ew, GTK_WIDGET(overlay), &eb)) {
-        x = std::clamp(static_cast<int>(eb.origin.x), 12,
-                       std::max(12, ow - w - 12));
-        y = std::max(16, static_cast<int>(eb.origin.y) - h - 6);
-      }
-    }
-    alloc->x = x;
-    alloc->y = y;
-    alloc->width = w;
-    alloc->height = h;
+    OverlayRect r = completion_anchor_rect(GTK_WIDGET(overlay),
+                                           self->completion_popup_,
+                                           self->active_repl_entry_widget());
+    alloc->x = r.x;
+    alloc->y = r.y;
+    alloc->width = r.w;
+    alloc->height = r.h;
     return TRUE;
   }
   if (widget == self->completion_doc_popup_ && self->completion_visible_ &&
       gtk_widget_get_visible(self->completion_doc_popup_)) {
+    OverlayRect c = completion_anchor_rect(GTK_WIDGET(overlay),
+                                           self->completion_popup_,
+                                           self->active_repl_entry_widget());
     int ow = gtk_widget_get_width(GTK_WIDGET(overlay));
     int oh = gtk_widget_get_height(GTK_WIDGET(overlay));
-    GtkRequisition min_cr{}, nat_cr{};
-    gtk_widget_get_preferred_size(self->completion_popup_, &min_cr, &nat_cr);
-    int cw = std::clamp(nat_cr.width > 0 ? nat_cr.width + 16 : 280, 260,
-                        std::max(260, std::min(620, ow - 40)));
-    int ch = std::clamp(nat_cr.height > 0 ? nat_cr.height : 120, 32, 220);
-    int cx = 36;
-    int cy = std::max(16, oh - ch - 4);
-    if (GtkWidget *ew = self->active_repl_entry_widget()) {
-      graphene_rect_t eb{};
-      if (gtk_widget_compute_bounds(ew, GTK_WIDGET(overlay), &eb)) {
-        cx = std::clamp(static_cast<int>(eb.origin.x), 12,
-                        std::max(12, ow - cw - 12));
-        cy = std::max(16, static_cast<int>(eb.origin.y) - ch - 6);
-      }
-    }
     GtkRequisition min_dr{}, nat_dr{};
     gtk_widget_get_preferred_size(self->completion_doc_popup_, &min_dr,
                                   &nat_dr);
@@ -627,9 +565,9 @@ gboolean Frame::get_overlay_child_position(GtkOverlay *overlay,
                         std::max(260, std::min(720, ow - 40)));
     int dh = std::clamp(nat_dr.height > 0 ? nat_dr.height : 72, 40,
                         std::min(280, std::max(120, oh - 48)));
-    int dx = (cx + cw + 6 + dw <= ow - 12) ? (cx + cw + 6)
-                                           : std::max(12, cx - dw - 6);
-    int dy = std::clamp(cy, 16, std::max(16, oh - dh - 16));
+    int dx = (c.x + c.w + 6 + dw <= ow - 12) ? (c.x + c.w + 6)
+                                             : std::max(12, c.x - dw - 6);
+    int dy = std::clamp(c.y, 16, std::max(16, oh - dh - 16));
     alloc->x = dx;
     alloc->y = dy;
     alloc->width = dw;
@@ -641,16 +579,36 @@ gboolean Frame::get_overlay_child_position(GtkOverlay *overlay,
     int oh = gtk_widget_get_height(GTK_WIDGET(overlay));
     GtkRequisition min_req{}, req{};
     gtk_widget_get_preferred_size(self->audio_bar_, &min_req, &req);
-    int max_w = std::max(420, std::min(720, ow - 24));
-    int w = std::clamp(req.width > 0 ? req.width : 620, std::min(420, max_w),
-                       max_w);
-    int h = std::clamp(req.height > 0 ? req.height : 52, 40, 72);
+
+    // The modeline is the last child of the overlay's main box, so its
+    // allocated height is the bottom chrome the bar has to clear.
     int bottom = 0;
-    if (self->modeline_box_ && gtk_widget_get_visible(self->modeline_box_)) {
-      bottom += gtk_widget_get_height(self->modeline_box_);
-    }
-    alloc->x = std::max(12, (ow - w) / 2);
-    alloc->y = std::max(12, oh - h - bottom - 6);
+    if (self->modeline_box_ && gtk_widget_get_visible(self->modeline_box_))
+      bottom = gtk_widget_get_height(self->modeline_box_);
+
+    // Largest height that still fits between the top edge padding and the
+    // gap above the chrome. CSS --audio-min-h is the floor; there is no fixed
+    // ceiling, so a taller bar grows into the space that is actually there.
+    int available = std::max(
+        kAudioBarMinH, oh - bottom - kAudioBarGap - kOverlayEdgePad);
+    int h = std::clamp(req.height > 0 ? req.height : kAudioBarMinH,
+                       kAudioBarMinH, available);
+
+    // Width is capped and centered, leaving one edge pad on each side.
+    int max_w = std::clamp(ow - 2 * kOverlayEdgePad, kAudioBarMinW,
+                           kAudioBarMaxW);
+    int w = std::clamp(req.width > 0 ? req.width : kAudioBarFallbackW,
+                       kAudioBarMinW, max_w);
+
+    // Bottom edge sits kAudioBarGap above the modeline. Clamping it into
+    // [edge + h, oh - edge] keeps both edges inside the overlay even if the
+    // modeline reports a stale or unexpected height.
+    int bottom_edge =
+        std::clamp(oh - bottom - kAudioBarGap, kOverlayEdgePad + h,
+                   std::max(kOverlayEdgePad + h, oh - kOverlayEdgePad));
+    alloc->x = std::clamp((ow - w) / 2, kOverlayEdgePad,
+                          std::max(kOverlayEdgePad, ow - w - kOverlayEdgePad));
+    alloc->y = bottom_edge - h;
     alloc->width = w;
     alloc->height = h;
     return TRUE;
@@ -702,13 +660,7 @@ void Frame::set_title(const std::string &title) {
 
 void Frame::set_headerline(const std::string &book_title,
                            const std::string &chapter_name) {
-  if (window_) {
-    gtk_window_set_title(GTK_WINDOW(window_),
-                         book_title.empty() ? "verso" : book_title.c_str());
-  }
-  if (topbar_title_) {
-    gtk_label_set_text(GTK_LABEL(topbar_title_), book_title.c_str());
-  }
+  set_title(book_title);
   if (topbar_chapter_) {
     gtk_label_set_text(GTK_LABEL(topbar_chapter_), chapter_name.c_str());
   }
@@ -1012,51 +964,56 @@ std::string format_speed_label(double sp) {
 } // namespace
 
 void Frame::set_audio_bar(const AudioBarState &state) {
-    int64_t kept_pos = audio_bar_state_.pos_ms;
-    audio_bar_state_ = state;
-    if (audio_scrubbing_) {
-        audio_bar_state_.pos_ms = kept_pos;
+  int64_t kept_pos = audio_bar_state_.pos_ms;
+  audio_bar_state_ = state;
+  if (audio_scrubbing_) {
+    audio_bar_state_.pos_ms = kept_pos;
+  }
+  audio_bar_visible_ = state.visible;
+  if (audio_bar_) {
+    gtk_widget_set_visible(audio_bar_, state.visible ? TRUE : FALSE);
+    if (!state.title.empty()) {
+      gtk_widget_set_tooltip_text(audio_bar_, state.title.c_str());
+    } else {
+      gtk_widget_set_tooltip_text(audio_bar_, nullptr);
     }
-    audio_bar_visible_ = state.visible;
-    if (audio_bar_) {
-        gtk_widget_set_visible(audio_bar_, state.visible ? TRUE : FALSE);
-        if (!state.title.empty()) {
-            gtk_widget_set_tooltip_text(audio_bar_, state.title.c_str());
-        } else {
-            gtk_widget_set_tooltip_text(audio_bar_, nullptr);
-        }
+  }
+  if (audio_play_btn_) {
+    gtk_button_set_label(GTK_BUTTON(audio_play_btn_),
+                         state.playing ? "⏸" : "▶");
+  }
+  if (audio_time_lbl_) {
+    std::string txt = format_audio_ms(audio_bar_state_.pos_ms) + " / " +
+                      format_audio_ms(state.duration_ms);
+    gtk_label_set_text(GTK_LABEL(audio_time_lbl_), txt.c_str());
+  }
+  if (audio_speaker_lbl_) {
+    if (state.speaker.empty()) {
+      gtk_widget_set_visible(audio_speaker_lbl_, FALSE);
+      gtk_label_set_text(GTK_LABEL(audio_speaker_lbl_), "");
+    } else {
+      RgbaColor parsed{};
+      std::string col = parse_hex_color(state.speaker_color, parsed)
+                            ? state.speaker_color
+                            : "#5fafff";
+      gchar *esc_col = g_markup_escape_text(col.c_str(), -1);
+      gchar *esc_spk = g_markup_escape_text(state.speaker.c_str(), -1);
+      gchar *markup =
+          g_strdup_printf("<span foreground=\"%s\">%s</span>", esc_col, esc_spk);
+      gtk_label_set_markup(GTK_LABEL(audio_speaker_lbl_), markup);
+      g_free(markup);
+      g_free(esc_spk);
+      g_free(esc_col);
+      gtk_widget_set_visible(audio_speaker_lbl_, TRUE);
     }
-    if (audio_play_btn_) {
-        gtk_button_set_label(GTK_BUTTON(audio_play_btn_), state.playing ? "⏸" : "▶");
-    }
-    if (audio_time_lbl_) {
-        std::string txt = format_audio_ms(audio_bar_state_.pos_ms) + " / " + format_audio_ms(state.duration_ms);
-        gtk_label_set_text(GTK_LABEL(audio_time_lbl_), txt.c_str());
-    }
-    if (audio_speaker_lbl_) {
-        if (state.speaker.empty()) {
-            gtk_widget_set_visible(audio_speaker_lbl_, FALSE);
-            gtk_label_set_text(GTK_LABEL(audio_speaker_lbl_), "");
-        } else {
-            RgbaColor parsed{};
-            std::string col = parse_hex_color(state.speaker_color, parsed) ? state.speaker_color : "#5fafff";
-            gchar *esc_col = g_markup_escape_text(col.c_str(), -1);
-            gchar *esc_spk = g_markup_escape_text(state.speaker.c_str(), -1);
-            gchar *markup = g_strdup_printf("<span foreground=\"%s\">%s</span>", esc_col, esc_spk);
-            gtk_label_set_markup(GTK_LABEL(audio_speaker_lbl_), markup);
-            g_free(markup);
-            g_free(esc_spk);
-            g_free(esc_col);
-            gtk_widget_set_visible(audio_speaker_lbl_, TRUE);
-        }
-    }
-    if (audio_speed_btn_) {
-        std::string sp = format_speed_label(state.speed);
-        gtk_button_set_label(GTK_BUTTON(audio_speed_btn_), sp.c_str());
-    }
-    if (audio_seek_area_) {
-        gtk_widget_queue_draw(audio_seek_area_);
-    }
+  }
+  if (audio_speed_btn_) {
+    std::string sp = format_speed_label(state.speed);
+    gtk_button_set_label(GTK_BUTTON(audio_speed_btn_), sp.c_str());
+  }
+  if (audio_seek_area_) {
+    gtk_widget_queue_draw(audio_seek_area_);
+  }
 }
 
 void Frame::set_audio_bar_action_cb(uint64_t cb_id) {
@@ -1085,21 +1042,25 @@ void Frame::invoke_audio_bar_action(const char *action, Janet value) {
 }
 
 void Frame::seek_audio_from_x(double x, bool emit_action) {
-    if (!audio_seek_area_) return;
-    int w = gtk_widget_get_width(audio_seek_area_);
-    if (w <= 0) return;
-    double frac = std::clamp(x / static_cast<double>(w), 0.0, 1.0);
-    int64_t dur = std::max<int64_t>(0, audio_bar_state_.duration_ms);
-    int64_t ms = static_cast<int64_t>(std::llround(frac * static_cast<double>(dur)));
-    audio_bar_state_.pos_ms = ms;
-    if (audio_time_lbl_) {
-        std::string txt = format_audio_ms(ms) + " / " + format_audio_ms(dur);
-        gtk_label_set_text(GTK_LABEL(audio_time_lbl_), txt.c_str());
-    }
-    gtk_widget_queue_draw(audio_seek_area_);
-    if (emit_action) {
-        invoke_audio_bar_action("seek-ms", janet_wrap_number(static_cast<double>(ms)));
-    }
+  if (!audio_seek_area_)
+    return;
+  int w = gtk_widget_get_width(audio_seek_area_);
+  if (w <= 0)
+    return;
+  double frac = std::clamp(x / static_cast<double>(w), 0.0, 1.0);
+  int64_t dur = std::max<int64_t>(0, audio_bar_state_.duration_ms);
+  int64_t ms =
+      static_cast<int64_t>(std::llround(frac * static_cast<double>(dur)));
+  audio_bar_state_.pos_ms = ms;
+  if (audio_time_lbl_) {
+    std::string txt = format_audio_ms(ms) + " / " + format_audio_ms(dur);
+    gtk_label_set_text(GTK_LABEL(audio_time_lbl_), txt.c_str());
+  }
+  gtk_widget_queue_draw(audio_seek_area_);
+  if (emit_action) {
+    invoke_audio_bar_action("seek-ms",
+                            janet_wrap_number(static_cast<double>(ms)));
+  }
 }
 
 void Frame::draw_audio_seekbar(GtkDrawingArea * /*area*/, cairo_t *cr,
@@ -1188,11 +1149,10 @@ void Frame::scroll_repl_to_bottom() {
     if (sw && GTK_IS_SCROLLED_WINDOW(sw)) {
       if (GtkAdjustment *vadj =
               gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw))) {
-        double lower = gtk_adjustment_get_lower(vadj);
         double upper = gtk_adjustment_get_upper(vadj);
         double page = gtk_adjustment_get_page_size(vadj);
         if (upper > page && page > 1.0) {
-          gtk_adjustment_set_value(vadj, std::max(lower, upper - page));
+          set_adjustment_value_clamped(vadj, upper);
         }
       }
     }
@@ -1211,12 +1171,8 @@ void Frame::scroll_repl_by(double dy) {
       gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw));
   if (!vadj)
     return;
-  double lower = gtk_adjustment_get_lower(vadj);
-  double upper = gtk_adjustment_get_upper(vadj);
-  double page = gtk_adjustment_get_page_size(vadj);
-  double max_val = std::max(lower, upper - page);
   double cur = gtk_adjustment_get_value(vadj);
-  gtk_adjustment_set_value(vadj, std::clamp(cur + dy, lower, max_val));
+  set_adjustment_value_clamped(vadj, cur + dy);
 }
 
 void Frame::insert_repl_buffer_impl(const char *data, size_t len,
@@ -1230,12 +1186,10 @@ void Frame::insert_repl_buffer_impl(const char *data, size_t len,
         gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw));
     if (!vadj)
       return true;
-    double lower = gtk_adjustment_get_lower(vadj);
     double upper = gtk_adjustment_get_upper(vadj);
     double page = gtk_adjustment_get_page_size(vadj);
-    double max_val = std::max(lower, upper - page);
     return (upper <= page + 4.0) ||
-           (gtk_adjustment_get_value(vadj) >= max_val - 24.0);
+           (gtk_adjustment_get_value(vadj) >= adjustment_max_value(vadj) - 24.0);
   };
   bool pinned = active_repl_scroll_ ? is_pinned(active_repl_scroll_) : true;
 
@@ -1293,13 +1247,7 @@ void Frame::scroll_completion_doc(double dy) {
     return;
   if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(
           GTK_SCROLLED_WINDOW(completion_doc_scroll_))) {
-    double lower = gtk_adjustment_get_lower(vadj);
-    double upper = gtk_adjustment_get_upper(vadj);
-    double page = gtk_adjustment_get_page_size(vadj);
-    double max_val = std::max(lower, upper - page);
-    double next =
-        std::clamp(gtk_adjustment_get_value(vadj) + dy, lower, max_val);
-    gtk_adjustment_set_value(vadj, next);
+    set_adjustment_value_clamped(vadj, gtk_adjustment_get_value(vadj) + dy);
   }
 }
 
@@ -1341,10 +1289,15 @@ void toast_weak_notify(gpointer data, GObject *) {
 
 gboolean dismiss_toast_cb(gpointer user_data) {
   auto *tc = static_cast<ToastCleanup *>(user_data);
-  if (tc->box && tc->toast) {
+  // Each weak ref must be released independently: either widget may have died
+  // earlier, and its weak notify has already cleared that pointer. Leaving a
+  // surviving weak notify registered would call back into a deleted tc.
+  if (tc->box) {
     g_object_weak_unref(G_OBJECT(tc->box), toast_box_weak_notify, tc);
+  }
+  if (tc->toast) {
     g_object_weak_unref(G_OBJECT(tc->toast), toast_weak_notify, tc);
-    if (gtk_widget_get_parent(tc->toast) == tc->box) {
+    if (tc->box && gtk_widget_get_parent(tc->toast) == tc->box) {
       gtk_box_remove(GTK_BOX(tc->box), tc->toast);
     }
   }
@@ -1466,16 +1419,9 @@ void Frame::update_completion_completions() {
   auto &vm = JanetVm::instance();
   if (!vm.env())
     return;
-  Janet binding = janet_wrap_nil();
-  if (janet_resolve(vm.env(), janet_csymbol("repl/complete"), &binding) ==
-          JANET_BINDING_NONE ||
-      !janet_checktype(binding, JANET_FUNCTION)) {
-    return;
-  }
-
   Janet arg = jhelp::make_str(prefix);
   Janet out = janet_wrap_nil();
-  if (!vm.pcall(janet_unwrap_function(binding), 1, &arg, &out)) {
+  if (!vm.call_global("repl/complete", 1, &arg, &out)) {
     hide_completion();
     return;
   }
@@ -1559,22 +1505,18 @@ void Frame::move_completion_selection(int delta) {
             gtk_widget_compute_bounds(GTK_WIDGET(r), completion_list_, &b) &&
             b.size.height > 0.0f) {
           if (b.origin.y < val) {
-            gtk_adjustment_set_value(
-                vadj, std::max(0.0, static_cast<double>(b.origin.y)));
+            set_adjustment_value_clamped(vadj, b.origin.y);
           } else if (b.origin.y + b.size.height > val + page) {
-            gtk_adjustment_set_value(
-                vadj, std::min(std::max(0.0, upper - page),
-                               static_cast<double>(b.origin.y + b.size.height) -
-                                   page));
+            set_adjustment_value_clamped(
+                vadj, static_cast<double>(b.origin.y + b.size.height) - page);
           }
         } else if (upper > page && n > 0) {
           double row_h = upper / static_cast<double>(n);
           double ry = static_cast<double>(completion_selected_) * row_h;
           if (ry < val) {
-            gtk_adjustment_set_value(vadj, std::max(0.0, ry));
+            set_adjustment_value_clamped(vadj, ry);
           } else if (ry + row_h > val + page) {
-            gtk_adjustment_set_value(
-                vadj, std::min(std::max(0.0, upper - page), ry + row_h - page));
+            set_adjustment_value_clamped(vadj, ry + row_h - page);
           }
         }
       }
@@ -1680,15 +1622,8 @@ bool Frame::is_completion_doc_visible() const {
 GtkWidget *Frame::ensure_repl_entry_for_sim() {
   if (GtkWidget *ew = active_repl_entry_widget())
     return ew;
-  auto &vm = JanetVm::instance();
-  Janet fn = janet_wrap_nil();
-  if (vm.env() &&
-      janet_resolve(vm.env(), janet_csymbol("repl/toggle"), &fn) !=
-          JANET_BINDING_NONE &&
-      janet_checktype(fn, JANET_FUNCTION)) {
-    Janet arg = jhelp::make_id(id_);
-    vm.pcall(janet_unwrap_function(fn), 1, &arg);
-  }
+  Janet arg = jhelp::make_id(id_);
+  JanetVm::instance().call_global("repl/toggle", 1, &arg);
   return active_repl_entry_widget();
 }
 
@@ -1814,15 +1749,24 @@ void Frame::on_is_active_notify(GObject *obj, GParamSpec * /*pspec*/,
 void Frame::on_window_size_notify(GObject * /*obj*/, GParamSpec * /*pspec*/,
                                   gpointer user_data) {
   auto *self = static_cast<Frame *>(user_data);
-  if (!self || self->closing_)
+  if (!self || self->closing_ || self->size_notify_idle_id_ != 0)
     return;
-  if (self->root_overlay_) {
-    gtk_widget_queue_allocate(self->root_overlay_);
-  }
-  if (self->main_vbox_) {
-    gtk_widget_queue_allocate(self->main_vbox_);
-  }
-  self->panes_.redraw_all();
+  // Both default-width and default-height feed this handler; coalesce them
+  // into one redraw instead of paying for a full pane repaint twice.
+  self->size_notify_idle_id_ = g_idle_add(
+      [](gpointer data) -> gboolean {
+        auto *frame = static_cast<Frame *>(data);
+        frame->size_notify_idle_id_ = 0;
+        if (frame->closing_)
+          return G_SOURCE_REMOVE;
+        if (frame->root_overlay_)
+          gtk_widget_queue_allocate(frame->root_overlay_);
+        if (frame->main_vbox_)
+          gtk_widget_queue_allocate(frame->main_vbox_);
+        frame->panes_.redraw_all();
+        return G_SOURCE_REMOVE;
+      },
+      self);
 }
 
 gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval,
@@ -1845,42 +1789,28 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval,
 
   // C++ only supplies state to :on-cancel; Janet decides dismissal and
   // consumption.
-  auto &vm = JanetVm::instance();
-  Janet hook_fn = janet_wrap_nil();
-  if (vm.env() &&
-      janet_resolve(vm.env(), janet_csymbol("hook/run-filter"), &hook_fn) !=
-          JANET_BINDING_NONE &&
-      janet_checktype(hook_fn, JANET_FUNCTION)) {
-    Janet args[7] = {
-        janet_ckeywordv("on-cancel"),
-        janet_wrap_false(),
-        jhelp::make_id(self->id_),
-        jhelp::make_str(key_str),
-        janet_wrap_boolean(App::instance().is_capture_mode() ? 1 : 0),
-        janet_wrap_boolean(
-            (self->popover_ && self->popover_->is_visible()) ? 1 : 0),
-        janet_wrap_boolean((self->overlay_ && self->overlay_->is_open()) ? 1
-                                                                         : 0),
-    };
-    Janet consumed = janet_wrap_nil();
-    vm.pcall(janet_unwrap_function(hook_fn), 7, args, &consumed);
-    if (janet_truthy(consumed))
-      return TRUE;
-  }
+  Janet args[7] = {
+      janet_ckeywordv("on-cancel"),
+      janet_wrap_false(),
+      jhelp::make_id(self->id_),
+      jhelp::make_str(key_str),
+      janet_wrap_boolean(App::instance().is_capture_mode() ? 1 : 0),
+      janet_wrap_boolean(
+          (self->popover_ && self->popover_->is_visible()) ? 1 : 0),
+      janet_wrap_boolean((self->overlay_ && self->overlay_->is_open()) ? 1 : 0),
+  };
+  Janet consumed = janet_wrap_nil();
+  if (JanetVm::instance().call_global("hook/run-filter", 7, args, &consumed) &&
+      janet_truthy(consumed))
+    return TRUE;
 
   // Let REPL entry keys reach the :repl-key controller in on_repl_key.
   if (!App::instance().is_capture_mode())
     return FALSE;
 
   // Capture mode: the normal/mode keymaps own everything else.
-  Janet binding = janet_wrap_nil();
-  if (janet_resolve(vm.env(), janet_csymbol("dispatch-key"), &binding) !=
-          JANET_BINDING_NONE &&
-      janet_checktype(binding, JANET_FUNCTION)) {
-    Janet argv[2] = {jhelp::make_id(self->id_), jhelp::make_str(key_str)};
-    Janet out = janet_wrap_nil();
-    vm.pcall(janet_unwrap_function(binding), 2, argv, &out);
-  }
+  Janet argv[2] = {jhelp::make_id(self->id_), jhelp::make_str(key_str)};
+  JanetVm::instance().call_global("dispatch-key", 2, argv);
   return TRUE;
 }
 
@@ -1901,17 +1831,9 @@ bool Frame::handle_cancel_action() {
   }
   if (overlay_ && overlay_->is_open()) {
     if (overlay_->mode() == OverlayMode::WhichKey) {
-      auto &vm = JanetVm::instance();
-      Janet binding = janet_wrap_nil();
-      if (vm.env() &&
-          janet_resolve(vm.env(), janet_csymbol("dispatch-key"), &binding) !=
-              JANET_BINDING_NONE &&
-          janet_checktype(binding, JANET_FUNCTION)) {
-        Janet argv[2] = {jhelp::make_id(id_), jhelp::make_str("ESC")};
-        Janet out = janet_wrap_nil();
-        vm.pcall(janet_unwrap_function(binding), 2, argv, &out);
-        return true;
-      }
+      Janet argv[2] = {jhelp::make_id(id_), jhelp::make_str("ESC")};
+      JanetVm::instance().call_global("dispatch-key", 2, argv);
+      return true;
     }
     overlay_->close(true);
     return true;
@@ -1932,18 +1854,9 @@ bool Frame::handle_cancel_action() {
       }
     }
   }
-  auto &vm = JanetVm::instance();
-  if (vm.env()) {
-    Janet binding = janet_wrap_nil();
-    if (janet_resolve(vm.env(), janet_csymbol("dispatch-key"), &binding) !=
-            JANET_BINDING_NONE &&
-        janet_checktype(binding, JANET_FUNCTION)) {
-      Janet argv[2] = {jhelp::make_id(id_), jhelp::make_str("ESC")};
-      Janet out = janet_wrap_nil();
-      vm.pcall(janet_unwrap_function(binding), 2, argv, &out);
-      return true;
-    }
-  }
+  Janet argv[2] = {jhelp::make_id(id_), jhelp::make_str("ESC")};
+  if (JanetVm::instance().call_global("dispatch-key", 2, argv))
+    return true;
   return did_cancel;
 }
 
@@ -1996,7 +1909,38 @@ bool Frame::simulate_key_str(const std::string &key_str) {
   return on_key_pressed(nullptr, keyval, 0, state, this) == TRUE;
 }
 
+namespace {
+
+// Nested main-loop iteration below must never re-enter the screenshot path.
+bool &screenshot_in_progress() {
+  static bool active = false;
+  return active;
+}
+
+struct GObjectRefGuard {
+  explicit GObjectRefGuard(GtkWidget *w) : ptr(w) {
+    if (ptr)
+      g_object_ref(ptr);
+  }
+  ~GObjectRefGuard() {
+    if (ptr)
+      g_object_unref(ptr);
+  }
+  GObjectRefGuard(const GObjectRefGuard &) = delete;
+  GObjectRefGuard &operator=(const GObjectRefGuard &) = delete;
+  GtkWidget *ptr = nullptr;
+};
+
+} // namespace
+
 bool Frame::save_screenshot(const std::string &out_png_path) {
+  if (screenshot_in_progress())
+    return false;
+  screenshot_in_progress() = true;
+  struct ResetGuard {
+    ~ResetGuard() { screenshot_in_progress() = false; }
+  } reset_guard;
+
   GtkWidget *window = window_;
   if (!window || out_png_path.empty())
     return false;
@@ -2006,43 +1950,31 @@ bool Frame::save_screenshot(const std::string &out_png_path) {
     std::filesystem::create_directories(parent, ec);
   }
 
-  // Take local refs before nested main-loop iteration can destroy this Frame.
-  g_object_ref(window);
+  // Take local refs before nested main-loop iteration can destroy this Frame;
+  // after the loop only these locals (never `this`) are touched.
+  GObjectRefGuard window_ref(window);
   GtkWidget *target = root_overlay_ ? root_overlay_ : window;
-  if (target != window)
-    g_object_ref(target);
+  GObjectRefGuard target_ref(target != window ? target : nullptr);
   for (int i = 0; i < 16 && g_main_context_pending(nullptr); ++i) {
     g_main_context_iteration(nullptr, FALSE);
   }
-  if (!GTK_IS_WIDGET(window) || !GTK_IS_WIDGET(target)) {
-    if (target != window && GTK_IS_WIDGET(target))
-      g_object_unref(target);
-    g_object_unref(window);
+  if (!GTK_IS_WIDGET(window) || !GTK_IS_WIDGET(target))
     return false;
-  }
 
   int w = gtk_widget_get_width(target);
   int h = gtk_widget_get_height(target);
   if (w <= 0 || h <= 0) {
-    if (target != window)
-      g_object_unref(target);
     target = window;
     w = gtk_widget_get_width(window);
     h = gtk_widget_get_height(window);
   }
-  if (w <= 0 || h <= 0) {
-    g_object_unref(window);
+  if (w <= 0 || h <= 0)
     return false;
-  }
 
   GtkNative *native = gtk_widget_get_native(window);
   GskRenderer *renderer = native ? gtk_native_get_renderer(native) : nullptr;
-  if (!renderer) {
-    if (target != window)
-      g_object_unref(target);
-    g_object_unref(window);
+  if (!renderer)
     return false;
-  }
 
   GdkPaintable *paintable = gtk_widget_paintable_new(target);
   GtkSnapshot *snap = gtk_snapshot_new();
@@ -2050,29 +1982,18 @@ bool Frame::save_screenshot(const std::string &out_png_path) {
                          static_cast<double>(h));
   GskRenderNode *node = gtk_snapshot_free_to_node(snap);
   g_object_unref(paintable);
-  if (!node) {
-    if (target != window)
-      g_object_unref(target);
-    g_object_unref(window);
+  if (!node)
     return false;
-  }
 
   graphene_rect_t vp = GRAPHENE_RECT_INIT(0.0f, 0.0f, static_cast<float>(w),
                                           static_cast<float>(h));
   GdkTexture *tex = gsk_renderer_render_texture(renderer, node, &vp);
   gsk_render_node_unref(node);
-  if (!tex) {
-    if (target != window)
-      g_object_unref(target);
-    g_object_unref(window);
+  if (!tex)
     return false;
-  }
 
   gboolean ok = gdk_texture_save_to_png(tex, out_png_path.c_str());
   g_object_unref(tex);
-  if (target != window)
-    g_object_unref(target);
-  g_object_unref(window);
   return ok == TRUE;
 }
 
@@ -2130,14 +2051,11 @@ void Frame::on_repl_activate(GtkEntry *entry, gpointer user_data) {
   self->updating_repl_entry_ = false;
 
   auto &vm = JanetVm::instance();
+  Janet rec_arg = jhelp::make_str(code);
+  vm.call_global("repl/record-command", 1, &rec_arg);
   if (vm.env()) {
-    Janet rec_fn = janet_wrap_nil();
-    if (janet_resolve(vm.env(), janet_csymbol("repl/record-command"),
-                      &rec_fn) != JANET_BINDING_NONE &&
-        janet_checktype(rec_fn, JANET_FUNCTION)) {
-      Janet arg = jhelp::make_str(code);
-      vm.pcall(janet_unwrap_function(rec_fn), 1, &arg);
-    }
+    // Keep the resolve/function check here: a failing eval-line call must not
+    // fall through to the C++ evaluator and run the same code twice.
     Janet eval_fn = janet_wrap_nil();
     if (janet_resolve(vm.env(), janet_csymbol("repl/eval-line"), &eval_fn) !=
             JANET_BINDING_NONE &&
@@ -2203,6 +2121,40 @@ void Frame::repl_history_move(int delta) {
   repl_history_cursor_ = next;
 }
 
+void Frame::repl_cursor_move(int delta) {
+  GtkWidget *entry = active_repl_entry_widget();
+  if (!entry) return;
+  GtkEditable *ed = GTK_EDITABLE(entry);
+  const char *text = gtk_editable_get_text(ed);
+  int len = text ? static_cast<int>(g_utf8_strlen(text, -1)) : 0;
+  int pos = std::clamp(gtk_editable_get_position(ed), 0, len);
+  int next = std::clamp(pos + delta, 0, len);
+  gtk_editable_set_position(ed, next);
+  gtk_editable_select_region(ed, next, next);
+}
+
+int Frame::repl_cursor_pos() const {
+  GtkWidget *entry = active_repl_entry_widget();
+  if (!entry) return 0;
+  const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
+  int len = text ? static_cast<int>(g_utf8_strlen(text, -1)) : 0;
+  return std::clamp(gtk_editable_get_position(GTK_EDITABLE(entry)), 0, len);
+}
+
+int Frame::repl_cursor_len() const {
+  GtkWidget *entry = active_repl_entry_widget();
+  if (!entry) return 0;
+  const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
+  return text ? static_cast<int>(g_utf8_strlen(text, -1)) : 0;
+}
+
+std::string Frame::repl_entry_text() const {
+  GtkWidget *entry = active_repl_entry_widget();
+  if (!entry) return {};
+  const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
+  return text ? std::string(text) : std::string();
+}
+
 gboolean Frame::on_repl_key(GtkEventControllerKey * /*ctrl*/, guint keyval,
                             guint /*keycode*/, GdkModifierType state,
                             gpointer user_data) {
@@ -2219,23 +2171,16 @@ gboolean Frame::on_repl_key(GtkEventControllerKey * /*ctrl*/, guint keyval,
     return FALSE;
 
   // Use hook/run-filter (not hook/run) to obtain the truthy "consumed" signal.
-  auto &vm = JanetVm::instance();
-  Janet hook_fn = janet_wrap_nil();
-  if (vm.env() &&
-      janet_resolve(vm.env(), janet_csymbol("hook/run-filter"), &hook_fn) !=
-          JANET_BINDING_NONE &&
-      janet_checktype(hook_fn, JANET_FUNCTION)) {
-    Janet args[4] = {
-        janet_ckeywordv("repl-key"),
-        janet_wrap_false(),
-        jhelp::make_id(self->id_),
-        jhelp::make_str(key),
-    };
-    Janet consumed = janet_wrap_nil();
-    vm.pcall(janet_unwrap_function(hook_fn), 4, args, &consumed);
-    if (janet_truthy(consumed))
-      return TRUE;
-  }
+  Janet args[4] = {
+      janet_ckeywordv("repl-key"),
+      janet_wrap_false(),
+      jhelp::make_id(self->id_),
+      jhelp::make_str(key),
+  };
+  Janet consumed = janet_wrap_nil();
+  if (JanetVm::instance().call_global("hook/run-filter", 4, args, &consumed) &&
+      janet_truthy(consumed))
+    return TRUE;
 
   // Unconsumed keys: C++ does only readline byte editing; the rest falls
   // through.

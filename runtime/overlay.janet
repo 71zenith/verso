@@ -100,7 +100,7 @@
 
 # Called by Frame::on_key_pressed for every non-overlay key with the frame id,
 # key string and plain state flags (capture?, popover-visible?, overlay-open?).
-# The old C++ ESC/C-g/q dismissal policy is now here.
+# This hook owns the ESC/C-g/q dismissal policy.
 (hook/add :on-cancel :frame-cancel
   (fn [handled _fid key capture? pop? ov?]
     (if handled

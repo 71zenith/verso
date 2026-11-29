@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import re
+import tempfile
 import urllib.parse
 import urllib.request
 
@@ -21,21 +22,82 @@ CACHE = os.path.expanduser("~/.cache/verso/comix/key-cache.json")
 ALPHA = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/="
 
 
+def _checked_url(url):
+    """Bundle URLs come from remote HTML/JS; allow only comix.to over HTTPS."""
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower().rstrip(".")
+    if (parts.scheme != "https" or not host or parts.username or parts.password
+            or (host != "comix.to" and not host.endswith(".comix.to"))):
+        raise ValueError("refusing to fetch non-comix URL: %r" % url)
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("invalid port in URL: %r" % url)
+    if port not in (None, 443):
+        raise ValueError("refusing non-standard port in URL: %r" % url)
+    return url
+
+
+class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """Apply the same URL checks to redirect targets."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _checked_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirect())
+
+
 def _get(url):
+    _checked_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with _OPENER.open(req, timeout=30) as resp:
+        _checked_url(resp.geturl())
         return resp.read().decode("utf-8", "replace")
 
 
 def _brace_end(src, start):
+    """Index just past the brace opened at/after `start`.
+
+    JS string literals (including template literals) and comments may contain
+    braces; they must not affect the nesting depth.
+    """
     depth = 0
-    for k in range(start, len(src)):
-        if src[k] == "{":
+    k = start
+    size = len(src)
+    while k < size:
+        ch = src[k]
+        if ch in "\"'`":
+            quote = ch
+            k += 1
+            while k < size:
+                if src[k] == "\\":
+                    k += 2
+                    continue
+                if src[k] == quote:
+                    k += 1
+                    break
+                k += 1
+            continue
+        if ch == "/" and k + 1 < size and src[k + 1] == "/":
+            k += 2
+            while k < size and src[k] not in "\r\n":
+                k += 1
+            continue
+        if ch == "/" and k + 1 < size and src[k + 1] == "*":
+            k += 2
+            while k + 1 < size and not (src[k] == "*" and src[k + 1] == "/"):
+                k += 1
+            k += 2
+            continue
+        if ch == "{":
             depth += 1
-        elif src[k] == "}":
+        elif ch == "}":
             depth -= 1
             if depth == 0:
                 return k + 1
+        k += 1
     raise ValueError("unbalanced braces")
 
 
@@ -61,11 +123,16 @@ def _decoded_string(encoded):
     i = 0
     while i < len(out):
         if out[i] == 0x25 and i + 2 < len(out):  # %XX
-            raw.append(int(bytes(out[i + 1:i + 3]).decode("ascii"), 16))
-            i += 3
-        else:
-            raw.append(out[i])
-            i += 1
+            try:
+                value = int(bytes(out[i + 1:i + 3]).decode("ascii"), 16)
+            except ValueError:
+                pass  # malformed escape: keep the '%' literally
+            else:
+                raw.append(value)
+                i += 3
+                continue
+        raw.append(out[i])
+        i += 1
     return raw.decode("utf-8", "replace")
 
 
@@ -78,21 +145,29 @@ def _string_table(apicore):
     if not m:
         raise ValueError("no string table array")
     uz = json.loads("[" + m.group(1) + "]")
+    size = len(uz)
+    if not size:
+        raise ValueError("empty string table in bundle")
+    # Rotate with an offset instead of mutating the list: repeated
+    # uz.append(uz.pop(0)) is O(n^2) for large tables.
+    rot = 0
 
     def j(c):
-        s = uz[c - 175] if 0 <= c - 175 < len(uz) else None
-        return _decoded_string(s) if s is not None else ""
+        index = c - 175
+        if not 0 <= index < size:
+            return ""
+        return _decoded_string(uz[(index + rot) % size])
 
     # The bundle rotates the shared table until this checksum matches.
     idx = (647, 1400, 952, 935, 1003, 1115, 1356, 509, 799, 1296)
-    for _ in range(len(uz) + 1):
+    for _ in range(size + 1):
         nums = [_parse_int(j(n)) for n in idx]
         value = (nums[0] * (nums[1] / 2) - nums[2] / 3 - nums[3] / 4
                  - nums[4] / 5 * (nums[5] / 6) - nums[6] / 7 * (nums[7] / 8)
                  + nums[8] / 9 + nums[9] / 10)
         if abs(value - 139951) < 1e-9:
             break
-        uz.append(uz.pop(0))
+        rot = (rot + 1) % size
     else:
         raise ValueError("bundle checksum not found")
     return j
@@ -178,9 +253,18 @@ def load(refresh=False):
         except (OSError, ValueError, KeyError):
             pass
     key, kid = derive()
-    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    with open(CACHE, "w") as fh:
-        json.dump({"key": base64.b64encode(key).decode(), "kid": kid}, fh)
+    cache_dir = os.path.dirname(CACHE)
+    os.makedirs(cache_dir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".key-cache-", dir=cache_dir)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"key": base64.b64encode(key).decode(), "kid": kid}, fh)
+        os.replace(tmp, CACHE)  # never leave a half-written cache behind
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
     return key, kid
 
 

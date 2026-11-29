@@ -65,7 +65,6 @@ struct BufferModel {
     std::string title;
     std::string canonical_path;
     bool internal = false;
-    JanetRoot keymap;
 
     std::shared_ptr<IDocBackend> doc;
     DocRecolorMode doc_recolor = DocRecolorMode::None;
@@ -77,8 +76,6 @@ struct BufferModel {
     std::unordered_map<std::string, std::vector<PageLayerOp>> page_layers;
 
     std::vector<CanvasDrawOp> canvas_ops;
-    JanetRoot canvas_on_click;
-    JanetRoot canvas_on_hover;
     int canvas_w = 800;
     int canvas_h = 600;
 

@@ -93,6 +93,21 @@ bool JanetVm::pcall(JanetFunction *fn, int32_t argc, const Janet *argv, Janet *o
     return true;
 }
 
+bool JanetVm::call_global(const char *name, int32_t argc, const Janet *argv,
+                          Janet *out, std::string *err_out) {
+    if (!initialized_ || !env_ || !name) {
+        if (err_out) *err_out = "VM not initialized or missing binding name";
+        return false;
+    }
+    Janet binding = janet_wrap_nil();
+    if (janet_resolve(env_, janet_csymbol(name), &binding) == JANET_BINDING_NONE ||
+        !janet_checktype(binding, JANET_FUNCTION)) {
+        if (err_out) *err_out = std::string("missing or non-function binding: ") + name;
+        return false;
+    }
+    return pcall(janet_unwrap_function(binding), argc, argv, out, err_out);
+}
+
 bool JanetVm::eval_string(const std::string &code, const std::string &source_name, Janet *out, std::string *err_out, bool report) {
     if (!initialized_ || !env_) {
         if (err_out) *err_out = "Janet VM not initialized";

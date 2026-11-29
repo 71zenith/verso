@@ -2,6 +2,8 @@
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
 #include "ui/readline_keys.hpp"
+#include "ui/ui_helpers.hpp"
+#include "ui/widget_helpers.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -9,12 +11,6 @@
 namespace lr {
 
 namespace {
-
-bool is_eval_sym_char(char c) {
-    unsigned char u = static_cast<unsigned char>(c);
-    return std::isalnum(u) || c == ':' || c == '-' || c == '_' || c == '/' || c == '*' ||
-           c == '?' || c == '!' || c == '+' || c == '<' || c == '>' || c == '=';
-}
 
 OverlayItem parse_overlay_item(Janet v) {
     OverlayItem item;
@@ -108,15 +104,7 @@ OverlayPanel::OverlayPanel() {
 }
 
 const char *OverlayPanel::mode_keyword() const {
-    switch (mode_) {
-    case OverlayMode::Search: return "search";
-    case OverlayMode::WhichKey: return "key-hints";
-    case OverlayMode::Password: return "password";
-    case OverlayMode::Eval: return "eval";
-    case OverlayMode::Picker: return "picker";
-    case OverlayMode::None:
-    default: return "none";
-    }
+    return overlay_mode_name(mode_);
 }
 
 void OverlayPanel::open(FrameId owner_frame, Janet opts) {
@@ -127,12 +115,7 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
 
     std::string mode_str = "picker";
     if (auto m = jhelp::opt_string_field(opts, "mode")) mode_str = *m;
-
-    if (mode_str == "search") mode_ = OverlayMode::Search;
-    else if (mode_str == "key-hints") mode_ = OverlayMode::WhichKey;
-    else if (mode_str == "password") mode_ = OverlayMode::Password;
-    else if (mode_str == "eval") mode_ = OverlayMode::Eval;
-    else mode_ = OverlayMode::Picker;
+    mode_ = overlay_mode_from_name(mode_str);
 
     std::string preset = jhelp::opt_string_field(opts, "preset").value_or(
         (mode_ == OverlayMode::Search || mode_ == OverlayMode::Eval) ? "wide" : "compact");
@@ -207,44 +190,46 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
     gtk_editable_set_text(GTK_EDITABLE(entry_), mode_ == OverlayMode::Password ? "" : init_query.c_str());
     updating_text_ = false;
 
-    if (mode_ == OverlayMode::WhichKey) {
-        gtk_widget_remove_css_class(header_box_, "lr-overlay-header-compact");
-        gtk_widget_set_valign(root_, GTK_ALIGN_END);
-        gtk_widget_set_margin_top(root_, 0);
-        gtk_widget_set_margin_bottom(root_, 52);
-        gtk_widget_set_size_request(root_, 620, -1);
-        gtk_widget_set_visible(entry_, FALSE);
-        gtk_widget_set_visible(scroll_, FALSE);
-        gtk_widget_set_visible(which_grid_, TRUE);
-        App::instance().set_capture_mode(true);
-    } else if (mode_ == OverlayMode::Search) {
-        gtk_widget_set_valign(root_, GTK_ALIGN_END);
-        gtk_widget_set_margin_top(root_, 0);
-        gtk_widget_set_margin_bottom(root_, 52);
-        gtk_widget_set_size_request(root_, panel_w, -1);
-        gtk_widget_set_visible(entry_, TRUE);
-        gtk_widget_set_visible(which_grid_, FALSE);
-        App::instance().set_capture_mode(false);
-    } else if (mode_ == OverlayMode::Password || is_text_prompt_) {
+    // Layout matrix: WhichKey / Search / password-or-text / default.
+    struct LayoutSpec {
+        bool compact;
+        GtkAlign valign;
+        int margin_top;
+        int margin_bottom;
+        bool show_entry;
+        int show_scroll; // -1 leaves the current scroll visibility alone
+        bool show_grid;
+        bool capture;
+        int width_kind; // 0 = panel width, 1 = fixed 620, 2 = text prompt
+    };
+    static const LayoutSpec kLayouts[] = {
+        {false, GTK_ALIGN_END,   0, 52, false, 0,  true,  true,  1},
+        {false, GTK_ALIGN_END,   0, 52, true,  -1, false, false, 0},
+        {true,  GTK_ALIGN_START, 84, 0, true,  0,  false, false, 2},
+        {false, GTK_ALIGN_START, 42, 0, true,  -1, false, false, 0},
+    };
+    int layout = 3;
+    if (mode_ == OverlayMode::WhichKey) layout = 0;
+    else if (mode_ == OverlayMode::Search) layout = 1;
+    else if (mode_ == OverlayMode::Password || is_text_prompt_) layout = 2;
+    const LayoutSpec &spec = kLayouts[layout];
+
+    if (spec.compact)
         gtk_widget_add_css_class(header_box_, "lr-overlay-header-compact");
-        gtk_widget_set_valign(root_, GTK_ALIGN_START);
-        gtk_widget_set_margin_top(root_, 84);
-        gtk_widget_set_margin_bottom(root_, 0);
-        gtk_widget_set_size_request(root_, std::max(460, default_width_ - 120), -1);
-        gtk_widget_set_visible(entry_, TRUE);
-        gtk_widget_set_visible(scroll_, FALSE);
-        gtk_widget_set_visible(which_grid_, FALSE);
-        App::instance().set_capture_mode(false);
-    } else {
+    else
         gtk_widget_remove_css_class(header_box_, "lr-overlay-header-compact");
-        gtk_widget_set_valign(root_, GTK_ALIGN_START);
-        gtk_widget_set_margin_top(root_, 42);
-        gtk_widget_set_margin_bottom(root_, 0);
-        gtk_widget_set_size_request(root_, panel_w, -1);
-        gtk_widget_set_visible(entry_, TRUE);
-        gtk_widget_set_visible(which_grid_, FALSE);
-        App::instance().set_capture_mode(false);
-    }
+    gtk_widget_set_valign(root_, spec.valign);
+    gtk_widget_set_margin_top(root_, spec.margin_top);
+    gtk_widget_set_margin_bottom(root_, spec.margin_bottom);
+    int width = panel_w;
+    if (spec.width_kind == 1) width = 620;
+    else if (spec.width_kind == 2) width = std::max(460, default_width_ - 120);
+    gtk_widget_set_size_request(root_, width, -1);
+    gtk_widget_set_visible(entry_, spec.show_entry ? TRUE : FALSE);
+    if (spec.show_scroll >= 0)
+        gtk_widget_set_visible(scroll_, spec.show_scroll ? TRUE : FALSE);
+    gtk_widget_set_visible(which_grid_, spec.show_grid ? TRUE : FALSE);
+    App::instance().set_capture_mode(spec.capture);
 
     refresh_from_source(mode_ == OverlayMode::Password ? "" : init_query);
     gtk_widget_set_visible(root_, TRUE);
@@ -533,9 +518,9 @@ void OverlayPanel::ensure_selected_visible() {
     double page = gtk_adjustment_get_page_size(vadj);
     if (page <= 1.0) return;
     if (b.origin.y < val) {
-        gtk_adjustment_set_value(vadj, b.origin.y);
+        set_adjustment_value_clamped(vadj, b.origin.y);
     } else if (b.origin.y + b.size.height > val + page) {
-        gtk_adjustment_set_value(vadj, std::max(0.0, b.origin.y + b.size.height - page));
+        set_adjustment_value_clamped(vadj, b.origin.y + b.size.height - page);
     }
 }
 
@@ -582,12 +567,7 @@ void OverlayPanel::move_selection(int delta) {
 void OverlayPanel::scroll_list_by(double dy) {
     if (!scroll_ || !gtk_widget_get_visible(scroll_)) return;
     if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_))) {
-        double lower = gtk_adjustment_get_lower(vadj);
-        double upper = gtk_adjustment_get_upper(vadj);
-        double page = gtk_adjustment_get_page_size(vadj);
-        double max_val = std::max(lower, upper - page);
-        double next = std::clamp(gtk_adjustment_get_value(vadj) + dy, lower, max_val);
-        gtk_adjustment_set_value(vadj, next);
+        set_adjustment_value_clamped(vadj, gtk_adjustment_get_value(vadj) + dy);
     }
 }
 
@@ -737,22 +717,17 @@ bool OverlayPanel::handle_key(guint keyval, GdkModifierType state) {
     const std::string key_str = normalize_overlay_key_event(keyval, state);
     if (key_str.empty()) return false;
 
-    auto &vm = JanetVm::instance();
-    Janet hook_fn = janet_wrap_nil();
-    if (vm.env() &&
-        janet_resolve(vm.env(), janet_csymbol("hook/run-filter"), &hook_fn) != JANET_BINDING_NONE &&
-        janet_checktype(hook_fn, JANET_FUNCTION)) {
-        Janet args[5] = {
-            janet_ckeywordv("overlay-key"),
-            janet_wrap_false(),
-            jhelp::make_id(owner_frame_),
-            janet_ckeywordv(mode_keyword()),
-            jhelp::make_str(key_str),
-        };
-        Janet consumed = janet_wrap_nil();
-        vm.pcall(janet_unwrap_function(hook_fn), 5, args, &consumed);
-        if (janet_truthy(consumed)) return true;
-    }
+    Janet args[5] = {
+        janet_ckeywordv("overlay-key"),
+        janet_wrap_false(),
+        jhelp::make_id(owner_frame_),
+        janet_ckeywordv(mode_keyword()),
+        jhelp::make_str(key_str),
+    };
+    Janet consumed = janet_wrap_nil();
+    if (JanetVm::instance().call_global("hook/run-filter", 5, args, &consumed) &&
+        janet_truthy(consumed))
+        return true;
 
     // Unconsumed keys: only readline byte editing here; the rest falls through.
     if (entry_ &&

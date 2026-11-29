@@ -7,6 +7,7 @@
 (import completion :prefix "")
 (import log :prefix "")
 (import ui :prefix "")
+(import util :prefix "")
 (defn- cur-fid [] (frame/window/current))
 (defn- cur-pid [] (when-let [fid (cur-fid)] (frame/focus/pane fid)))
 (defn- cur-buf [] (when-let [pid (cur-pid)] (pane/buffer/get pid)))
@@ -57,20 +58,13 @@
      );")
 (db/sql/exec "CREATE INDEX IF NOT EXISTS idx_tts_words_time ON tts_words(doc_hash, chapter_idx, start_ms);")
 (db/sql/exec "CREATE INDEX IF NOT EXISTS idx_tts_words_page ON tts_words(doc_hash, page, word_idx);"))
-(defn- expand-home [p] (def s (string/trim (or p "")))
-(if (or (= s "~") (string/has-prefix? "~/" s))
-(string (or (os/getenv "HOME") "") (string/slice s 1)) s))
 (defn- trim-trailing-slash [p] (var res p)
 (while (and (> (length res) 1) (string/has-suffix? "/" res))
 (set res (string/slice res 0 (- (length res) 1)))) res)
-(defn tts/audio-dir [] (def configured (expand-home (get-opt :tts-audio-dir "")))
+(defn tts/audio-dir [] (def configured (util/expand-home (get-opt :tts-audio-dir "")))
 (if (not (empty? configured)) (trim-trailing-slash configured)
 (let [xdg (or (os/getenv "XDG_CACHE_HOME") (string (or (os/getenv "HOME") "/tmp") "/.cache"))]
 (string (trim-trailing-slash xdg) "/verso/tts"))))
-(defn- mkdir-p [dir] (var cur (if (string/has-prefix? "/" dir) "/" ""))
-(each seg (string/split "/" dir) (unless (empty? seg)
-(set cur (cond (= cur "/") (string "/" seg) (empty? cur) seg (string cur "/" seg)))
-(unless (os/stat cur) (try (os/mkdir cur) ([_ _] nil))))))
 (defn- tts/parse-cmd
 "Split shell-style command string into argv array supporting single/double quotes." [cmd-str]
 (def s (string/trim (or cmd-str ""))) (def argv @[]) (var cur @"") (var in-token false)
@@ -81,10 +75,8 @@
 (or (= ch 32) (= ch 9) (= ch 10) (= ch 13)) (when in-token (array/push argv (string cur))
 (buffer/clear cur) (set in-token false)) true (do (buffer/push-byte cur ch) (set in-token true))))
 (when in-token (array/push argv (string cur))) argv)
-(defn- pango-escape [s] (->> (string (or s "")) (string/replace-all "&" "&amp;")
-(string/replace-all "<" "&lt;") (string/replace-all ">" "&gt;") (string/replace-all "\"" "&quot;")))
-(defn- valid-hex6 [c &opt fallback] (def dflt (or fallback ((theme/palette :dark) :base0B)))
-(if (and (string? c) (= (length c) 7) (= (c 0) 35)) c dflt))
+(defn- valid-hex6 [c &opt fallback]
+  (util/valid-css-color c (or fallback ((theme/palette :dark) :base0B))))
 (defn- hex-with-alpha [col &opt alpha] (def base (valid-hex6 col)) (string base (or alpha "38")))
 (defn tts/chapter-ranges
 "Compute flat chapter {:idx :title :start-page :end-page} ranges matching baker.py." [buf-id]
@@ -188,10 +180,10 @@ start-page end-page audio-path dur-ms engine now]) (db/sql/exec
 (def active (tts/find-word-at-ms words pos-ms)) (def next-seq (if active (active :seq) -1))
 (var bar-dirty? (true? force-bar?)) (when (not= next-seq (tts/state :last-seq))
 (put tts/state :last-seq next-seq) (if active (do
-(when (and bid (find |(= $ bid) (buf/lifecycle/list)) (= (buf/state/type bid) :document))
+(when (and bid (util/buf-alive? bid) (= (buf/state/type bid) :document))
 (draw-word-highlight bid active) (ensure-word-in-viewport bid active)) (set bar-dirty? true)
 (ui/refresh-chrome))
-(when (and bid (find |(= $ bid) (buf/lifecycle/list)) (= (buf/state/type bid) :document))
+(when (and bid (util/buf-alive? bid) (= (buf/state/type bid) :document))
 (put tts/state :last-ops @[]) (overlay/layer/draw bid :tts @[])))) (def now (os/clock))
 (when (or bar-dirty? (>= (- now (tts/state :last-bar-sync)) 0.20))
 (put tts/state :last-bar-sync now) (sync-audio-bar-frames)))
@@ -234,7 +226,7 @@ cy (* 0.5 (+ (target-bbox 1) (target-bbox 3)))] (var matched-idx nil)
 fallback-ms))
 (defcmd tts/stop "Stop TTS playback and hide mini audio player bar" [] (cancel-tick-timer)
 (audio/playback/stop) (when-let [bid (tts/state :buf-id)]
-(when (and (find |(= $ bid) (buf/lifecycle/list)) (= (buf/state/type bid) :document))
+(when (and (util/buf-alive? bid) (= (buf/state/type bid) :document))
 (overlay/layer/draw bid :tts @[]))) (put tts/state :status :stopped)
 (put tts/state :chapter-idx nil) (put tts/state :words @[]) (put tts/state :last-seq -1)
 (put tts/state :last-ops @[]) (put tts/state :speaker "") (put tts/state :bar-visible false)
@@ -252,7 +244,7 @@ fallback-ms))
 (def speed (max 0.5 (min 3.0 (or (tts/state :user-speed) (get-opt :tts-default-speed) 1.0))))
 (audio/speed/set speed) (def ok (audio/playback/load apath {:on-end (fn []
 (when (= (tts/state :status) :playing) (if-let [nxt (find-next-baked-chapter dh cidx)] (do
-(when (and bid (find |(= $ bid) (buf/lifecycle/list)) (number? (nxt :start_page)))
+(when (and bid (util/buf-alive? bid) (number? (nxt :start_page)))
 (doc/navigation/goto bid (math/round (nxt :start_page)) 0.0))
 (tts/start-chapter-fn bid dh nxt 0 false)) (tts/stop))))})) (if (not ok) (do
 (ui/notification/send :error (string "Failed loading TTS audio: " apath)) false) (do
@@ -288,6 +280,7 @@ fallback-ms))
 (= (tts/state :status) :playing) (do (audio/playback/pause) (cancel-tick-timer)
 (put tts/state :status :paused) (sync-audio-bar-frames) (ui/refresh-chrome))
 (= (tts/state :status) :paused) (do (audio/playback/play) (put tts/state :status :playing)
+(put tts/state :bar-user-hidden false) (put tts/state :bar-visible true)
 (schedule-tick-timer) (sync-audio-bar-frames) (ui/refresh-chrome)) true
 (ui/notification/send :info "Open a document to play TTS" {:timeout-ms 1600}))
 (let [dh (storage/doc-hash bid) info (or (doc/state/info bid) @{}) page (or (get info :page) 1)
@@ -301,6 +294,7 @@ ch-row (find-chapter-in-db-for-page dh page)] (if (nil? ch-row)
 (when (or (mode/active? bid :caret-mode) (get (or (dyn :verso/selection-state) @{}) bid))
 (audio/seek seek-target) (put tts/state :last-seq -1))) (audio/playback/play)
 (put tts/state :status :playing) (put tts/state :buf-id bid) (put tts/state :bar-visible true)
+(put tts/state :bar-user-hidden false) (sync-audio-bar-frames)
 (tts/sync-highlight true) (schedule-tick-timer) (ui/refresh-chrome)))
 (let [seek-target (resolve-start-ms-for-buf bid dh ch-row)]
 (tts/start-chapter-fn bid dh ch-row (or seek-target 0) true))))))))
@@ -326,7 +320,7 @@ ch-row (find-chapter-in-db-for-page dh page)] (if (nil? ch-row)
 (def cur-idx (or (tts/state :chapter-idx) 0)) (if (> (or (audio/playback/position) 0) 3000) (do
 (audio/seek 0) (put tts/state :last-seq -1) (tts/sync-highlight true))
 (if-let [prev (find-prev-baked-chapter dh cur-idx)] (do
-(when (and bid (find |(= $ bid) (buf/lifecycle/list)) (number? (prev :start_page)))
+(when (and bid (util/buf-alive? bid) (number? (prev :start_page)))
 (doc/navigation/goto bid (math/round (prev :start_page)) 0.0))
 (tts/start-chapter-fn bid dh prev 0 true)) (do (audio/seek 0) (put tts/state :last-seq -1)
 (tts/sync-highlight true))))))
@@ -342,7 +336,7 @@ ch-row (find-chapter-in-db-for-page dh page)] (if (nil? ch-row)
 (each w (doc/stext/words buf-id p) (array/push all-words w))) (if (empty? all-words) (do
 (ui/notification/send :warn (string "No extractable text in " (chap :title)) {:timeout-ms 1800})
 (when on-complete (on-complete false "empty chapter"))) (do
-(def out-dir (string (tts/audio-dir) "/" dh)) (mkdir-p out-dir)
+(def out-dir (string (tts/audio-dir) "/" dh)) (util/mkdir-p out-dir)
 (def manifest-path (string out-dir "/ch_" cidx ".manifest.json")) (def book-title
 (if-let [bid (cur-buf)] (string (or (get (or (doc/state/info bid) @{}) :title) "")) ""))
 (def manifest @{:doc_hash dh :chapter_idx cidx :book_title book-title
@@ -355,7 +349,6 @@ ch-row (find-chapter-in-db-for-page dh page)] (if (nil? ch-row)
 :pause_dialogue_ms (math/round (or (get-opt :tts-pause-dialogue-ms) 180))
 :pause_paragraph_ms (math/round (or (get-opt :tts-pause-paragraph-ms) 350))
 :quote_pairs (or (get-opt :dialogue-quote-pairs) tts/default-quote-pairs)
-:strict_llm (true? (get-opt :tts-strict-llm false))
 :reuse_spans (true? (get-opt :tts-reuse-spans false))
 :use_span_cache (true? (get-opt :tts-span-cache true))
 :dry_run (true? (get-opt :tts-dry-run false))}}) (spit manifest-path (json/value/encode manifest))
@@ -512,7 +505,6 @@ baked-set @{}] (each r baked-rows (put baked-set (math/round (r :chapter_idx)) t
 (tts/push-opt argv "--decision-model" :tts-decision-model)
 (when-let [ep (string/trim (or (get-opt :tts-decision-endpoint) ""))]
 (unless (empty? ep) (array/push argv "--decision-endpoint" ep)))
-(when (true? (get-opt :tts-strict-llm false)) (array/push argv "--strict-llm"))
 (array/concat argv (tts/baker-db-flags)) argv)
 (defn- tts/current-chapter-idx [] (when-let [bid (cur-buf)]
 (def page (or (get (or (doc/state/info bid) @{}) :page) 1))
@@ -549,7 +541,7 @@ nil) (if (tts/state :bake-proc-id)
 (defcmd tts/export "Export baked audio for the current chapter" []
 (when-let [path (tts/doc-file-path)] (overlay/session/open {:mode :picker :preset :compact
 :placeholder "Export directory" :items @[] :on-select (fn [q]
-(def dest (expand-home (string/trim (if (string? q) q "")))) (unless (empty? dest)
+(def dest (util/expand-home (string/trim (if (string? q) q "")))) (unless (empty? dest)
 (def argv @["export" path dest "--chapters" (string (or (tts/current-chapter-idx) 0))])
 (array/concat argv (tts/baker-db-flags)) (tts/run-baker-sub "Exporting chapter..." argv)))})))
 (defcmd tts/voices "Preview a TTS voice" []
@@ -598,7 +590,7 @@ sp-str (if (< (math/abs (- (* sp 10) (math/round (* sp 10)))) 0.05) (string/form
 sep (string "<span foreground=\"" (pal :base03) "\"> · </span>")
 cur-right (or (get segs :right) "")] (if (true? (get segs :markup true))
 (let [scol (valid-hex6 (tts/state :speaker-color) (pal :base0B))
-mk (string "<span foreground=\"" (pango-escape scol) "\">" (pango-escape raw-seg) "</span>")]
+mk (string "<span foreground=\"" (util/pango-escape scol) "\">" (util/pango-escape raw-seg) "</span>")]
 (put segs :right (if (empty? cur-right) mk (string mk sep cur-right))))
 (put segs :right (if (empty? cur-right) raw-seg (string raw-seg " · " cur-right)))) segs) segs))
 {:priority 50})

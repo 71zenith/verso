@@ -4,9 +4,8 @@
 (import modes :prefix "")
 (import config :prefix "")
 (import completion :prefix "")
-(defn- calibre/expand-dir [raw] (def p (string/trim (string (or raw "")))) (if (empty? p) ""
-(if (string/has-prefix? "~/" p) (string (or (os/getenv "HOME") "") (string/slice p 1)) p)))
-(defn- calibre/resolve-dir [raw] (def p (calibre/expand-dir raw))
+(import util :prefix "")
+(defn- calibre/resolve-dir [raw] (def p (util/expand-home raw))
 (if (= :directory (get (or (os/stat p) {}) :mode)) p (do
 (var cur (if (string/has-prefix? "/" p) "/" (os/getenv "PWD" ".")))
 (each seg (filter |(not (or (empty? $) (= $ ".") (= $ "/"))) (string/split "/" p))
@@ -62,33 +61,3 @@
 (try (db/sql/exec "DETACH DATABASE calibre") ([_ _] nil)) @{:ok false :err (string err)}))]
 (if (result :ok) (do (when callback (callback (result :books) nil)) true)
 (do (when callback (callback @[] (result :err))) false)))))
-(defn calibre/format-series-index
-"Format numeric series index without trailing .0 (preserving fractional indices like 3.5)." [idx]
-(if (not (number? idx)) "" (let [rounded (math/round idx)] (if (< (math/abs (- idx rounded)) 0.001)
-(string/format "%.0f" rounded) (-> (string/format "%.2f" idx) (string/trimr "0")
-(string/trimr "."))))))
-(defn calibre/format-book-title
-"Return `<title> #<series_index>` when series & index exist, otherwise `<title>` only." [book]
-(def title (let [t (or (get book :title) "")] (if (empty? t) (get book :path "") t)))
-(def series (string/trim (or (get book :series) "")))
-(def idx (or (get book :series-index) (get book :series_index)))
-(if (and (not (empty? series)) (number? idx)) (string title " #" (calibre/format-series-index idx))
-title))
-(defn calibre/group-by-series
-"Group Calibre book records by series ascending, sorted by series-index within each series." [books]
-(def groups @{}) (each b books (def raw-s (string/trim (or (get b :series) "")))
-(def sec (if (empty? raw-s) "Standalone" raw-s)) (unless (get groups sec) (put groups sec @[]))
-(array/push (get groups sec) b)) (def sec-names (keys groups)) (sort sec-names (fn [a b] (cond
-(and (= a "Standalone") (not= b "Standalone")) false
-(and (= b "Standalone") (not= a "Standalone")) true
-true (< (string/ascii-lower a) (string/ascii-lower b))))) (def out @[]) (each sec sec-names
-(def list (get groups sec)) (sort list (fn [a b]
-(def ia (let [v (or (get a :series-index) (get a :series_index))] (if (number? v) v 1000000000.0)))
-(def ib (let [v (or (get b :series-index) (get b :series_index))] (if (number? v) v 1000000000.0)))
-(if (not= ia ib) (< ia ib) (< (string/ascii-lower (or (get a :title) ""))
-(string/ascii-lower (or (get b :title) "")))))) (each b list
-(def fmt (string/ascii-upper (or (get b :format) ""))) (array/push out @{:id (get b :path)
-:path (get b :path) :section sec :series sec
-:series-index (or (get b :series-index) (get b :series_index)) :raw-title (or (get b :title) "")
-:title (calibre/format-book-title b) :sub (or (get b :author) "") :meta fmt
-:thumb-path (or (get b :thumb-path) (get b :thumb_path) "") :progress 0.0}))) out)

@@ -5,6 +5,7 @@
 (import config :prefix "")
 (import modes :prefix "")
 (import log :prefix "")
+(import util :prefix "")
 
 (var repl/root-env nil)
 (var repl/buf-id nil)
@@ -45,12 +46,6 @@
           (db/sql/exec "INSERT INTO repl_history(cmd, created_at) VALUES(?1, ?2);" @[c (os/time)])))
       ([_ _] nil))))
 
-(defn- pango-escape [s]
-  (->> (string (or s ""))
-       (string/replace-all "&" "&amp;")
-       (string/replace-all "<" "&lt;")
-       (string/replace-all ">" "&gt;")))
-
 (defn- resolve-color [c pal]
   (cond
     (keyword? c)
@@ -79,7 +74,7 @@
     (def pal (theme/palette))
     (def fg (resolve-color col pal))
     (def txt (ensure-nl (string/join (map string args) " ")))
-    (repl/output/markup-append fid (string "<span foreground=\"" (pango-escape fg) "\">" (pango-escape txt) "</span>"))
+    (repl/output/markup-append fid (string "<span foreground=\"" (util/pango-escape fg) "\">" (util/pango-escape txt) "</span>"))
     txt))
 
 (defn repl/print
@@ -115,7 +110,7 @@
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
     (repl/output/markup-append f
-      (string "<span foreground=\"" (pal :base07) "\">" (pango-escape txt) "</span>")))
+      (string "<span foreground=\"" (pal :base07) "\">" (util/pango-escape txt) "</span>")))
   val)
 
 (defn repl/ok [msg &opt fid]
@@ -123,14 +118,14 @@
     (def pal (theme/palette))
     (repl/output/markup-append f
       (string "<span foreground=\"" (pal :base0D) "\" weight=\"bold\">[OK]</span> "
-              "<span foreground=\"" (pal :base05) "\">" (pango-escape (ensure-nl (string msg))) "</span>")))
+              "<span foreground=\"" (pal :base05) "\">" (util/pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
 
 (defn repl/info [msg &opt fid]
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
     (repl/output/markup-append f
-      (string "<span foreground=\"" (pal :base04) "\">" (pango-escape (ensure-nl (string msg))) "</span>")))
+      (string "<span foreground=\"" (pal :base04) "\">" (util/pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
 
 (defn repl/warn [msg &opt fid]
@@ -138,7 +133,7 @@
     (def pal (theme/palette))
     (repl/output/markup-append f
       (string "<span foreground=\"" (pal :base09) "\" weight=\"bold\">[WARN]</span> "
-              "<span foreground=\"" (pal :base06) "\">" (pango-escape (ensure-nl (string msg))) "</span>")))
+              "<span foreground=\"" (pal :base06) "\">" (util/pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
 
 (defn repl/err [msg &opt fid]
@@ -146,7 +141,7 @@
     (def pal (theme/palette))
     (repl/output/markup-append f
       (string "<span foreground=\"" (pal :base0A) "\" weight=\"bold\">[ERR]</span> "
-              "<span foreground=\"" (pal :base0A) "\">" (pango-escape (ensure-nl (string msg))) "</span>")))
+              "<span foreground=\"" (pal :base0A) "\">" (util/pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
 
 (defn repl/hr [&opt ch width fid]
@@ -156,7 +151,7 @@
     (def w (max 8 (min 120 (or width 48))))
     (def line (string/repeat unit w))
     (repl/output/markup-append f
-      (string "<span foreground=\"" (pal :base03) "\">" (pango-escape line) "\n</span>"))))
+      (string "<span foreground=\"" (pal :base03) "\">" (util/pango-escape line) "\n</span>"))))
 
 (defn repl/table
   "Render a sequence of structs/tables or tuples as an aligned monospace table in REPL."
@@ -191,8 +186,8 @@
         (def hdr (fmt-row |(string $)))
         (def sep (string/repeat "─" (length hdr)))
         (repl/output/markup-append f
-          (string "<span foreground=\"" (pal :base06) "\" weight=\"bold\">" (pango-escape hdr) "</span>\n"
-                  "<span foreground=\"" (pal :base03) "\">" (pango-escape sep) "</span>\n"))
+          (string "<span foreground=\"" (pal :base06) "\" weight=\"bold\">" (util/pango-escape hdr) "</span>\n"
+                  "<span foreground=\"" (pal :base03) "\">" (util/pango-escape sep) "</span>\n"))
         (each r rows
           (repl/output/append f (string (fmt-row |(get r $ "")) "\n")))))))
 
@@ -254,7 +249,7 @@
         npid))))
 
 (defn repl/ensure-buffer []
-  (def alive? (and repl/buf-id (find |(= $ repl/buf-id) (buf/lifecycle/list))))
+  (def alive? (util/buf-alive? repl/buf-id))
   (unless alive?
     (set repl/buf-id (buf/lifecycle/create :repl {:title "*REPL*" :internal true})))
   repl/buf-id)
@@ -323,9 +318,120 @@
 (defn- repl/insert-return []
   (when (completion/visible?) (completion/accept)))
 
+# ESC/C-g dismiss a visible completion popup *first* and keep insert mode
+# intact. The :on-cancel hook applies the same policy on the normal key path;
+# doing it here too keeps simulated entry keys and real GTK keys consistent.
+(defn- repl/insert-escape []
+  (if (or (completion/doc-visible?) (completion/visible?))
+    (completion/hide)
+    (repl/input/exit)))
+
+(defn- repl/enter-insert []
+  # Ensure the REPL buffer/view (and therefore its entry widget) exists and the
+  # pane is focused before leaving capture mode. Focusing the pane installs the
+  # frame's active entry; repl/input/focus then grabs keyboard focus and flips
+  # capture off. All of this is idempotent when already in a REPL pane.
+  (def fid (frame/window/current))
+  (when fid
+    (repl/open-buffer fid)
+    (when-let [pid (find (fn [p] (= (pane/buffer/get p) repl/buf-id))
+                         (frame/layout/panes fid))]
+      (when (not= pid (frame/focus/pane fid))
+        (pane/focus/id pid))))
+  (or (repl/input/focus fid)
+      (do
+        # Last resort: never leave capture mode silently failing. The entry's
+        # focus controller will take over as soon as the widget is realized.
+        (input/mode :passthrough)
+        false)))
+
+# Normal-mode word motions. :pos/:len from repl/cursor/state are UTF-8
+# character indices, so classify one entry per codepoint (not per byte) and
+# index the resulting array with those same character indices.
+(defn- repl/codepoints [s]
+  (def cps @[])
+  (def n (length s))
+  (var i 0)
+  (while (< i n)
+    (def b0 (s i))
+    (cond
+      (< b0 0x80)
+      (do (array/push cps b0) (++ i))
+
+      (and (>= b0 0xC0) (< b0 0xE0) (< (+ i 1) n))
+      (do (array/push cps (bor (blshift (band b0 0x1F) 6)
+                               (band (s (+ i 1)) 0x3F)))
+          (+= i 2))
+
+      (and (>= b0 0xE0) (< b0 0xF0) (< (+ i 2) n))
+      (do (array/push cps (bor (blshift (band b0 0x0F) 12)
+                               (blshift (band (s (+ i 1)) 0x3F) 6)
+                               (band (s (+ i 2)) 0x3F)))
+          (+= i 3))
+
+      (and (>= b0 0xF0) (< (+ i 3) n))
+      (do (array/push cps (bor (blshift (band b0 0x07) 18)
+                               (blshift (band (s (+ i 1)) 0x3F) 12)
+                               (blshift (band (s (+ i 2)) 0x3F) 6)
+                               (band (s (+ i 3)) 0x3F)))
+          (+= i 4))
+
+      true (do (array/push cps b0) (++ i))))
+  cps)
+
+(defn- repl/word-class [cp]
+  (cond
+    (or (and (>= cp 48) (<= cp 57))
+        (and (>= cp 65) (<= cp 90))
+        (and (>= cp 97) (<= cp 122))
+        (= cp 95)
+        (> cp 127)) :word
+    (or (= cp 32) (= cp 9) (= cp 10) (= cp 11) (= cp 12) (= cp 13)
+        (= cp 0x3000)) :space
+    :punct))
+
+(defn- repl/word-forward [st]
+  (def pos (get st :pos 0))
+  (def len (get st :len 0))
+  (if (>= pos len) len
+    (do
+      (def cls (map repl/word-class (repl/codepoints (get st :text ""))))
+      (defn kind [i] (get cls i :space))
+      (var i pos)
+      (def k (kind i))
+      # skip the current run (word/punct/space), then any separating spaces
+      (while (and (< i len) (= (kind i) k)) (++ i))
+      (while (and (< i len) (= (kind i) :space)) (++ i))
+      i)))
+
+(defn- repl/word-backward [st]
+  (def pos (get st :pos 0))
+  (if (<= pos 0) 0
+    (do
+      (def cls (map repl/word-class (repl/codepoints (get st :text ""))))
+      (defn kind [i] (get cls i :space))
+      (var i (dec pos))
+      (while (and (>= i 0) (= (kind i) :space)) (-- i))
+      (if (< i 0) 0
+        (do
+          (def k (kind i))
+          (while (and (>= i 0) (= (kind i) k)) (-- i))
+          (inc i))))))
+
+(defn- repl/move-to-edge [end?]
+  (when-let [st (repl/cursor/state)]
+    (repl/cursor/move (if end?
+                        (- (get st :len 0) (get st :pos 0))
+                        (- 0 (get st :pos 0))))))
+
+(defn- repl/move-word [forward?]
+  (when-let [st (repl/cursor/state)]
+    (def to (if forward? (repl/word-forward st) (repl/word-backward st)))
+    (repl/cursor/move (- to (get st :pos 0)))))
+
 (def repl/insert-keymap
-  @{"ESC" (fn [_ _] (repl/input/exit))
-    "C-g" (fn [_ _] (repl/input/exit))
+  @{"ESC" (fn [_ _] (repl/insert-escape))
+    "C-g" (fn [_ _] (repl/insert-escape))
     "C-l" (fn [_ _] (repl/display/clear))
     "PGUP" (fn [_ _] (repl/history/scroll -80))
     "PGDN" (fn [_ _] (repl/history/scroll 80))
@@ -338,10 +444,21 @@
     "RET" (fn [_ _] (repl/insert-return))})
 
 (defmode :repl-mode
-  {:keymap @{"i" (fn [_ _] (repl/input/focus))
-             "RET" (fn [_ _] (repl/input/focus))
-             "j" (fn [_cnt _] (repl/history/scroll 80))
-             "k" (fn [_cnt _] (repl/history/scroll -80))
+  {:keymap @{"i" (fn [_ _] (repl/enter-insert))
+             "RET" (fn [_ _] (repl/enter-insert))
+             # vim motions: h/l move the input cursor, j/k walk command history.
+             "h" (fn [c _] (for _ 0 c (repl/cursor/move -1)))
+             "l" (fn [c _] (for _ 0 c (repl/cursor/move 1)))
+             "j" (fn [c _] (for _ 0 c (repl/history/move 1)))
+             "k" (fn [c _] (for _ 0 c (repl/history/move -1)))
+             # line/word motions, all computed in Janet from cursor state.
+             "0" (fn [_ _] (repl/move-to-edge false))
+             "$" (fn [_ _] (repl/move-to-edge true))
+             "w" (fn [c _] (for _ 0 c (repl/move-word true)))
+             "b" (fn [c _] (for _ 0 c (repl/move-word false)))
+             # append/insert: move the input cursor, then enter insert mode.
+             "A" (fn [_ _] (repl/move-to-edge true) (repl/enter-insert))
+             "I" (fn [_ _] (repl/move-to-edge false) (repl/enter-insert))
              "q" "repl/toggle"}
    :modeline "REPL"})
 
@@ -410,10 +527,11 @@
       (put seen cname true)
       (array/push raw {:sym cname :kind "cmd" :doc (or (entry :desc) "")})))
 
-  # Add :option keywords from config/options when prefix begins with ":"
+  # Add :option keywords from config/options when prefix begins with ":".
+  # `(string :keyword)` drops the leading colon, so re-add it explicitly.
   (when (string/has-prefix? ":" pfx)
     (eachp [okw meta] config/options
-      (def okey (string okw))
+      (def okey (string ":" okw))
       (unless (get seen okey)
         (put seen okey true)
         (array/push raw {:sym okey :kind "opt" :doc (or (get meta :doc) "")}))))

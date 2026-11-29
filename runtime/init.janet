@@ -19,6 +19,7 @@
 (import plugins/comix :prefix "")
 (import plugins/discord :prefix "")
 (import plugins/tts :prefix "")
+(import plugins/image_viewer :prefix "")
 (import welcome :prefix "")
 (import library :prefix "")
 (import ui :prefix "")
@@ -37,19 +38,6 @@
 # Give the completion popup full access to all imported/core symbols
 (repl/set-env (curenv))
 
-(defn- apply-frame-chrome-opts [fid]
-  (when (and fid (not (get ui/zen-state fid)))
-    (def pid (frame/focus/pane fid))
-    (def bid (when pid (pane/buffer/get pid)))
-    (def reader? (and bid (= (buf/state/type bid) :document)))
-    (if reader?
-      (do
-        (ui/topbar/toggle fid (true? (get-opt :show-headerline true)))
-        (ui/modeline/toggle fid (true? (get-opt :show-modeline true))))
-      (do
-        (ui/topbar/toggle fid false)
-        (ui/modeline/toggle fid false)))))
-
 # IPC Handlers invoked by C++ daemon socket
 (defn ipc/set-activation-token [tok]
   (when (and tok (not (empty? tok)))
@@ -60,7 +48,6 @@
   (each p paths
     (verso/open-path p))
   (when-let [fid (frame/window/current)]
-    (apply-frame-chrome-opts fid)
     (ui/refresh-chrome fid)
     fid))
 
@@ -69,26 +56,22 @@
   (if-let [fid (frame/window/current)]
     (do
       (frame/window/focus fid)
-      (apply-frame-chrome-opts fid)
       (ui/refresh-chrome fid)
       fid)
     (let [sview (keyword (get-opt :startup-view :welcome))
           auto? (or (true? (get-opt :session-auto-restore false)) (= sview :session))]
       (if (and auto? (session/restore true) (frame/window/current))
         (let [rfid (frame/window/current)]
-          (apply-frame-chrome-opts rfid)
           (ui/refresh-chrome rfid)
           rfid)
         (if (= sview :library)
           (let [lib-bid (library/ensure-buffer)]
             (library/refresh)
             (def fid (frame/window/new {:title "verso" :buf lib-bid}))
-            (apply-frame-chrome-opts fid)
             (ui/refresh-chrome fid)
             fid)
           (let [wb (welcome/ensure-buffer)]
               (def fid (frame/window/new {:title "verso" :buf wb}))
-              (apply-frame-chrome-opts fid)
               (ui/refresh-chrome fid)
               fid))))))
 
@@ -97,13 +80,12 @@
     (when (and (empty? (frame/window/list)) (true? (get-opt :session-auto-restore false)))
       (when (session/restore true)
         (each fid (frame/window/list)
-          (apply-frame-chrome-opts fid)
           (ui/refresh-chrome fid)))))
   {:priority 25})
 
 (hook/add :on-daemon-start :yomitan-preload-and-auto
   (fn []
-    (yomitan/preload-async)
+    (yomitan/preload)
     (sys/timer/set 800
       (fn []
         (yomitan/ensure-default-dicts false))))
@@ -122,9 +104,12 @@
       (config/ensure-default-init))
     (when (= :file ((or (os/stat user-init) {}) :mode))
       # A broken user config must not prevent the daemon from starting.
-      (try (config/eval-user-init user-init)
-           ([err fib]
-             (eprintf "verso: ignoring invalid user config %s: %v\n" user-init err)))
+      (try
+        (do
+          (config/eval-user-init user-init)
+          (config/apply-init-opts))
+        ([err fib]
+          (eprintf "verso: ignoring invalid user config %s: %v\n" user-init err)))
       (do
         (try
           (fs/watch/set user-init

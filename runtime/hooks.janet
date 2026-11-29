@@ -22,16 +22,6 @@
   (sort list (fn [a b] (< (a :priority) (b :priority))))
   id)
 
-(defn hook/remove
-  "Remove a hook handler by `name` and `id` (optionally scoped to `:buf`)."
-  [name id &opt opts]
-  (default opts {})
-  (def buf-id (get opts :buf nil))
-  (when-let [list (get hook/table name)]
-    (def kept (filter (fn [e] (not (and (= (e :id) id) (= (e :buf) buf-id)))) list))
-    (put hook/table name kept)
-    true))
-
 (defn hook/list
   "Return registered hook entries for `name` or all hooks."
   [&opt name]
@@ -40,12 +30,19 @@
     hook/table))
 
 (defn- matching-entries [name args]
+  "Return handlers for NAME that match the buffer scope of ARGS. A numeric
+   argument naming a live buffer selects buffer-scoped handlers; the buffer id
+   may appear at any position (e.g. `(segs fid bid)` for filter hooks). When no
+   live buffer is found, only globally-scoped handlers are returned."
   (if-let [list (get hook/table name)]
-    (let [maybe-buf (when (and (> (length args) 0) (number? (args 0))) (args 0))]
-      (filter (fn [e]
-                (or (nil? (e :buf))
-                    (and (not (nil? maybe-buf)) (= (e :buf) maybe-buf))))
-              list))
+    (if (not (some |(not (nil? ($ :buf))) list))
+      list
+      (let [live (try (buf/lifecycle/list) ([_ _] @[]))
+            maybe-buf (first (filter (fn [a] (and (number? a) (find |(= $ a) live))) args))]
+        (filter (fn [e]
+                  (or (nil? (e :buf))
+                      (and (not (nil? maybe-buf)) (= (e :buf) maybe-buf))))
+                list)))
     @[]))
 
 (defn- log-hook-error [msg]
@@ -64,7 +61,9 @@
   nil)
 
 (defn hook/run-filter
-  "Thread `value` through matching filter hooks for `name`, returning the final value."
+  "Thread `value` through matching filter hooks for `name`, returning the final value.
+   A filter that throws is skipped (the error is logged) and the accumulator is
+   passed through unchanged, so one broken filter cannot discard earlier results."
   [name value & args]
   (var acc value)
   (each entry (matching-entries name args)

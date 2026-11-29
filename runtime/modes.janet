@@ -15,8 +15,6 @@
 (var modes/key-hints-delay-ms 280)
 (var describe-key-active false)
 (var describe-prefix-keys @[])
-(def modes/pre-key-hooks @[])
-(var modes/key-interceptor nil)
 
 (defn modes/register [name spec]
   (put modes/registry name
@@ -89,9 +87,6 @@
       (when (or (string? action) (symbol? action) (keyword? action))
         (commands/set-key-hint action key-spec)))))
 
-(defn bind-overlay [key-str action]
-  (put modes/overlay-map key-str action))
-
 (defn modes/start-describe-key []
   (set describe-key-active true)
   (array/clear describe-prefix-keys)
@@ -129,10 +124,7 @@
       (each mode-kw (mode/list bid)
         (when-let [spec (get modes/registry mode-kw)
                    m (lookup-in-map (spec :keymap) path)]
-          (return :resolved {:action m :source (string mode-kw)})))
-      (when-let [bmap (buf/keymap/get bid)
-                 m (lookup-in-map bmap path)]
-        (return :resolved {:action m :source "buffer"})))
+          (return :resolved {:action m :source (string mode-kw)}))))
     (when-let [m (lookup-in-map modes/global-map path)]
       (return :resolved {:action m :source "global"}))
     nil))
@@ -284,8 +276,7 @@
   (when bid
     (each mode-kw (mode/list bid)
       (when-let [spec (get modes/registry mode-kw)]
-        (collect-from (spec :keymap))))
-    (collect-from (buf/keymap/get bid)))
+        (collect-from (spec :keymap)))))
   (collect-from modes/global-map)
   (sort items (fn [a b] (< (a :hint) (b :hint))))
   (when (and (> (length items) 0) (not (overlay/state/open?)))
@@ -317,8 +308,7 @@
   (when bid
     (each mode-kw (mode/list bid)
       (when-let [spec (get modes/registry mode-kw)]
-        (walk (spec :keymap) "" (string mode-kw))))
-    (walk (buf/keymap/get bid) "" "buffer"))
+        (walk (spec :keymap) "" (string mode-kw)))))
   (walk modes/global-map "" "global")
   (sort out (fn [a b] (< (a :title) (b :title))))
   out)
@@ -331,8 +321,6 @@
 (defn dispatch-key
   "Main synchronous key dispatch called from GTK 4 CAPTURE controller."
   [frame-id key-str]
-  (each f modes/pre-key-hooks
-    (try (f frame-id key-str) ([_ _] nil)))
   (cond
     # One-shot Help Describe Key inspection
     describe-key-active
@@ -366,10 +354,6 @@
                                      (describe-action (res :action)))
                        {:timeout-ms 4500})
             true))))
-
-    # Active buffer-local key interceptor (e.g. inline search / filter bar)
-    (and modes/key-interceptor (modes/key-interceptor frame-id key-str))
-    true
 
     # Cancel pending prefix/count on ESC or C-g
     (and (or (> (length pending-prefix-keys) 0) (> (length key-count-str) 0))

@@ -125,16 +125,22 @@ public:
         return true;
     }
 
-    int64_t position_ms() {
-        std::lock_guard lk(mu_);
+    // Shared by position_ms() and state_table(); caller holds mu_.
+    int64_t cursor_ms_locked() {
         if (!sound_loaded_ || sample_rate_ == 0) return 0;
         ma_uint64 cur = 0;
         if (ma_sound_get_cursor_in_pcm_frames(&sound_, &cur) != MA_SUCCESS) return 0;
         double ms = (static_cast<double>(cur) * 1000.0) / static_cast<double>(sample_rate_);
+        if (!std::isfinite(ms)) return 0;
         int64_t val = static_cast<int64_t>(std::llround(ms));
         if (duration_ms_ > 0) val = std::clamp<int64_t>(val, 0, duration_ms_);
         else val = std::max<int64_t>(0, val);
         return val;
+    }
+
+    int64_t position_ms() {
+        std::lock_guard lk(mu_);
+        return cursor_ms_locked();
     }
 
     int64_t duration_ms() {
@@ -144,7 +150,7 @@ public:
 
     bool set_speed(double factor) {
         std::lock_guard lk(mu_);
-        speed_ = std::clamp(factor, 0.5, 3.0);
+        speed_ = jhelp::bounded_number(factor, 0.5, 3.0, 1.0);
         if (sound_loaded_) {
             ma_sound_set_pitch(&sound_, static_cast<float>(speed_));
         }
@@ -153,16 +159,7 @@ public:
 
     Janet state_table() {
         std::lock_guard lk(mu_);
-        int64_t pos = 0;
-        if (sound_loaded_ && sample_rate_ > 0) {
-            ma_uint64 cur = 0;
-            if (ma_sound_get_cursor_in_pcm_frames(&sound_, &cur) == MA_SUCCESS) {
-                double ms = (static_cast<double>(cur) * 1000.0) / static_cast<double>(sample_rate_);
-                pos = static_cast<int64_t>(std::llround(ms));
-                if (duration_ms_ > 0) pos = std::clamp<int64_t>(pos, 0, duration_ms_);
-                else pos = std::max<int64_t>(0, pos);
-            }
-        }
+        int64_t pos = cursor_ms_locked();
         const char *st_kw = "stopped";
         switch (status_.load(std::memory_order_acquire)) {
         case PlaybackStatus::Playing: st_kw = "playing"; break;
@@ -177,11 +174,6 @@ public:
         janet_table_put(t, janet_ckeywordv("speed"), janet_wrap_number(speed_));
         janet_table_put(t, janet_ckeywordv("path"), jhelp::make_str(path_));
         return janet_wrap_table(t);
-    }
-
-    bool is_ready() {
-        std::lock_guard lk(mu_);
-        return ensure_engine_locked();
     }
 
     void shutdown() {
@@ -322,7 +314,9 @@ extern "C" Janet cfun_audio_stop(int32_t argc, Janet * /*argv*/) {
 
 extern "C" Janet cfun_audio_seek_ms(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
-    int64_t ms = static_cast<int64_t>(std::llround(janet_getnumber(argv, 0)));
+    // Reject NaN/overflow before the double -> integer cast (UB otherwise).
+    int64_t ms = static_cast<int64_t>(jhelp::bounded_number(
+        janet_getnumber(argv, 0), 0.0, 7.0 * 24 * 60 * 60 * 1000.0, 0.0));
     return jhelp::safe_cfun([&]() -> Janet {
         return janet_wrap_boolean(AudioEngine::instance().seek_ms(ms) ? 1 : 0);
     });
@@ -357,13 +351,6 @@ extern "C" Janet cfun_audio_state(int32_t argc, Janet * /*argv*/) {
     });
 }
 
-extern "C" Janet cfun_audio_available(int32_t argc, Janet * /*argv*/) {
-    janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([]() -> Janet {
-        return janet_wrap_boolean(AudioEngine::instance().is_ready() ? 1 : 0);
-    });
-}
-
 const JanetReg audio_cfuns[] = {
     {"playback/load", cfun_audio_load, "(audio/playback/load path &opt {:on-end fn})"},
     {"playback/play", cfun_audio_play, "(audio/playback/play)"},
@@ -374,7 +361,6 @@ const JanetReg audio_cfuns[] = {
     {"playback/duration", cfun_audio_duration_ms, "(audio/playback/duration)"},
     {"speed/set", cfun_audio_set_speed, "(audio/speed/set factor)"},
     {"playback/state", cfun_audio_state, "(audio/playback/state)"},
-    {"playback/available?", cfun_audio_available, "(audio/playback/available?)"},
     {nullptr, nullptr, nullptr},
 };
 

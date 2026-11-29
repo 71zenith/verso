@@ -8,13 +8,18 @@
 
 namespace lr {
 
-namespace {
-// Static post_main uses a process-wide stop flag to avoid scheduling on a dead loop.
-std::atomic<bool> s_main_stopping{false};
-} // namespace
+std::atomic<WorkerPool *> WorkerPool::s_active_pool{nullptr};
 
 WorkerPool::WorkerPool(size_t num_threads) {
-    s_main_stopping.store(false, std::memory_order_release);
+    main_stopping_.store(false, std::memory_order_release);
+    // post_main() is static and has no pool argument: it follows the first
+    // live pool.  Never replace an already-registered pool, and never touch
+    // another pool's stop flag (a second construction must not resurrect a
+    // pool that has already shut down).
+    WorkerPool *expected = nullptr;
+    (void)s_active_pool.compare_exchange_strong(expected, this,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire);
     if (num_threads == 0) {
         unsigned hw = std::thread::hardware_concurrency();
         num_threads = std::clamp<size_t>(hw > 0 ? hw / 2 : 2, 2, 8);
@@ -34,8 +39,15 @@ void WorkerPool::shutdown() {
         std::lock_guard lk(mu_);
         if (stopping_) return;
         stopping_ = true;
-        s_main_stopping.store(true, std::memory_order_release);
     }
+    // Only this pool stops accepting main-loop callbacks.  If it is the pool
+    // post_main() follows, detach it so later posts are dropped rather than
+    // scheduled on a dead application loop.  Another live pool is unaffected.
+    main_stopping_.store(true, std::memory_order_release);
+    WorkerPool *self = this;
+    (void)s_active_pool.compare_exchange_strong(self, nullptr,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire);
     for (auto &w : workers_) {
         w.request_stop();
     }
@@ -93,7 +105,10 @@ void destroy_main_cb(gpointer user_data) {
 } // namespace
 
 void WorkerPool::post_main(std::function<void()> ui_task) {
-    if (s_main_stopping.load(std::memory_order_acquire)) return;
+    WorkerPool *pool = s_active_pool.load(std::memory_order_acquire);
+    // Deterministic: drop when no pool is live, or once the followed pool has
+    // shut down.  A shut-down pool that was never active cannot block others.
+    if (!pool || pool->main_stopping_.load(std::memory_order_acquire)) return;
     auto *cb = new MainCallback{std::move(ui_task)};
     g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, invoke_on_main, cb, destroy_main_cb);
 }

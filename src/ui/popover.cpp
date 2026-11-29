@@ -1,5 +1,6 @@
 #include "ui/popover.hpp"
 #include "ui/app.hpp"
+#include "ui/widget_helpers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -90,9 +91,7 @@ void AnchoredPopover::show(double anchor_x,
             gtk_label_set_text(GTK_LABEL(label_), text.c_str());
         }
         gtk_widget_set_visible(scroll_, TRUE);
-        if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_))) {
-            gtk_adjustment_set_value(vadj, 0.0);
-        }
+        scroll_adjustment_to_start(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_)));
     } else {
         gtk_label_set_text(GTK_LABEL(label_), "");
         gtk_widget_set_visible(scroll_, FALSE);
@@ -113,14 +112,7 @@ void AnchoredPopover::hide() {
 
 void AnchoredPopover::scroll_by(double dy) {
     if (!visible_ || !scroll_ || !gtk_widget_get_visible(scroll_)) return;
-    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_))) {
-        double lower = gtk_adjustment_get_lower(vadj);
-        double upper = gtk_adjustment_get_upper(vadj);
-        double page = gtk_adjustment_get_page_size(vadj);
-        double max_val = std::max(lower, upper - page);
-        double next = std::clamp(gtk_adjustment_get_value(vadj) + dy, lower, max_val);
-        gtk_adjustment_set_value(vadj, next);
-    }
+    scroll_adjustment_by(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_)), dy);
 }
 
 double AnchoredPopover::scroll_value() const {
@@ -136,10 +128,6 @@ void AnchoredPopover::current_rect(int &x, int &y, int &w, int &h) const {
     y = rect_y_;
     w = rect_w_;
     h = rect_h_;
-}
-
-bool AnchoredPopover::is_selectable() const {
-    return label_ && gtk_label_get_selectable(GTK_LABEL(label_)) == TRUE;
 }
 
 bool AnchoredPopover::compute_position(GtkOverlay *overlay, GdkRectangle *alloc) {

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,12 +55,34 @@ KITTEN_CATALOG_VOICES = {
 }
 
 
-def normalize_voice(engine: str, voice_id: str) -> str:
-    """Return a built-in catalog voice, never a gated voice-cloning ID."""
+# Local clips/models accepted for zero-shot cloning. These are passed through
+# normalization unchanged; everything else falls back to a built-in catalog ID.
+LOCAL_VOICE_SUFFIXES = {".wav", ".flac", ".mp3", ".ogg", ".m4a", ".safetensors", ".pt", ".bin"}
+
+
+def is_local_voice_id(voice_id: str) -> bool:
+    """True for a local audio clip or safetensors/model ID used for voice cloning."""
     vid = str(voice_id or "").strip()
-    if engine == "kitten":
-        return vid if vid in KITTEN_CATALOG_VOICES else "Eleanor"
-    return vid if vid in POCKET_CATALOG_VOICES else "alba"
+    if not vid:
+        return False
+    path = Path(vid).expanduser()
+    if path.suffix.lower() in LOCAL_VOICE_SUFFIXES:
+        return True
+    # Path-like IDs (relative or absolute, or a Hugging Face style org/model pair).
+    if "/" in vid or os.sep in vid or "\\" in vid:
+        return path.exists() or path.suffix.lower() in LOCAL_VOICE_SUFFIXES
+    return False
+
+
+def normalize_voice(engine: str, voice_id: str) -> str:
+    """Normalize built-in IDs to the active catalog; allow local clone IDs through."""
+    vid = str(voice_id or "").strip()
+    if not vid:
+        return "Eleanor" if engine == "kitten" else "alba"
+    if is_local_voice_id(vid):
+        return vid
+    catalog = KITTEN_CATALOG_VOICES if engine == "kitten" else POCKET_CATALOG_VOICES
+    return vid if vid in catalog else ("Eleanor" if engine == "kitten" else "alba")
 
 
 SPEAKER_COLORS = ["#00afaf", "#5fd7d7", "#ffaf00", "#ff87af", "#af87ff", "#5faf5f", "#87d7ff"]
@@ -183,7 +206,76 @@ def default_cache_dir(doc_hash: str) -> Path:
 
 
 def compute_doc_hash(path: Path) -> str:
-    return xxhash.xxh3_64_hexdigest(str(path.resolve()).encode("utf-8"))
+    """Identity from file metadata, so in-place edits invalidate baked audio.
+
+    The path is included only as a namespace so two unrelated files with the
+    same size/mtime do not collide. A stable cross-rename ID needs a separate
+    field; see the report's runtime/storage.janet and runtime/library.janet
+    mirror note.
+    """
+    st = path.stat()
+    raw = f"{path.resolve()}\0{st.st_size}\0{int(st.st_mtime)}".encode("utf-8")
+    return xxhash.xxh3_64_hexdigest(raw)
+
+
+def words_digest(words: list[dict[str, Any]]) -> str:
+    blob = json.dumps(words, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:20]
+
+
+def spans_match_words(spans: list[dict[str, Any]], word_count: int) -> bool:
+    """Guard against stale spans whose word bounds no longer fit the document."""
+    if word_count <= 0:
+        return False
+    return all(
+        0 <= int(s.get("word_start", -1)) <= int(s.get("word_end", -1)) <= word_count
+        for s in spans
+    )
+
+
+def resample_audio(arr: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Cheap linear-interpolation resample; avoids corrupting speed/pitch on concat."""
+    if src_sr == dst_sr or len(arr) == 0:
+        return arr
+    if src_sr <= 0 or dst_sr <= 0:
+        raise ValueError(f"Invalid sample rate: {src_sr} -> {dst_sr}")
+    n_out = max(1, int(round(len(arr) * dst_sr / src_sr)))
+    positions = np.arange(n_out, dtype=np.float64) * (src_sr / dst_sr)
+    i0 = np.floor(positions).astype(np.int64)
+    i0 = np.clip(i0, 0, len(arr) - 1)
+    i1 = np.clip(i0 + 1, 0, len(arr) - 1)
+    frac = (positions - np.floor(positions)).astype(np.float32)
+    return (arr[i0] * (1.0 - frac) + arr[i1] * frac).astype(np.float32)
+
+
+def apply_speed(arr: np.ndarray, speed: float) -> np.ndarray:
+    """Duration-only speed control (pitch shifts with rate, as with tape speed)."""
+    try:
+        factor = float(speed)
+    except (TypeError, ValueError):
+        return arr
+    if factor <= 0 or factor == 1.0 or len(arr) == 0:
+        return arr
+    n_out = max(1, int(round(len(arr) / factor)))
+    positions = np.arange(n_out, dtype=np.float64) * factor
+    i0 = np.floor(positions).astype(np.int64)
+    i0 = np.clip(i0, 0, len(arr) - 1)
+    i1 = np.clip(i0 + 1, 0, len(arr) - 1)
+    frac = (positions - np.floor(positions)).astype(np.float32)
+    return (arr[i0] * (1.0 - frac) + arr[i1] * frac).astype(np.float32)
+
+
+def parse_page_range(spec: str, total_pages: int) -> tuple[int, int]:
+    parts = spec.split("-")
+    if len(parts) != 2:
+        raise click.BadParameter(f"Invalid page range '{spec}' (expected START-END)")
+    try:
+        sp, ep = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise click.BadParameter(f"Invalid page range '{spec}'") from exc
+    if sp < 1 or ep < sp:
+        raise click.BadParameter(f"Invalid page range '{spec}'")
+    return sp, min(ep, total_pages)
 
 
 def parse_index_spec(spec: str) -> set[int]:
@@ -447,8 +539,8 @@ def sanitize_speaker(raw: str, known: dict[str, dict[str, Any]]) -> str | None:
 SPEAKER_STOPWORDS = {"if", "we", "she", "he", "it", "they", "that", "this", "but", "and", "then", "there", "what", "why", "how", "my", "your"}
 
 FOOTER_RE = re.compile(r"(?:mp4directs|goldenagato|page\s+\d+|\bscanlator\b|\btranslation\b)", re.I)
-NAME_STOPWORDS = {"the", "this", "that", "but", "and", "if", "we", "she", "he", "it", "page",
-                  "first", "phone", "call", "spring", "vacation", "goldenagato", "mp4directs", "ss"}
+NAME_STOPWORDS = SPEAKER_STOPWORDS | {"the", "page", "first", "phone", "call", "spring",
+                                      "vacation", "goldenagato", "mp4directs", "ss"}
 
 
 def is_footer_line(text: str) -> bool:
@@ -569,22 +661,27 @@ def parse_json_attributions(raw: str) -> list[tuple[int, str, str, str]]:
     data = json.loads(cleaned[start : end + 1])
     out: list[tuple[int, str, str, str]] = []
     for item in data.get("attributions", []):
-        digits = re.sub(r"[^0-9]", "", str(item.get("span_id", -1)))
-        if not digits:
+        # A missing/invalid span_id must be skipped, not coerced: stripping the
+        # sign from -1 used to silently attribute the line to span 1.
+        try:
+            sid = int(item.get("span_id"))
+        except (TypeError, ValueError):
+            continue
+        if sid < 0:
             continue
         spk = str(item.get("speaker", "")).strip()
         gender = str(item.get("gender", "unknown")).lower()
         delivery = str(item.get("delivery", "normal")).lower()
         gender = gender if gender in ("male", "female", "unknown") else "unknown"
         delivery = delivery if delivery in ("normal", "whisper", "excited") else "normal"
-        out.append((int(digits), spk, gender, delivery))
+        out.append((sid, spk, gender, delivery))
     return out
 
 
 def llm_attribute(
     spans: list[Span], existing_cast: dict[str, dict[str, Any]],
     endpoint: str, model: str, log_fn: Any, *,
-    book_title: str = "", chapter_title: str = "", strict: bool = False,
+    book_title: str = "", chapter_title: str = "",
 ) -> dict[str, dict[str, Any]]:
     url = endpoint.rstrip("/") + "/chat/completions"
     base = endpoint.rstrip("/").removesuffix("/v1")
@@ -619,7 +716,7 @@ def llm_attribute(
         log_fn("flm", f"Model: {model} @ {endpoint}{loaded_note}")
         log_fn("flm", f"Attributing {dialogue_count} dialogue spans across {len(active_windows)} chunks (think=false, json_schema)")
 
-        attributed_count, failed_chunks, rejected_names = 0, 0, 0
+        attributed_count, rejected_names = 0, 0
         system_msg = (
             "You tag speakers in Japanese light novels and web novels (English translation or Japanese).\n"
             "Dialogue is inside «», “”, 「」, 『』 or straight quotes; N lines are narration. These books are almost always "
@@ -730,7 +827,6 @@ def llm_attribute(
                 raise RuntimeError(f"Cannot reach FastFlowLM at {endpoint} ({last_err})")
 
             if not parsed:
-                failed_chunks += 1
                 raise RuntimeError(f"FastFlowLM failed on chunk {w_idx}/{len(active_windows)} ({last_err})")
 
             for sid, raw_spk, gender, delivery in parsed:
@@ -749,8 +845,6 @@ def llm_attribute(
                         entry["gender"] = gender
 
         notes: list[str] = []
-        if failed_chunks:
-            notes.append(f"{failed_chunks} chunk fallback")
         if rejected_names:
             notes.append(f"{rejected_names} invalid name(s) filtered")
         suffix = f" ({', '.join(notes)})" if notes else ""
@@ -773,56 +867,56 @@ def decision_verify_spans(
         return 0
 
     url = endpoint.rstrip("/") + "/systemone"
-    client = httpx.Client(timeout=None)
     changed = 0
     evaluated = 0
-    for i, sp in enumerate(spans):
-        if sp.kind != "dialogue" or sp.speaker != "Narrator":
-            continue
-        evaluated += 1
-        prev_s = spans[i - 1] if i > 0 else None
-        next_s = spans[i + 1] if i + 1 < len(spans) else None
-        state = (
-            f"Dialogue span D{sp.span_id}: {sp.text}\n"
-            f"Previous narration: {prev_s.text if prev_s else '(none)'}\n"
-            f"Next narration: {next_s.text if next_s else '(none)'}\n"
-            f"Current speaker guess: {sp.speaker}"
-        )
-        payload = {
-            "model": model,
-            "state": state,
-            "questions": {
-                "speaker": {
-                    "type": "choice",
-                    "instructions": "Who speaks this dialogue line? Use narration tags before pronouns.",
-                    "criteria": {c: c for c in candidates},
-                }
-            },
-        }
-        try:
-            resp = client.post(
-                url,
-                headers={"Authorization": "Bearer flm", "Content-Type": "application/json"},
-                json=payload,
+    with httpx.Client(timeout=None) as client:
+        for i, sp in enumerate(spans):
+            if sp.kind != "dialogue" or sp.speaker != "Narrator":
+                continue
+            evaluated += 1
+            prev_s = spans[i - 1] if i > 0 else None
+            next_s = spans[i + 1] if i + 1 < len(spans) else None
+            state = (
+                f"Dialogue span D{sp.span_id}: {sp.text}\n"
+                f"Previous narration: {prev_s.text if prev_s else '(none)'}\n"
+                f"Next narration: {next_s.text if next_s else '(none)'}\n"
+                f"Current speaker guess: {sp.speaker}"
             )
-            resp.raise_for_status()
-            body = resp.json()
-        except Exception as exc:
-            raise RuntimeError(f"Decision model {model} failed on D{sp.span_id}: {exc}") from exc
+            payload = {
+                "model": model,
+                "state": state,
+                "questions": {
+                    "speaker": {
+                        "type": "choice",
+                        "instructions": "Who speaks this dialogue line? Use narration tags before pronouns.",
+                        "criteria": {c: c for c in candidates},
+                    }
+                },
+            }
+            try:
+                resp = client.post(
+                    url,
+                    headers={"Authorization": "Bearer flm", "Content-Type": "application/json"},
+                    json=payload,
+                )
+                resp.raise_for_status()
+                body = resp.json()
+            except Exception as exc:
+                raise RuntimeError(f"Decision model {model} failed on D{sp.span_id}: {exc}") from exc
 
-        ans = body
-        for key in ("answers", "questions"):
-            group = body.get(key)
-            if isinstance(group, dict) and isinstance(group.get("speaker"), dict):
-                ans = group["speaker"]
-                break
-        choice = ans.get("choice") if isinstance(ans, dict) else None
-        confidence = ans.get("confidence") if isinstance(ans, dict) else None
-        log_fn("flm", f"  D{sp.span_id}: d3 -> {choice} (confidence={confidence})")
-        if isinstance(choice, str) and choice in candidates and choice != sp.speaker:
-            sp.speaker = choice
-            changed += 1
-            discovered.setdefault(choice, {"name": choice, "gender": "unknown", "aliases": []})
+            ans = body
+            for key in ("answers", "questions"):
+                group = body.get(key)
+                if isinstance(group, dict) and isinstance(group.get("speaker"), dict):
+                    ans = group["speaker"]
+                    break
+            choice = ans.get("choice") if isinstance(ans, dict) else None
+            confidence = ans.get("confidence") if isinstance(ans, dict) else None
+            log_fn("flm", f"  D{sp.span_id}: d3 -> {choice} (confidence={confidence})")
+            if isinstance(choice, str) and choice in candidates and choice != sp.speaker:
+                sp.speaker = choice
+                changed += 1
+                discovered.setdefault(choice, {"name": choice, "gender": "unknown", "aliases": []})
 
     log_fn("flm", f"Decision pass ({model}) corrected {changed}/{evaluated} uncertain dialogue span(s)")
     return changed
@@ -939,11 +1033,13 @@ class PocketSynthesizer:
         if self._has_timestamps and hasattr(self.model, "generate_audio_with_timestamps"):
             res = self.model.generate_audio_with_timestamps(vs, text)
             arr = res.audio.detach().cpu().numpy() if hasattr(res.audio, "detach") else np.asarray(res.audio, dtype=np.float32)
-            ts = [(str(w.word), round(float(w.start) * 1000), round(float(w.end) * 1000)) for w in getattr(res, "timestamps", [])]
-            return arr.astype(np.float32).reshape(-1), ts
+            arr = apply_speed(arr.astype(np.float32).reshape(-1), speed)
+            scale = 1.0 / (float(speed) if speed and float(speed) > 0 else 1.0)
+            ts = [(str(w.word), round(float(w.start) * 1000 * scale), round(float(w.end) * 1000 * scale)) for w in getattr(res, "timestamps", [])]
+            return arr, ts
         audio = self.model.generate_audio(vs, text)
         arr = audio.detach().cpu().numpy() if hasattr(audio, "detach") else np.asarray(audio, dtype=np.float32)
-        return arr.astype(np.float32).reshape(-1), None
+        return apply_speed(arr.astype(np.float32).reshape(-1), speed), None
 
 
 class KittenSynthesizer:
@@ -960,12 +1056,11 @@ class KittenSynthesizer:
     def synthesize(self, text: str, voice_id: str, speed: float, delivery: str) -> tuple[np.ndarray, list[tuple[str, int, int]] | None]:
         voice_id = normalize_voice("kitten", voice_id)
         prompt = f"[{delivery}] {text}" if (self.is_expressive and delivery in ("whisper", "excited")) else text
-        kwargs: dict[str, Any] = {"voice": voice_id}
-        if not self.is_expressive:
-            kwargs["speed"] = speed
-        audio = self.model.generate(prompt, **kwargs)
+        # Apply speed uniformly here rather than relying on a model-specific
+        # keyword, so cache keys and played audio always agree.
+        audio = self.model.generate(prompt, voice=voice_id)
         arr = audio.detach().cpu().numpy() if hasattr(audio, "detach") else np.asarray(audio, dtype=np.float32)
-        return arr.astype(np.float32).reshape(-1), None
+        return apply_speed(arr.astype(np.float32).reshape(-1), speed), None
 
 
 def span_cache_key(engine: str, model_id: str, voice_id: str, speed: float, delivery: str, text: str) -> str:
@@ -976,7 +1071,7 @@ def span_cache_key(engine: str, model_id: str, voice_id: str, speed: float, deli
 def bake_manifest(
     manifest: dict[str, Any], output_dir: Path, *,
     synth: Any = None, progress_fn: Any = None, log_fn: Any = None,
-    dry_run: bool = False, strict_llm: bool = False,
+    dry_run: bool = False,
     reuse_spans: bool = False, use_span_cache: bool = True,
     speaker_names: list[str] | None = None,
     decision_model: str = "", decision_endpoint: str = "",
@@ -1010,14 +1105,24 @@ def bake_manifest(
 
     if reuse_spans and spans_path.exists():
         saved = json.loads(spans_path.read_text(encoding="utf-8"))
-        if saved.get("words") and not words:
-            words = saved["words"]
-        if saved.get("spans") and len(saved.get("words", [])) == len(words):
-            spans = [Span.from_dict(s) for s in saved["spans"]]
+        saved_words = saved.get("words", [])
+        saved_spans = saved.get("spans", [])
+        if saved_words and not words:
+            words = saved_words
+        current_hash = words_digest(words)
+        saved_hash = saved.get("words_hash")
+        if saved_hash:
+            words_match = saved_hash == current_hash
+        else:  # legacy spans files had no hash: fall back to exact content comparison
+            words_match = saved_words == words
+        if saved_spans and words_match and spans_match_words(saved_spans, len(words)):
+            spans = [Span.from_dict(s) for s in saved_spans]
             for s in spans:
                 if s.speaker != "Narrator" and s.speaker not in existing_cast:
                     discovered.setdefault(s.speaker, {"name": s.speaker, "gender": "unknown", "aliases": []})
             log("info", f"Reused {len(spans)} attributed spans from {spans_path.name} (FLM skipped)")
+        elif saved_spans:
+            log("warn", f"Saved spans in {spans_path.name} do not match current words; regenerating attribution")
 
     if spans is None:
         progress(0.05, "segmenting")
@@ -1029,7 +1134,7 @@ def bake_manifest(
         if attr_mode == "llm":
             discovered = llm_attribute(
                 spans, existing_cast, flm_url, flm_model, log,
-                book_title=book_title, chapter_title=chapter_title, strict=strict_llm,
+                book_title=book_title, chapter_title=chapter_title,
             )
         elif attr_mode == "heuristic":
             inferred = list(speaker_names or cfg.get("speaker_names") or [])
@@ -1062,7 +1167,9 @@ def bake_manifest(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     spans_path.write_text(
-        json.dumps({"doc_hash": doc_hash, "chapter_idx": chapter_idx, "words": words, "spans": [s.to_dict() for s in spans]}, ensure_ascii=False),
+        json.dumps({"doc_hash": doc_hash, "chapter_idx": chapter_idx,
+                    "words": words, "words_hash": words_digest(words),
+                    "spans": [s.to_dict() for s in spans]}, ensure_ascii=False),
         encoding="utf-8",
     )
 
@@ -1070,15 +1177,16 @@ def bake_manifest(
     if use_span_cache:
         span_cache_dir.mkdir(parents=True, exist_ok=True)
 
-    sr = synth.sample_rate if synth is not None else 24_000
     pcm_chunks: list[np.ndarray] = []
+    chunk_rates: list[int] = []
     aligned_words: list[dict[str, Any]] = []
-    total_samples = 0
+    timeline_sec = 0.0
     cache_hits, synth_calls = 0, 0
 
     for i, sp in enumerate(spans):
         ventry = cast.get(sp.speaker, cast["Narrator"])
         vid, vspeed = ventry["voice_id"], float(ventry.get("speed", 1.0))
+        chunk_sr = synth.sample_rate if synth is not None else 24_000
         for s_start, s_end in split_sentence_slices(words, sp.word_start, sp.word_end):
             sent_text = " ".join(words[k].get("text", "") for k in range(s_start, s_end)).strip()
             if not sent_text:
@@ -1093,12 +1201,20 @@ def bake_manifest(
             if use_span_cache and c_flac.exists():
                 try:
                     cached_arr, cached_sr = sf.read(c_flac, dtype="float32")
-                    if synth is None or cached_sr == synth.sample_rate:
-                        sr = int(cached_sr)
-                        audio_arr = np.asarray(cached_arr, dtype=np.float32).reshape(-1)
-                        if c_ts.exists():
-                            native_ts = [tuple(x) for x in json.loads(c_ts.read_text(encoding="utf-8"))]  # type: ignore[misc]
-                        cache_hits += 1
+                    cached_sr = int(cached_sr)
+                    cached = np.asarray(cached_arr, dtype=np.float32).reshape(-1)
+                    target_sr = synth.sample_rate if synth is not None else 24_000
+                    # A cached clip from another model/pitch must be resampled;
+                    # concatenating mismatched rates corrupts speed and pitch.
+                    if cached_sr != target_sr:
+                        cached = resample_audio(cached, cached_sr, target_sr)
+                        chunk_sr = target_sr
+                    else:
+                        chunk_sr = cached_sr
+                    audio_arr = cached
+                    if c_ts.exists():
+                        native_ts = [tuple(x) for x in json.loads(c_ts.read_text(encoding="utf-8"))]  # type: ignore[misc]
+                    cache_hits += 1
                 except Exception:
                     audio_arr = None
 
@@ -1106,37 +1222,44 @@ def bake_manifest(
                 if synth is None:
                     progress(0.20, f"loading {engine}")
                     synth = KittenSynthesizer(model_id) if engine == "kitten" else PocketSynthesizer(model_id)
-                    sr = synth.sample_rate
                     log("tts", f"Loaded {synth.describe()}")
                 elif synth_calls == 0:
                     log("tts", f"Reusing {synth.describe()}")
+                chunk_sr = synth.sample_rate
                 audio_arr, native_ts = synth.synthesize(sent_text, vid, vspeed, sp.delivery)
                 synth_calls += 1
                 if use_span_cache:
-                    sf.write(c_flac, audio_arr, sr, format="FLAC", subtype="PCM_16")
+                    sf.write(c_flac, audio_arr, chunk_sr, format="FLAC", subtype="PCM_16")
                     if native_ts is not None:
                         c_ts.write_text(json.dumps(native_ts, ensure_ascii=False), encoding="utf-8")
 
-            offset_sec, dur_sec = total_samples / sr, len(audio_arr) / sr
+            dur_sec = len(audio_arr) / chunk_sr
+            offset_sec = timeline_sec
             if native_ts:
                 base_ms = round(offset_sec * 1000)
                 shifted = [(w, base_ms + st, base_ms + et) for w, st, et in native_ts]
                 aligned_words.extend(align_native_timestamps(shifted, words, s_start, s_end, sp.speaker))
             else:
                 aligned_words.extend(estimate_word_timings(words, s_start, s_end, offset_sec, dur_sec, sp.speaker))
+            timeline_sec += dur_sec
             pcm_chunks.append(audio_arr)
-            total_samples += len(audio_arr)
+            chunk_rates.append(chunk_sr)
 
         pause_ms = pause_para_ms if sp.paragraph_break_after else pause_dlg_ms
         if i + 1 < len(spans) and pause_ms > 0:
-            sil = np.zeros(int(sr * pause_ms / 1000), dtype=np.float32)
+            sil = np.zeros(int(chunk_sr * pause_ms / 1000), dtype=np.float32)
             pcm_chunks.append(sil)
-            total_samples += len(sil)
+            chunk_rates.append(chunk_sr)
+            timeline_sec += pause_ms / 1000.0
 
         progress(round(0.22 + 0.72 * ((i + 1) / max(1, len(spans))), 3), f"synthesizing {i + 1}/{len(spans)} ({sp.speaker} / {vid})")
 
     if cache_hits:
         log("tts", f"Span cache: {cache_hits} hit(s), {synth_calls} newly synthesized")
+
+    sr = synth.sample_rate if synth is not None else (chunk_rates[0] if chunk_rates else 24_000)
+    if any(rate != sr for rate in chunk_rates):
+        pcm_chunks = [resample_audio(chunk, rate, sr) for chunk, rate in zip(pcm_chunks, chunk_rates)]
 
     audio_path = output_dir / f"ch_{chapter_idx}.flac"
     aligned_path = output_dir / f"ch_{chapter_idx}.aligned.json"
@@ -1155,7 +1278,7 @@ def bake_manifest(
 def run_bake_targets(
     file: Path, chapter_spec: str | None, page_spec: str | None, engine: str, model: str, attr: str,
     flm_url: str, flm_model: str, narrator_voice: str, db_path: Path | None, no_db: bool,
-    force: bool, dry_run: bool, strict_llm: bool, reuse_spans: bool, no_span_cache: bool,
+    force: bool, dry_run: bool, reuse_spans: bool, no_span_cache: bool,
     decision_model: str, decision_endpoint: str,
 ) -> None:
     rep = CliReporter()
@@ -1163,7 +1286,7 @@ def run_bake_targets(
     doc_hash = compute_doc_hash(file)
     out_dir = default_cache_dir(doc_hash)
     resolved_db = db_path or default_db_path()
-    conn = None if (no_db or dry_run) else open_db(resolved_db)
+    use_db = not (no_db or dry_run)
     book_title = (doc.metadata.get("title") or "").strip() or file.stem
 
     click.echo(click.style(f"\nverso-bake  {file.name}", bold=True))
@@ -1176,8 +1299,11 @@ def run_bake_targets(
     rep.log("info", f"output     : {out_dir}" + (" [dry-run]" if dry_run else f" | db: {'disabled' if no_db else resolved_db}"))
 
     if page_spec:
-        parts = page_spec.split("-")
-        sp, ep = max(1, int(parts[0])), min(len(doc), int(parts[-1]))
+        try:
+            sp, ep = parse_page_range(page_spec, len(doc))
+        except click.BadParameter:
+            doc.close()
+            raise
         targets = [{"idx": 0, "title": f"Pages {sp}-{ep}", "start_page": sp, "end_page": ep}]
     else:
         all_ch = extract_chapters(doc)
@@ -1189,12 +1315,14 @@ def run_bake_targets(
 
     if not targets:
         rep.log("error", "No matching chapters found.")
+        doc.close()
         sys.exit(1)
 
     already_baked: set[int] = set()
-    if conn and not force:
-        rows = conn.execute("SELECT chapter_idx FROM tts_chapters WHERE doc_hash = ?", (doc_hash,)).fetchall()
-        already_baked = {int(r[0]) for r in rows}
+    if use_db and not force:
+        with closing(open_db(resolved_db)) as conn:
+            rows = conn.execute("SELECT chapter_idx FROM tts_chapters WHERE doc_hash = ?", (doc_hash,)).fetchall()
+            already_baked = {int(r[0]) for r in rows}
 
     synth = None
     for ch in targets:
@@ -1209,16 +1337,20 @@ def run_bake_targets(
             rep.log("warn", "No extractable text on these pages; skipping.")
             continue
 
+        cast_rows: list[dict[str, Any]] = []
+        if use_db:
+            with closing(open_db(resolved_db)) as conn:
+                cast_rows = load_cast_from_db(conn, doc_hash)
         manifest = {
             "doc_hash": doc_hash, "chapter_idx": idx,
             "book_title": book_title, "chapter_title": title,
             "words": words,
-            "cast": load_cast_from_db(conn, doc_hash) if conn else [],
+            "cast": cast_rows,
             "config": {
                 "engine": engine, "model": model, "attribution_mode": attr,
                 "llm_endpoint": flm_url, "llm_model": flm_model, "narrator_voice": narrator_voice,
                 "pause_dialogue_ms": 180, "pause_paragraph_ms": 350, "quote_pairs": DEFAULT_QUOTE_PAIRS,
-                "dry_run": dry_run, "strict_llm": strict_llm, "reuse_spans": reuse_spans,
+                "dry_run": dry_run, "reuse_spans": reuse_spans,
                 "use_span_cache": not no_span_cache,
             },
         }
@@ -1226,12 +1358,13 @@ def run_bake_targets(
         try:
             res, synth = bake_manifest(
                 manifest, out_dir, synth=synth, progress_fn=rep.progress, log_fn=rep.log,
-                dry_run=dry_run, strict_llm=strict_llm,
+                dry_run=dry_run,
                 reuse_spans=reuse_spans, use_span_cache=not no_span_cache,
                 decision_model=decision_model, decision_endpoint=decision_endpoint,
             )
         except Exception as exc:
             rep.log("error", str(exc))
+            doc.close()
             sys.exit(1)
 
         elapsed = time.perf_counter() - t0
@@ -1243,9 +1376,12 @@ def run_bake_targets(
 
         dur_s = res["duration_ms"] / 1000.0
         rep.finish(f"{dur_s:.1f}s audio in {elapsed:.1f}s ({dur_s / max(0.1, elapsed):.1f}x realtime) -> {res['audio_path']}")
-        if conn:
-            save_bake_to_db(conn, doc_hash, idx, title, sp, ep, res)
+        if use_db:
+            with closing(open_db(resolved_db)) as conn:
+                save_bake_to_db(conn, doc_hash, idx, title, sp, ep, res)
             rep.log("ok", f"Saved {len(res['words'])} aligned words + {len(res['cast'])} cast voices to {resolved_db.name}")
+
+    doc.close()
 
 
 def _emit_jsonl(payload: dict[str, Any]) -> None:
@@ -1270,9 +1406,11 @@ def cli(ctx: click.Context, manifest: Path | None, output_dir: Path | None) -> N
                 progress_fn=lambda f, s: _emit_jsonl({"type": "progress", "fraction": f, "stage": s}),
                 log_fn=lambda l, m: _emit_jsonl({"type": "log", "level": l, "msg": m}),
                 dry_run=bool(cfg.get("dry_run", False)),
-                strict_llm=bool(cfg.get("strict_llm", False)),
                 reuse_spans=bool(cfg.get("reuse_spans", False)),
                 use_span_cache=bool(cfg.get("use_span_cache", True)),
+                speaker_names=list(cfg.get("speaker_names") or []),
+                decision_model=str(cfg.get("decision_model") or ""),
+                decision_endpoint=str(cfg.get("decision_endpoint") or DEFAULT_FLM_URL),
             )
             _emit_jsonl({
                 "type": "done", "audio_path": res["audio_path"],
@@ -1288,49 +1426,6 @@ def cli(ctx: click.Context, manifest: Path | None, output_dir: Path | None) -> N
 
 @cli.command()
 @click.argument("file", type=click.Path(exists=True, path_type=Path))
-def chapters(file: Path) -> None:
-    """List TOC chapters and page ranges for a PDF/EPUB."""
-    doc = fitz.open(file)
-    click.echo(f"{click.style(file.name, bold=True)}  (hash: {compute_doc_hash(file)}, pages: {len(doc)})")
-    for ch in extract_chapters(doc):
-        click.echo(f"  [{ch['idx']:>2}] p.{ch['start_page']:>4}-{ch['end_page']:<4}  {ch['title']}")
-
-
-@cli.command()
-@click.argument("file", type=click.Path(exists=True, path_type=Path))
-@click.option("--chapters", "chapter_spec", default=None, help="Chapter indices, e.g. '0,1' or '0-3'.")
-@click.option("--pages", "page_spec", default=None, help="Explicit page range, e.g. '1-10'.")
-@click.option("--engine", type=click.Choice(["pocket", "kitten"]), default="pocket", show_default=True)
-@click.option("--model", default="", help="Optional TTS model variant override.")
-@click.option("--attribution", "attr", type=click.Choice(["llm", "heuristic", "narrator-only"]), default="llm", show_default=True)
-@click.option("--llm-endpoint", "flm_url", default=DEFAULT_FLM_URL, show_default=True)
-@click.option("--llm-model", "flm_model", default=DEFAULT_FLM_MODEL, show_default=True)
-@click.option("--voice", "narrator_voice", default="alba", show_default=True)
-@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
-@click.option("--no-database", "no_db", is_flag=True)
-@click.option("--force", is_flag=True, help="Re-bake chapters already present in verso.db.")
-@click.option("--reuse-spans", is_flag=True, help="Reuse saved FLM attribution spans if present.")
-@click.option("--no-span-cache", is_flag=True, help="Disable per-sentence audio caching.")
-@click.option("--dry-run", is_flag=True, help="Run segmentation + FLM attribution only.")
-@click.option("--strict-llm", is_flag=True, help="Compatibility flag; LLM attribution always aborts on error.")
-@click.option("--decision-model", default="", help="FLM decision model for a second attribution pass (e.g. d3:mini).")
-@click.option("--decision-endpoint", default=DEFAULT_FLM_URL, show_default=True)
-def book(
-    file: Path, chapter_spec: str | None, page_spec: str | None, engine: str, model: str, attr: str,
-    flm_url: str, flm_model: str, narrator_voice: str, db_path: Path | None, no_db: bool,
-    force: bool, reuse_spans: bool, no_span_cache: bool, dry_run: bool, strict_llm: bool,
-    decision_model: str, decision_endpoint: str,
-) -> None:
-    """Bake a PDF or EPUB directly into verso's cache and SQLite DB."""
-    run_bake_targets(
-        file, chapter_spec, page_spec, engine, model, attr, flm_url, flm_model, narrator_voice,
-        db_path, no_db, force, dry_run, strict_llm, reuse_spans, no_span_cache,
-        decision_model, decision_endpoint,
-    )
-
-
-@cli.command()
-@click.argument("file", type=click.Path(exists=True, path_type=Path))
 @click.option("--chapters", "chapter_spec", default=None, help="Chapter indices to rebake (default: all).")
 @click.option("--pages", "page_spec", default=None, help="Explicit page range, e.g. '1-10'.")
 @click.option("--keep-attribution", is_flag=True, help="Skip FastFlowLM and reuse saved spans.")
@@ -1342,18 +1437,17 @@ def book(
 @click.option("--llm-model", "flm_model", default=DEFAULT_FLM_MODEL, show_default=True)
 @click.option("--voice", "narrator_voice", default="alba", show_default=True)
 @click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
-@click.option("--strict-llm", is_flag=True)
 @click.option("--decision-model", default="", help="FLM decision model for a second attribution pass.")
 @click.option("--decision-endpoint", default=DEFAULT_FLM_URL, show_default=True)
 def rebake(
     file: Path, chapter_spec: str | None, page_spec: str | None, keep_attribution: bool, fresh_audio: bool,
     engine: str, model: str, attr: str, flm_url: str, flm_model: str, narrator_voice: str,
-    db_path: Path | None, strict_llm: bool, decision_model: str, decision_endpoint: str,
+    db_path: Path | None, decision_model: str, decision_endpoint: str,
 ) -> None:
     """Force re-bake chapters (optionally keeping existing FLM speaker attribution)."""
     run_bake_targets(
         file, chapter_spec, page_spec, engine, model, attr, flm_url, flm_model, narrator_voice,
-        db_path, False, True, False, strict_llm, keep_attribution, fresh_audio,
+        db_path, False, True, False, keep_attribution, fresh_audio,
         decision_model, decision_endpoint,
     )
 
@@ -1368,99 +1462,17 @@ def rebake(
 def recast(file: Path, chapter_spec: str | None, engine: str, model: str, narrator_voice: str, db_path: Path | None) -> None:
     """Fast surgical voice swap: skip FLM and only re-synthesize changed characters."""
     doc_hash = compute_doc_hash(file)
-    conn = open_db(db_path or default_db_path())
-    baked_rows = conn.execute("SELECT chapter_idx FROM tts_chapters WHERE doc_hash = ? ORDER BY chapter_idx", (doc_hash,)).fetchall()
+    with closing(open_db(db_path or default_db_path())) as conn:
+        baked_rows = conn.execute("SELECT chapter_idx FROM tts_chapters WHERE doc_hash = ? ORDER BY chapter_idx", (doc_hash,)).fetchall()
     if not baked_rows:
-        click.echo("No baked chapters found for this book. Run `verso-bake book` first.", err=True)
+        click.echo("No baked chapters found for this book. Run `verso-bake rebake` first.", err=True)
         sys.exit(1)
     if chapter_spec is None:
         chapter_spec = ",".join(str(r[0]) for r in baked_rows)
     run_bake_targets(
         file, chapter_spec, None, engine, model, "llm", DEFAULT_FLM_URL, DEFAULT_FLM_MODEL, narrator_voice,
-        db_path, False, True, False, False, True, False, "", DEFAULT_FLM_URL,
+        db_path, False, True, False, True, False, "", DEFAULT_FLM_URL,
     )
-
-
-@cli.command()
-@click.argument("file", type=click.Path(exists=True, path_type=Path))
-@click.option("--set-voice", "assignments", multiple=True, help="Set voice: 'Speaker=voice_id' (locks automatically).")
-@click.option("--set-speed", "speeds", multiple=True, help="Set speed: 'Speaker=1.15' (locks automatically).")
-@click.option("--set-color", "colors", multiple=True, help="Set highlight hex: 'Speaker=#ffaf00'.")
-@click.option("--rename-speaker", "renames", multiple=True, help="Rename/merge speaker: 'Old Name=New Name'.")
-@click.option("--lock-voice", "locks", multiple=True, help="Lock a speaker's voice against overwrite.")
-@click.option("--unlock-voice", "unlocks", multiple=True, help="Unlock a speaker's voice.")
-@click.option("--clear", is_flag=True, help="Delete all cast entries for this book from verso.db.")
-@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
-def cast(
-    file: Path, assignments: tuple[str, ...], speeds: tuple[str, ...], colors: tuple[str, ...],
-    renames: tuple[str, ...], locks: tuple[str, ...], unlocks: tuple[str, ...],
-    clear: bool, db_path: Path | None,
-) -> None:
-    """View, edit, rename, lock, or clear character voices for a book."""
-    doc_hash = compute_doc_hash(file)
-    conn = open_db(db_path or default_db_path())
-    if clear:
-        with conn:
-            deleted = conn.execute("DELETE FROM tts_cast WHERE doc_hash = ?", (doc_hash,)).rowcount
-        click.echo(f"Cleared {deleted} cast entry(ies) for {file.name}.")
-        if not any((assignments, speeds, colors, renames, locks, unlocks)):
-            return
-
-    with conn:
-        for item in renames:
-            if "=" not in item:
-                raise click.BadParameter("Expected 'Old Name=New Name'")
-            old, new = (x.strip() for x in item.split("=", 1))
-            exists_new = conn.execute("SELECT 1 FROM tts_cast WHERE doc_hash = ? AND speaker = ?", (doc_hash, new)).fetchone()
-            if exists_new:
-                conn.execute("DELETE FROM tts_cast WHERE doc_hash = ? AND speaker = ?", (doc_hash, old))
-            else:
-                conn.execute("UPDATE tts_cast SET speaker = ? WHERE doc_hash = ? AND speaker = ?", (new, doc_hash, old))
-            conn.execute("UPDATE tts_words SET speaker = ? WHERE doc_hash = ? AND speaker = ?", (new, doc_hash, old))
-            cache_dir = default_cache_dir(doc_hash)
-            for sp_file in cache_dir.glob("ch_*.spans.json"):
-                blob = json.loads(sp_file.read_text(encoding="utf-8"))
-                changed = False
-                for s in blob.get("spans", []):
-                    if s.get("speaker") == old:
-                        s["speaker"] = new
-                        changed = True
-                if changed:
-                    sp_file.write_text(json.dumps(blob, ensure_ascii=False), encoding="utf-8")
-            click.echo(f"Renamed '{old}' -> '{new}' (run `recast` to rebuild audio with the updated voice).")
-
-        for item in assignments:
-            if "=" not in item:
-                raise click.BadParameter("Expected 'Speaker=voice_id'")
-            spk, vid = (x.strip() for x in item.split("=", 1))
-            conn.execute(
-                "INSERT INTO tts_cast (doc_hash, speaker, voice_id, locked) VALUES (?, ?, ?, 1) "
-                "ON CONFLICT(doc_hash, speaker) DO UPDATE SET voice_id = excluded.voice_id, locked = 1",
-                (doc_hash, spk, vid),
-            )
-        for item in speeds:
-            if "=" not in item:
-                raise click.BadParameter("Expected 'Speaker=1.1'")
-            spk, spd = (x.strip() for x in item.split("=", 1))
-            conn.execute("UPDATE tts_cast SET speed = ?, locked = 1 WHERE doc_hash = ? AND speaker = ?", (float(spd), doc_hash, spk))
-        for item in colors:
-            if "=" not in item:
-                raise click.BadParameter("Expected 'Speaker=#hex'")
-            spk, col = (x.strip() for x in item.split("=", 1))
-            conn.execute("UPDATE tts_cast SET color_hex = ? WHERE doc_hash = ? AND speaker = ?", (col, doc_hash, spk))
-        for spk in locks:
-            conn.execute("UPDATE tts_cast SET locked = 1 WHERE doc_hash = ? AND speaker = ?", (doc_hash, spk.strip()))
-        for spk in unlocks:
-            conn.execute("UPDATE tts_cast SET locked = 0 WHERE doc_hash = ? AND speaker = ?", (doc_hash, spk.strip()))
-
-    rows = load_cast_from_db(conn, doc_hash)
-    if not rows:
-        click.echo("No cast entries yet. Bake at least one chapter first.")
-        return
-    click.echo(click.style(f"Cast for {file.name} ({doc_hash}):", bold=True))
-    for c in rows:
-        lock = click.style(" [locked]", fg="yellow") if c["locked"] else ""
-        click.echo(f"  {c['speaker']:<22} -> {c['voice_id']:<16} {c['speed']:.2f}x  ({c['color_hex']}){lock}")
 
 
 @cli.command()
@@ -1497,12 +1509,12 @@ def inspect(file: Path, chapter_idx: int, speaker: str | None, dialogue_only: bo
 def status(file: Path, db_path: Path | None) -> None:
     """Show baked chapters, duration, and cache size for one book."""
     doc_hash = compute_doc_hash(file)
-    conn = open_db(db_path or default_db_path())
-    rows = conn.execute(
-        "SELECT chapter_idx, title, start_page, end_page, duration_ms, engine, audio_path "
-        "FROM tts_chapters WHERE doc_hash = ? ORDER BY chapter_idx",
-        (doc_hash,),
-    ).fetchall()
+    with closing(open_db(db_path or default_db_path())) as conn:
+        rows = conn.execute(
+            "SELECT chapter_idx, title, start_page, end_page, duration_ms, engine, audio_path "
+            "FROM tts_chapters WHERE doc_hash = ? ORDER BY chapter_idx",
+            (doc_hash,),
+        ).fetchall()
     if not rows:
         click.echo(f"No baked chapters for {file.name} ({doc_hash}).")
         return
@@ -1520,21 +1532,21 @@ def status(file: Path, db_path: Path | None) -> None:
 @click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
 def library(db_path: Path | None) -> None:
     """List all baked books tracked in verso.db."""
-    conn = open_db(db_path or default_db_path())
-    has_docs = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'").fetchone() is not None
-    rows = conn.execute(
-        "SELECT doc_hash, COUNT(*), SUM(duration_ms), MIN(title) FROM tts_chapters GROUP BY doc_hash ORDER BY MAX(updated_at) DESC"
-    ).fetchall()
+    with closing(open_db(db_path or default_db_path())) as conn:
+        has_docs = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'").fetchone() is not None
+        rows = conn.execute(
+            "SELECT doc_hash, COUNT(*), SUM(duration_ms), MIN(title) FROM tts_chapters GROUP BY doc_hash ORDER BY MAX(updated_at) DESC"
+        ).fetchall()
+        doc_paths: dict[str, str] = {}
+        if has_docs:
+            try:
+                for dh, path in conn.execute("SELECT doc_hash, path FROM documents").fetchall():
+                    doc_paths[dh] = Path(path).name
+            except Exception:
+                pass
     if not rows:
         click.echo("No baked books in verso.db yet.")
         return
-    doc_paths: dict[str, str] = {}
-    if has_docs:
-        try:
-            for dh, path in conn.execute("SELECT doc_hash, path FROM documents").fetchall():
-                doc_paths[dh] = Path(path).name
-        except Exception:
-            pass
     click.echo(click.style("Baked TTS Library:", bold=True))
     total_mb = 0.0
     for dh, n_ch, sum_ms, first_title in rows:
@@ -1547,40 +1559,6 @@ def library(db_path: Path | None) -> None:
 
 @cli.command()
 @click.argument("file", type=click.Path(exists=True, path_type=Path))
-@click.option("--chapter", "chapter_idx", type=int, default=0, show_default=True)
-@click.option("--all", "play_all", is_flag=True, help="Play all baked chapters sequentially.")
-@click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
-def play(file: Path, chapter_idx: int, play_all: bool, db_path: Path | None) -> None:
-    """Play baked chapter(s) directly from the terminal."""
-    player = find_audio_player()
-    if not player:
-        click.echo("No CLI audio player found (install mpv, pw-play, or ffplay).", err=True)
-        sys.exit(1)
-    doc_hash = compute_doc_hash(file)
-    conn = open_db(db_path or default_db_path())
-    if play_all:
-        rows = conn.execute(
-            "SELECT chapter_idx, title, audio_path, duration_ms FROM tts_chapters WHERE doc_hash = ? ORDER BY chapter_idx",
-            (doc_hash,),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT chapter_idx, title, audio_path, duration_ms FROM tts_chapters WHERE doc_hash = ? AND chapter_idx = ?",
-            (doc_hash, chapter_idx),
-        ).fetchall()
-    if not rows:
-        click.echo(f"No matching baked chapter(s) for {file.name}.", err=True)
-        sys.exit(1)
-    for idx, title, audio_path, dur_ms in rows:
-        if not Path(audio_path).exists():
-            click.echo(f"Audio file missing: {audio_path}", err=True)
-            continue
-        click.echo(f"Playing [{idx}] {title} ({dur_ms / 1000:.1f}s) via {player[0]}...")
-        subprocess.run([*player, audio_path], check=False)
-
-
-@cli.command()
-@click.argument("file", type=click.Path(exists=True, path_type=Path))
 @click.argument("dest", type=click.Path(path_type=Path))
 @click.option("--chapters", "chapter_spec", default=None, help="Chapter indices to export (default: all baked).")
 @click.option("--merge", is_flag=True, help="Concatenate exported chapters into one single .flac file.")
@@ -1588,11 +1566,11 @@ def play(file: Path, chapter_idx: int, play_all: bool, db_path: Path | None) -> 
 def export(file: Path, dest: Path, chapter_spec: str | None, merge: bool, db_path: Path | None) -> None:
     """Export baked chapters as standalone audiobook .flac files."""
     doc_hash = compute_doc_hash(file)
-    conn = open_db(db_path or default_db_path())
-    rows = conn.execute(
-        "SELECT chapter_idx, title, audio_path FROM tts_chapters WHERE doc_hash = ? ORDER BY chapter_idx",
-        (doc_hash,),
-    ).fetchall()
+    with closing(open_db(db_path or default_db_path())) as conn:
+        rows = conn.execute(
+            "SELECT chapter_idx, title, audio_path FROM tts_chapters WHERE doc_hash = ? ORDER BY chapter_idx",
+            (doc_hash,),
+        ).fetchall()
     if chapter_spec:
         selected = parse_index_spec(chapter_spec)
         rows = [r for r in rows if r[0] in selected]
@@ -1604,8 +1582,9 @@ def export(file: Path, dest: Path, chapter_spec: str | None, merge: bool, db_pat
         chunks: list[np.ndarray] = []
         sr = 24_000
         for _idx, _title, apath in rows:
-            arr, sr = sf.read(apath, dtype="float32")
-            chunks.append(np.asarray(arr, dtype=np.float32).reshape(-1))
+            arr, file_sr = sf.read(apath, dtype="float32")
+            pcm = np.asarray(arr, dtype=np.float32).reshape(-1)
+            chunks.append(resample_audio(pcm, int(file_sr), sr))
             chunks.append(np.zeros(sr, dtype=np.float32))
         out_file = dest / f"{SAFE_FILENAME_RE.sub('', file.stem).strip() or doc_hash}.flac"
         sf.write(out_file, np.concatenate(chunks), sr, format="FLAC", subtype="PCM_16")
@@ -1663,15 +1642,14 @@ def clear(
     span_cache_only: bool, clear_all: bool, yes: bool, db_path: Path | None,
 ) -> None:
     """Clear baked TTS audio, timestamps, span cache, and/or cast entries."""
-    conn = open_db(db_path or default_db_path())
-
     if clear_all:
         if not yes and not click.confirm("Delete ALL baked TTS chapters, words, cast, and cache files?"):
             return
-        with conn:
-            w = conn.execute("DELETE FROM tts_words").rowcount
-            ch = conn.execute("DELETE FROM tts_chapters").rowcount
-            c = 0 if keep_cast else conn.execute("DELETE FROM tts_cast").rowcount
+        with closing(open_db(db_path or default_db_path())) as conn:
+            with conn:
+                w = conn.execute("DELETE FROM tts_words").rowcount
+                ch = conn.execute("DELETE FROM tts_chapters").rowcount
+                c = 0 if keep_cast else conn.execute("DELETE FROM tts_cast").rowcount
         root = default_cache_root()
         if root.exists():
             shutil.rmtree(root)
@@ -1695,19 +1673,21 @@ def clear(
     if chapter_spec:
         selected = sorted(parse_index_spec(chapter_spec))
         w_tot, ch_tot = 0, 0
-        with conn:
-            for idx in selected:
-                w_tot += conn.execute("DELETE FROM tts_words WHERE doc_hash = ? AND chapter_idx = ?", (doc_hash, idx)).rowcount
-                ch_tot += conn.execute("DELETE FROM tts_chapters WHERE doc_hash = ? AND chapter_idx = ?", (doc_hash, idx)).rowcount
-                for ext in (".flac", ".aligned.json", ".spans.json", ".manifest.json"):
-                    (cache_dir / f"ch_{idx}{ext}").unlink(missing_ok=True)
+        with closing(open_db(db_path or default_db_path())) as conn:
+            with conn:
+                for idx in selected:
+                    w_tot += conn.execute("DELETE FROM tts_words WHERE doc_hash = ? AND chapter_idx = ?", (doc_hash, idx)).rowcount
+                    ch_tot += conn.execute("DELETE FROM tts_chapters WHERE doc_hash = ? AND chapter_idx = ?", (doc_hash, idx)).rowcount
+                    for ext in (".flac", ".aligned.json", ".spans.json", ".manifest.json"):
+                        (cache_dir / f"ch_{idx}{ext}").unlink(missing_ok=True)
         click.echo(f"Cleared chapter(s) {selected} of {file.name}: {ch_tot} chapter row(s), {w_tot} words.")
         return
 
-    with conn:
-        w = conn.execute("DELETE FROM tts_words WHERE doc_hash = ?", (doc_hash,)).rowcount
-        ch = conn.execute("DELETE FROM tts_chapters WHERE doc_hash = ?", (doc_hash,)).rowcount
-        c = 0 if keep_cast else conn.execute("DELETE FROM tts_cast WHERE doc_hash = ?", (doc_hash,)).rowcount
+    with closing(open_db(db_path or default_db_path())) as conn:
+        with conn:
+            w = conn.execute("DELETE FROM tts_words WHERE doc_hash = ?", (doc_hash,)).rowcount
+            ch = conn.execute("DELETE FROM tts_chapters WHERE doc_hash = ?", (doc_hash,)).rowcount
+            c = 0 if keep_cast else conn.execute("DELETE FROM tts_cast WHERE doc_hash = ?", (doc_hash,)).rowcount
     if cache_dir.exists():
         shutil.rmtree(cache_dir)
     click.echo(f"Cleared {file.name} ({doc_hash}): {ch} chapter(s), {w} words, {c} cast entries, and cache.")

@@ -52,30 +52,51 @@ void IDocBackend::render_region_async(int /*page_1b*/,
 
 namespace {
 
-std::string ascii_lower(std::string s) {
-    for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
 bool is_cbz_path(const std::string &path) {
-    return ascii_lower(std::filesystem::path(path).extension().string()) == ".cbz";
+    return doc_ascii_lower(std::filesystem::path(path).extension().string()) == ".cbz";
 }
 
-// Never feed a non-finite or out-of-range value into a float -> int conversion.
-int bounded_dim(double size, double zoom) {
-    if (!std::isfinite(size) || !std::isfinite(zoom) || size <= 0.0 || zoom <= 0.0) return 1;
-    double v = std::ceil(size * zoom);
-    double cap = 16777216.0;
-    if (v > cap) return static_cast<int>(cap);
-    return std::max(1, static_cast<int>(v));
+// Natural (numeric-aware) sort for archive member names. Kept file-local;
+// no caller outside this translation unit needs it.
+int natural_compare(const std::string &a, const std::string &b) {
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[j]);
+        if (std::isdigit(ca) && std::isdigit(cb)) {
+            size_t za = i, zb = j;
+            while (za < a.size() && a[za] == '0') ++za;
+            while (zb < b.size() && b[zb] == '0') ++zb;
+            size_t ea = za, eb = zb;
+            while (ea < a.size() && std::isdigit(static_cast<unsigned char>(a[ea]))) ++ea;
+            while (eb < b.size() && std::isdigit(static_cast<unsigned char>(b[eb]))) ++eb;
+            size_t la = ea - za;
+            size_t lb = eb - zb;
+            if (la != lb) return la < lb ? -1 : 1;
+            int cmp = a.compare(za, la, b, zb, lb);
+            if (cmp != 0) return cmp < 0 ? -1 : 1;
+            if ((ea - i) != (eb - j)) return (ea - i) < (eb - j) ? -1 : 1;
+            i = ea;
+            j = eb;
+        } else {
+            unsigned char la = static_cast<unsigned char>(std::tolower(ca));
+            unsigned char lb = static_cast<unsigned char>(std::tolower(cb));
+            if (la != lb) return la < lb ? -1 : 1;
+            ++i;
+            ++j;
+        }
+    }
+    if (i == a.size() && j == b.size()) return 0;
+    return i == a.size() ? -1 : 1;
 }
 
 bool is_supported_comic_image(const std::string &name) {
     if (name.empty() || name.back() == '/') return false;
-    if (name.find("__MACOSX/") != std::string::npos || name.rfind("__MACOSX/", 0) == 0) return false;
+    // find() already covers both mid-path and leading "__MACOSX/" occurrences.
+    if (name.find("__MACOSX/") != std::string::npos) return false;
     std::string base = std::filesystem::path(name).filename().string();
     if (base.rfind("._", 0) == 0 || base.rfind(".", 0) == 0) return false;
-    std::string ext = ascii_lower(std::filesystem::path(name).extension().string());
+    std::string ext = doc_ascii_lower(std::filesystem::path(name).extension().string());
     return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp";
 }
 
@@ -184,6 +205,33 @@ GdkPixbuf *decode_pixbuf_rgba(const std::vector<uint8_t> &raw) {
     return rgba;
 }
 
+// Scale only the source rectangle that maps to this tile; scaling the whole
+// page for every tile would allocate a full-page pixbuf per tile.
+GdkPixbuf *scale_tile_subrect(GdkPixbuf *pb, int full_w, int full_h,
+                              int px0, int py0, int out_w, int out_h) {
+    if (!pb || full_w <= 0 || full_h <= 0 || out_w <= 0 || out_h <= 0) return nullptr;
+    const int bw = gdk_pixbuf_get_width(pb);
+    const int bh = gdk_pixbuf_get_height(pb);
+    if (bw <= 0 || bh <= 0) return nullptr;
+
+    auto map_coord = [](int p, int full, int base) -> int {
+        int64_t v = (static_cast<int64_t>(p) * base) / full;
+        if (v < 0) v = 0;
+        if (v > base) v = base;
+        return static_cast<int>(v);
+    };
+    int sx0 = map_coord(px0, full_w, bw);
+    int sy0 = map_coord(py0, full_h, bh);
+    int sx1 = std::min(bw, std::max(sx0 + 1, map_coord(px0 + out_w, full_w, bw)));
+    int sy1 = std::min(bh, std::max(sy0 + 1, map_coord(py0 + out_h, full_h, bh)));
+
+    GdkPixbuf *sub = gdk_pixbuf_new_subpixbuf(pb, sx0, sy0, sx1 - sx0, sy1 - sy0);
+    if (!sub) return nullptr;
+    GdkPixbuf *scaled = gdk_pixbuf_scale_simple(sub, out_w, out_h, GDK_INTERP_BILINEAR);
+    g_object_unref(sub);
+    return scaled;
+}
+
 bool load_cbz_pages(const std::string &path, std::vector<CbzPageEntry> &pages_out, std::string &err_out) {
     int zerr = 0;
     zip_t *za = zip_open(path.c_str(), ZIP_RDONLY, &zerr);
@@ -210,7 +258,7 @@ bool load_cbz_pages(const std::string &path, std::vector<CbzPageEntry> &pages_ou
     }
 
     std::sort(collected.begin(), collected.end(), [](const CbzPageEntry &a, const CbzPageEntry &b) {
-        return CbzBackend::natural_compare(a.archive_name, b.archive_name) < 0;
+        return natural_compare(a.archive_name, b.archive_name) < 0;
     });
 
     for (auto &pe : collected) {
@@ -232,38 +280,6 @@ bool load_cbz_pages(const std::string &path, std::vector<CbzPageEntry> &pages_ou
 
 } // namespace
 
-int CbzBackend::natural_compare(const std::string &a, const std::string &b) {
-    size_t i = 0, j = 0;
-    while (i < a.size() && j < b.size()) {
-        unsigned char ca = static_cast<unsigned char>(a[i]);
-        unsigned char cb = static_cast<unsigned char>(b[j]);
-        if (std::isdigit(ca) && std::isdigit(cb)) {
-            size_t za = i, zb = j;
-            while (za < a.size() && a[za] == '0') ++za;
-            while (zb < b.size() && b[zb] == '0') ++zb;
-            size_t ea = za, eb = zb;
-            while (ea < a.size() && std::isdigit(static_cast<unsigned char>(a[ea]))) ++ea;
-            while (eb < b.size() && std::isdigit(static_cast<unsigned char>(b[eb]))) ++eb;
-            size_t la = ea - za;
-            size_t lb = eb - zb;
-            if (la != lb) return la < lb ? -1 : 1;
-            int cmp = a.compare(za, la, b, zb, lb);
-            if (cmp != 0) return cmp < 0 ? -1 : 1;
-            if ((ea - i) != (eb - j)) return (ea - i) < (eb - j) ? -1 : 1;
-            i = ea;
-            j = eb;
-        } else {
-            unsigned char la = static_cast<unsigned char>(std::tolower(ca));
-            unsigned char lb = static_cast<unsigned char>(std::tolower(cb));
-            if (la != lb) return la < lb ? -1 : 1;
-            ++i;
-            ++j;
-        }
-    }
-    if (i == a.size() && j == b.size()) return 0;
-    return i == a.size() ? -1 : 1;
-}
-
 std::shared_ptr<CbzBackend> CbzBackend::open(const std::string &path, std::string &err_out) {
     std::vector<CbzPageEntry> pages;
     if (!load_cbz_pages(path, pages, err_out)) {
@@ -281,7 +297,7 @@ CbzBackend::~CbzBackend() {
 }
 
 std::string CbzBackend::title() const {
-    std::lock_guard lk(mu_);
+    // title_ is set once in open() before the backend is shared.
     return title_;
 }
 
@@ -378,14 +394,18 @@ void CbzBackend::reload_async(WorkerPool &pool, std::function<void(bool ok, std:
     pool.post_background([self, p, cb = std::move(cb)]() mutable {
         std::vector<CbzPageEntry> next_pages;
         std::string err;
-        bool ok = load_cbz_pages(p, next_pages, err);
-        if (ok) {
-            std::lock_guard lk(self->mu_);
-            self->pages_ = std::move(next_pages);
-            ++self->layout_gen_;
-        }
-        WorkerPool::post_main([self, ok, err = std::move(err), cb = std::move(cb)]() mutable {
-            if (ok) self->clear_tiles();
+        const bool ok = load_cbz_pages(p, next_pages, err);
+
+        // page list, generation and tile cache change together on the main
+        // thread: no redraw can observe a new generation with stale tiles.
+        WorkerPool::post_main([self, next_pages = std::move(next_pages), ok,
+                               err = std::move(err), cb = std::move(cb)]() mutable {
+            if (ok) {
+                self->clear_tiles();
+                std::lock_guard lk(self->mu_);
+                self->pages_ = std::move(next_pages);
+                ++self->layout_gen_;
+            }
             if (cb) cb(ok, err);
         });
     });
@@ -399,46 +419,51 @@ void CbzBackend::extract_cover_async(const std::string &src_path,
     pool.post_background([src_path, out_png_path, target_h, cb = std::move(cb)]() mutable {
         bool ok = false;
         std::error_code ec;
-        auto parent = std::filesystem::path(out_png_path).parent_path();
-        if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+        // Same cover-cache policy as the MuPDF backend: reuse an existing PNG.
+        if (std::filesystem::exists(out_png_path, ec) && std::filesystem::file_size(out_png_path, ec) > 0) {
+            ok = true;
+        } else {
+            auto parent = std::filesystem::path(out_png_path).parent_path();
+            if (!parent.empty()) std::filesystem::create_directories(parent, ec);
 
-        int zerr = 0;
-        if (zip_t *za = zip_open(src_path.c_str(), ZIP_RDONLY, &zerr)) {
-            std::vector<std::pair<std::string, uint64_t>> imgs;
-            zip_int64_t n = zip_get_num_entries(za, 0);
-            for (zip_int64_t i = 0; i < n; ++i) {
-                const char *nm = zip_get_name(za, static_cast<zip_uint64_t>(i), 0);
-                if (nm && is_supported_comic_image(nm)) {
-                    imgs.emplace_back(nm, static_cast<uint64_t>(i));
-                }
-            }
-            std::sort(imgs.begin(), imgs.end(), [](const auto &a, const auto &b) {
-                return CbzBackend::natural_compare(a.first, b.first) < 0;
-            });
-            if (!imgs.empty()) {
-                std::vector<uint8_t> raw;
-                std::string read_err;
-                if (read_zip_entry_bytes(za, imgs[0].second, raw, &read_err)) {
-                    if (GdkPixbuf *pb = decode_pixbuf_rgba(raw)) {
-                        int bw = std::max(1, gdk_pixbuf_get_width(pb));
-                        int bh = std::max(1, gdk_pixbuf_get_height(pb));
-                        int th = std::clamp(target_h, 64, 600);
-                        int tw = std::max(1, static_cast<int>(std::round(static_cast<double>(bw) * th / bh)));
-                        if (GdkPixbuf *scaled = gdk_pixbuf_scale_simple(pb, tw, th, GDK_INTERP_BILINEAR)) {
-                            GError *serr = nullptr;
-                            ok = gdk_pixbuf_save(scaled, out_png_path.c_str(), "png", &serr, nullptr) != FALSE;
-                            if (serr) g_error_free(serr);
-                            g_object_unref(scaled);
-                        }
-                        g_object_unref(pb);
+            int zerr = 0;
+            if (zip_t *za = zip_open(src_path.c_str(), ZIP_RDONLY, &zerr)) {
+                std::vector<std::pair<std::string, uint64_t>> imgs;
+                zip_int64_t n = zip_get_num_entries(za, 0);
+                for (zip_int64_t i = 0; i < n; ++i) {
+                    const char *nm = zip_get_name(za, static_cast<zip_uint64_t>(i), 0);
+                    if (nm && is_supported_comic_image(nm)) {
+                        imgs.emplace_back(nm, static_cast<uint64_t>(i));
                     }
                 }
-                if (!ok && !read_err.empty()) {
-                    g_warning("CBZ cover read failed: %s", read_err.c_str());
+                std::sort(imgs.begin(), imgs.end(), [](const auto &a, const auto &b) {
+                    return natural_compare(a.first, b.first) < 0;
+                });
+                if (!imgs.empty()) {
+                    std::vector<uint8_t> raw;
+                    std::string read_err;
+                    if (read_zip_entry_bytes(za, imgs[0].second, raw, &read_err)) {
+                        if (GdkPixbuf *pb = decode_pixbuf_rgba(raw)) {
+                            int bw = std::max(1, gdk_pixbuf_get_width(pb));
+                            int bh = std::max(1, gdk_pixbuf_get_height(pb));
+                            int th = std::clamp(target_h, 64, 600);
+                            int tw = std::max(1, static_cast<int>(std::round(static_cast<double>(bw) * th / bh)));
+                            if (GdkPixbuf *scaled = gdk_pixbuf_scale_simple(pb, tw, th, GDK_INTERP_BILINEAR)) {
+                                GError *serr = nullptr;
+                                ok = gdk_pixbuf_save(scaled, out_png_path.c_str(), "png", &serr, nullptr) != FALSE;
+                                if (serr) g_error_free(serr);
+                                g_object_unref(scaled);
+                            }
+                            g_object_unref(pb);
+                        }
+                    }
+                    if (!ok && !read_err.empty()) {
+                        g_warning("CBZ cover read failed: %s", read_err.c_str());
+                    }
                 }
+                zip_close(za);
             }
-            zip_close(za);
-        }
+        } // existing-cover check
 
         WorkerPool::post_main([ok, out_png_path, cb = std::move(cb)]() mutable {
             if (cb) cb(ok, out_png_path);
@@ -447,32 +472,8 @@ void CbzBackend::extract_cover_async(const std::string &src_path,
 }
 
 void CbzBackend::clear_tiles() {
-    for (auto &entry : tile_lru_) {
-        if (entry.texture) {
-            g_object_unref(entry.texture);
-            entry.texture = nullptr;
-        }
-    }
-    tile_lru_.clear();
-    tile_map_.clear();
-    // Bump epoch instead of joining jobs: in-flight results are discarded, not cached.
-    ++tile_epoch_;
-    in_flight_.clear();
-    failed_tiles_.clear();
-    tile_bytes_used_ = 0;
-}
-
-void CbzBackend::evict_tiles_if_needed() {
-    while (tile_bytes_used_ > kMaxTileBytes && !tile_lru_.empty()) {
-        auto &back = tile_lru_.back();
-        tile_map_.erase(back.key);
-        tile_bytes_used_ -= back.bytes;
-        if (back.texture) {
-            g_object_unref(back.texture);
-            back.texture = nullptr;
-        }
-        tile_lru_.pop_back();
-    }
+    // clear() bumps the epoch so in-flight jobs discard stale results.
+    tiles_.clear();
 }
 
 GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
@@ -494,16 +495,10 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
 
     TileKey key{gen, page_1b - 1, scale_bucket, tile_x, tile_y};
     // Cache failures per key to avoid a redraw/re-request loop.
-    if (failed_tiles_.contains(key)) return nullptr;
-    if (auto it = tile_map_.find(key); it != tile_map_.end()) {
-        tile_lru_.splice(tile_lru_.begin(), tile_lru_, it->second);
-        return it->second->texture;
-    }
-    if (in_flight_.contains(key)) {
-        return nullptr;
-    }
-    in_flight_.insert(key);
-    const uint64_t epoch = tile_epoch_;
+    if (tiles_.is_failed(key)) return nullptr;
+    if (GdkTexture *cached = tiles_.lookup(key)) return cached;
+    if (tiles_.is_in_flight(key)) return nullptr;
+    const uint64_t epoch = tiles_.begin_request(key);
 
     auto self = shared_from_this();
     pool.post_background([self, key, pe, src_path, epoch, on_ready = std::move(on_ready)]() mutable {
@@ -518,17 +513,19 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
             if (read_zip_entry_bytes(za, pe.zip_index, raw, &read_err)) {
                 if (GdkPixbuf *pb = decode_pixbuf_rgba(raw)) {
                     double zoom = static_cast<double>(key.scale_bucket) / 100.0;
-                    int full_w = bounded_dim(pe.width, zoom);
-                    int full_h = bounded_dim(pe.height, zoom);
-                    int px0 = key.tile_x * kTileSize;
-                    int py0 = key.tile_y * kTileSize;
-                    int px1 = std::min(full_w, px0 + kTileSize);
-                    int py1 = std::min(full_h, py0 + kTileSize);
-                    out_w = px1 - px0;
-                    out_h = py1 - py0;
+                    int full_w = doc_bounded_dim(pe.width, zoom);
+                    int full_h = doc_bounded_dim(pe.height, zoom);
+                    int64_t px0_64 = static_cast<int64_t>(key.tile_x) * kTileSize;
+                    int64_t py0_64 = static_cast<int64_t>(key.tile_y) * kTileSize;
+                    if (px0_64 >= 0 && py0_64 >= 0 && px0_64 < full_w && py0_64 < full_h) {
+                        int px0 = static_cast<int>(px0_64);
+                        int py0 = static_cast<int>(py0_64);
+                        int px1 = std::min(full_w, px0 + kTileSize);
+                        int py1 = std::min(full_h, py0 + kTileSize);
+                        out_w = px1 - px0;
+                        out_h = py1 - py0;
 
-                    if (out_w > 0 && out_h > 0) {
-                        GdkPixbuf *scaled = gdk_pixbuf_scale_simple(pb, full_w, full_h, GDK_INTERP_BILINEAR);
+                        GdkPixbuf *scaled = scale_tile_subrect(pb, full_w, full_h, px0, py0, out_w, out_h);
                         if (scaled) {
                             int stride = gdk_pixbuf_get_rowstride(scaled);
                             const guint8 *src_pix = gdk_pixbuf_get_pixels(scaled);
@@ -537,7 +534,7 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
                             auto *buf = static_cast<unsigned char *>(g_malloc(total));
                             for (int row = 0; row < out_h; ++row) {
                                 std::memcpy(buf + static_cast<size_t>(row) * row_bytes,
-                                            src_pix + static_cast<size_t>(py0 + row) * stride + static_cast<size_t>(px0) * 4,
+                                            src_pix + static_cast<size_t>(row) * stride,
                                             row_bytes);
                             }
                             gbytes = g_bytes_new_take(buf, total);
@@ -556,11 +553,11 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
         WorkerPool::post_main([self, key, gbytes, out_w, out_h, epoch,
                                on_ready = std::move(on_ready)]() mutable {
             // Epoch mismatch: clear_tiles() ran mid-job; discard the stale result.
-            if (epoch != self->tile_epoch_) {
+            if (epoch != self->tiles_.epoch()) {
                 if (gbytes) g_bytes_unref(gbytes);
                 return;
             }
-            self->in_flight_.erase(key);
+            self->tiles_.finish_request(key);
 
             bool ok = gbytes && out_w > 0 && out_h > 0 && key.gen == self->layout_gen();
             if (ok) {
@@ -570,23 +567,14 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
                     ok = false;
                 } else {
                     size_t nbytes = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4;
-                    if (auto old = self->tile_map_.find(key); old != self->tile_map_.end()) {
-                        self->tile_bytes_used_ -= old->second->bytes;
-                        if (old->second->texture) g_object_unref(old->second->texture);
-                        self->tile_lru_.erase(old->second);
-                        self->tile_map_.erase(old);
-                    }
-                    self->tile_lru_.push_front(TileEntry{key, tex, nbytes});
-                    self->tile_map_[key] = self->tile_lru_.begin();
-                    self->tile_bytes_used_ += nbytes;
-                    self->evict_tiles_if_needed();
+                    self->tiles_.insert(key, tex, nbytes);
                 }
             }
             if (gbytes) g_bytes_unref(gbytes);
 
             if (!ok) {
                 // No on_ready on failure: a redraw would re-request this tile immediately.
-                self->failed_tiles_.insert(key);
+                self->tiles_.mark_failed(key);
                 return;
             }
             if (on_ready) on_ready();

@@ -2,15 +2,14 @@
 (import commands :prefix "")
 (import config :prefix "")
 (import log :prefix "")
+(import util :prefix "")
 (defn- cur-buf [] (when-let [fid (frame/window/current) pid (frame/focus/pane fid)]
 (pane/buffer/get pid)))
-(defn- pango-esc [s] (->> (string (or s "")) (string/replace-all "&" "&amp;")
-(string/replace-all "<" "&lt;") (string/replace-all ">" "&gt;")))
 (defn- show-ocr-popover [bid bbox page hdr-label txt] (def pal (theme/palette))
 (def body (if (empty? txt) "(No text recognized)" txt)) (def markup
-(string "<span foreground=\"" (pal :base06) "\"><b>" (pango-esc hdr-label) "</b></span>  "
+(string "<span foreground=\"" (pal :base06) "\"><b>" (util/pango-escape hdr-label) "</b></span>  "
 "<span foreground=\"" (pal :base04) "\">· " (length txt) " chars copied</span>\n\n"
-"<span foreground=\"" (pal :base05) "\">" (pango-esc body) "</span>")) (ui/popover/show bid bbox
+"<span foreground=\"" (pal :base05) "\">" (util/pango-escape body) "</span>")) (ui/popover/show bid bbox
 {:page page :markup true :text markup :max-w 620}))
 (defn- execute-region-ocr [bid p r] (def lang (or (get-opt :ocr-language) "eng"))
 (ui/notification/send :info (string/format "Running OCR region on page %d (%s)..." p lang) {:timeout-ms 1200})

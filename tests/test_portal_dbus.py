@@ -2,6 +2,7 @@
 """Isolated D-Bus portal simulation tests for verso (Tier 1 Desktop, Tier 2 dfiles/NixOS, Tier 3 in-app fallback)."""
 
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -183,6 +184,30 @@ def compile_mock(tmp_dir: Path) -> Path:
     return exe
 
 
+def terminate_process(proc, *, kill: bool = False, timeout: float = 2.0) -> None:
+    """Stop a child and reap it; killing without wait() leaves zombies."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if kill:
+            proc.kill()
+        else:
+            proc.terminate()
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def start_mock(exe: Path, mode: str, bus_name: str, uri: str, env: dict):
     proc = subprocess.Popen(
         [str(exe), mode, bus_name, uri],
@@ -193,19 +218,25 @@ def start_mock(exe: Path, mode: str, bus_name: str, uri: str, env: dict):
     )
     deadline = time.time() + 5.0
     while time.time() < deadline:
+        # readline() on a pipe can block forever; wait for data with a deadline
+        # first so a silent mock cannot stall the whole suite.
+        remaining = max(0.0, deadline - time.time())
+        readable, _, _ = select.select([proc.stdout], [], [], remaining)
+        if not readable:
+            break
         line = proc.stdout.readline().strip()
         if line == "READY":
             return proc
         if proc.poll() is not None:
             err = proc.stderr.read()
             raise RuntimeError(f"Mock exited early: {err}")
-    proc.kill()
+    terminate_process(proc, kill=True)
     raise RuntimeError("Timed out waiting for mock portal READY")
 
 
 def ctl(sock: Path, expr: str, env: dict) -> str:
     res = subprocess.run(
-        [str(BIN), "--no-spawn", "--socket", str(sock), "-e", expr],
+        [str(BIN), "--client", "--socket", str(sock), "-e", expr],
         env=env,
         capture_output=True,
         text=True,
@@ -329,8 +360,8 @@ def main():
         mock_proc = start_mock(
             mock_exe, "impl", "org.freedesktop.impl.portal.desktop.dfiles", sample_cbz.as_uri(), env
         )
-        backends = ctl(verso_sock, "(portal/backend/discover)", env)
-        assert "org.freedesktop.impl.portal.desktop.dfiles" in backends, f"Discovery missed dfiles: {backends}"
+        # The impl-portal backend is selected via portals.conf; no direct
+        # discovery cfun is needed (and portal/backend/discover was removed).
         ctl(verso_sock, "(upscope (var p2-res nil) (portal/file/open {:title \"T2\"} (fn [p] (set p2-res p))) true)", env)
         got2 = wait_val(verso_sock, "p2-res", lambda s: s != "nil", env)
         assert str(sample_cbz) in got2, f"Tier 2 failed: {got2}"
@@ -356,16 +387,9 @@ def main():
         daemon_proc = None
         print("ALL PORTAL D-BUS FALLBACK TESTS PASSED")
     finally:
-        if mock_proc is not None and mock_proc.poll() is None:
-            mock_proc.kill()
-        if daemon_proc is not None and daemon_proc.poll() is None:
-            daemon_proc.kill()
-        if dbus_proc is not None and dbus_proc.poll() is None:
-            dbus_proc.terminate()
-            try:
-                dbus_proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                dbus_proc.kill()
+        terminate_process(mock_proc, kill=True)
+        terminate_process(daemon_proc, kill=True)
+        terminate_process(dbus_proc)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 

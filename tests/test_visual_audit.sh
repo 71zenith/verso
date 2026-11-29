@@ -5,11 +5,6 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT_DIR/build/verso"
 FIXTURES="$ROOT_DIR/build/test_fixtures"
 
-KEEP=0
-if [[ "${1:-}" == "--keep" ]]; then
-    KEEP=1
-fi
-
 TMP_ROOT="$(mktemp -d /tmp/verso-visual-audit-XXXXXX)"
 SOCK="$TMP_ROOT/verso.sock"
 DB="$TMP_ROOT/verso.db"
@@ -29,7 +24,7 @@ DAEMON_PID=""
 
 wait_daemon_ready() {
     for _ in $(seq 1 80); do
-        if "$BIN" --no-spawn --socket "$SOCK" -e "true" >/dev/null 2>&1; then
+        if "$BIN" --client --socket "$SOCK" -e "true" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.05
@@ -40,22 +35,28 @@ wait_daemon_ready() {
 
 cleanup() {
     set +e
-    if [[ -n "${DAEMON_PID}" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
-        "$BIN" --no-spawn --socket "$SOCK" -e "(ipc/daemon/quit)" >/dev/null 2>&1 || true
-        for _ in $(seq 1 30); do
-            kill -0 "$DAEMON_PID" 2>/dev/null || break
-            sleep 0.05
-        done
+    # --daemon is a detaching launcher: its PID exits immediately, so the
+    # launcher PID is not a reliable liveness check for the actual daemon.
+    # Always ask the daemon to quit over its socket, then wait for the
+    # --daemon-child process (and the socket) to disappear.
+    "$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)" >/dev/null 2>&1 || true
+    for _ in $(seq 1 60); do
+        if ! pgrep -f -- "--daemon-child --socket $SOCK" >/dev/null 2>&1 && [[ ! -e "$SOCK" ]]; then
+            break
+        fi
+        sleep 0.05
+    done
+    pkill -9 -f -- "--daemon-child --socket $SOCK" 2>/dev/null || true
+    if [[ -n "${DAEMON_PID}" ]]; then
         kill -9 "$DAEMON_PID" 2>/dev/null || true
+        wait "$DAEMON_PID" 2>/dev/null || true
     fi
-    if [[ "$KEEP" -eq 0 ]]; then
-        rm -rf "$TMP_ROOT"
-    fi
+    rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT
 
 verso_eval() {
-    "$BIN" --no-spawn --socket "$SOCK" -e "$1"
+    "$BIN" --client --socket "$SOCK" -e "$1"
 }
 
 shot() {
@@ -109,22 +110,24 @@ verso_eval "(overlay/session/close)" >/dev/null
 # 03. Circular magnifier over document page
 verso_eval "(do
   (def fid (frame/window/current))
-  (def bid (pane/buffer/get (pane/focus/current)))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (pane/focus/current) bid)
   (doc/navigation/goto bid 1)
   (doc/view/fit bid :fit-width)
   (test/input/pointer bid 360 165)
   (dispatch-key fid \"m\")
   (assert (doc/magnifier/active? bid))
   true)" >/dev/null
-sleep 0.25
 shot "03_magnifier_circle.png"
 verso_eval "(dispatch-key (frame/window/current) \"ESC\")" >/dev/null
 
-# 04. Calibre series-grouped grid (real ~/docs/books/kindle if present, else fixture)
-CAL_OPT="~/docs/books/kindle"
-if [[ ! -f "$HOME/docs/books/Kindle/metadata.db" ]]; then
-    CAL_OPT="$FIXTURES/calibre_mock"
-fi
+# 04. Calibre series-grouped grid (real library if present, else fixture).
+# Match the real directory case-insensitively; use the detected path consistently.
+CAL_OPT=""
+for candidate in "$HOME/docs/books/Kindle" "$HOME/docs/books/kindle"; do
+    if [[ -f "$candidate/metadata.db" ]]; then CAL_OPT="$candidate"; break; fi
+done
+if [[ -z "$CAL_OPT" ]]; then CAL_OPT="$FIXTURES/calibre_mock"; fi
 verso_eval "(upscope
   (var audit-cal-done false)
   (set-opt :calibre-library-path \"$CAL_OPT\")
@@ -137,7 +140,13 @@ for _ in $(seq 1 60); do
     fi
     sleep 0.05
 done
-sleep 0.70
+# Poll for a non-empty library instead of sleeping a fixed render interval.
+for _ in $(seq 1 40); do
+    if [[ "$(verso_eval "(> (length library/items) 0)" 2>/dev/null)" == "true" ]]; then
+        break
+    fi
+    sleep 0.05
+done
 shot "04_calibre_series_grid.png"
 
 echo "[PASS] Captured 4 focused screenshots in $SHOT_DIR"

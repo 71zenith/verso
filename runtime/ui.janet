@@ -9,28 +9,10 @@
 (import log :prefix "")
 (import repl :prefix "")
 (import library :prefix "")
+(import util :prefix "")
 
 (def ui/sidebar-state @{})
 (def ui/zen-state @{})
-
-(defn- pango-escape [s]
-  (->> (string (or s ""))
-       (string/replace-all "&" "&amp;")
-       (string/replace-all "<" "&lt;")
-       (string/replace-all ">" "&gt;")
-       (string/replace-all "\"" "&quot;")))
-
-(defn- valid-markup-color [col fallback]
-  (def c (if (string? col) col ""))
-  (var ok (and (= (length c) 7) (= (c 0) 35)))
-  (when ok
-    (for i 1 7
-      (def ch (c i))
-      (unless (or (and (>= ch 48) (<= ch 57))
-                  (and (>= ch 97) (<= ch 102))
-                  (and (>= ch 65) (<= ch 70)))
-        (set ok false))))
-  (if ok c fallback))
 
 (defn ui/find-active-chapter
   "Return {:idx :title :start :end} for `page` within `toc`, or nil if empty."
@@ -66,7 +48,7 @@
     (when (nil? bid) (return :done nil))
 
     (def pal (theme/palette))
-    (def c (fn [k] (valid-markup-color (get pal k) (get config/default-base16 k "#9a9a9a"))))
+    (def c (fn [k] (util/valid-css-color (get pal k) (get config/default-base16 k "#9a9a9a"))))
     (def btype (buf/state/type bid))
     (def btitle (or (buf/state/title bid) "verso"))
     (def modes-list (mode/list bid))
@@ -105,7 +87,7 @@
     (each m modes-list
       (unless (or (= m :repl-mode) (= m :visual-mode) (= m :caret-mode) (= m :hint-mode)
                   (= m :dark-mode) (= m :sepia-mode)
-                  (= m :library-mode) (= m :pdf-mode) (= m :epub-mode) (= m :comic-mode)
+                  (= m :image-mode) (= m :library-mode) (= m :pdf-mode) (= m :epub-mode) (= m :comic-mode)
                   (= m :log-mode))
         (when-let [spec (get modes/registry m)
                    lbl (spec :modeline)]
@@ -118,11 +100,11 @@
         (= vim-state "VISUAL") (c :base09)
         (= vim-state "HINT") (c :base0E)
         true (c :base05)))
-    (def vim-mk (string "<span foreground=\"" state-col "\" weight=\"bold\">" (pango-escape vim-state) "</span>"))
+    (def vim-mk (string "<span foreground=\"" state-col "\" weight=\"bold\">" (util/pango-escape vim-state) "</span>"))
     (def minor-mk
       (if (empty? minor-badges)
         ""
-        (string sep "<span foreground=\"" (c :base04) "\">" (pango-escape (string/join minor-badges " ")) "</span>")))
+        (string sep "<span foreground=\"" (c :base04) "\">" (util/pango-escape (string/join minor-badges " ")) "</span>")))
 
     (var segs nil)
     (def hfmt (get-opt :headerline-format :default))
@@ -168,12 +150,12 @@
             (when (and sstat (> (get sstat :total 0) 0))
               (array/push right-spans
                           (string "<span foreground=\"" (c :base08) "\" weight=\"bold\">"
-                                  (pango-escape (string (max 1 (get sstat :current 1)) "/" (get sstat :total 0)))
+                                  (util/pango-escape (string (max 1 (get sstat :current 1)) "/" (get sstat :total 0)))
                                   "</span>")))
             (when (not (empty? eta))
-              (array/push right-spans (string "<span foreground=\"" (c :base04) "\">" (pango-escape eta) "</span>")))
-            (array/push right-spans (string "<span foreground=\"" (c :base04) "\">" (pango-escape zoom-part) "</span>"))
-            (array/push right-spans (string "<span foreground=\"" (c :base05) "\">" (pango-escape page-part) "</span>"))
+              (array/push right-spans (string "<span foreground=\"" (c :base04) "\">" (util/pango-escape eta) "</span>")))
+            (array/push right-spans (string "<span foreground=\"" (c :base04) "\">" (util/pango-escape zoom-part) "</span>"))
+            (array/push right-spans (string "<span foreground=\"" (c :base05) "\">" (util/pango-escape page-part) "</span>"))
 
             (if (function? hfmt)
               (let [res (hfmt {:frame-id fid :buf-id bid :title title :chapter chap-title :page p :pages pages})]
@@ -187,7 +169,7 @@
             (when (get ui/sidebar-state fid false)
               (ui/sidebar/set fid :toc toc (if chap (chap :idx) -1)))
 
-            (def major-mk (string "<span foreground=\"" (c :base04) "\" weight=\"bold\">" (pango-escape major) "</span>"))
+            (def major-mk (string "<span foreground=\"" (c :base04) "\" weight=\"bold\">" (util/pango-escape major) "</span>"))
             (set segs
                  @{:left (string major-mk sep vim-mk minor-mk)
                    :center ""
@@ -201,7 +183,7 @@
           (set segs @{:left (string major-mk sep vim-mk minor-mk) :center "" :right "" :markup true})))
       (let [lib-stats (or (library/stats) @{:books 0 :series 0})
             num-span (fn [lbl n col]
-                       (string "<span foreground=\"" (c :base04) "\">" (pango-escape lbl) " </span>"
+                       (string "<span foreground=\"" (c :base04) "\">" (util/pango-escape lbl) " </span>"
                                "<span foreground=\"" col "\" weight=\"bold\">" (string n) "</span>"))
             major (cond
                     is-repl "REPL"
@@ -209,10 +191,9 @@
                     is-library "LIBRARY"
                     (= btitle "*Welcome*") "WELCOME"
                     (= btitle "*Analytics*") "ANALYTICS"
-                    (= btitle "*Calibre*") "CALIBRE"
                     (= btype :canvas) "CANVAS"
                     true "TEXT")
-            major-mk (string "<span foreground=\"" (c :base04) "\" weight=\"bold\">" (pango-escape major) "</span>")
+            major-mk (string "<span foreground=\"" (c :base04) "\" weight=\"bold\">" (util/pango-escape major) "</span>")
             right-mk
             (cond
               is-repl
@@ -227,7 +208,7 @@
               (string/join [(num-span "books" (get lib-stats :books 0) (c :base05))
                             (num-span "series" (get lib-stats :series 0) (c :base0E))] sep)
               true
-              (string "<span foreground=\"" (c :base04) "\">" (pango-escape btitle) "</span>"))]
+              (string "<span foreground=\"" (c :base04) "\">" (util/pango-escape btitle) "</span>"))]
         (cond
           is-repl (ui/headerline/set fid "" "")
           is-logs (ui/headerline/set fid "" "")

@@ -95,6 +95,10 @@ public:
     const std::vector<std::string> &repl_cmd_history() const { return repl_cmd_history_; }
     void set_repl_cmd_history(const std::vector<std::string> &hist);
     void repl_history_move(int delta);
+    void repl_cursor_move(int delta);
+    int repl_cursor_pos() const;
+    int repl_cursor_len() const;
+    std::string repl_entry_text() const;
     void repl_exit_input();
     GtkWidget *create_repl_pane_widget(PaneId pid, BufId bid);
     void set_fullscreen(bool fs);
@@ -161,6 +165,8 @@ private:
     static void on_audio_seek_drag_end(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data);
     static void on_audio_btn_clicked(GtkButton *btn, gpointer user_data);
     static gboolean get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widget, GdkRectangle *alloc, gpointer user_data);
+    struct OverlayRect { int x = 0, y = 0, w = 0, h = 0; };
+    static OverlayRect completion_anchor_rect(GtkWidget *overlay, GtkWidget *popup, GtkWidget *entry);
     static gboolean on_close_request(GtkWindow *win, gpointer user_data);
     static void on_window_destroy(GtkWidget *widget, gpointer user_data);
     static void on_is_active_notify(GObject *obj, GParamSpec *pspec, gpointer user_data);
@@ -181,6 +187,8 @@ private:
     // Destructor sets this to stop "destroy" from scheduling teardown twice.
     bool destroying_ = false;
     guint destroy_idle_id_ = 0;
+    // Coalesces the paired default-width/default-height notifications.
+    guint size_notify_idle_id_ = 0;
     bool topbar_visible_ = true;
     bool modeline_visible_ = true;
     bool fullscreen_ = false;

@@ -108,29 +108,6 @@ static std::string to_hex(const uint8_t *bytes, size_t len) {
     return out;
 }
 
-static int hex_nibble(unsigned char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static JanetBuffer *decode_hex(const uint8_t *s, int32_t len) {
-    JanetBuffer *out = janet_buffer(len / 2 + 1);
-    int hi = -1;
-    for (int32_t i = 0; i < len; ++i) {
-        int v = hex_nibble(s[i]);
-        if (v < 0) continue;
-        if (hi < 0) hi = v;
-        else {
-            janet_buffer_push_u8(out, uint8_t((hi << 4) | v));
-            hi = -1;
-        }
-    }
-    return out;
-}
-
-
 enum class Alphabet : uint8_t { Standard, Url };
 
 static const char *alphabet_str(Alphabet a) {
@@ -143,7 +120,7 @@ static Alphabet parse_alphabet(Janet opts) {
     Janet v = jhelp::opt_field(opts, "alphabet");
     if (janet_checktype(v, JANET_KEYWORD) || janet_checktype(v, JANET_STRING)) {
         std::string s = jhelp::to_std_string(v);
-        if (s == "url" || s == "urlsafe" || s == ":url") return Alphabet::Url;
+        if (s == "url" || s == "urlsafe") return Alphabet::Url;
     }
     return Alphabet::Standard;
 }
@@ -236,9 +213,6 @@ extern "C" Janet cfun_crypto_sha256_ex(int32_t argc, Janet *argv) {
     });
 }
 
-// Reuse crypto_ext's unregistered cfun via extern "C" instead of duplicating it.
-extern "C" Janet cfun_crypto_sha256_file(int32_t argc, Janet *argv);
-
 extern "C" Janet cfun_base64_encode(int32_t argc, Janet *argv) {
     janet_arity(argc, 1, 2);
     JanetByteView bv = janet_getbytes(argv, 0);
@@ -254,13 +228,7 @@ extern "C" Janet cfun_base64_encode(int32_t argc, Janet *argv) {
 extern "C" Janet cfun_base64_decode(int32_t argc, Janet *argv) {
     janet_arity(argc, 1, 2);
     JanetByteView bv = janet_getbytes(argv, 0);
-    Janet opts = argc == 2 ? argv[1] : janet_wrap_nil();
     return jhelp::safe_cfun([&]() -> Janet {
-        Janet v = jhelp::opt_field(opts, "alphabet");
-        std::string name = janet_checktype(v, JANET_NIL) ? "" : jhelp::to_std_string(v);
-        if (name == "hex" || name == ":hex") {
-            return janet_wrap_buffer(decode_hex((const uint8_t *)bv.bytes, bv.len));
-        }
         return janet_wrap_buffer(b64_decode((const uint8_t *)bv.bytes, bv.len));
     });
 }
@@ -270,17 +238,14 @@ const JanetReg crypto_cfuns[] = {
      "SHA-256 as lowercase hex. With STATE (32 raw bytes) uses a custom initial state; "
      "LENGTH-BIAS is added to the message length in the padding field. "
      "Standard SHA-256 when called with just BYTES."},
-    {"hash/sha256-file", cfun_crypto_sha256_file,
-     "(crypto/hash/sha256-file path)\n"
-     "Compute the SHA-256 of a file streamed from disk; returns lowercase hex."},
     {nullptr, nullptr, nullptr},
 };
 
 const JanetReg base64_cfuns[] = {
     {"base64/encode", cfun_base64_encode,     "(encoding/base64/encode bytes &opt {:alphabet :standard|:url :padding bool})\n"
      "Base64 encode; returns a buffer (use `string` for a string)."},
-    {"base64/decode", cfun_base64_decode,     "(encoding/base64/decode str &opt {:alphabet :standard|:url|:hex})\n"
-     "Base64/hex decode; returns a raw byte buffer. Ignores non-alphabet characters."},
+    {"base64/decode", cfun_base64_decode,     "(encoding/base64/decode str &opt {:alphabet :standard|:url})\n"
+     "Base64 decode; returns a raw byte buffer. Ignores non-alphabet characters."},
     {nullptr, nullptr, nullptr},
 };
 

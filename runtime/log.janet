@@ -1,14 +1,17 @@
-# runtime/log.janet — Unified Colorized *Logs* Buffer (font size from :ui-log-font-size)
+# runtime/log.janet — Unified Colorized *Logs* Buffer
 
 (import hooks :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
 (import config :prefix "")
+(import util :prefix "")
 
 (var log/buf-id nil)
 (def log/entries @[])
 (def log/markup-entries @[])
 (def log/max-entries 2000)
+# Rebuild the text buffer in batches instead of on every append once full.
+(def log/trim-batch 200)
 (def log/search-state @{:query "" :idx 0 :count 0 :matches @[]})
 
 (defn log/stats []
@@ -19,12 +22,6 @@
     (when (or (string/find "[ERROR]" line) (string/find "[ERR]" line) (string/find "[FAIL]" line))
       (++ errors)))
   @{:info info :errors errors :total (length log/entries)})
-
-(defn- pango-escape [s]
-  (->> (string (or s ""))
-       (string/replace-all "&" "&amp;")
-       (string/replace-all "<" "&lt;")
-       (string/replace-all ">" "&gt;")))
 
 (defn- format-timestamp [&opt unix-sec]
   (def d (os/date (or unix-sec (os/time)) true))
@@ -55,7 +52,7 @@
       (mode/enable bid :log-mode))))
 
 (defn log/buffer-id []
-  (unless (and log/buf-id (find |(= $ log/buf-id) (buf/lifecycle/list)))
+  (unless (util/buf-alive? log/buf-id)
     (def bid (buf/lifecycle/create :text {:title "*Logs*"
                                 :internal true
                                 :content ""}))
@@ -84,11 +81,11 @@
         true (pal :base05)))
     (def markup
       (string
-        "<span foreground=\"" (pal :base04) "\">[" (pango-escape ts) "]</span> "
-        "<span foreground=\"" lvl-col "\" weight=\"bold\">[" (pango-escape lvl) "]</span> "
-        "<span foreground=\"" msg-col "\">" (pango-escape text-msg) "</span>\n"))
+        "<span foreground=\"" (pal :base04) "\">[" (util/pango-escape ts) "]</span> "
+        "<span foreground=\"" lvl-col "\" weight=\"bold\">[" (util/pango-escape lvl) "]</span> "
+        "<span foreground=\"" msg-col "\">" (util/pango-escape text-msg) "</span>\n"))
     (array/push log/markup-entries markup)
-    (when (> (length log/entries) log/max-entries)
+    (when (> (length log/entries) (+ log/max-entries log/trim-batch))
       (def drop (- (length log/entries) log/max-entries))
       (array/remove log/entries 0 drop)
       (array/remove log/markup-entries 0 drop)
@@ -113,10 +110,6 @@
   (if-let [bid (log/buffer-id)]
     (or (text/content/get bid) "")
     ""))
-
-(defcmd log/clear-all "Clear all entries in *Logs*" []
-  (log/clear)
-  (ui/notification/send :info "Logs cleared" {:timeout-ms 900}))
 
 (defn- log/apply-search [query idx]
   (when-let [bid (log/buffer-id)]

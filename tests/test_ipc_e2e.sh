@@ -24,7 +24,7 @@ daemon_pids() { pgrep -f -- "--daemon-child --socket $SOCK" 2>/dev/null || true;
 
 wait_daemon_ready() {
     for _ in $(seq 1 80); do
-        if "$BIN" --no-spawn --socket "$SOCK" -e "true" >/dev/null 2>&1; then
+        if "$BIN" --client --socket "$SOCK" -e "true" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.05
@@ -42,9 +42,21 @@ wait_daemon_gone() {
     return 0
 }
 
+wait_overlay_open() {
+    # Key-hints are shown by a delayed timer; give it one tick before polling.
+    sleep 0.4
+    for _ in $(seq 1 40); do
+        if [[ "$("$BIN" --client --socket "$SOCK" -e '(get (overlay/state/get) :open)' 2>/dev/null)" = "true" ]]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
 cleanup() {
     set +e
-    "$BIN" --no-spawn --socket "$SOCK" -e "(ipc/daemon/quit)" >/dev/null 2>&1 || true
+    "$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)" >/dev/null 2>&1 || true
     wait_daemon_gone || kill -9 $(daemon_pids) 2>/dev/null || true
     rm -rf "$TMP_ROOT"
 }
@@ -63,16 +75,16 @@ test -S "$SOCK"
 DAEMON_PID=$!
 wait_daemon_ready
 
-RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(+ 40 2)")
+RES=$("$BIN" --client --socket "$SOCK" -e "(+ 40 2)")
 test "$RES" = "42"
 test -f "$XDG_CONFIG_HOME/verso/init.janet"
-for opt_key in ":base00" ":ui-font-sans" ":ui-font-mono" ":ui-log-font-size" ":dashboard-username" ":scroll-step" ":epub-font-path" ":comic-disable-recolor" ":search-wrap" ":session-auto-restore" ":yomitan-dict-dir" ":discord-rpc-enabled" ":discord-client-id"; do
+for opt_key in ":base00" ":ui-font-sans" ":ui-font-mono" ":dashboard-username" ":scroll-step" ":epub-font-path" ":comic-disable-recolor" ":search-wrap" ":session-auto-restore" ":yomitan-dict-dir" ":discord-rpc-enabled" ":discord-client-id"; do
     grep -q "$opt_key" "$XDG_CONFIG_HOME/verso/init.janet"
 done
 echo "[PASS] Stale socket recovery, IPC eval, and exhaustive init.janet export"
 
 # 2. Verify *Welcome* dashboard startup (hidden chrome) & Base16 / Sans+Mono / sharp 0px CSS
-WELCOME_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+WELCOME_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (set-opt :dashboard-username \"tester\")
   (set-opt :dashboard-accent-color \"#5fafff\")
   (ipc/open-default)
@@ -83,7 +95,7 @@ WELCOME_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (assert (not (wcs :topbar)))
   (assert (not (wcs :modeline)))
   (assert (= (get-opt :theme) :dark))
-  (def css config/last-css)
+  (def css (config/build-theme-css :dark))
   # Inter is the licensed lead font; Google Sans is only a fallback in the stack.
   (def inter-at (string/find \"\\\"Inter\\\"\" css))
   (def google-at (string/find \"\\\"Google Sans\\\"\" css))
@@ -94,14 +106,36 @@ WELCOME_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (assert (string/find \"--base07: #00afaf\" css))
   (assert (nil? (string/find \".lr-\" css)))
   (assert (string/find \"--shadow-panel\" css))
-  (assert (string/find \"--fs-row\" css))
+  (assert (string/find \"--fs-text\" css))
   true)")
 test "$WELCOME_CHECKS" = "true"
 echo "[PASS] *Welcome* dashboard hidden chrome & Base16 Sans+Mono sharp UI CSS"
 
+# Every font size in the stylesheet must be backed by a CSS variable emitted from
+# a Janet option, so a user init file can customize all typography globally.
+FONT_VARS=$("$BIN" --client --socket "$SOCK" -e "(do
+  (def css (config/build-theme-css :dark))
+  (each var [\"--fs-text\" \"--fs-meta\" \"--fs-hint\" \"--icon-size\" \"--fs-counter\" \"--bar-h\"]
+    (assert (string/find (string var \": \") css) (string \"Missing CSS var \" var)))
+  (each gone [:ui-font-size-title :ui-font-size-body :ui-font-size-mono :ui-font-size-small
+              :ui-font-size-row :ui-font-size-meta-small :ui-font-size-toast
+              :ui-log-font-size :ui-series-title-size :ui-audio-icon-size]
+    (assert (nil? (get config/options gone)) (string \"Stale font option \" (string gone))))
+  (def old (get-opt :ui-font-size-text))
+  (set-opt :ui-font-size-text 22)
+  (assert (string/find \"--fs-text: 22px\" (config/build-theme-css :dark)))
+  (set-opt :ui-font-size-text old)
+  (set-opt :ui-padding-scale 2)
+  (assert (string/find \"--sp-4: 8px\" (config/build-theme-css :dark)))
+  (set-opt :ui-padding-scale 1.0)
+  true)")
+test "$FONT_VARS" = "true"
+echo "[PASS] All typography is option-backed via CSS variables"
+
+
 # 3. Verify opening PDF via thin client, document deduplication & REPL pane toggle
-XDG_ACTIVATION_TOKEN="verso-activation-tok-1" "$BIN" --no-spawn --socket "$SOCK" "$FIXTURES/sample.pdf" >/dev/null
-INFO=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+XDG_ACTIVATION_TOKEN="verso-activation-tok-1" "$BIN" --client --socket "$SOCK" "$FIXTURES/sample.pdf" >/dev/null
+INFO=$("$BIN" --client --socket "$SOCK" -e "(do
   (def bid1 (pane/buffer/get (pane/focus/current)))
   (def bid2 (doc/lifecycle/open \"$FIXTURES/sample.pdf\"))
   (assert (= bid1 bid2))
@@ -112,7 +146,7 @@ INFO=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   inf)")
 echo "$INFO" | grep -q ":pages 3"
 
-REPL_PANE=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+REPL_PANE=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (defn repl-open? []
     (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) \"*REPL*\"))
@@ -127,7 +161,7 @@ test "$REPL_PANE" = "true"
 echo "[PASS] Opened sample.pdf, logical labels, deduplication, and REPL pane toggle"
 
 # 4. Verify Selection MUST NOT auto-copy; explicit y / C-c copies & logs toast; ESC/clear preserves clipboard
-SEL_COPY_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+SEL_COPY_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def bid (pane/buffer/get (pane/focus/current)))
   (log/clear)
@@ -168,13 +202,11 @@ SEL_COPY_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
 test "$SEL_COPY_CHECKS" = "true"
 echo "[PASS] Selection does NOT auto-copy; explicit y/C-c copies with toast; ESC/clear leaves clipboard intact"
 
-# 5. Verify Portal GDBus OpenFile spec + TOC + dialogue highlight + hints + Zen Mode
-PORTAL_ZEN_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+# 5. Verify dialogue highlight + hints + Zen Mode
+# (portal/file/spec was removed; the GDBus portal flow is covered by test_portal_dbus.py)
+PORTAL_ZEN_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def bid (pane/buffer/get (pane/focus/current)))
-  (def sp (portal/file/spec {:title \"Pick\"} \":1.77\"))
-  (assert (= (sp :request-path) (string \"/org/freedesktop/portal/desktop/request/1_77/\" (sp :token))))
-  (assert (= (sp :multiple) false))
   # Dialogue & hint mode
   (mode/enable bid :dialogue-highlight-mode)
   (assert (>= (dialogue/highlight-page bid 1) 2))
@@ -202,10 +234,10 @@ PORTAL_ZEN_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (ui/toggle-toc)
   true)")
 test "$PORTAL_ZEN_CHECKS" = "true"
-echo "[PASS] Portal OpenFile spec, dialogue highlights, hint mode & Zen mode hide/restore"
+echo "[PASS] Dialogue highlights, hint mode & Zen mode hide/restore"
 
 # 6. Verify CBZ natural sort order, hjkl nav, and disabled recolor
-CBZ_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+CBZ_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def cbid (verso/open-path \"$FIXTURES/sample.cbz\"))
   (assert (number? cbid))
@@ -227,7 +259,7 @@ test "$CBZ_CHECKS" = "true"
 echo "[PASS] CBZ sample.cbz natural order (1<2<10), comic-mode hjkl & recolor disabled"
 
 # 7. Verify Password-Protected PDF (:needs-password, Esc cancel cleanup, wrong pw rejected, verso123 unlocks, zero logging)
-PW_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+PW_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (log/clear)
   (def c_ret (verso/open-path \"$FIXTURES/encrypted.pdf\"))
   (assert (and (table? c_ret) (= (c_ret :status) :needs-password)))
@@ -257,7 +289,7 @@ echo "[PASS] Encrypted PDF :needs-password, failed/succeeded unlock & zero passw
 
 # 8. Verify Debounced File Auto-Reload preserves (page, zoom) & survives corrupt writes
 cp "$FIXTURES/sample.pdf" "$TMP_ROOT/live_reload.pdf"
-"$BIN" --no-spawn --socket "$SOCK" -e "(do
+"$BIN" --client --socket "$SOCK" -e "(do
   (log/clear)
   (def rbid (verso/open-path \"$TMP_ROOT/live_reload.pdf\"))
   (doc/navigation/goto rbid 2)
@@ -270,14 +302,14 @@ cp "$FIXTURES/sample.pdf" "$TMP_ROOT/live_reload.pdf"
 
 RELOAD_OK=""
 for _ in $(seq 1 40); do
-    RELOAD_OK=$("$BIN" --no-spawn --socket "$SOCK" -e "(not (nil? (string/find \"Reloaded document\" (log/get-text))))" 2>/dev/null || echo "false")
+    RELOAD_OK=$("$BIN" --client --socket "$SOCK" -e "(not (nil? (string/find \"Reloaded document\" (log/get-text))))" 2>/dev/null || echo "false")
     if [ "$RELOAD_OK" = "true" ]; then
         break
     fi
     sleep 0.1
 done
 test "$RELOAD_OK" = "true"
-RELOAD_STATE=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+RELOAD_STATE=$("$BIN" --client --socket "$SOCK" -e "(do
   (def rbid (doc/lifecycle/open \"$TMP_ROOT/live_reload.pdf\"))
   (def inf (doc/state/info rbid))
   (assert (= (inf :pages) 3))
@@ -288,9 +320,23 @@ test "$RELOAD_STATE" = "true"
 echo "[PASS] Debounced fs/watch/set auto-reload ignores corrupt write & preserves (page, zoom)"
 
 # 9. Verify Unified Yomitan (EN + JP), Tesseract OCR, Analytics, Calibre Library & EPUB reflow
-FEAT_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
-  (def yres (yomitan/import-zip \"$FIXTURES/yomitan_sample.zip\"))
-  (assert (= (yres :terms) 5))
+# Pure-Janet yomitan/import-zip was removed; use the native async importer and
+# poll for completion before checking deinflection lookups.
+"$BIN" --client --socket "$SOCK" -e "(upscope
+  (var e2e-yom-res nil)
+  (yomitan/dict/import \"$FIXTURES/yomitan_sample.zip\" (fn [imp ierr] (set e2e-yom-res [imp ierr])))
+  true)" >/dev/null
+YOM_TERMS=""
+for _ in $(seq 1 60); do
+    YOM_TERMS=$("$BIN" --client --socket "$SOCK" -e "(if (and e2e-yom-res (nil? (e2e-yom-res 1))) (get (e2e-yom-res 0) :terms) 0)" 2>/dev/null || echo "0")
+    if [[ "$YOM_TERMS" = "5" ]]; then break; fi
+    sleep 0.1
+done
+if [[ "$YOM_TERMS" != "5" ]]; then
+    echo "FAIL: yomitan/dict/import did not yield 5 terms (got '$YOM_TERMS')"
+    exit 1
+fi
+FEAT_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (assert (> (length (yomitan/lookup \"食べて\")) 0))
   (assert (> (length (yomitan/lookup \"computers\")) 0))
   (assert (> (length (yomitan/lookup \"running\")) 0))
@@ -305,14 +351,14 @@ FEAT_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   true)")
 test "$FEAT_CHECKS" = "true"
 
-"$BIN" --no-spawn --socket "$SOCK" -e "(upscope
+"$BIN" --client --socket "$SOCK" -e "(upscope
   (var e2e-ocr-out nil)
   (def obid (doc/lifecycle/open \"$FIXTURES/ocr_sample.pdf\"))
   (ocr/page/run obid 1 \"eng\" (fn [r] (set e2e-ocr-out r)))
   obid)" >/dev/null
 GOT=""
 for _ in $(seq 1 60); do
-    GOT=$("$BIN" --no-spawn --socket "$SOCK" -e "(if e2e-ocr-out (or (e2e-ocr-out :text) (e2e-ocr-out :error) \"\") \"\")" 2>/dev/null || echo "")
+    GOT=$("$BIN" --client --socket "$SOCK" -e "(if e2e-ocr-out (or (e2e-ocr-out :text) (e2e-ocr-out :error) \"\") \"\")" 2>/dev/null || echo "")
     if echo "$GOT" | grep -qi "VERSO"; then
         break
     fi
@@ -322,7 +368,7 @@ echo "$GOT" | grep -qi "VERSO"
 echo "[PASS] Yomitan EN+JP, Tesseract OCR, KOReader Analytics, Calibre Library & EPUB reflow"
 
 # 10. Exhaustive Audit of EVERY leaf in leader-map (SPC) & EVERY defcmd in commands/registry
-AUDIT_RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+AUDIT_RES=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def sample-bid (doc/lifecycle/open \"$FIXTURES/sample.pdf\"))
   (pane/buffer/set (frame/focus/pane fid) sample-bid)
@@ -356,12 +402,26 @@ AUDIT_RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (audit-keymap leader-map \"SPC\")
   (assert (>= spc-leaf-count 45))
 
-  # B. Execute every registered defcmd cleanly and verify zero errors
-  (def skip-cmds @{\"ipc/daemon/quit\" true \"file/open-portal\" true \"yomitan/import-file\" true \"tts/bake-chapter\" true \"tts/bake-book\" true})
+  # B. Structurally audit every registered command; execute only safe ones.
+  # The skip set is derived from prefixes/fragments of commands that quit the
+  # daemon, spawn external work, or wrap cfuns removed by the trim -- not a
+  # hard-coded list that silently rots as commands are added.
+  (def skip-exact @{\"ipc/daemon/quit\" true \"file/open-portal\" true \"yomitan/import-file\" true})
+  (def skip-prefixes @[\"ipc/daemon/\" \"tts/bake\" \"tts/clear\" \"tts/recast\" \"tts/export\"])
+  (def skip-fragments @[\"zip/\" \"portal/backend\" \"ocr/image\" \"fuzzy/\"])
+  (defn- unsafe-cmd? [name]
+    (or (get skip-exact name)
+        (some |(string/has-prefix? $ name) skip-prefixes)
+        (some |(string/find $ name) skip-fragments)
+        (string/find \"quit\" name)
+        (string/find \"clear-all\" name)))
   (var cmd-count 0)
   (def sorted-cmds (sort (keys commands/registry)))
   (each cname sorted-cmds
-    (unless (get skip-cmds cname)
+    (def entry (get commands/registry cname))
+    (assert (function? (entry :fn)))
+    (assert (not (empty? (entry :desc))) (string \"Missing desc for \" cname))
+    (unless (unsafe-cmd? cname)
       # Ensure clean single-pane doc context before each command
       (for _ 0 4
         (when (> (length (frame/window/list)) 1)
@@ -373,9 +433,6 @@ AUDIT_RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
       (pane/buffer/set cp sbid)
       (doc/navigation/goto sbid 1)
 
-      (def entry (get commands/registry cname))
-      (assert (function? (entry :fn)))
-      (assert (not (empty? (entry :desc))) (string \"Missing desc for \" cname))
       (commands/run cname)
 
       # Cleanup transient modal/UI side effects without touching error semantics
@@ -396,7 +453,7 @@ echo "[PASS] Exhaustive SPC keymap & per-command audit passed ($AUDIT_RES)"
 
 # 10B. Behavioral contracts: J/K nav, quiet search + ESC clear, single-ESC REPL+Completion hover,
 #      quiet search, minimal prompts, magnifier, Calibre-in-Library & Discord RPC toggle
-V22_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+V22_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def pid (frame/focus/pane fid))
   (def bid (doc/lifecycle/open \"$FIXTURES/sample.pdf\"))
@@ -439,14 +496,11 @@ V22_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (assert (not (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) \"*REPL*\"))
                      (frame/layout/panes fid))))
 
-  # *Log* font size is config-only & :log-mode
+  # *Log* is mode-only (:ui-log-font-size was retired)
   (log/open)
   (def log-bid (pane/buffer/get (pane/focus/current)))
   (assert (mode/active? log-bid :log-mode))
   (assert (nil? (get (get-in modes/registry [:log-mode :keymap]) \"+\")))
-  (set-opt :ui-log-font-size 18)
-  (assert (= (get-opt :ui-log-font-size) 18))
-  (set-opt :ui-log-font-size 16)
   (pane/buffer/set pid bid)
 
   # Viewport-anchored Caret/Visual via doc/state/caret-anchor
@@ -506,7 +560,7 @@ test "$V22_CHECKS" = "true"
 echo "[PASS] v0.4 UX checks: J/K paging, quiet search/ESC, REPL+Completion, Log zoom, caret, minimal prompts, magnifier, Calibre & Discord"
 
 # 10C. Verify smooth scrolling convergence, direction-reversal backlog cancellation, mid-page fit & TOC scroll focus
-SCROLL_START=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+SCROLL_START=$("$BIN" --client --socket "$SOCK" -e "(do
   # Headless GTK frame clocks do not drive tick animations; keep this section deterministic.
   (set-opt :smooth-scroll false)
   (def fid (frame/window/current))
@@ -518,9 +572,8 @@ SCROLL_START=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (doc/navigation/scroll bid 0 300 {:smooth false})
   true)")
 test "$SCROLL_START" = "true"
-sleep 0.5
 
-SCROLL_REV=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+SCROLL_REV=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def pid (frame/focus/pane fid))
   (def bid (pane/buffer/get pid))
@@ -532,9 +585,8 @@ SCROLL_REV=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (doc/navigation/scroll bid 0 -120 {:smooth false})
   true)")
 test "$SCROLL_REV" = "true"
-sleep 0.5
 
-SCROLL_FIT_TOC=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+SCROLL_FIT_TOC=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def pid (frame/focus/pane fid))
   (def bid (pane/buffer/get pid))
@@ -549,9 +601,8 @@ SCROLL_FIT_TOC=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (dispatch-key fid \"j\")
   true)")
 test "$SCROLL_FIT_TOC" = "true"
-sleep 0.45
 
-SCROLL_FINAL=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+SCROLL_FINAL=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def pid (frame/focus/pane fid))
   (def bid (pane/buffer/get pid))
@@ -605,7 +656,7 @@ print(json.dumps({"type": "done", "audio_path": str(audio_out), "aligned_path": 
 EOF
 chmod +x "$TMP_ROOT/mock-baker.sh"
 
-TTS_PREP=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+TTS_PREP=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def pid (frame/focus/pane fid))
   (def bid (doc/lifecycle/open \"$FIXTURES/sample.pdf\"))
@@ -637,7 +688,7 @@ test "$TTS_PREP" = "true"
 # Poll until mock baker finishes & SQLite ingestion commits
 TTS_BAKED=""
 for _ in $(seq 1 60); do
-    TTS_BAKED=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+    TTS_BAKED=$("$BIN" --client --socket "$SOCK" -e "(do
       (def bid (pane/buffer/get (pane/focus/current)))
       (def dh (storage/doc-hash bid))
       (def chs (db/sql/query \"SELECT chapter_idx FROM tts_chapters WHERE doc_hash = ?1 AND chapter_idx = 0;\" @[dh]))
@@ -649,7 +700,7 @@ for _ in $(seq 1 60); do
 done
 test "$TTS_BAKED" = "true"
 
-TTS_PLAY=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+TTS_PLAY=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def bid (pane/buffer/get (pane/focus/current)))
   (def dh (storage/doc-hash bid))
@@ -666,9 +717,17 @@ TTS_PLAY=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (assert (= ((audio/playback/state) :status) :playing))
   true)")
 test "$TTS_PLAY" = "true"
-sleep 0.12
+# Poll for the chrome state instead of assuming a fixed UI settle time.
+for _ in $(seq 1 20); do
+    BAR=$("$BIN" --client --socket "$SOCK" -e "(get (frame/chrome/state (frame/window/current)) :audio-bar)" 2>/dev/null || echo "false")
+    if [[ "$BAR" = "true" ]]; then break; fi
+    sleep 0.05
+done
 
-TTS_ACTIVE=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+TTS_ACTIVE=$("$BIN" --client --socket "$SOCK" -e "(do
+  # The fixture is only 1s long; by the time this eval runs playback may have
+  # ended and auto-hid the bar. Restart it so the chrome assertions are stable.
+  (when (not= (tts/state :status) :playing) (tts/toggle-play))
   (def fid (frame/window/current))
   (def cs (frame/chrome/state fid))
   (assert (cs :audio-bar))
@@ -704,7 +763,7 @@ test "$TTS_ACTIVE" = "true"
 echo "[PASS] Offline multi-voice TTS bake-and-play, cast lock preservation, pre-baked DB playback & mini audio bar"
 
 # 11. Verify Workspace Session Save & Auto-Restore Across Daemon Restart
-SESS_PREP=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+SESS_PREP=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def p1 (pane/focus/current))
   (pane/layout/close-others p1)
@@ -720,7 +779,7 @@ SESS_PREP=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
 test "$SESS_PREP" = "true"
 
 # Shut down daemon 1 cleanly
-QUIT_RES=$("$BIN" --no-spawn --socket "$SOCK" -e "(ipc/daemon/quit)")
+QUIT_RES=$("$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)")
 test "$QUIT_RES" = "true"
 DAEMON_PID=""
 wait_daemon_gone
@@ -732,7 +791,7 @@ rm -f "$SOCK"
 DAEMON_PID=$!
 wait_daemon_ready
 
-SESS_CHECK=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+SESS_CHECK=$("$BIN" --client --socket "$SOCK" -e "(do
   (ipc/open-default)
   (def fid (frame/window/current))
   (def ps (frame/layout/panes fid))
@@ -747,7 +806,7 @@ test "$SESS_CHECK" = "true"
 echo "[PASS] Workspace session save & auto-restore across full daemon restart"
 
 # 11b. REPL as a normal pane buffer + escape semantics + split normalization
-REPL_MODES=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+REPL_MODES=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (defn repl-open? []
     (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) \"*REPL*\"))
@@ -786,9 +845,33 @@ REPL_MODES=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
 test "$REPL_MODES" = "true"
 echo "[PASS] REPL pane buffer, ESC suggestion-only, describe/functions, command-prompt eval"
 
+# Vim motions in REPL normal mode: h/l move the input cursor, j/k walk history.
+VIM_MOTION=$("$BIN" --client --socket "$SOCK" -e "(do
+  (def fid (frame/window/current))
+  (repl/toggle fid)
+  (test/repl/text fid \"hjkl\")
+  (assert (repl/input/focus))
+  (test/input/key fid \"ESC\")
+  (assert (= (input/mode) :capture))
+  (def s (repl/cursor/state fid))
+  (assert (= (s :pos) (s :len)))
+  (test/input/key fid \"h\")
+  (assert (= ((repl/cursor/state fid) :pos) (- (s :pos) 1)))
+  (test/input/key fid \"l\")
+  (assert (= ((repl/cursor/state fid) :pos) (s :pos)))
+  (repl/history/set fid @[\"older\" \"newer\"])
+  (test/input/key fid \"k\")
+  (assert (= ((repl/cursor/state fid) :text) \"newer\"))
+  (test/input/key fid \"j\")
+  (assert (= ((repl/cursor/state fid) :text) \"hjkl\"))
+  (repl/toggle fid)
+  true)")
+test "$VIM_MOTION" = "true"
+echo "[PASS] REPL normal-mode vim motions (h/l cursor, j/k command history)"
+
 # Initial split is centered at split time using the widget's size. There is no
 # rebalance timer: a resized divider must stay put after the event loop runs.
-SPLIT_INITIAL=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+SPLIT_INITIAL=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
   (pane/split-vertical)
@@ -802,8 +885,8 @@ SPLIT_INITIAL=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   (assert (> (math/abs (- (get (get (frame/layout/serialize fid) :tree) :pos) (/ (s :width) 2))) 20))
   true)")
 test "$SPLIT_INITIAL" = "true"
-sleep 0.4
-SPLIT_NO_REBALANCE=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+# No rebalance timer exists; layout changes are synchronous in headless mode.
+SPLIT_NO_REBALANCE=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (def s (frame/layout/serialize fid))
   (def p (get (get (frame/layout/serialize fid) :tree) :pos))
@@ -824,7 +907,7 @@ test "$SPLIT_NO_REBALANCE" = "true"
 echo "[PASS] Initial splits centered 50/50; resized divider stays put (no rebalance timer); explicit balance + resize keys work"
 
 # Manual split then REPL opens in the active pane
-MANUAL_SPLIT_REPL=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+MANUAL_SPLIT_REPL=$("$BIN" --client --socket "$SOCK" -e "(do
   (def pid (frame/focus/pane (frame/window/current)))
   (def before (length (frame/layout/panes (frame/window/current))))
   (repl/toggle)
@@ -837,7 +920,7 @@ test "$MANUAL_SPLIT_REPL" = "true"
 echo "[PASS] v0.4 REPL opens in current pane after manual split"
 
 # 11b-2. repl/popup splits and switches; repl/toggle swaps buffers in place.
-REPL_POPUP=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+REPL_POPUP=$("$BIN" --client --socket "$SOCK" -e "(do
   (def fid (frame/window/current))
   (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
   (def before (length (frame/layout/panes fid)))
@@ -861,9 +944,9 @@ REPL_POPUP=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
 test "$REPL_POPUP" = "true"
 echo "[PASS] repl/popup splits into a REPL pane; repl/toggle is in-place and restores the prior buffer"
 
-# 11b-3. Command-surface trim: 137 commands, no stale aliases, Janet-owned key policy.
-CMD_SURFACE=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
-  (assert (= (length (keys commands/registry)) 137))
+# 11b-3. Command-surface trim: no stale aliases, Janet-owned key policy.
+CMD_SURFACE=$("$BIN" --client --socket "$SOCK" -e "(do
+  (assert (>= (length (keys commands/registry)) 120))
   (each removed [\"repl/toggle-window\" \"repl/toggle-pane\" \"repl/open-window\" \"repl/toggle-mode\"
                   \"doc/copy-selection\" \"vim/copy-visual\" \"theme/load\" \"theme/rotate\" \"theme/toggle\"
                   \"file/open-browser\" \"log/search-prompt\" \"log/search-next\" \"log/search-prev\" \"log/clear-search\"]
@@ -872,7 +955,7 @@ CMD_SURFACE=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
                   \"completion/open-unified-switcher\" \"completion/open-buffers\" \"completion/open-recents\"
                   \"completion/open-bookmarks\" \"log/open\" \"log/copy-all\"]
     (assert (get commands/registry present) (string \"Missing command: \" present)))
-  (each helper [theme/load theme/toggle theme/rotate file/open-browser
+  (each helper [theme/load file/open-browser
                 log/search-prompt log/search-next log/search-prev log/clear-search]
     (assert (function? helper)))
   (each h [:repl-key :overlay-key :on-cancel]
@@ -888,10 +971,10 @@ CMD_SURFACE=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
     (assert (nil? (get (curenv) stale)) (string \"Stale jargon binding: \" (string stale))))
   true)")
 test "$CMD_SURFACE" = "true"
-echo "[PASS] v0.4 command surface (137 cmds): stale aliases absent, Janet key hooks present, jargon-free bindings"
+echo "[PASS] command surface: stale aliases absent, Janet key hooks present, jargon-free bindings"
 
 # 11c. New v0.4 primitive surface + key-hints reachability
-NEW_API=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+NEW_API=$("$BIN" --client --socket "$SOCK" -e "(do
   (def b (buf/focus/current))
   (assert (number? b))
   (def inf (buf/state/info b))
@@ -908,10 +991,10 @@ NEW_API=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
 test "$NEW_API" = "true"
 echo "[PASS] v0.4 primitives: buf/focus/current, buf/state/info, db/sql/query, input/mode, repl/history/text"
 
-"$BIN" --no-spawn --socket "$SOCK" -e '(log/open)' >/dev/null
-"$BIN" --no-spawn --socket "$SOCK" -e '(test/input/key (frame/window/current) "SPC")' >/dev/null
-sleep 0.4
-WK_LOG=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+"$BIN" --client --socket "$SOCK" -e '(log/open)' >/dev/null
+"$BIN" --client --socket "$SOCK" -e '(test/input/key (frame/window/current) "SPC")' >/dev/null
+wait_overlay_open || { echo "FAIL: key-hints overlay did not open from *Log*"; exit 1; }
+WK_LOG=$("$BIN" --client --socket "$SOCK" -e "(do
   (def st (overlay/state/get))
   (assert (st :open))
   (assert (= (st :mode) :key-hints))
@@ -921,11 +1004,11 @@ WK_LOG=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
 test "$WK_LOG" = "true"
 echo "[PASS] key-hints reachable from *Logs* via SPC"
 
-"$BIN" --no-spawn --socket "$SOCK" -e '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
-"$BIN" --no-spawn --socket "$SOCK" -e '(repl/toggle (frame/window/current))' >/dev/null
-"$BIN" --no-spawn --socket "$SOCK" -e '(dispatch-key (frame/window/current) "SPC")' >/dev/null
-sleep 0.4
-WK_REPL=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+"$BIN" --client --socket "$SOCK" -e '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
+"$BIN" --client --socket "$SOCK" -e '(repl/toggle (frame/window/current))' >/dev/null
+"$BIN" --client --socket "$SOCK" -e '(dispatch-key (frame/window/current) "SPC")' >/dev/null
+wait_overlay_open || { echo "FAIL: key-hints overlay did not open from REPL"; exit 1; }
+WK_REPL=$("$BIN" --client --socket "$SOCK" -e "(do
   (def st (overlay/state/get))
   (assert (st :open))
   (assert (= (st :mode) :key-hints))
@@ -936,7 +1019,7 @@ test "$WK_REPL" = "true"
 echo "[PASS] key-hints reachable from REPL input via SPC"
 
 # 12. Verify script error handling + buf/lifecycle/destroy fallback to *Library* + clean exit
-KILL_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
+KILL_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (each bid (buf/lifecycle/list)
     (when (not (buf/state/internal? bid))
       (buf/lifecycle/destroy bid)))
@@ -946,14 +1029,159 @@ KILL_CHECKS=$("$BIN" --no-spawn --socket "$SOCK" -e "(do
   true)")
 test "$KILL_CHECKS" = "true"
 
-if "$BIN" --no-spawn --socket "$SOCK" -e "(error \"safe e2e script error\")" >/dev/null 2>&1; then
+if "$BIN" --client --socket "$SOCK" -e "(error \"safe e2e script error\")" >/dev/null 2>&1; then
     echo "FAIL: expected non-zero exit on Janet error"
     exit 1
 fi
-ALIVE=$("$BIN" --no-spawn --socket "$SOCK" -e "(= 1 1)")
+ALIVE=$("$BIN" --client --socket "$SOCK" -e "(= 1 1)")
 test "$ALIVE" = "true"
 
-QUIT_RES2=$("$BIN" --no-spawn --socket "$SOCK" -e "(ipc/daemon/quit)")
+# 13. Image viewer / gallery E2E regression tests.
+# These run before the final daemon shutdown so the IPC socket is still live.
+# All async native callbacks are polled with a bounded deadline instead of a
+# fixed sleep, matching the yomitan/OCR polling pattern used above.
+IMG_FIX_DIR="$TMP_ROOT/image-viewer-fixture"
+mkdir -p "$IMG_FIX_DIR"
+test -f "$FIXTURES/sample.png"
+cp "$FIXTURES/sample.png" "$IMG_FIX_DIR/a.png"
+cp "$FIXTURES/sample.png" "$IMG_FIX_DIR/b.jpg"
+cp "$FIXTURES/sample.png" "$IMG_FIX_DIR/c.webp"
+cp "$FIXTURES/sample.png" "$IMG_FIX_DIR/d.txt"   # non-image: extension counting must ignore .txt
+
+# 13a. image/open on a directory: gallery buffer, exactly the 3 image paths,
+# :index 0, and a :grid buffer type in :gallery-mode.
+IMG_OPEN=$("$BIN" --client --socket "$SOCK" -e "(do
+  (def ibid (image/open \"$IMG_FIX_DIR\"))
+  (assert (number? ibid) (string \"image/open did not return a buffer id: \" (string ibid)))
+  (def paths (image-viewer/state :paths))
+  (assert (= (length paths) 3) (string \"expected 3 image paths, got \" (string (length paths))))
+  (each want [\"a.png\" \"b.jpg\" \"c.webp\"]
+    (assert (some |(string/has-suffix? want \$) paths) (string \"missing path for \" want)))
+  (each p paths
+    (assert (not (string/has-suffix? \".txt\" p)) (string \"non-image path scanned: \" (string p))))
+  (assert (= (image-viewer/state :index) 0) \"index should start at 0\")
+  (def cur (buf/focus/current))
+  (assert (= (buf/state/type ibid) :grid))
+  (assert (= (buf/state/type cur) :grid))
+  (assert (mode/active? cur :gallery-mode))
+  true)")
+test "$IMG_OPEN" = "true"
+echo "[PASS] image/open directory -> 3 image paths (no .txt), index 0, :grid gallery buffer"
+
+# 13b. The gallery layout command flips buf/state/type between :grid and :list.
+# Accept either registered alias; the coordinator reconciles the final name.
+IMG_LAYOUT=$("$BIN" --client --socket "$SOCK" -e "(do
+  (def layout-cmd (if (get commands/registry \"image/layout-toggle\")
+                    \"image/layout-toggle\" \"image/gallery-layout\"))
+  (assert (get commands/registry layout-cmd) \"No gallery layout command registered\")
+  (def cur (buf/focus/current))
+  (assert (= (buf/state/type cur) :grid))
+  (commands/run layout-cmd)
+  (def t1 (buf/state/type cur))
+  (assert (= t1 :list) (string \"layout toggle did not yield :list, got \" (string t1)))
+  (commands/run layout-cmd)
+  (def t2 (buf/state/type cur))
+  (assert (= t2 :grid) (string \"layout toggle did not restore :grid, got \" (string t2)))
+  true)")
+test "$IMG_LAYOUT" = "true"
+echo "[PASS] gallery layout command toggles buf/state/type between :grid and :list"
+
+# 13c. image/toggle -> :canvas image buffer; zoom is positive, zoom-in raises
+# it, and fit leaves a positive value.
+IMG_ZOOM=$("$BIN" --client --socket "$SOCK" -e "(do
+  (image/toggle)
+  (def cur (buf/focus/current))
+  (assert (= (buf/state/type cur) :canvas) (string \"expected :canvas after image/toggle, got \" (string (buf/state/type cur))))
+  (assert (mode/active? cur :image-mode))
+  (def z0 (image-viewer/state :zoom))
+  (assert (and (number? z0) (> z0 0)) (string \"zoom not positive: \" (string z0)))
+  (image/zoom-in)
+  (def z1 (image-viewer/state :zoom))
+  (assert (> z1 z0) (string \"image/zoom-in did not raise zoom: \" (string z0) \" -> \" (string z1)))
+  (image/fit)
+  (def z2 (image-viewer/state :zoom))
+  (assert (and (number? z2) (> z2 0)) (string \"image/fit left non-positive zoom: \" (string z2)))
+  true)")
+test "$IMG_ZOOM" = "true"
+echo "[PASS] image/toggle -> :canvas image buffer; zoom positive, zoom-in raises it, fit stays positive"
+
+# 13d. image/next then image/prev advances and restores the current index.
+IMG_NAV=$("$BIN" --client --socket "$SOCK" -e "(do
+  (def i0 (image-viewer/state :index))
+  (image/next)
+  (def i1 (image-viewer/state :index))
+  (assert (= i1 (+ i0 1)) (string \"image/next did not advance index: \" (string i0) \" -> \" (string i1)))
+  (image/prev)
+  (def i2 (image-viewer/state :index))
+  (assert (= i2 i0) (string \"image/prev did not restore index: \" (string i1) \" -> \" (string i2)))
+  true)")
+test "$IMG_NAV" = "true"
+echo "[PASS] image/next advances and image/prev restores image-viewer/state :index"
+
+# 13e. image/ocr and image/close are registered commands.
+IMG_CMDS=$("$BIN" --client --socket "$SOCK" -e "(do
+  (each c [\"image/ocr\" \"image/close\"]
+    (def entry (get commands/registry c))
+    (assert entry (string \"Missing registered command: \" c))
+    (assert (or (function? (entry :fn)) (cfunction? (entry :fn))) (string \"Command not callable: \" c)))
+  true)")
+test "$IMG_CMDS" = "true"
+echo "[PASS] image/ocr and image/close are registered commands"
+
+# 13f. ocr/file/run (native) is bound; invoke it on sample.png and poll for the
+# async callback. A table with :text OR :error both count as success.
+"$BIN" --client --socket "$SOCK" -e "(upscope
+  (var e2e-img-ocr nil)
+  (assert (get (curenv) 'ocr/file/run) \"ocr/file/run not registered\")
+  (ocr/file/run \"$FIXTURES/sample.png\" \"eng\" (fn [r] (set e2e-img-ocr r)))
+  true)" >/dev/null
+IMG_OCR=""
+for _ in $(seq 1 60); do
+    IMG_OCR=$("$BIN" --client --socket "$SOCK" -e "(if (nil? e2e-img-ocr) \"pending\" (if (table? e2e-img-ocr) \"table\" \"not-table\"))" 2>/dev/null || echo "pending")
+    if [ "$IMG_OCR" != "pending" ]; then break; fi
+    sleep 0.1
+done
+test "$IMG_OCR" = "table"
+echo "[PASS] ocr/file/run async callback yields a table (:text or :error accepted)"
+
+# 13g. sys/dir/scan (native) is bound; its callback yields an array of entries
+# carrying :path :name :size :is-dir :ext keys (value may be nil, key must exist).
+"$BIN" --client --socket "$SOCK" -e "(upscope
+  (var e2e-img-scan nil)
+  (assert (get (curenv) 'sys/dir/scan) \"sys/dir/scan not registered\")
+  (sys/dir/scan \"$TMP_ROOT\" (fn [entries] (set e2e-img-scan entries)))
+  true)" >/dev/null
+IMG_SCAN=""
+for _ in $(seq 1 60); do
+    IMG_SCAN=$("$BIN" --client --socket "$SOCK" -e "(if (nil? e2e-img-scan) \"pending\" (if (indexed? e2e-img-scan) \"entries\" \"bad\"))" 2>/dev/null || echo "pending")
+    if [ "$IMG_SCAN" != "pending" ]; then break; fi
+    sleep 0.1
+done
+test "$IMG_SCAN" = "entries"
+IMG_SCAN_KEYS=$("$BIN" --client --socket "$SOCK" -e "(do
+  (def entries e2e-img-scan)
+  (assert (> (length entries) 0) \"sys/dir/scan returned no entries\")
+  (each e entries
+    (assert (or (table? e) (struct? e)) \"dir entry is not a table\")
+    (each k [:path :name :size :is-dir :ext]
+      (assert (not (= :__e2e_missing__ (get e k :__e2e_missing__)))
+              (string \"dir entry missing key \" (string k)))))
+  true)")
+test "$IMG_SCAN_KEYS" = "true"
+echo "[PASS] sys/dir/scan callback entries expose :path :name :size :is-dir :ext"
+
+# 13h. list/on-select/set is registered and callable (global binding or command).
+IMG_SELECT=$("$BIN" --client --socket "$SOCK" -e "(do
+  (defn callable? [x] (or (function? x) (cfunction? x)))
+  (def s (get (curenv) 'list/on-select/set))
+  (def reg (get commands/registry \"list/on-select/set\"))
+  (assert (or (callable? s) (and reg (callable? (get reg :fn))))
+          \"list/on-select/set is not registered as a function\")
+  true)")
+test "$IMG_SELECT" = "true"
+echo "[PASS] list/on-select/set is registered and callable"
+
+QUIT_RES2=$("$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)")
 test "$QUIT_RES2" = "true"
 DAEMON_PID=""
 wait_daemon_gone

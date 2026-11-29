@@ -145,6 +145,9 @@ public:
 
                 bool out_open = true;
                 bool err_open = true;
+                bool stdout_truncated = false;
+                bool child_reaped = false;
+                int status = 0;
                 std::string stdout_buf;
                 std::string stderr_buf;
                 constexpr size_t kMaxStderr = 256 * 1024;
@@ -161,6 +164,49 @@ public:
                             JanetVm::instance().pcall(fn, 1, &arg);
                         }
                     });
+                };
+
+                auto append_stdout = [&](size_t count) {
+                    if (stdout_buf.size() + count <= kMaxStdout) {
+                        stdout_buf.append(chunk, count);
+                    } else {
+                        stdout_truncated = true;
+                        if (stdout_buf.size() < kMaxStdout) {
+                            stdout_buf.append(chunk, kMaxStdout - stdout_buf.size());
+                        }
+                    }
+                    size_t pos = 0;
+                    while (true) {
+                        size_t nl = stdout_buf.find('\n', pos);
+                        if (nl == std::string::npos) {
+                            if (pos > 0) stdout_buf.erase(0, pos);
+                            break;
+                        }
+                        emit_line(stdout_buf.substr(pos, nl - pos));
+                        pos = nl + 1;
+                    }
+                };
+
+                auto append_stderr = [&](size_t count) {
+                    if (stderr_buf.size() >= kMaxStderr) return;
+                    size_t take = std::min(count, kMaxStderr - stderr_buf.size());
+                    stderr_buf.append(chunk, take);
+                };
+
+                // Final non-blocking drain once the direct child has been reaped:
+                // a forked daemon may keep the pipe write ends open forever.
+                auto drain_remaining = [&](int fd, bool is_stdout) {
+                    for (;;) {
+                        ssize_t n = read(fd, chunk, sizeof(chunk));
+                        if (n > 0) {
+                            if (is_stdout) append_stdout(static_cast<size_t>(n));
+                            else append_stderr(static_cast<size_t>(n));
+                            continue;
+                        }
+                        if (n == 0) break;
+                        if (errno == EINTR) continue;
+                        break; // EAGAIN/EWOULDBLOCK or error
+                    }
                 };
 
                 while (out_open || err_open) {
@@ -187,17 +233,7 @@ public:
                         for (;;) {
                             ssize_t n = read(out_pipe[0], chunk, sizeof(chunk));
                             if (n > 0) {
-                                if (stdout_buf.size() + static_cast<size_t>(n) <= kMaxStdout) stdout_buf.append(chunk, static_cast<size_t>(n));
-                                size_t pos = 0;
-                                while (true) {
-                                    size_t nl = stdout_buf.find('\n', pos);
-                                    if (nl == std::string::npos) {
-                                        if (pos > 0) stdout_buf.erase(0, pos);
-                                        break;
-                                    }
-                                    emit_line(stdout_buf.substr(pos, nl - pos));
-                                    pos = nl + 1;
-                                }
+                                append_stdout(static_cast<size_t>(n));
                             } else if (n == 0) {
                                 out_open = false;
                                 break;
@@ -214,10 +250,7 @@ public:
                         for (;;) {
                             ssize_t n = read(err_pipe[0], chunk, sizeof(chunk));
                             if (n > 0) {
-                                if (stderr_buf.size() < kMaxStderr) {
-                                    size_t take = std::min(static_cast<size_t>(n), kMaxStderr - stderr_buf.size());
-                                    stderr_buf.append(chunk, take);
-                                }
+                                append_stderr(static_cast<size_t>(n));
                             } else if (n == 0) {
                                 err_open = false;
                                 break;
@@ -229,6 +262,24 @@ public:
                             }
                         }
                     }
+
+                    // Reap without blocking. Once the direct child is gone, stop
+                    // waiting for EOF: a daemon that inherited the pipes would
+                    // otherwise block this worker forever and deadlock shutdown().
+                    pid_t wr = waitpid(child, &status, WNOHANG);
+                    if (wr == child) {
+                        child_reaped = true;
+                        break;
+                    }
+                    if (wr < 0 && errno != EINTR) {
+                        child_reaped = true; // e.g. ECHILD; avoid spinning/hanging
+                        break;
+                    }
+                }
+
+                if (child_reaped) {
+                    drain_remaining(out_pipe[0], true);
+                    drain_remaining(err_pipe[0], false);
                 }
 
                 if (!stdout_buf.empty()) {
@@ -238,8 +289,9 @@ public:
                 close(out_pipe[0]);
                 close(err_pipe[0]);
 
-                int status = 0;
-                while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+                if (!child_reaped) {
+                    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+                    }
                 }
                 st->reaped.store(true, std::memory_order_release);
                 int exit_code = -1;
@@ -249,6 +301,10 @@ public:
                     exit_code = 128 + WTERMSIG(status);
                 }
 
+                if (stdout_truncated) {
+                    if (!stderr_buf.empty()) stderr_buf += '\n';
+                    stderr_buf += "(stdout truncated at 1 MiB)";
+                }
                 erase_proc(st->id);
                 finish_callbacks(on_line_id, on_done_id, exit_code, std::move(stderr_buf));
             });
@@ -269,7 +325,9 @@ public:
         if (p > 0) {
             return kill(p, SIGTERM) == 0;
         }
-        return true;
+        // The pid is not published yet; the worker will deliver SIGTERM as soon
+        // as it is. No signal was sent now, so do not claim success.
+        return false;
     }
 
     void shutdown() {

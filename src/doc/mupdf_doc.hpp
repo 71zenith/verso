@@ -1,6 +1,7 @@
 #pragma once
 
 #include "doc/doc_backend.hpp"
+#include "doc/tile_cache.hpp"
 
 #include <mupdf/fitz.h>
 
@@ -39,6 +40,7 @@ class MuPdfDocState : public IDocBackend, public std::enable_shared_from_this<Mu
 public:
     static constexpr size_t kMaxDisplayLists = 16;
     static constexpr size_t kMaxStextPages = 16;
+    static constexpr size_t kMaxLinkPages = 16;
 
     static std::shared_ptr<MuPdfDocState> open(const std::string &path, std::string &err_out);
     ~MuPdfDocState() override;
@@ -128,20 +130,44 @@ private:
     struct CachedDisplayList {
         int page_0b = -1;
         fz_display_list *list = nullptr;
-        RectF mediabox{};
     };
 
-    struct TileEntry {
-        TileKey key;
-        GdkTexture *texture = nullptr;
-        size_t bytes = 0;
+    struct CachedLinks {
+        int page_0b = -1;
+        std::vector<DocLink> links;
     };
+
+    // Result of preparing a fresh document off-thread. Either holds both ctx/doc
+    // (caller owns them) or nothing with err_out set; resources are released on
+    // failure inside prepare_reload().
+    struct ReloadPrepared {
+        fz_context *ctx = nullptr;
+        fz_document *doc = nullptr;
+        std::vector<RectF> rects;
+        std::string title;
+        bool reflowable = false;
+        int page_count = 0;
+        explicit operator bool() const { return ctx != nullptr && doc != nullptr; }
+    };
+
+    ReloadPrepared prepare_reload(const std::string &path,
+                                  const std::string &css,
+                                  const std::string &password,
+                                  bool use_doc_css,
+                                  float epub_w,
+                                  float epub_h,
+                                  float epub_em,
+                                  std::string &err_out);
 
     bool load_metadata_and_pages_locked(std::string &err_out);
     void clear_doc_caches_locked();
     fz_display_list *get_display_list_locked(int page_0b);
     const CachedStext *get_stext_locked(fz_context *ctx, int page_0b);
-    void evict_tiles_if_needed();
+    const std::vector<DocLink> *get_links_locked(int page_0b);
+    // Installs a prepared reload under doc_mu_; bumps layout_gen. Called on the
+    // main thread immediately after clear_tiles() so the generation swap and
+    // tile invalidation are atomic with respect to redraws.
+    void install_reload_locked(ReloadPrepared &&prepared);
 
     std::string path_;
     std::string title_;
@@ -164,15 +190,10 @@ private:
     fz_document *doc_ = nullptr;
     mutable std::list<CachedDisplayList> dl_lru_;
     mutable std::list<CachedStext> stext_lru_;
+    mutable std::list<CachedLinks> links_lru_;
 
-    std::list<TileEntry> tile_lru_;
-    std::unordered_map<TileKey, std::list<TileEntry>::iterator, TileKeyHash> tile_map_;
-    std::unordered_set<TileKey, TileKeyHash> in_flight_;
-    // Failed tiles stay failed per generation to avoid a redraw/re-request loop.
-    std::unordered_set<TileKey, TileKeyHash> failed_tiles_;
-    // Invalidated by clear_tiles() to make jobs from an older cache no-ops.
-    uint64_t tile_epoch_ = 0;
-    size_t tile_bytes_used_ = 0;
+    // Main-thread-only; protected against stale completions by its epoch.
+    TileCache tiles_{kMaxTileBytes};
 };
 
 } // namespace lr

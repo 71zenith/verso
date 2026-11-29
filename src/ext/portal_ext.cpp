@@ -1,6 +1,5 @@
 #include "ext/extensions.hpp"
 
-#include <deque>
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
 
@@ -17,6 +16,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -44,8 +44,11 @@ struct PortalFileReq {
     uint64_t cb_id = 0;
     PortalOpenSpec spec;
     GDBusConnection *bus = nullptr;
+    GCancellable *cancel = nullptr;
     guint sub_id = 0;
     guint export_timeout_id = 0;
+    // Owned lease for the pending Wayland export timeout; released when removed.
+    std::shared_ptr<PortalFileReq> *timeout_lease = nullptr;
     GtkWindow *parent_win = nullptr;
     std::string wayland_handle;
     std::string parent_window_id;
@@ -55,6 +58,29 @@ struct PortalFileReq {
     bool dispatched = false;
     bool finished = false;
 };
+
+// Every long-lived async operation (GDBus calls, signal subscriptions, Wayland
+// export callbacks, GLib timeouts) owns a strong lease on the request. The
+// object can therefore never be freed while a callback may still touch it.
+using ReqPtr = std::shared_ptr<PortalFileReq>;
+
+static void release_req_lease(gpointer user_data) {
+    delete static_cast<ReqPtr *>(user_data);
+}
+
+static ReqPtr *new_req_lease(const ReqPtr &req) {
+    return new ReqPtr(req);
+}
+
+// For callbacks without a GDestroyNotify: take ownership of the lease and
+// release it when the callback returns (the returned shared_ptr keeps req alive).
+static ReqPtr take_req_lease(gpointer user_data) {
+    auto *holder = static_cast<ReqPtr *>(user_data);
+    if (!holder) return {};
+    ReqPtr req = *holder;
+    delete holder;
+    return req;
+}
 
 std::string sanitize_dbus_sender(const char *unique_name) {
     if (!unique_name) return {};
@@ -109,18 +135,27 @@ PortalOpenSpec build_open_file_spec(const char *sender_unique_name, uint64_t seq
     return s;
 }
 
-static std::deque<PortalFileReq *> g_retired_reqs;
-constexpr size_t kMaxRetiredReqs = 64;
+void cancel_export_timeout(PortalFileReq *req) {
+    if (req->export_timeout_id == 0) return;
+    g_source_remove(req->export_timeout_id);
+    req->export_timeout_id = 0;
+    release_req_lease(req->timeout_lease);
+    req->timeout_lease = nullptr;
+}
 
 void cleanup_portal_req(PortalFileReq *req) {
     if (!req) return;
-    if (req->export_timeout_id != 0) {
-        g_source_remove(req->export_timeout_id);
-        req->export_timeout_id = 0;
-    }
+    // The caller holds a strong ref while this runs.
+    if (req->export_timeout_id != 0) cancel_export_timeout(req);
     if (req->sub_id != 0 && req->bus) {
         g_dbus_connection_signal_unsubscribe(req->bus, req->sub_id);
         req->sub_id = 0;
+    }
+    if (req->cancel) {
+        // Abort any still-pending GDBus calls so their leases are returned promptly.
+        g_cancellable_cancel(req->cancel);
+        g_object_unref(req->cancel);
+        req->cancel = nullptr;
     }
 #ifdef GDK_WINDOWING_WAYLAND
     if (!req->wayland_handle.empty() && req->parent_win && GTK_IS_WIDGET(req->parent_win)) {
@@ -140,18 +175,44 @@ void cleanup_portal_req(PortalFileReq *req) {
         g_object_unref(req->bus);
         req->bus = nullptr;
     }
-    g_retired_reqs.push_back(req);
-    while (g_retired_reqs.size() > kMaxRetiredReqs) { delete g_retired_reqs.front(); g_retired_reqs.pop_front(); }
 }
 
-void finish_portal_req(PortalFileReq *req, Janet arg) {
+void finish_portal_req(const ReqPtr &req, Janet arg) {
     if (!req || req->finished) return;
     req->finished = true;
     JanetRoot cb = MainCallbackStore::instance().take(req->cb_id);
     if (JanetFunction *fn = cb.as_function()) {
         JanetVm::instance().pcall(fn, 1, &arg);
     }
-    cleanup_portal_req(req);
+    cleanup_portal_req(req.get());
+}
+
+// Shared URI -> Janet path-array conversion used by both the desktop portal
+// response signal and direct impl-portal replies.
+Janet janet_paths_from_results(GVariant *results) {
+    Janet out_arg = janet_wrap_nil();
+    if (!results) return out_arg;
+    GVariant *uris_v = g_variant_lookup_value(results, "uris", G_VARIANT_TYPE_STRING_ARRAY);
+    if (!uris_v) return out_arg;
+    JanetArray *paths = janet_array(4);
+    GVariantIter iter;
+    const char *uri = nullptr;
+    g_variant_iter_init(&iter, uris_v);
+    while (g_variant_iter_next(&iter, "&s", &uri)) {
+        if (!uri) continue;
+        GError *err = nullptr;
+        char *fpath = g_filename_from_uri(uri, nullptr, &err);
+        if (fpath) {
+            janet_array_push(paths, jhelp::make_str(fpath));
+            g_free(fpath);
+        } else {
+            janet_array_push(paths, jhelp::make_str(uri));
+        }
+        if (err) g_error_free(err);
+    }
+    if (paths->count > 0) out_arg = janet_wrap_array(paths);
+    g_variant_unref(uris_v);
+    return out_arg;
 }
 
 void on_portal_response(GDBusConnection * /*conn*/,
@@ -161,39 +222,16 @@ void on_portal_response(GDBusConnection * /*conn*/,
                         const gchar * /*signal_name*/,
                         GVariant *parameters,
                         gpointer user_data) {
-    auto *req = static_cast<PortalFileReq *>(user_data);
+    // GLib owns this lease and destroys it when the signal subscription is removed.
+    auto *holder = static_cast<ReqPtr *>(user_data);
+    ReqPtr req = holder ? *holder : ReqPtr{};
     if (!req || req->finished) return;
 
     guint32 response_code = 1;
     GVariant *results = nullptr;
     g_variant_get(parameters, "(u@a{sv})", &response_code, &results);
 
-    Janet out_arg = janet_wrap_nil();
-    if (response_code == 0 && results) {
-        GVariant *uris_v = g_variant_lookup_value(results, "uris", G_VARIANT_TYPE_STRING_ARRAY);
-        if (uris_v) {
-            JanetArray *paths = janet_array(4);
-            GVariantIter iter;
-            const char *uri = nullptr;
-            g_variant_iter_init(&iter, uris_v);
-            while (g_variant_iter_next(&iter, "&s", &uri)) {
-                if (!uri) continue;
-                GError *err = nullptr;
-                char *fpath = g_filename_from_uri(uri, nullptr, &err);
-                if (fpath) {
-                    janet_array_push(paths, jhelp::make_str(fpath));
-                    g_free(fpath);
-                } else {
-                    janet_array_push(paths, jhelp::make_str(uri));
-                }
-                if (err) g_error_free(err);
-            }
-            if (paths->count > 0) {
-                out_arg = janet_wrap_array(paths);
-            }
-            g_variant_unref(uris_v);
-        }
-    }
+    Janet out_arg = (response_code == 0) ? janet_paths_from_results(results) : janet_wrap_nil();
     if (results) g_variant_unref(results);
     finish_portal_req(req, out_arg);
 }
@@ -210,6 +248,8 @@ void push_unique_backend(std::vector<std::string> &out, std::unordered_set<std::
     std::string full = (name.find('.') != std::string::npos)
                            ? name
                            : ("org.freedesktop.impl.portal.desktop." + name);
+    // Never try our own impl backend (avoids a self-referential dialog loop).
+    if (name == "verso" || full == "org.freedesktop.impl.portal.desktop.verso") return;
     if (seen.insert(full).second) {
         out.push_back(std::move(full));
     }
@@ -290,8 +330,7 @@ std::vector<std::string> discover_impl_file_chooser_backends(GDBusConnection *bu
                 while (iter && g_variant_iter_next(iter, "&s", &name)) {
                     if (!name) continue;
                     std::string s = name;
-                    if (s.rfind("org.freedesktop.impl.portal.desktop.", 0) == 0 &&
-                        s != "org.freedesktop.impl.portal.desktop.verso") {
+                    if (s.rfind("org.freedesktop.impl.portal.desktop.", 0) == 0) {
                         push_unique_backend(backends, seen, s);
                     }
                 }
@@ -336,10 +375,10 @@ GVariant *build_file_chooser_opts(const PortalOpenSpec &spec, bool include_token
     return g_variant_builder_end(&opts);
 }
 
-void try_next_impl_backend(PortalFileReq *req);
+void try_next_impl_backend(const ReqPtr &req);
 
 void on_impl_open_file_done(GObject *source, GAsyncResult *res, gpointer user_data) {
-    auto *req = static_cast<PortalFileReq *>(user_data);
+    ReqPtr req = take_req_lease(user_data);
     if (!req || req->finished) return;
     GError *err = nullptr;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
@@ -353,38 +392,13 @@ void on_impl_open_file_done(GObject *source, GAsyncResult *res, gpointer user_da
     GVariant *results = nullptr;
     g_variant_get(reply, "(u@a{sv})", &response_code, &results);
 
-    Janet out_arg = janet_wrap_nil();
-    if (response_code == 0 && results) {
-        GVariant *uris_v = g_variant_lookup_value(results, "uris", G_VARIANT_TYPE_STRING_ARRAY);
-        if (uris_v) {
-            JanetArray *paths = janet_array(4);
-            GVariantIter iter;
-            const char *uri = nullptr;
-            g_variant_iter_init(&iter, uris_v);
-            while (g_variant_iter_next(&iter, "&s", &uri)) {
-                if (!uri) continue;
-                GError *ferr = nullptr;
-                char *fpath = g_filename_from_uri(uri, nullptr, &ferr);
-                if (fpath) {
-                    janet_array_push(paths, jhelp::make_str(fpath));
-                    g_free(fpath);
-                } else {
-                    janet_array_push(paths, jhelp::make_str(uri));
-                }
-                if (ferr) g_error_free(ferr);
-            }
-            if (paths->count > 0) {
-                out_arg = janet_wrap_array(paths);
-            }
-            g_variant_unref(uris_v);
-        }
-    }
+    Janet out_arg = (response_code == 0) ? janet_paths_from_results(results) : janet_wrap_nil();
     if (results) g_variant_unref(results);
     g_variant_unref(reply);
     finish_portal_req(req, out_arg);
 }
 
-void try_next_impl_backend(PortalFileReq *req) {
+void try_next_impl_backend(const ReqPtr &req) {
     if (!req || req->finished) return;
     if (!req->bus || req->impl_idx >= req->impl_backends.size()) {
         std::string msg = req->initial_err.empty()
@@ -411,14 +425,13 @@ void try_next_impl_backend(PortalFileReq *req) {
         G_VARIANT_TYPE("(ua{sv})"),
         G_DBUS_CALL_FLAGS_NONE,
         G_MAXINT,
-        nullptr,
+        req->cancel,
         on_impl_open_file_done,
-        req);
+        new_req_lease(req));
 }
 
 void on_open_file_call_done(GObject *source, GAsyncResult *res, gpointer user_data) {
-    auto *req = static_cast<PortalFileReq *>(user_data);
-    // req may already be freed: check finished before touching any field.
+    ReqPtr req = take_req_lease(user_data);
     if (!req || req->finished) return;
     GError *err = nullptr;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
@@ -451,20 +464,17 @@ void on_open_file_call_done(GObject *source, GAsyncResult *res, gpointer user_da
             nullptr,
             G_DBUS_SIGNAL_FLAGS_NONE,
             on_portal_response,
-            req,
-            nullptr);
+            new_req_lease(req),
+            release_req_lease);
     }
     g_variant_unref(reply);
 }
 
-void dispatch_dbus_open_file(PortalFileReq *req, const std::string &parent_window_id) {
+void dispatch_dbus_open_file(const ReqPtr &req, const std::string &parent_window_id) {
     if (!req || req->dispatched || req->finished) return;
     req->dispatched = true;
     req->parent_window_id = parent_window_id;
-    if (req->export_timeout_id != 0) {
-        g_source_remove(req->export_timeout_id);
-        req->export_timeout_id = 0;
-    }
+    cancel_export_timeout(req.get());
 
     GError *err = nullptr;
     req->bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
@@ -476,6 +486,7 @@ void dispatch_dbus_open_file(PortalFileReq *req, const std::string &parent_windo
         finish_portal_req(req, janet_ckeywordv("fallback"));
         return;
     }
+    if (!req->cancel) req->cancel = g_cancellable_new();
 
     const char *unique_name = g_dbus_connection_get_unique_name(req->bus);
     std::string sanitized = sanitize_dbus_sender(unique_name);
@@ -493,8 +504,8 @@ void dispatch_dbus_open_file(PortalFileReq *req, const std::string &parent_windo
         nullptr,
         G_DBUS_SIGNAL_FLAGS_NONE,
         on_portal_response,
-        req,
-        nullptr);
+        new_req_lease(req),
+        release_req_lease);
 
     g_dbus_connection_call(
         req->bus,
@@ -509,14 +520,14 @@ void dispatch_dbus_open_file(PortalFileReq *req, const std::string &parent_windo
         G_VARIANT_TYPE("(o)"),
         G_DBUS_CALL_FLAGS_NONE,
         -1,
-        nullptr,
+        req->cancel,
         on_open_file_call_done,
-        req);
+        new_req_lease(req));
 }
 
 #ifdef GDK_WINDOWING_WAYLAND
 void on_wayland_handle_exported(GdkToplevel * /*toplevel*/, const char *handle, gpointer user_data) {
-    auto *req = static_cast<PortalFileReq *>(user_data);
+    ReqPtr req = take_req_lease(user_data);
     if (!req || req->dispatched || req->finished) return;
     if (handle && *handle) {
         req->wayland_handle = handle;
@@ -528,8 +539,9 @@ void on_wayland_handle_exported(GdkToplevel * /*toplevel*/, const char *handle, 
 #endif
 
 gboolean on_wayland_export_timeout(gpointer user_data) {
-    auto *req = static_cast<PortalFileReq *>(user_data);
+    ReqPtr req = take_req_lease(user_data);
     if (!req) return G_SOURCE_REMOVE;
+    req->timeout_lease = nullptr; // lease consumed by this callback
     req->export_timeout_id = 0;
     if (!req->dispatched && !req->finished) {
         dispatch_dbus_open_file(req, "");
@@ -556,9 +568,10 @@ extern "C" Janet cfun_portal_open_file(int32_t argc, Janet *argv) {
 
     return jhelp::safe_cfun([&]() -> Janet {
         uint64_t seq = g_portal_seq.fetch_add(1, std::memory_order_relaxed);
-        auto *req = new PortalFileReq();
+        auto req = std::make_shared<PortalFileReq>();
         req->cb_id = MainCallbackStore::instance().store(cb_val);
         req->spec = build_open_file_spec(nullptr, seq, opts);
+        req->cancel = g_cancellable_new();
 
         GtkWindow *parent = nullptr;
         if (Frame *f = App::instance().current_frame()) {
@@ -570,8 +583,9 @@ extern "C" Janet cfun_portal_open_file(int32_t argc, Janet *argv) {
             if (GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(parent));
                 surf && GDK_IS_WAYLAND_TOPLEVEL(surf)) {
                 if (gdk_wayland_toplevel_export_handle(
-                        GDK_WAYLAND_TOPLEVEL(surf), on_wayland_handle_exported, req, nullptr)) {
-                    req->export_timeout_id = g_timeout_add(150, on_wayland_export_timeout, req);
+                        GDK_WAYLAND_TOPLEVEL(surf), on_wayland_handle_exported, new_req_lease(req), nullptr)) {
+                    req->timeout_lease = new_req_lease(req);
+                    req->export_timeout_id = g_timeout_add(150, on_wayland_export_timeout, req->timeout_lease);
                     return janet_wrap_true();
                 }
             }
@@ -579,34 +593,6 @@ extern "C" Janet cfun_portal_open_file(int32_t argc, Janet *argv) {
         }
         dispatch_dbus_open_file(req, "");
         return janet_wrap_true();
-    });
-}
-
-extern "C" Janet cfun_portal_build_spec(int32_t argc, Janet *argv) {
-    janet_arity(argc, 0, 2);
-    Janet opts = argc >= 1 ? argv[0] : janet_wrap_nil();
-    const char *sender = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) ? janet_getcstring(argv, 1) : ":1.42";
-    return jhelp::safe_cfun([&]() -> Janet {
-        uint64_t seq = g_portal_seq.fetch_add(1, std::memory_order_relaxed);
-        PortalOpenSpec s = build_open_file_spec(sender, seq, opts);
-
-        JanetTable *out = janet_table(5);
-        janet_table_put(out, janet_ckeywordv("token"), jhelp::make_str(s.token));
-        janet_table_put(out, janet_ckeywordv("request-path"), jhelp::make_str(s.request_path));
-        janet_table_put(out, janet_ckeywordv("title"), jhelp::make_str(s.title));
-        janet_table_put(out, janet_ckeywordv("multiple"), janet_wrap_boolean(s.multiple ? 1 : 0));
-
-        JanetArray *farr = janet_array(static_cast<int32_t>(s.filters.size()));
-        for (const auto &fs : s.filters) {
-            JanetTable *ft = janet_table(2);
-            janet_table_put(ft, janet_ckeywordv("name"), jhelp::make_str(fs.name));
-            JanetArray *garr = janet_array(static_cast<int32_t>(fs.globs.size()));
-            for (const auto &g : fs.globs) janet_array_push(garr, jhelp::make_str(g));
-            janet_table_put(ft, janet_ckeywordv("globs"), janet_wrap_array(garr));
-            janet_array_push(farr, janet_wrap_table(ft));
-        }
-        janet_table_put(out, janet_ckeywordv("filters"), janet_wrap_array(farr));
-        return janet_wrap_table(out);
     });
 }
 
@@ -700,27 +686,9 @@ extern "C" Janet cfun_portal_open_uri(int32_t argc, Janet *argv) {
     });
 }
 
-extern "C" Janet cfun_portal_discover_backends(int32_t argc, Janet * /*argv*/) {
-    janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([&]() -> Janet {
-        GError *err = nullptr;
-        GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
-        if (err) g_error_free(err);
-        auto names = discover_impl_file_chooser_backends(bus);
-        if (bus) g_object_unref(bus);
-        JanetArray *arr = janet_array(static_cast<int32_t>(names.size()));
-        for (const auto &n : names) {
-            janet_array_push(arr, jhelp::make_str(n));
-        }
-        return janet_wrap_array(arr);
-    });
-}
-
 const JanetReg portal_cfuns[] = {
     {"file/open", cfun_portal_open_file, "(portal/file/open &opt opts callback)\nOpen native Wayland portal FileChooser via GDBus."},
     {"uri/open", cfun_portal_open_uri, "(portal/uri/open uri &opt callback)\nOpen an external URI via org.freedesktop.portal.OpenURI or xdg-open fallback."},
-    {"file/spec", cfun_portal_build_spec, "(portal/file/spec &opt opts sender)\nConstruct portal OpenFile request metadata for testing/inspection."},
-    {"backend/discover", cfun_portal_discover_backends, "(portal/backend/discover)\nDiscover configured or running org.freedesktop.impl.portal.FileChooser backends."},
     {nullptr, nullptr, nullptr},
 };
 
