@@ -219,7 +219,9 @@
     # Determine Vim state & active minor modes cleanly
     (var vim-state "NORMAL")
     (cond
-      (mode/active? bid :visual-mode) (set vim-state "VISUAL")
+      (or (mode/active? bid :visual-mode)
+          (mode/active? bid :repl-visual-mode)
+          (mode/active? bid :gallery-visual-mode)) (set vim-state "VISUAL")
       (mode/active? bid :caret-mode) (set vim-state "CARET")
       (mode/active? bid :hint-mode) (set vim-state "HINT"))
     (def minor-badges @[])

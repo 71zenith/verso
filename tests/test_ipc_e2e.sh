@@ -74,15 +74,20 @@ wait_ipc_true() {
 # The exhaustive command audit and the REPL simulations can leave a pending
 # count/prefix, an insert/visual mode, a popover or an overlay behind. Every
 # unified-input section starts from a known clean input state so key
-# simulations always reach the keymap they intend to exercise.
+# simulations always reach the keymap they intend to exercise. Clear every
+# (new or legacy) visual/caret mode and selection domain too: with the
+# two-stage flow a stale caret/visual mode can make ESC resolve to
+# caret/exit instead of input/normal-mode, leaving input/mode :passthrough.
 reset_input_state() {
     "$BIN" --client --socket "$SOCK" -e '(do
       (when (overlay/state/open?) (overlay/session/close))
       (ui/popover/hide)
       (input/normal-mode)
       (each bid (buf/lifecycle/list)
-        (when (mode/active? bid :insert-mode) (mode/disable bid :insert-mode))
-        (when (mode/active? bid :repl-visual-mode) (mode/disable bid :repl-visual-mode)))
+        (each m [:insert-mode :caret-mode :visual-mode :repl-visual-mode :gallery-visual-mode :image-magnifier-mode]
+          (when (mode/active? bid m) (mode/disable bid m)))
+        (each d [:caret :mouse :repl :library :gallery :image :log]
+          (selection/clear d bid)))
       (when (= :passthrough (input/mode)) (input/mode :capture))
       true)' >/dev/null
 }

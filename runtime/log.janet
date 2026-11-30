@@ -100,6 +100,9 @@
   (put log/search-state :count 0)
   (put log/search-state :matches @[])
   (when-let [bid (log/buffer-id)]
+    # L2: a VISUAL/CARET selection can outlive the entries it points at. Drop it
+    # with the text so a later yank cannot index a stale line.
+    (selection/clear :log bid)
     (text/content/set bid "")
     (ensure-log-mode bid)))
 
@@ -151,7 +154,7 @@
 (defn log/clear-search [] (log/apply-search "" 0))
 (defcmd log/copy-all "Copy *Logs* contents to system clipboard" []
   (def txt (log/get-text))
-  (clipboard/set txt)
+  (clipboard/copy txt (log/buffer-id) 1)
   (ui/notification/send :info (string "Copied " (length txt) " chars to clipboard") {:timeout-ms 1200}))
 
 (defcmd log/close "Close *Logs* pane or switch to previous buffer" []
@@ -179,6 +182,22 @@
       (def step (if (not= dy 0) dy dx))
       (selection/move :log (max 0 (min (dec n) (+ cur (* (max 1 cnt) step)))) bid))))
 
+(defn- log/visual-word [cnt dir]
+  "Move one log line (or CNT lines) forward/backward."
+  (when-let [bid (log/buffer-id)]
+    (def n (length log/entries))
+    (when (> n 0)
+      (def cur (or (selection/cursor :log bid) 0))
+      (def idx (max 0 (min (dec n) (+ cur (* (max 1 (or cnt 1)) (if (neg? dir) -1 1))))))
+      (selection/move :log idx bid))))
+
+(defn- log/visual-edge [end?]
+  "Jump to the first (or last) log line."
+  (when-let [bid (log/buffer-id)]
+    (def n (length log/entries))
+    (when (> n 0)
+      (selection/move :log (if end? (dec n) 0) bid))))
+
 (defn- log/visual-copy-fn [] (commands/run "log/visual-copy"))
 (defn- log/visual-exit-fn [&opt _bid] (commands/run "log/visual-exit"))
 
@@ -190,12 +209,13 @@
     (when-let [line (get log/entries idx)]
       (def txt (string/trimr line "\n"))
       (unless (empty? txt)
-        (clipboard/set txt)
+        (clipboard/copy txt bid 1)
         (ui/notification/send :info "Copied 1 log line" {:timeout-ms 1500})
         (log/visual-exit-fn bid)))))
 
 (def log/visual-handlers
-  @{:move log/visual-move :copy log/visual-copy-fn :exit log/visual-exit-fn})
+  @{:move log/visual-move :word log/visual-word :edge log/visual-edge
+    :copy log/visual-copy-fn :exit log/visual-exit-fn})
 
 (defn- log/register-caret [bid]
   "Hand this buffer's two-stage CARET -> VISUAL policy to the shared service."
@@ -248,10 +268,10 @@
             (def a (max 0 (min (rng :start) (dec n))))
             (def b (max a (min (rng :end) (dec n))))
             (def lines @[])
-            (for i a (inc b) (array/push lines (string/trimr (log/entries i) "\n")))
+            (for i a (inc b) (array/push lines (string/trimr (or (log/entries i) "") "\n")))
             (def txt (string/join lines "\n"))
             (unless (empty? txt)
-              (clipboard/set txt)
+              (clipboard/copy txt bid 1)
               (ui/notification/send :info
                 (string "Copied " (length lines) " log line(s)")
                 {:timeout-ms 1500})))

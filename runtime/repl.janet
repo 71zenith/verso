@@ -371,83 +371,10 @@
   (editor/cursor/set (if end? (get s :len 0) 0) b)
   (selection/move :repl (get (or (editor/cursor b) @{:pos 0}) :pos 0) b))
 
-(defn- repl/point-copy [bid]
-  (def b (repl/visual-bid bid))
-  (def pos (get (or (editor/cursor b) @{:pos 0}) :pos 0))
-  (def txt (repl/slice-chars (string (or (editor/text b) "")) pos (+ pos 1)))
-  (unless (empty? txt)
-    (input/clipboard/set txt)
-    (ui/notification/send :info (string "Copied " (length txt) " chars") {:timeout-ms 1800})
-    (repl/exit-visual bid))
-  txt)
-
-(defn- repl/make-visual-handlers [bid]
-  @{:move (fn [cnt dx dy] (repl/visual-move bid cnt dx dy))
-    :edge (fn [end?] (repl/visual-edge bid end?))
-    :copy (fn [] (commands/run "repl/visual-copy"))
-    :exit (fn [] (repl/exit-visual bid))})
-
-# REPL's legacy :repl-visual-mode keyword stays visible to E2E and the modeline,
-# but all cursor/selection state flows through the shared :repl domain.
-(defn- repl/register-caret [bid]
-  (def visual (repl/make-visual-handlers bid))
-  # Keep the legacy direct-registration path working too; the same table is
-  # handed to the generic caret toggle as its VISUAL stage.
-  (selection/register-visual bid visual)
-  (selection/register-caret bid
-    @{:domain :repl
-      :position (fn [&opt _b] (get (or (editor/cursor bid) (repl/cursor/state)) :pos 0))
-      :move (fn [cnt dx dy &opt _b] (repl/visual-move bid cnt dx dy))
-      :point-copy (fn [&opt _b] (repl/point-copy bid))
-      :visual visual
-      :visual-mode :repl-visual-mode
-      :on-exit (fn [&opt _b] (repl/exit-visual bid))})
-  visual)
-
-(set repl/register-caret-fn repl/register-caret)
-
-# :repl-mode binds "v" to the command *name* "selection/caret-toggle". The
-# shared service normally registers that name itself; ensure it exists in case
-# it was loaded before commands/register was reachable from its environment.
-(unless (get (get commands/registry "selection/caret-toggle") :fn)
-  (commands/register "selection/caret-toggle"
-                     "Two-stage selection: CARET -> VISUAL -> exit"
-                     selection/caret-toggle))
-
-(defcmd repl/enter-visual "Compat: stage REPL CARET, then let the shared toggle promote to VISUAL" []
-  (when-let [fid (frame/window/current)]
-    (when-let [pid (frame/focus/pane fid)]
-      (when-let [bid (pane/buffer/get pid)]
-        (repl/register-caret bid)
-        (selection/caret-toggle))))
-  true)
-
-(defcmd repl/visual-copy "Copy the selected REPL transcript text" []
-  (when-let [fid (frame/window/current)]
-    (when-let [pid (frame/focus/pane fid)]
-      (when-let [bid (pane/buffer/get pid)]
-        (def line (string (or (editor/text bid) "")))
-        (def rng (selection/range :repl bid))
-        # H3: VISUAL is no longer cosmetic. selection/range :repl is the single
-        # source of the anchor/cursor, and editor positions are insertion
-        # offsets, so [start,end) is exactly the highlighted text. A zero-width
-        # or absent selection keeps the old fallback (entry line, or the whole
-        # transcript when the entry is blank) so existing REPL flows still work.
-        (def txt
-          (if (and rng (> (rng :end) (rng :start)))
-            (repl/slice-chars line (rng :start) (rng :end))
-            (if (empty? (string/trim line)) (repl/history/text fid) line)))
-        (unless (empty? txt)
-          (clipboard/set txt)
-          (ui/notification/send :info (string "Copied " (length txt) " chars") {:timeout-ms 1800}))
-        (mode/disable bid :caret-mode)
-        (mode/disable bid :repl-visual-mode)
-        (selection/clear :repl bid)
-        txt))))
-
-# Normal-mode word motions. :pos/:len from repl/cursor/state are UTF-8
-# character indices, so classify one entry per codepoint (not per byte) and
-# index the resulting array with those same character indices.
+# Word motions for normal/CARET/VISUAL modes. :pos/:len from
+# repl/cursor/state are UTF-8 character indices, so classify one entry per
+# codepoint (not per byte) and index the resulting array with those same
+# character indices.
 (defn- repl/codepoints [s]
   (def cps @[])
   (def n (length s))
@@ -509,6 +436,119 @@
           (def k (kind i))
           (while (and (>= i 0) (= (kind i) k)) (-- i))
           (inc i))))))
+
+(defn- repl/word-bounds [txt pos]
+  "Character-index [start end) bounds of the word/punctuation run at POS."
+  (def cls (map repl/word-class (repl/codepoints txt)))
+  (def n (length cls))
+  (defn kind [i] (get cls i :space))
+  (var p (max 0 (min n pos)))
+  # On whitespace, snap back to the preceding word (or stay put at BOF).
+  (when (and (< p n) (= (kind p) :space))
+    (var q p)
+    (while (and (> q 0) (= (kind (dec q)) :space)) (-- q))
+    (set p (if (> q 0) (dec q) q)))
+  (when (and (< p n) (not= (kind p) :space))
+    (def k (kind p))
+    (var s p)
+    (while (and (> s 0) (= (kind (dec s)) k)) (-- s))
+    (var e p)
+    (while (and (< e n) (= (kind e) k)) (++ e))
+    @[s e]))
+
+(defn- repl/visual-word [bid cnt dir]
+  "Move CNT word(s) forward/backward within the REPL entry (CARET + VISUAL)."
+  (def b (repl/visual-bid bid))
+  (for _ 0 (max 1 (or cnt 1))
+    (def st (or (editor/cursor b) @{:pos 0 :len 0}))
+    (def txt (string (or (editor/text b) "")))
+    (def to (if (neg? dir)
+              (repl/word-backward txt (get st :pos 0))
+              (repl/word-forward txt (get st :pos 0) (get st :len 0))))
+    (editor/cursor/set to b))
+  (selection/move :repl (get (or (editor/cursor b) @{:pos 0}) :pos 0) b))
+
+(defn- repl/point-copy [bid]
+  "CARET y: copy the word under the caret (not a single char), then leave CARET."
+  (def b (repl/visual-bid bid))
+  (def st (or (editor/cursor b) @{:pos 0 :len 0}))
+  (def pos (get st :pos 0))
+  (def txt (string (or (editor/text b) "")))
+  (def bounds (repl/word-bounds txt pos))
+  (def start (if bounds (bounds 0) pos))
+  (def end (if bounds (bounds 1) (inc pos)))
+  (def sel (repl/slice-chars txt start end))
+  (unless (empty? sel)
+    (clipboard/copy sel b 1)
+    (ui/notification/send :info (string "Copied " (length sel) " chars") {:timeout-ms 1800})
+    (repl/exit-visual bid))
+  sel)
+
+(defn- repl/make-visual-handlers [bid]
+  @{:move (fn [cnt dx dy] (repl/visual-move bid cnt dx dy))
+    :word (fn [cnt dir] (repl/visual-word bid cnt dir))
+    :edge (fn [end?] (repl/visual-edge bid end?))
+    :copy (fn [] (commands/run "repl/visual-copy"))
+    :exit (fn [] (repl/exit-visual bid))})
+
+# REPL's legacy :repl-visual-mode keyword stays visible to E2E and the modeline,
+# but all cursor/selection state flows through the shared :repl domain.
+(defn- repl/register-caret [bid]
+  (def visual (repl/make-visual-handlers bid))
+  # Keep the legacy direct-registration path working too; the same table is
+  # handed to the generic caret toggle as its VISUAL stage.
+  (selection/register-visual bid visual)
+  (selection/register-caret bid
+    @{:domain :repl
+      :position (fn [&opt _b] (get (or (editor/cursor bid) (repl/cursor/state)) :pos 0))
+      :move (fn [cnt dx dy &opt _b] (repl/visual-move bid cnt dx dy))
+      :point-copy (fn [&opt _b] (repl/point-copy bid))
+      :visual visual
+      :visual-mode :repl-visual-mode
+      :on-exit (fn [&opt _b] (repl/exit-visual bid))})
+  visual)
+
+(set repl/register-caret-fn repl/register-caret)
+
+# :repl-mode binds "v" to the command *name* "selection/caret-toggle". The
+# shared service normally registers that name itself; ensure it exists in case
+# it was loaded before commands/register was reachable from its environment.
+(unless (get (get commands/registry "selection/caret-toggle") :fn)
+  (commands/register "selection/caret-toggle"
+                     "Two-stage selection: CARET -> VISUAL -> exit"
+                     selection/caret-toggle))
+
+(defcmd repl/enter-visual "Compat: stage REPL CARET, then let the shared toggle promote to VISUAL" []
+  (when-let [fid (frame/window/current)]
+    (when-let [pid (frame/focus/pane fid)]
+      (when-let [bid (pane/buffer/get pid)]
+        (repl/register-caret bid)
+        (selection/caret-toggle))))
+  true)
+
+(defcmd repl/visual-copy "Copy the selected REPL transcript text" []
+  (when-let [fid (frame/window/current)]
+    (when-let [pid (frame/focus/pane fid)]
+      (when-let [bid (pane/buffer/get pid)]
+        (def line (string (or (editor/text bid) "")))
+        (def rng (selection/range :repl bid))
+        # H3: VISUAL is no longer cosmetic. selection/range :repl is the single
+        # source of the anchor/cursor, and editor positions are insertion
+        # offsets, so [start,end) is exactly the highlighted text. A zero-width
+        # or absent selection keeps the old fallback (entry line, or the whole
+        # transcript when the entry is blank) so existing REPL flows still work.
+        (def txt
+          (if (and rng (> (rng :end) (rng :start)))
+            (repl/slice-chars line (rng :start) (rng :end))
+            (if (empty? (string/trim line)) (repl/history/text fid) line)))
+        (unless (empty? txt)
+          (clipboard/copy txt bid 1)
+          (ui/notification/send :info (string "Copied " (length txt) " chars") {:timeout-ms 1800}))
+        (mode/disable bid :caret-mode)
+        (mode/disable bid :repl-visual-mode)
+        (selection/clear :repl bid)
+        txt))))
+
 
 (defn- repl/active-bid []
   (or (get (or (dyn :input/ctx) {}) :buf)

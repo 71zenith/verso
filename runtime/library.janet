@@ -196,6 +196,27 @@
       (let [cur (or (selection/cursor :library bid) 0)]
         (selection/move :library (max 0 (+ cur (if (not= dx 0) dx (* dy 4)))) bid)))))
 
+(defn- library/visual-word [cnt dir]
+  "Move one item (or CNT items) forward/backward in the catalog."
+  (when (and library/buf-id (util/buf-alive? library/buf-id))
+    (def bid library/buf-id)
+    (def n (length library/items))
+    (when (> n 0)
+      (def cur (library/current-index bid))
+      (def idx (max 0 (min (dec n) (+ cur (* (max 1 (or cnt 1)) (if (neg? dir) -1 1))))))
+      (list/selection/index bid idx)
+      (selection/move :library idx bid))))
+
+(defn- library/visual-edge [end?]
+  "Jump to the first (or last) catalog item."
+  (when (and library/buf-id (util/buf-alive? library/buf-id))
+    (def bid library/buf-id)
+    (def n (length library/items))
+    (when (> n 0)
+      (def idx (if end? (dec n) 0))
+      (list/selection/index bid idx)
+      (selection/move :library idx bid))))
+
 (defn- library/visual-copy-fn [] (commands/run "library/visual-copy"))
 (defn- library/visual-exit-fn [&opt _bid] (commands/run "library/visual-exit"))
 
@@ -207,12 +228,13 @@
   (when (and bid (util/buf-alive? bid))
     (when-let [item (library/items (library/current-index bid))]
       (when-let [path (get item :path)]
-        (clipboard/set path)
+        (clipboard/copy path bid (or (get item :page) 1))
         (ui/notification/send :info "Copied 1 library path" {:timeout-ms 1800})
         (library/visual-exit-fn bid)))))
 
 (def library/visual-handlers
-  @{:move library/visual-move :copy library/visual-copy-fn :exit library/visual-exit-fn})
+  @{:move library/visual-move :word library/visual-word :edge library/visual-edge
+    :copy library/visual-copy-fn :exit library/visual-exit-fn})
 
 (defn- library/register-caret [bid]
   "Hand this buffer's two-stage CARET -> VISUAL policy to the shared service."
@@ -268,7 +290,8 @@
             (def paths @[])
             (for i a (inc b) (when-let [p (get (library/items i) :path)] (array/push paths p)))
             (unless (empty? paths)
-              (clipboard/set (string/join paths "\n"))
+              (clipboard/copy (string/join paths "\n") bid
+                              (or (get (library/items a) :page) 1))
               (ui/notification/send :info
                 (string "Copied " (length paths) " library path(s)")
                 {:timeout-ms 1800})))

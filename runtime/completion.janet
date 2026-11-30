@@ -599,7 +599,8 @@
                         (and st (= (st :mode) :file))
                         (do
                           (completion/record-usage "file" full)
-                          (open/resolve full {:target-pid pid :kind :document}))))))}))
+                          (open/resolve full {:target-pid pid :kind :document}))
+                        (ui/notification/send :warn (string "Path does not exist: " full))))))}))
 
 
 (defcmd file/picker "Open in-app file picker (directories and documents)" [&opt start-dir]

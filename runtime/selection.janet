@@ -287,6 +287,7 @@
     "0" (fn [_ _] (caret/edge false))
     "$" (fn [_ _] (caret/edge true))
     "y" (fn [_ _] (caret/point-copy))
+    "C-c" "copy"
     "v" (fn [_ _] (selection/caret-toggle))
     "ESC" (fn [_ _] (caret/exit))
     "C-g" (fn [_ _] (caret/exit))

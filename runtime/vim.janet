@@ -555,6 +555,13 @@
     (draw-caret bid)
     true))
 
+# VISUAL is one selection gesture everywhere, but buffers keep their legacy
+# mode keyword (REPL/gallery). Recognize all of them when dispatching a copy.
+(defn- visual-mode-active? [bid]
+  (or (mode/active? bid :visual-mode)
+      (mode/active? bid :repl-visual-mode)
+      (mode/active? bid :gallery-visual-mode)))
+
 (defn- copy-active-or-visual [bid]
   (cond
     (and (mode/active? bid :visual-mode) (selection/state :caret bid))
@@ -635,8 +642,15 @@
 
 (defcmd copy "Copy active selection or VISUAL range to clipboard" []
   (when-let [bid (cur-buf)]
-    (if (and (mode/active? bid :visual-mode) (selection/visual-handler? bid))
+    (cond
+      # Any active VISUAL keyword routes through the buffer's registered
+      # handlers, including REPL (:repl-visual-mode) and gallery.
+      (and (visual-mode-active? bid) (selection/visual-handler? bid))
       (visual/copy)
+      # CARET has a point-copy policy per buffer (log line, REPL char, ...)
+      # that copies the current item and exits CARET uniformly.
+      (mode/active? bid :caret-mode)
+      (caret/point-copy)
       (copy-active-or-visual bid))))
 
 (defcmd vim/exit-modes "Exit CARET/VISUAL/HINT/MAG/INSERT modes, close popovers, clear selection & search" []

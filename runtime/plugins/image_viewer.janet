@@ -243,10 +243,17 @@
 (open/register :image (fn [p _o] (image-viewer/open p))
   (fn [p] (and (string? p) (image-viewer/local-ext? p))))
 
+(defn- image-viewer/step-to [idx] (def st viewer-state) (put st :index idx)
+  (when (util/buf-alive? image-viewer/gallery-bid) (list/selection/index image-viewer/gallery-bid idx)
+    (selection/move :gallery idx image-viewer/gallery-bid)) (image-viewer/load-index))
 (defn image-viewer/step [delta] (def st viewer-state) (def n (get st :total 0)) (when (> n 0)
-    (def idx (mod (+ (get st :index 0) delta) n)) (put st :index idx)
-    (when (util/buf-alive? image-viewer/gallery-bid) (list/selection/index image-viewer/gallery-bid idx)
-      (selection/move :gallery idx image-viewer/gallery-bid)) (image-viewer/load-index)))
+    (image-viewer/step-to (mod (+ (get st :index 0) delta) n))))
+# VISUAL/CARET motions share the :image range, so they must never wrap: a wrap
+# from index 0 to the last image would silently turn a one-step motion into a
+# selection spanning almost the whole gallery. Navigation (image/next, image/prev)
+# keeps the wrapping image-viewer/step above.
+(defn image-viewer/step-clamped [delta] (def st viewer-state) (def n (get st :total 0)) (when (> n 0)
+    (image-viewer/step-to (max 0 (min (dec n) (+ (get st :index 0) delta))))))
 (defn image-viewer/zoom [factor] (set image-viewer/zoom-pending 1)
   (put viewer-state :zoom (max 0.05 (min 64.0 (* (get viewer-state :zoom 1.0) factor)))) (image-viewer/draw)
   (image-viewer/refresh-modeline))
@@ -402,10 +409,11 @@
 (def image/gallery-visual-handlers @{:move image/gallery-visual-move :copy image/gallery-visual-copy-fn
     :exit image/gallery-visual-exit-fn})
 
-(defn- image/visual-move [cnt dx dy] (def n (get viewer-state :total 0)) (when (> n 0)
-    (def step (cond (> dx 0) 1 (< dx 0) -1 (> dy 0) 1 true -1)) (def delta (* (max 1 cnt) step))
-    (def iid (image-viewer/ensure-image)) (def idx (mod (+ (get viewer-state :index 0) delta) n))
-    (image-viewer/step delta) (selection/move :image idx iid)))
+(defn- image/visual-move [cnt dx dy] (when (> (get viewer-state :total 0) 0)
+    (def step (cond (> dx 0) 1 (< dx 0) -1 (> dy 0) 1 true -1))
+    (image-viewer/step-clamped (* (max 1 cnt) step))
+    (def iid (image-viewer/ensure-image))
+    (selection/move :image (get viewer-state :index 0) iid)))
 
 (defn- image/visual-copy-fn [] (commands/run "image/visual-copy"))
 (defn- image/visual-exit-fn [] (commands/run "image/visual-exit"))
@@ -428,7 +436,7 @@
   # dx is horizontal (next/prev image), dy is the vertical alias; both step.
   (def step (cond (not= dx 0) dx (not= dy 0) dy 0))
   (when (and (not= step 0) (> (get viewer-state :total 0) 0))
-    (for _ 0 (max 1 cnt) (image-viewer/step step))
+    (for _ 0 (max 1 cnt) (image-viewer/step-clamped step))
     (def iid (image-viewer/ensure-image))
     (selection/move :image (get viewer-state :index 0) iid)))
 
@@ -475,11 +483,18 @@
     (when (util/buf-alive? iid)
       (if (mode/active? iid :caret-mode)
         (do (image/point-copy) (image/caret-exit))
-        (when (mode/active? iid :visual-mode)
-          (when-let [p (get viewer-state :path)] (clipboard/set p)
-            (ui/notification/send :info (string "Copied image path: " (image-viewer/basename p))
-              {:timeout-ms 1600}))
-          (image/caret-exit))))
+        (do (when (mode/active? iid :visual-mode)
+              # VISUAL yanks the whole :image range, exactly like gallery VISUAL.
+              # CARET above keeps yanking the single current path.
+              (def paths (get viewer-state :paths @[])) (def n (length paths)) (when (> n 0)
+                (def rng (or (selection/range :image iid) @{:start 0 :end 0}))
+                (def a (max 0 (min (get rng :start 0) (dec n))))
+                (def b (max a (min (get rng :end 0) (dec n))))
+                (def chosen @[]) (for i a (inc b) (array/push chosen (paths i))) (unless (empty? chosen)
+                  (def txt (string/join chosen "\n")) (clipboard/set txt)
+                  (ui/notification/send :info (string "Copied " (length chosen) " image path(s) to clipboard")
+                    {:timeout-ms 1800}))))
+            (image/caret-exit))))
   true))
 
 (defn- image-viewer/image-buffer [] (if (and image-viewer/image-bid (util/buf-alive? image-viewer/image-bid))
@@ -683,11 +698,21 @@
 (hook/add :on-selection-clear :image-viewer-selection-clear (fn [bid]
     (when (= bid image-viewer/gallery-bid) (selection/clear :gallery bid))
     (when (= bid image-viewer/image-bid) (selection/clear :image bid))))
-(hook/add :on-doc-close :image-viewer-cleanup (fn [bid _path]
-    (when (or (= bid image-viewer/image-bid) (= bid image-viewer/gallery-bid))
-      (when (= bid image-viewer/image-bid) (mode/disable bid :image-magnifier-mode)
-        (mode/disable bid :image-mode) (mode/disable bid :visual-mode) (selection/clear :image bid)
-        (put viewer-state :magnifier false) (image-viewer/reset-cache) (set image-viewer/image-bid nil))
-      (when (= bid image-viewer/gallery-bid) (mode/disable bid :gallery-visual-mode)
-        (mode/disable bid :visual-mode) (mode/disable bid :gallery-mode) (selection/clear :gallery bid)
-        (set image-viewer/gallery-bid nil)))))
+# One cleanup body, shared by both close hooks. :on-doc-close only fires for
+# document buffers, so canvas/grid buffers used to leave stale ids and model
+# state behind (and recycled ids could inherit them). :on-buf-close fires for
+# every buffer type, so both paths run the exact same cleanup.
+(defn- image-viewer/cleanup-bid [bid]
+  (when (or (= bid image-viewer/image-bid) (= bid image-viewer/gallery-bid))
+    (when (= bid image-viewer/image-bid) (mode/disable bid :image-magnifier-mode)
+      (mode/disable bid :image-mode) (mode/disable bid :visual-mode) (selection/clear :image bid)
+      (put viewer-state :magnifier false) (image-viewer/reset-cache) (set image-viewer/image-bid nil))
+    (when (= bid image-viewer/gallery-bid) (mode/disable bid :gallery-visual-mode)
+      (mode/disable bid :visual-mode) (mode/disable bid :gallery-mode) (selection/clear :gallery bid)
+      (set image-viewer/gallery-bid nil))
+    # Drop the model too: a destroyed viewer must not report stale paths/counts.
+    (image-viewer/put-all viewer-state :paths @[] :items @[] :counts @{} :total 0
+                          :index 0 :path nil :ext "" :size 0)
+    true))
+(hook/add :on-doc-close :image-viewer-cleanup (fn [bid _path] (image-viewer/cleanup-bid bid)))
+(hook/add :on-buf-close :image-viewer-cleanup-buf (fn [bid] (image-viewer/cleanup-bid bid)))
