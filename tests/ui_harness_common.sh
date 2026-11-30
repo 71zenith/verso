@@ -22,12 +22,10 @@
 # harnesses define key(), ev(), raw_ev(), assert_true(), note() and fail()
 # before invoking them, so the v -> CARET -> VISUAL sequence is asserted once,
 # centrally, for every buffer type.
-
 BIN="$ROOT_DIR/build/verso"
-FIXTURES="$ROOT_DIR/build/test_fixtures"
+export FIXTURES="$ROOT_DIR/build/test_fixtures"
 WT="/nix/store/zv6mn1i94bpv08ba5038j28rmyk01isy-wtype-0.5/bin/wtype"
 IMPORT_BIN="/run/current-system/sw/bin/import"
-
 TMP_ROOT="$(mktemp -d "${UI_TMP_TEMPLATE:-/tmp/verso-ui-XXXXXX}")"
 SOCK="$TMP_ROOT/verso.sock"
 DB="$TMP_ROOT/verso.db"
@@ -36,41 +34,31 @@ export XDG_CONFIG_HOME="$TMP_ROOT/cfg"
 export XDG_CACHE_HOME="$TMP_ROOT/cache"
 export XDG_DATA_HOME="$TMP_ROOT/data"
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$SHOT_DIR"
-
 export VERSO_DB_PATH="$DB"
 export VERSO_RUNTIME_DIR="$ROOT_DIR/runtime"
 export VERSO_TEST_MODE=1
 export VERSO_NO_AUTO_DOWNLOAD=1
 export VERSO_AUDIO_NULL=1
 export USER="${USER:-reader}"
-
 DAEMON_PID=""
-ORIG_FOCUS_ID=$(niri msg --json focused-window 2>/dev/null | python3 -c '
-import json, sys
-try: print(json.load(sys.stdin).get("id", ""))
-except Exception: print("")' 2>/dev/null)
+ORIG_FOCUS_ID=$(niri msg --json focused-window 2>/dev/null | python3 -c $'import json, sys\ntry: print(json.load(sys.stdin).get("id", ""))\nexcept Exception: print("")' 2>/dev/null)
 FAILED=0
 SHOT_COUNT=0
 KEY_COUNT=0
 ROOT_IMPORT_OK=0
-
 fail() {
     echo "FAIL: $*" >&2
     FAILED=1
     exit 1
 }
-
 note() { echo "[INFO] $*"; }
-
 keyseq() {
     echo "[KEYSEQ] $*"
     if [[ "${UI_TRACK_KEYSEQ:-0}" == "1" ]]; then
         KEYSEQ_LINES+=("$*")
     fi
 }
-
 skip() { echo "[SKIP] $*"; }
-
 cleanup() {
     set +e
     if [[ -n "$SOCK" ]]; then
@@ -98,7 +86,6 @@ cleanup() {
     rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT
-
 ev() {
     local out rc
     out=$("$BIN" --client --socket "$SOCK" -e "$1" 2>&1)
@@ -108,16 +95,13 @@ ev() {
     fi
     printf '%s' "$out"
 }
-
 # Raw eval for polling: transient errors are not fatal while waiting.
 raw_ev() { "$BIN" --client --socket "$SOCK" -e "$1" 2>/dev/null; }
-
 assert_true() {
     local out
     out=$(ev "$1")
     [[ "$out" == "true" ]] || fail "assertion failed: ${2:-$1} (got: $out)"
 }
-
 wait_state() {
     local expr="$1" label="${2:-$1}" out=""
     for _ in $(seq 1 "${UI_WAIT_STATE_TRIES:-120}"); do
@@ -127,46 +111,26 @@ wait_state() {
     done
     fail "wait_state timed out: $label [expr: $expr] (last: $out)"
 }
-
 assert_alive() {
     local where="${1:-checkpoint}"
     kill -0 "$DAEMON_PID" 2>/dev/null || fail "daemon died at $where"
     [[ "$(raw_ev true)" == "true" ]] || fail "daemon not answering IPC at $where"
 }
-
 # Read the compositor's focused window id, with a fallback to the is_focused
 # bit when focused-window transiently returns no JSON under rapid queries.
 focused_id() {
     local id
-    id=$(niri msg --json focused-window 2>/dev/null | python3 -c '
-import json, sys
-try: print(json.load(sys.stdin).get("id", ""))
-except Exception: print("")' 2>/dev/null)
+    id=$(niri msg --json focused-window 2>/dev/null | python3 -c $'import json, sys\ntry: print(json.load(sys.stdin).get("id", ""))\nexcept Exception: print("")' 2>/dev/null)
     if [[ -n "$id" ]]; then
         printf '%s' "$id"
         return
     fi
-    niri msg --json windows 2>/dev/null | python3 -c '
-import json, sys
-try:
-    print(next((str(w["id"]) for w in json.load(sys.stdin) if w.get("is_focused")), ""))
-except Exception:
-    print("")' 2>/dev/null
+    niri msg --json windows 2>/dev/null | python3 -c $'import json, sys\ntry:\n    print(next((str(w["id"]) for w in json.load(sys.stdin) if w.get("is_focused")), ""))\nexcept Exception:\n    print("")' 2>/dev/null
 }
-
 # Number of other verso windows alive on the compositor (focus contention).
 niri_other_verso_count() {
-    niri msg --json windows 2>/dev/null | python3 -c '
-import json, sys
-try:
-    ws = json.load(sys.stdin)
-except Exception:
-    print(0); sys.exit(0)
-pid = int(sys.argv[1]) if len(sys.argv) > 1 and str(sys.argv[1]).isdigit() else -1
-print(sum(1 for w in ws if w.get("app_id") == "org.verso.Daemon" and w.get("pid") != pid))
-' "${1:-$DAEMON_PID}" 2>/dev/null
+    niri msg --json windows 2>/dev/null | python3 -c $'import json, sys\ntry:\n    ws = json.load(sys.stdin)\nexcept Exception:\n    print(0); sys.exit(0)\npid = int(sys.argv[1]) if len(sys.argv) > 1 and str(sys.argv[1]).isdigit() else -1\nprint(sum(1 for w in ws if w.get("app_id") == "org.verso.Daemon" and w.get("pid") != pid))' "${1:-$DAEMON_PID}" 2>/dev/null
 }
-
 # Inject one wtype token. Uppercase letters and shift+ go through text mode
 # because wtype -k/-M does not change the letter keysym. ctrl+ is enabled only
 # by the harness that uses it (the nsxiv harness); the other harness never
@@ -184,11 +148,8 @@ inject_key_token() {
         "$WT" -k "$tok"
     fi
 }
-
 snap() {
-    local name="$1"
-    local path="$SHOT_DIR/$name.png"
-    local ok dims w h std
+    local name="$1" path="$SHOT_DIR/$1.png" ok dims w h std
     for _ in $(seq 1 "${UI_SNAP_ATTEMPTS:-8}"); do
         if [[ "${UI_SNAP_RETRY_IS_FATAL:-0}" == "1" ]]; then
             ok=$(ev "(test/frame/screenshot (frame/window/current) \"$path\")") || fail "screenshot failed for $name: $ok"
@@ -211,7 +172,6 @@ snap() {
     fi
     note "SHOT $name ${w}x${h} stddev=$std"
 }
-
 # Pixel-level proof that an input changed the rendered frame.
 assert_diff() {
     local a="$1" b="$2" min="$3" label="$4" out n
@@ -221,7 +181,6 @@ assert_diff() {
         || fail "$label: only $n pixels differ (expected >= $min)"
     note "DIFF $label: $n pixels"
 }
-
 probe_root_import() {
     # `import -window root` needs an X11 root with the Wayland client composited;
     # on xwayland-satellite it cannot see native GTK windows. Probe once; the
@@ -234,7 +193,6 @@ probe_root_import() {
         note "${UI_IMPORT_FAIL_MSG:-import -window root unavailable; using test/frame/screenshot for pixel-accurate captures}"
     fi
 }
-
 start_ui_daemon() {
     local ready=0 attempt
     for attempt in $(seq 1 60); do
@@ -262,7 +220,6 @@ start_ui_daemon() {
     DAEMON_PID=$(pgrep -f -- "--daemon-child --socket $SOCK" | head -1)
     [[ -n "$DAEMON_PID" ]] || fail "cannot locate --daemon-child process"
 }
-
 wait_for_app_window() {
     for _ in $(seq 1 "${UI_WINDOW_WAIT_TRIES:-120}"); do
         [[ -n "$(window_id)" ]] && break
@@ -356,4 +313,37 @@ enter_visual() {
     [[ -n "$visual_expr" ]] || visual_expr="(mode/active? $bid :visual-mode)"
     enter_caret "$bid" "$label"
     visual_key_until "$visual_expr" "$label: second v entered VISUAL" v "$bid"
+}
+
+# Install the :filter-modeline capture hook used by real-input harnesses:
+# each rendered modeline's :left/:right segments are stored in VAR.
+install_modeline_capture() {
+    local var="$1" hook="${2:-:ui-real-capture}"
+    assert_true "(upscope (var $var @{}) (hook/add :filter-modeline $hook (fn [segs fid] (set $var segs) segs)) true)" "install :filter-modeline capture hook"
+}
+
+# Badge assertion expressions for the captured :left modeline segment; callers
+# still invoke assert_true() directly so every call site keeps its own assertion.
+modeline_has_expr() { printf '(not (nil? (string/find "%s" (get %s :left))))' "$2" "$1"; }
+modeline_lacks_expr() { printf '(nil? (string/find "%s" (get %s :left)))' "$2" "$1"; }
+
+# Clipboard sentinel helpers (IPC prints Janet strings with surrounding quotes).
+# Shared by the visual harness; the other harnesses use their own IPC names.
+clip_sentinel() { ev "(input/clipboard/set \"$1\")" >/dev/null; }
+clip_get() { ev '(input/clipboard/get)'; }
+assert_clip_changed() {
+    local sentinel="$1" label="$2" clip
+    clip=$(clip_get)
+    [[ "$clip" != "\"$sentinel\"" ]] || fail "$label: clipboard still holds the sentinel ($clip)"
+    [[ ${#clip} -gt 2 ]] || fail "$label: clipboard is empty after yank ($clip)"
+    note "CLIP $label: ${clip:0:120}"
+}
+
+# IPC prints Janet strings with surrounding quotes; strip them before shell
+# string comparisons.
+unquote() {
+    local s="$1"
+    s=${s#\"}
+    s=${s%\"}
+    printf '%s' "$s"
 }

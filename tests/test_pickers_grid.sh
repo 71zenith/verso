@@ -11,7 +11,6 @@
 # focus helpers and snap. Every key in section 2 and the RET/ESC/C-g activations
 # below are injected physically with wtype; IPC is used for setup and state.
 set -uo pipefail
-
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UI_TMP_TEMPLATE=/tmp/verso-pickers-XXXXXX
 UI_KEEP_TAG=verso-pickers
@@ -26,12 +25,10 @@ UI_WAIT_STATE_TRIES=120
 PASSED=()
 FAILED_ASSERTS=()
 BUGS=()
-
 pass() {
     PASSED+=("$1")
     echo "[PASS] $1"
 }
-
 bad() {
     local label="$1" detail="${2:-}"
     if [[ -n "$detail" ]]; then
@@ -43,9 +40,7 @@ bad() {
     fi
     FAILED=1
 }
-
 bug() { BUGS+=("$1"); }
-
 report() {
     local rc=$?
     trap - EXIT
@@ -69,16 +64,6 @@ trap report EXIT
 # ---------------------------------------------------------------------------
 # Non-fatal eval: missing commands must be reported, not abort the whole run.
 evq() { "$BIN" --client --socket "$SOCK" -e "$1" 2>&1; }
-
-# IPC prints Janet strings with surrounding quotes; strip them before shell
-# string comparisons (see test_ui_visual_nsxiv.sh:210-217).
-unquote() {
-    local s="$1"
-    s=${s#\"}
-    s=${s%\"}
-    printf '%s' "$s"
-}
-
 check() { # check <label> <janet-expr-returning-bool>
     local label="$1" expr="$2" out rc
     out=$(evq "$expr"); rc=$?
@@ -89,7 +74,6 @@ check() { # check <label> <janet-expr-returning-bool>
     bad "$label" "expr=[$expr] rc=$rc out=[$out]"
     return 1
 }
-
 wait_check() { # wait_check <label> <janet-expr> [polls]
     local label="$1" expr="$2" tries="${3:-120}" out=""
     for _ in $(seq 1 "$tries"); do
@@ -100,11 +84,9 @@ wait_check() { # wait_check <label> <janet-expr> [polls]
     bad "$label" "timed out; expr=[$expr] last=[$out]"
     return 1
 }
-
 command_registered() {
     [[ "$(raw_ev "(not (nil? (get commands/registry \"$1\")))" 2>/dev/null)" == "true" ]]
 }
-
 require_cmd() {
     command_registered "$1" && return 0
     bad "command registered: $1" "not found in commands/registry"
@@ -116,11 +98,9 @@ require_cmd() {
     esac
     return 1
 }
-
 close_overlay() { evq '(when (overlay/state/open?) (overlay/session/close))' >/dev/null 2>&1 || true; }
 reset_input()   { evq '(do (input/reset) true)' >/dev/null 2>&1 || true; }
 overlay_open()  { [[ "$(raw_ev '(overlay/state/open?)' 2>/dev/null)" == "true" ]]; }
-
 window_id() {
     niri msg --json windows 2>/dev/null | python3 -c '
 import json, sys
@@ -135,7 +115,6 @@ for w in ws:
         break
 ' "$DAEMON_PID" 2>/dev/null
 }
-
 focus_app() {
     local wid="" got="" attempt
     for attempt in $(seq 1 60); do
@@ -151,7 +130,6 @@ focus_app() {
     done
     fail "cannot focus verso window (app_id=org.verso.Daemon pid=$DAEMON_PID got=${got:-none})"
 }
-
 # Verify real keyboard focus before EVERY injected key (a sibling wtype harness
 # may steal it between calls). Uses app_id + daemon pid, never a stale window.
 settle_focus() {
@@ -174,7 +152,6 @@ settle_focus() {
     bad "keyboard focus on our verso window" "wid=${APP_WID:-none} got=${got:-none}"
     return 1
 }
-
 inject() { # inject <wtype token>  (real keyboard input, with focus verification)
     local tok="$1" attempt got
     for attempt in $(seq 1 3); do
@@ -191,9 +168,7 @@ inject() { # inject <wtype token>  (real keyboard input, with focus verification
     bad "wtype injection: $tok" "focus could not be held"
     return 1
 }
-
 keys() { local t; for t in "$@"; do inject "$t" || return 1; sleep 0.13; done; }
-
 # Type a full path into the overlay entry with real wtype, verifying the query
 # after each attempt (lost keystrokes are retried, not silently accepted).
 type_path() {
@@ -214,7 +189,6 @@ type_path() {
     bad "wtype typed path: ${text##*/}" "query=[$q] expected=[$text]"
     return 1
 }
-
 # Press RET with real wtype and wait for the overlay to close.
 activate_overlay() {
     keys Return || return 1
@@ -225,7 +199,6 @@ activate_overlay() {
     bad "RET activated overlay" "overlay stayed open"
     return 1
 }
-
 cancel_overlay() { # cancel_overlay <Escape|ctrl+g> <label>
     local tok="$1" label="$2"
     keys "$tok" || return 1
@@ -236,7 +209,6 @@ cancel_overlay() { # cancel_overlay <Escape|ctrl+g> <label>
     bad "$label" "overlay still open after $tok"
     return 1
 }
-
 clear_state() { close_overlay; reset_input; }
 
 # ---------------------------------------------------------------------------
@@ -253,13 +225,11 @@ if [[ -d "$HOME/pix/wallpapers" ]]; then IMG_DIR="$HOME/pix/wallpapers"; fi
 [[ -f "$DOC" ]] || fail "missing document fixture: $DOC"
 [[ -f "$IMG" ]] || fail "missing image fixture: $IMG"
 [[ -d "$IMG_DIR" ]] || fail "missing image directory: $IMG_DIR"
-
 for _ in $(seq 1 120); do
     [[ -x "$BIN" ]] && "$BIN" --version >/dev/null 2>&1 && break
     sleep 0.5
 done
 [[ -x "$BIN" ]] || fail "verso binary not executable: $BIN"
-
 start_ui_daemon
 ev '(ipc/open-default)' >/dev/null
 wait_for_app_window
@@ -321,13 +291,12 @@ fi
 note "=== 3. file/picker ==="
 clear_state
 if require_cmd file/picker; then
-    RET=$(evq "(commands/run \"file/picker\")")
+    evq "(commands/run \"file/picker\")" >/dev/null
     wait_check "file/picker opened overlay" '(overlay/state/open?)' 60
     wait_check "file/picker overlay mode :picker" '(= (get (overlay/state/get) :mode) :picker)' 60
     if type_path "$DOC" && activate_overlay; then
         wait_check "file/picker opened a document buffer" '(= (buf/state/type (buf/focus/current)) :document)' 160
-        check "file/picker document path is the sample.pdf fixture" \
-              "(let [b (buf/focus/current)] (and (= (buf/state/type b) :document) (string/has-suffix? \"sample.pdf\" (get (doc/state/info b) :path))))"
+        check "file/picker document path is the sample.pdf fixture" "(let [b (buf/focus/current)] (and (= (buf/state/type b) :document) (string/has-suffix? \"sample.pdf\" (get (doc/state/info b) :path))))"
         check "file/picker overlay closed after activation" '(not (overlay/state/open?))'
     else
         bug "runtime/completion.janet:577-602: file/picker did not activate a typed absolute path"
@@ -370,8 +339,7 @@ if require_cmd image/picker; then
         if ! wait_check "image/picker file opened :canvas image view" '(= (buf/state/type (buf/focus/current)) :canvas)' 160; then
             bug "runtime/plugins/image_viewer.janet:303-322: image/picker file on-select opens a :grid gallery via open/resolve :image instead of a :canvas image view"
         fi
-        check "image/picker canvas path is the selected image" \
-              "(string/has-suffix? \"sample.png\" (or (image-viewer/state :path) \"\"))"
+        check "image/picker canvas path is the selected image" "(string/has-suffix? \"sample.png\" (or (image-viewer/state :path) \"\"))"
         snap image_picker_canvas
     else
         bug "runtime/plugins/image_viewer.janet:303-322: image/picker did not activate an individual image path"
@@ -393,26 +361,16 @@ fi
 note "=== 5. image/open fallback ==="
 clear_state
 ev "(do (set-opt :image/viewer/default-dir \"\") true)" >/dev/null
-# Instrument the registered image/picker entry so we can prove which command
-# image/open dispatched to (mode :picker alone is shared by other switchers).
-ev "(do
-  # Registry entries are structs: replace the entry, never mutate it. Store the
-  # probe counter inside the registry itself so it is visible to later evals.
-  (when-let [e (get commands/registry \"image/picker\")]
-    (def orig (e :fn))
-    (def wrapped (fn [& args]
-      (def cur (get commands/registry \"image/picker\"))
-      (put commands/registry \"image/picker\"
-           (merge cur @{:pickers-probe-called (+ 1 (get cur :pickers-probe-called 0))}))
-      (orig ;args)))
-    (put commands/registry \"image/picker\" (merge e @{:fn wrapped :pickers-probe-called 0})))
-  true)" >/dev/null
+# Instrument image/picker to prove which command image/open dispatched to
+# (mode :picker alone is shared by other switchers). Registry entries are
+# structs: replace the entry, never mutate it; keep the probe counter in the
+# registry so later evals can read it.
+ev "(do (when-let [e (get commands/registry \"image/picker\")] (def orig (e :fn)) (def wrapped (fn [& args] (def cur (get commands/registry \"image/picker\")) (put commands/registry \"image/picker\" (merge cur @{:pickers-probe-called (+ 1 (get cur :pickers-probe-called 0))})) (orig ;args))) (put commands/registry \"image/picker\" (merge e @{:fn wrapped :pickers-probe-called 0}))) true)" >/dev/null
 if require_cmd image/open; then
     evq '(commands/run "image/open")' >/dev/null 2>&1 || true
     wait_check "image/open (no args, no default-dir) opened an overlay" '(overlay/state/open?)' 60
     if command_registered image/picker; then
-        wait_check "image/open dispatched to image/picker" \
-                   '(>= (get (get commands/registry "image/picker") :pickers-probe-called 0) 1)' 60
+        wait_check "image/open dispatched to image/picker" '(>= (get (get commands/registry "image/picker") :pickers-probe-called 0) 1)' 60
         check "image/open fallback overlay is :picker" '(= (get (overlay/state/get) :mode) :picker)'
     else
         bug "runtime/plugins/image_viewer.janet:247-249: image/open no-arg fallback calls completion/open-unified-switcher instead of the missing image/picker"
@@ -431,33 +389,25 @@ for round in 1 2 3; do
     evq '(commands/run "file/picker")' >/dev/null 2>&1 || true
     if ! wait_check "round $round: file/picker opened" '(overlay/state/open?)' 60; then SEQ_OK=0; fi
     if ! cancel_overlay ctrl+g "round $round: file/picker C-g cancelled"; then SEQ_OK=0; fi
-
     # image picker -> ESC
     if command_registered image/picker; then
         evq '(commands/run "image/picker")' >/dev/null 2>&1 || true
         if ! wait_check "round $round: image/picker opened" '(overlay/state/open?)' 60; then SEQ_OK=0; fi
         if ! cancel_overlay Escape "round $round: image/picker ESC cancelled"; then SEQ_OK=0; fi
     fi
-
     # switch to library grid, then to gallery, checking for stale state
     if command_registered library/grid-mode; then
         evq '(commands/run "library/grid-mode")' >/dev/null 2>&1 || true
-        if ! wait_check "round $round: library grid focused" \
-             '(and (= library/layout :grid) (= (buf/state/title (buf/focus/current)) "*Library*") (= (buf/state/type (buf/focus/current)) :grid))' 120; then SEQ_OK=0; fi
+        if ! wait_check "round $round: library grid focused" '(and (= library/layout :grid) (= (buf/state/title (buf/focus/current)) "*Library*") (= (buf/state/type (buf/focus/current)) :grid))' 120; then SEQ_OK=0; fi
     fi
     if command_registered image/viewer-open; then
         evq "(commands/run \"image/viewer-open\" \"$IMG_DIR\")" >/dev/null 2>&1 || true
-        if ! wait_check "round $round: gallery loaded after library grid" \
-             '(and (= (buf/state/type (buf/focus/current)) :grid) (> (image-viewer/state :total) 0))' 160; then SEQ_OK=0; fi
+        if ! wait_check "round $round: gallery loaded after library grid" '(and (= (buf/state/type (buf/focus/current)) :grid) (> (image-viewer/state :total) 0))' 160; then SEQ_OK=0; fi
     fi
-
     check "round $round: no overlay left open" '(not (overlay/state/open?))'
     check "round $round: overlay mode back to :none" '(= (get (overlay/state/get) :mode) :none)'
     check "round $round: no stale overlay selection" '(nil? (selection/state :overlay))'
-    check "round $round: gallery selection consistent (or cleared)" \
-          '(let [gid (first (filter |(and (= (buf/state/type $) :grid) (mode/active? $ :gallery-mode)) (buf/lifecycle/list)))]
-             (or (nil? gid) (nil? (selection/state :gallery gid))
-                 (= (selection/cursor :gallery gid) (image-viewer/state :index))))'
+    check "round $round: gallery selection consistent (or cleared)" '(let [gid (first (filter |(and (= (buf/state/type $) :grid) (mode/active? $ :gallery-mode)) (buf/lifecycle/list)))] (or (nil? gid) (nil? (selection/state :gallery gid)) (= (selection/cursor :gallery gid) (image-viewer/state :index))))'
     assert_alive "mixed-sequence round $round"
 done
 [[ "$SEQ_OK" -eq 1 ]] && pass "mixed sequence: all three rounds opened/cancelled/reopened cleanly"
@@ -468,11 +418,9 @@ done
 assert_alive "final"
 check "final: no lingering picker overlay" '(not (overlay/state/open?))'
 check "final: daemon still answers IPC" 'true'
-
 if [[ "$FAILED" -ne 0 || ${#FAILED_ASSERTS[@]} -gt 0 ]]; then
     echo "FAIL: $((${#FAILED_ASSERTS[@]})) assertion(s) failed; see report above" >&2
     exit 1
 fi
-
 echo "[PASS] all picker/grid IPC + real-wtype assertions passed"
 exit 0
