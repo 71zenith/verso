@@ -68,6 +68,9 @@ std::string normalize_overlay_key_event(guint keyval, GdkModifierType state) {
 
   // ISO_Left_Tab and Tab both normalize to "TAB"; keep them distinguishable.
   if (keyval == GDK_KEY_ISO_Left_Tab || keyval == GDK_KEY_Tab) return "S-TAB";
+  // Shift+Return submits the raw entry text (e.g. a typed directory path)
+  // instead of activating the highlighted list item.
+  if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) return "S-RET";
 
   // Encode Shift as "S-" so lowercasing modified letters can't merge C-N with
   // C-n.

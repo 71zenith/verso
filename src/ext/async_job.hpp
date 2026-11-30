@@ -2,7 +2,8 @@
 //
 // The helper owns the whole lifecycle of a fire-and-forget async binding:
 //   * callback(s) are rooted in MainCallbackStore on the main thread,
-//   * a JobRegistry job is created (unless disabled),
+//   * a JobRegistry job is created unless Options::use_job == false (then
+//     Ctx::job stays 0 and no job is created or completed),
 //   * heavy work runs on a worker with only POD ids in its context,
 //   * the result is marshalled back with post_main, where *all* Janet calls
 //     (including taking the roots) happen,
@@ -72,19 +73,17 @@ template <typename Result>
 void emit_error(JanetFunction *fn, const std::string &err, const Options<Result> &opts) {
     if (!fn) return;
     switch (opts.emit) {
+    // ValueAndExtra and BoolOrNilAndError share the failure shape with
+    // ValueAndError; only the success shapes differ (see emit_success).
     case Emit::ValueAndError:
-    case Emit::ValueAndExtra: {
+    case Emit::ValueAndExtra:
+    case Emit::BoolOrNilAndError: {
         Janet args[2] = {janet_wrap_nil(), jhelp::make_str(err)};
         JanetVm::instance().pcall(fn, 2, args);
         break;
     }
     case Emit::BoolAndError: {
         Janet args[2] = {janet_wrap_boolean(0), jhelp::make_str(err)};
-        JanetVm::instance().pcall(fn, 2, args);
-        break;
-    }
-    case Emit::BoolOrNilAndError: {
-        Janet args[2] = {janet_wrap_nil(), jhelp::make_str(err)};
         JanetVm::instance().pcall(fn, 2, args);
         break;
     }

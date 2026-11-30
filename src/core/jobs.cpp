@@ -12,6 +12,10 @@ JobRegistry &JobRegistry::instance() {
 }
 
 void JobRegistry::clear() {
+    // Deliberately drops entries without firing on_done or job hooks: callers
+    // invoke this only after the worker pool has been shut down and its pending
+    // main callbacks cancelled, so notifying here would run Janet callbacks
+    // during teardown.  See the architecture note on spawn_janet_job below.
     jobs_.clear();
     order_.clear();
 }
@@ -112,6 +116,10 @@ extern "C" Janet cfun_job_done_helper(int32_t argc, Janet *argv) {
 } // namespace
 
 JobId JobRegistry::spawn_janet_job(const std::string &name, Janet task_fn, Janet on_progress, Janet on_done) {
+    // NOTE: despite the name, task_fn is executed synchronously on the main
+    // loop via WorkerPool::post_main() (the Janet VM is not thread-safe, so it
+    // cannot simply be moved to a worker).  Kept for API compatibility: the
+    // sys/job/spawn binding exposes it, though no runtime caller uses it.
     JobId id = create_job(name, on_progress, on_done, task_fn);
 
     WorkerPool::post_main([id]() {

@@ -223,7 +223,8 @@
           (mode/active? bid :repl-visual-mode)
           (mode/active? bid :gallery-visual-mode)) (set vim-state "VISUAL")
       (mode/active? bid :caret-mode) (set vim-state "CARET")
-      (mode/active? bid :hint-mode) (set vim-state "HINT"))
+      (mode/active? bid :hint-mode) (set vim-state "HINT")
+      (mode/active? bid :insert-mode) (set vim-state "INSERT"))
     (def minor-badges @[])
     (when (get ui/zen-state fid) (array/push minor-badges "ZEN"))
     (def recolor-kw (get (or (doc/state/info bid) @{}) :recolor))
@@ -231,7 +232,7 @@
       (array/push minor-badges (if (= recolor-kw :dark) "DARK" "SEPIA")))
     (each m modes-list
       (unless (or (= m :repl-mode) (= m :visual-mode) (= m :caret-mode) (= m :hint-mode)
-                  (= m :gallery-visual-mode) (= m :repl-visual-mode) (= m :image-magnifier-mode)
+                  (= m :insert-mode) (= m :gallery-visual-mode) (= m :repl-visual-mode) (= m :image-magnifier-mode)
                   (= m :dark-mode) (= m :sepia-mode)
                   (= m :image-mode) (= m :library-mode) (= m :pdf-mode) (= m :epub-mode) (= m :comic-mode)
                   (= m :log-mode))

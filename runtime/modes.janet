@@ -54,9 +54,11 @@
       true)))
 
 # selection.janet is imported above, before these mode/* functions exist, so it
-# cannot import them back. Register them explicitly at load time (before any
-# key event) so the shared CARET->VISUAL transition works from every call path,
-# including the C++ call_global fiber where (curenv) cannot see the root env.
+# cannot import them back (circular import) and cannot name them directly at
+# compile time. This explicit injection is REQUIRED, not a load-order thunk: the
+# C++ key path runs `input/handle` in a call_global fiber whose (curenv) does
+# not reach this module env or the root env. Register at load time, before any
+# key event, so the shared CARET->VISUAL transition works from every call path.
 (selection/set-mode-fns mode/enable mode/disable mode/active?)
 
 (defn mode/toggle [buf-id mode-kw]

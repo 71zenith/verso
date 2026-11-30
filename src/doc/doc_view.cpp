@@ -1007,7 +1007,7 @@ gboolean on_scroll_event(GtkEventControllerScroll *ctrl, double dx, double dy, g
     if (mods & GDK_CONTROL_MASK) {
         if (std::abs(dy) < 1e-6) return TRUE;
         double zoom_units = std::clamp(is_surface ? (dy / 120.0) : dy, -2.5, 2.5);
-        double factor = std::pow(1.12, -zoom_units);
+        double factor = std::pow(App::instance().zoom_step(), -zoom_units);
         double vw = static_cast<double>(gtk_widget_get_width(GTK_WIDGET(impl->widget)));
         double vh = static_cast<double>(gtk_widget_get_height(GTK_WIDGET(impl->widget)));
         double ax = vw * 0.5;
@@ -1244,7 +1244,7 @@ GtkWidget *lr_doc_view_new(BufId buf_id, PaneId pane_id) {
     g_live_doc_views.insert(view);
     if (auto buf = App::instance().get_buffer(buf_id)) {
         view->impl->current_page = std::max(1, buf->default_page);
-        view->impl->zoom = doc_finite_clamp(buf->default_zoom, 0.25, 5.0);
+        view->impl->zoom = doc_finite_clamp(buf->default_zoom, App::instance().zoom_min(), App::instance().zoom_max());
         rebuild_layout_if_needed(view->impl, buf.get());
         if (buf->doc && !view->impl->page_y_offsets.empty()) {
             int idx = std::clamp(view->impl->current_page - 1, 0,

@@ -397,8 +397,11 @@
 (defn- sync-view-opts [_]
   (doc/view/opts-set {:zoom-min (get-opt :ui/navigation/zoom-min 0.25)
                       :zoom-max (get-opt :ui/navigation/zoom-max 5.0)
+                      :zoom-step (get-opt :ui/navigation/zoom-step 1.15)
                       :wheel-zoom-on-cursor (true? (get-opt :ui/navigation/wheel-zoom-on-cursor true))
                       :smooth-scroll (true? (get-opt :ui/navigation/smooth-scroll true))}))
+# Public entry point: the single path that applies startup/reload view opts.
+(def config/sync-view-opts sync-view-opts)
 
 (defn- refresh-epub [_] (config/apply-epub-layout))
 (defn- header-refresh [_] (hook/run :on-header-refresh))
@@ -593,7 +596,7 @@
     :default-fit-mode {:default :best-fit :type :keyword
                        :doc "Initial zoom/fit mode (:best-fit, :fit-width, :fit-height, :fit-content, :original)"}
     :zoom-step {:default 1.15 :type :number :min 1.01 :max 4.0
-                :doc "Multiplicative factor per zoom-in step"}
+                :doc "Multiplicative factor per zoom-in step" :on-change sync-view-opts}
     :zoom-min {:default 0.25 :type :number :min 0.01 :max 1.0
                :doc "Minimum zoom scale factor" :on-change sync-view-opts}
     :zoom-max {:default 5.0 :type :number :min 1.0 :max 32.0

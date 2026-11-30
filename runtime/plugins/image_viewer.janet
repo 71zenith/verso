@@ -22,11 +22,6 @@
     :info false                       # 'i' overlay (ext, size, idx/total, zoom)
     :lens-x 0 :lens-y 0 :lens-zoom 2.0})  # lens focus is in image pixels
 (defn image-viewer/state [key] (get viewer-state key))  # public read-only accessor
-# Caret registration helpers are defined below the VISUAL handlers, while the
-# lazily created buffers are set up earlier. Hold them in thunks (Janet has no
-# forward declarations) so call sites compile and resolve them at runtime.
-(var image-viewer/gallery-caret-register-fn nil)
-(var image-viewer/image-caret-register-fn nil)
 (def image-viewer/cache @[])       # LRU {:path :tex :w :h}, oldest entry first
 (def image-viewer/pending @{})
 (def image-viewer/extensions {"png" true "jpg" true "jpeg" true "gif" true "bmp" true
@@ -100,6 +95,23 @@
 (defn- image-viewer/reset-cache [] (++ image-viewer/generation) (table/clear image-viewer/pending)
   (image-viewer/free-all-textures))
 # ---- buffers ----------------------------------------------------------------
+# The policy tables are filled in once the VISUAL/CARET handlers below exist.
+# Registration lives here so the lazily created buffers call it directly: every
+# symbol used by these two functions is defined above them (Janet compiles
+# top-to-bottom, so a forward reference would not resolve at load time).
+(def image/gallery-caret-spec @{})
+(def image/image-caret-spec @{})
+(defn image/gallery-caret-register []
+  (when-let [bid image-viewer/gallery-bid]
+    (when (util/buf-alive? bid)
+      (selection/register-visual bid (image/gallery-caret-spec :visual))
+      (selection/register-caret bid (image/gallery-caret-spec :caret)))))
+(defn image/image-caret-register []
+  (when-let [iid image-viewer/image-bid]
+    (when (util/buf-alive? iid)
+      (selection/register-visual iid (image/image-caret-spec :visual))
+      (selection/register-caret iid (image/image-caret-spec :caret)))))
+
 (defn- image-viewer/ensure-gallery [] (unless (util/buf-alive? image-viewer/gallery-bid)
     (set image-viewer/gallery-bid (buf/lifecycle/create :grid {:title "*Gallery*" :internal true}))
     (list/layout/set image-viewer/gallery-bid (image-viewer/layout-kind image-viewer/gallery-layout)
@@ -120,11 +132,11 @@
     (mode/enable image-viewer/gallery-bid :gallery-mode)
     # Register the two-stage CARET handlers with the freshly created buffer so
     # 'v' (bound to selection/caret-toggle) can stage CARET on the first press.
-    (when image-viewer/gallery-caret-register-fn (image-viewer/gallery-caret-register-fn)))
+    (image/gallery-caret-register))
   image-viewer/gallery-bid)
 (defn- image-viewer/ensure-image [] (unless (util/buf-alive? image-viewer/image-bid)
     (set image-viewer/image-bid (buf/lifecycle/create :canvas {:title "*Image*" :internal true}))
-    (when image-viewer/image-caret-register-fn (image-viewer/image-caret-register-fn)))
+    (image/image-caret-register))
   image-viewer/image-bid)
 # ---- render -----------------------------------------------------------------
 (defn image-viewer/draw [&opt bid] (def target (or bid image-viewer/image-bid))
@@ -460,22 +472,20 @@
       (selection/clear :image iid)
       (image-viewer/refresh-modeline))))
 
-(defn image/image-caret-register []
-  (when-let [iid (image-viewer/ensure-image)]
-    (selection/register-visual iid image/visual-handlers)
-    (selection/register-caret iid
-      @{:domain :image
-        :position image/caret-position
-        :move image/caret-move
-        :point-copy image/point-copy
-        :visual image/visual-handlers
-        :visual-mode :visual-mode
-        :on-enter image/caret-enter
-        :on-exit image/caret-exit})))
-(set image-viewer/image-caret-register-fn image/image-caret-register)
+(put image/image-caret-spec :visual image/visual-handlers)
+(put image/image-caret-spec :caret
+  @{:domain :image
+    :position image/caret-position
+    :move image/caret-move
+    :point-copy image/point-copy
+    :visual image/visual-handlers
+    :visual-mode :visual-mode
+    :on-enter image/caret-enter
+    :on-exit image/caret-exit})
 
 (defcmd image/visual-enter "Stage 1/2: register image caret handlers and toggle CARET -> VISUAL" []
-  (when image-viewer/image-caret-register-fn (image-viewer/image-caret-register-fn))
+  (image-viewer/ensure-image)
+  (image/image-caret-register)
   (selection/caret-toggle)
   true)
 
@@ -597,7 +607,8 @@
       (image-viewer/refresh-modeline))))
 
 (defcmd image/gallery-visual-enter "Stage 1/2: register gallery caret handlers and toggle CARET -> VISUAL" []
-  (when image-viewer/gallery-caret-register-fn (image-viewer/gallery-caret-register-fn))
+  (image-viewer/ensure-gallery)
+  (image/gallery-caret-register)
   (selection/caret-toggle)
   true)
 (defcmd image/gallery-visual-exit "Leave gallery CARET/VISUAL selection mode" []
@@ -625,19 +636,16 @@
     # current position rather than at 0 (which would corrupt a visual yank).
     (unless (selection/active? :gallery image-viewer/gallery-bid)
       (selection/start :gallery (get viewer-state :index 0) image-viewer/gallery-bid))))
-(defn image/gallery-caret-register []
-  (when-let [bid (image-viewer/ensure-gallery)]
-    (selection/register-visual bid image/gallery-visual-handlers)
-    (selection/register-caret bid
-      @{:domain :gallery
-        :position image/gallery-caret-position
-        :move image-viewer/gallery-move
-        :point-copy image/gallery-point-copy
-        :visual image/gallery-visual-handlers
-        :visual-mode :visual-mode
-        :on-enter image/gallery-caret-enter
-        :on-exit image/gallery-caret-exit})))
-(set image-viewer/gallery-caret-register-fn image/gallery-caret-register)
+(put image/gallery-caret-spec :visual image/gallery-visual-handlers)
+(put image/gallery-caret-spec :caret
+  @{:domain :gallery
+    :position image/gallery-caret-position
+    :move image-viewer/gallery-move
+    :point-copy image/gallery-point-copy
+    :visual image/gallery-visual-handlers
+    :visual-mode :visual-mode
+    :on-enter image/gallery-caret-enter
+    :on-exit image/gallery-caret-exit})
 (defmode :gallery-visual-mode
   # Legacy alias: 'v' now enables :visual-mode, but anything still enabling
   # this keyword gets the same shared keymap and VISUAL badge.

@@ -48,7 +48,13 @@
 (defn ipc/open-files [paths &opt tok]
   (ipc/set-activation-token tok)
   (each p paths
-    (verso/open-path p))
+    # CLI/IPC paths arrive untyped: let the registered `open/resolve`
+    # predicates choose the handler (directory -> directory browser,
+    # image extension -> image gallery, anything else -> document).
+    # Forcing :document here sent images to PDF mode and handed directories
+    # to document-open as if they were files. verso/open-path stays as-is for
+    # callers that explicitly want document handling.
+    (open/resolve p {:target-pid nil}))
   (when-let [fid (frame/window/current)]
     (ui/refresh-chrome fid)
     fid))
@@ -133,10 +139,9 @@
                       (set user-init-reload-timer nil)
                       (config/reload)))))))
           ([_err _f] nil)))))
-  (doc/view/opts-set {:zoom-min (get-opt :ui/navigation/zoom-min 0.25)
-                      :zoom-max (get-opt :ui/navigation/zoom-max 5.0)
-                      :wheel-zoom-on-cursor (true? (get-opt :ui/navigation/wheel-zoom-on-cursor true))
-                      :smooth-scroll (true? (get-opt :ui/navigation/smooth-scroll true))})
+  # Single startup path: config.janet's sync-view-opts applies the view opts
+  # (the same path config/reload uses), so values are set exactly once here.
+  (config/sync-view-opts nil)
   (overlay/meta/style-set (keyword (or (get-opt :ui/chrome/meta-style) :compact)))
   (overlay/width/set (max 480 (or (get-opt :ui/chrome/overlay-width) 620)))
   (set modes/key-hints-delay-ms (or (get-opt :keys/hints-delay-ms) 280))

@@ -56,7 +56,8 @@ public:
     void set_view_opts(double zoom_min,
                        double zoom_max,
                        bool wheel_zoom_on_cursor,
-                       bool smooth_scroll = true) {
+                       bool smooth_scroll = true,
+                       double zoom_step = 1.15) {
         // Reject non-finite/unsorted zoom to avoid div-by-zero; limits are Janet policy.
         double lo = std::isfinite(zoom_min) ? std::max(zoom_min, 0.001) : 0.25;
         double hi = std::isfinite(zoom_max) ? zoom_max : 5.0;
@@ -64,9 +65,11 @@ public:
         zoom_max_ = std::max(hi, lo);
         wheel_zoom_on_cursor_ = wheel_zoom_on_cursor;
         smooth_scroll_ = smooth_scroll;
+        zoom_step_ = std::isfinite(zoom_step) ? std::clamp(zoom_step, 1.001, 32.0) : 1.15;
     }
     double zoom_min() const { return zoom_min_; }
     double zoom_max() const { return zoom_max_; }
+    double zoom_step() const { return zoom_step_; }
     bool wheel_zoom_on_cursor() const { return wheel_zoom_on_cursor_; }
     bool smooth_scroll() const { return smooth_scroll_; }
     void set_magnifier_opts(double radius, double zoom, const RgbaColor *border_color, float border_width) {
@@ -180,8 +183,10 @@ private:
     bool held_ = false;
     bool quitting_ = false;
     bool capture_mode_ = true;
+    // Defaults mirror runtime/config.janet :ui/navigation until Janet opts in.
     double zoom_min_ = 0.25;
     double zoom_max_ = 5.0;
+    double zoom_step_ = 1.15;
     bool wheel_zoom_on_cursor_ = true;
     bool smooth_scroll_ = true;
     double mag_radius_ = 120.0;

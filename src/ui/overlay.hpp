@@ -62,6 +62,8 @@ public:
     double list_scroll_value() const;
     bool accept_eval_completion();
     void activate_selected();
+    // Submit the raw entry text as the on-select payload (ignores list selection).
+    void activate_raw();
     // Narrow primitives invoked by Janet cfuns; they contain no key policy.
     void refresh_completions();
     void focus_entry();
@@ -69,6 +71,8 @@ public:
     void set_meta_mode(MetaMode mode);
     void set_default_width(int px);
     std::string current_query() const;
+    // Read-only getter for the GTK editable text in the overlay entry.
+    std::string entry_text() const;
     const std::string &placeholder() const { return placeholder_; }
     bool prompt_visible() const;
     bool counter_visible() const;

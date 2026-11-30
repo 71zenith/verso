@@ -54,6 +54,26 @@
                       (selection/move :overlay (+ n (or (selection/cursor :overlay) 0)))
                       (ov-result true)))
 (defn- ov-activate [_ctx] (overlay/selection/activate) (selection/clear :overlay) (ov-result true))
+
+# S-RET submits the raw entry text (e.g. a typed directory path) as the
+# selection; RET keeps activating the highlighted list item. This lets a
+# picker accept a path that does not match any listed item.
+(defn- ov-activate-raw [_ctx]
+  # Read the live entry: prefer the narrow getter, else the query the pickers
+  # keep in sync through `entry/text-set`.
+  (def item (try (overlay/entry/text)
+                 ([_ _] (get (overlay/state/get) :query))))
+  # Primary path: the cfun calls on-select with the raw string. Fallback for
+  # builds without that cfun: clearing the C++ item list drops the selected
+  # index, so `activate` uses the entry text (the raw string) as its payload.
+  (try
+    (overlay/activate-raw)
+    ([_ _]
+     (when (string? item) (overlay/items/set @[]))
+     (overlay/selection/activate)))
+  (selection/clear :overlay)
+  (ov-result true))
+
 (defn- ov-count [] (or (get (overlay/state/get) :count) 0))
 
 # ---------- eval-mode helpers ----------
@@ -80,8 +100,8 @@
 # ---------- keymaps ----------
 
 # Key strings are the output of normalize_overlay_key_event / normalize_key_event
-# in C++: ESC, RET, TAB, S-TAB, UP, DOWN, PGUP, PGDN, BS, C-n, C-S-n, C-p,
-# C-S-p, M-a, M-S-a, M-p, M-S-p, M-n, M-S-n, M-v, M-S-v.
+# in C++: ESC, RET, S-RET, TAB, S-TAB, UP, DOWN, PGUP, PGDN, BS, C-n, C-S-n,
+# C-p, C-S-p, M-a, M-S-a, M-p, M-S-p, M-n, M-S-n, M-v, M-S-v.
 (defn- base-keymap []
   @{ "ESC" ov-close
      "C-g" ov-close
@@ -90,6 +110,9 @@
      "C-S-n" (ov-scroll 64)
      "C-S-p" (ov-scroll -64)
      "RET" ov-activate
+     # S-RET submits the raw entry text (e.g. a typed directory path) instead
+     # of the highlighted list item that RET activates.
+     "S-RET" ov-activate-raw
      "DOWN" (ov-move 1)
      "UP" (ov-move -1)
      "C-n" (ov-move 1)

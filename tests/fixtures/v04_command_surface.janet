@@ -25,3 +25,34 @@
 # Emacs-era jargon is gone from public bindings.
 (each stale ['doom-leader-map 'corfu-state 'marginalia-style 'which-key-map 'mx-state 'yank]
   (assert (nil? (get (curenv) stale)) (string "Stale jargon binding: " (string stale))))
+# Registry metadata is the single source of truth: every entry carries :flags
+# (default `{}`, the empty set) and :hint (default ""), so tests/plugins can
+# query flags without reconstructing them from name strings.
+(eachp [cname entry] commands/registry
+  (assert (find |(= $ :flags) (keys entry)) (string "Missing :flags field on " cname))
+  (assert (find |(= $ :hint) (keys entry)) (string "Missing :hint field on " cname)))
+# Optional register opts are stored on the entry and mirrored to the legacy
+# key-hints view; use an existing command and restore it so behavior is unchanged.
+(def v04-meta-name "copy")
+(def v04-meta-saved (get commands/registry v04-meta-name))
+(def v04-meta-saved-hint (get commands/key-hints v04-meta-name))
+(def v04-meta-flags {:safe true :v04-probe true})
+(commands/register v04-meta-name "v04 metadata probe" (fn [] true)
+                   {:module "v04-tests" :version "0.4" :flags v04-meta-flags :hint "V04"})
+(def v04-meta-entry (get commands/registry v04-meta-name))
+(assert (= (get v04-meta-entry :module) "v04-tests"))
+(assert (= (get v04-meta-entry :version) "0.4"))
+(assert (= (get v04-meta-entry :flags) v04-meta-flags))
+(assert (commands/has-flag? v04-meta-name :v04-probe))
+(assert (= (get commands/key-hints v04-meta-name) "V04"))
+# commands/list surfaces the registry flags.
+(def v04-meta-listed (find |(= ($ :id) v04-meta-name) (commands/list)))
+(assert v04-meta-listed)
+(assert (= (get v04-meta-listed :flags) v04-meta-flags))
+# set-key-hint updates the authoritative registry entry, not just the view.
+(commands/set-key-hint v04-meta-name "V04-updated")
+(assert (= (get (get commands/registry v04-meta-name) :hint) "V04-updated"))
+(assert (= (get commands/key-hints v04-meta-name) "V04-updated"))
+# Restore the real command and hint: fixtures must not alter runtime behavior.
+(put commands/registry v04-meta-name v04-meta-saved)
+(put commands/key-hints v04-meta-name v04-meta-saved-hint)

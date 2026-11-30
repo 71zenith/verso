@@ -9,9 +9,6 @@
 (import selection :prefix "")
 
 (var log/buf-id nil)
-# Set once the two-stage caret policy is defined below; log/buffer-id is
-# defined earlier in this file and registers the policy when it creates a buffer.
-(var log/register-caret-fn nil)
 (def log/entries @[])
 (def log/markup-entries @[])
 (def log/max-entries 2000)
@@ -50,14 +47,56 @@
     "CMD"     (pal :base0E)
     (pal :base05)))
 
+# ---- Log two-stage CARET/VISUAL policy -------------------------------------
+# The :log domain holds a line index into log/entries; selection.janet owns the
+# handler/state machine, this module only describes the line list and keeps the
+# command wrappers. Plain domain-cursor motion is the factory's default.
+(defn- log/current-index [bid] (or (selection/cursor :log bid) 0))
+
+(def log/list-spec
+  @{ :domain :log
+     :name "log"
+     :count-fn (fn [] (length log/entries))
+     :index-fn (fn [bid] (log/current-index bid))
+     :set-index-fn (fn [bid idx] (selection/move :log idx bid))
+     :point-text-fn (fn [_bid idx]
+                      (when-let [line (get log/entries idx)]
+                        (def txt (string/trimr line "\n"))
+                        (unless (empty? txt) txt)))
+     :range-text-fn (fn [_bid a b]
+                      (def lines @[])
+                      (for i a (inc b)
+                        (array/push lines (string/trimr (or (get log/entries i) "") "\n")))
+                      (string/join lines "\n"))
+     :page-fn (fn [_idx] 1)
+     :notify-single "Copied 1 log line"
+     :notify-multi "Copied %d log line(s)"
+     :timeout-ms 1500
+     :on-refresh (fn [] (hook/run :on-header-refresh))
+     :clipboard-fn clipboard/copy
+     :notify-fn (fn [msg] (ui/notification/send :info msg {:timeout-ms 1500}))
+     :mode-active-fn mode/active?
+     :mode-disable-fn mode/disable
+     :alive-fn (fn [bid] (util/buf-alive? bid))
+     # Unlike the library's native list, log motion/edge/word never guard on
+     # buffer liveness (log/buffer-id creates it on demand).
+     :motion-alive-fn (fn [_bid] true) })
+
+(defn- log/register-caret [bid]
+  "Hand this buffer's policy to the shared two-stage selection service."
+  (selection/register-list-policy log/list-spec bid)
+  true)
+
 (defn- ensure-log-mode [bid] (when bid (unless (mode/active? bid :log-mode) (mode/enable bid :log-mode))))
 (defn log/buffer-id []
   (unless (util/buf-alive? log/buf-id)
     (def bid (buf/lifecycle/create :text {:title "*Logs*" :internal true :content ""}))
     (set log/buf-id bid)
     (ensure-log-mode bid)
-    (when log/register-caret-fn (log/register-caret-fn bid)))
+    (log/register-caret bid))
   log/buf-id)
+
+(put log/list-spec :bid-fn (fn [] (log/buffer-id)))
 
 (defn log/append "Append a colorized, level-tagged, timestamped entry to *Logs*." [level msg]
   (def bid (log/buffer-id))
@@ -171,48 +210,6 @@
     (def vp (or (text/view/size bid) @{:width 800 :height 600}))
     (text/scroll/by bid 0 (* frac (max 120 (get vp :height 600))))))
 
-# ---- Log two-stage CARET/VISUAL policy -------------------------------------
-# The :log domain holds a line index into log/entries; selection.janet owns the
-# handler/state machine, this module only describes the line list and keeps the
-# command wrappers. Plain domain-cursor motion is the factory's default.
-(defn- log/current-index [bid] (or (selection/cursor :log bid) 0))
-
-(def log/list-spec
-  @{ :domain :log
-     :name "log"
-     :bid-fn (fn [] (log/buffer-id))
-     :count-fn (fn [] (length log/entries))
-     :index-fn (fn [bid] (log/current-index bid))
-     :set-index-fn (fn [bid idx] (selection/move :log idx bid))
-     :point-text-fn (fn [_bid idx]
-                      (when-let [line (get log/entries idx)]
-                        (def txt (string/trimr line "\n"))
-                        (unless (empty? txt) txt)))
-     :range-text-fn (fn [_bid a b]
-                      (def lines @[])
-                      (for i a (inc b)
-                        (array/push lines (string/trimr (or (get log/entries i) "") "\n")))
-                      (string/join lines "\n"))
-     :page-fn (fn [_idx] 1)
-     :notify-single "Copied 1 log line"
-     :notify-multi "Copied %d log line(s)"
-     :timeout-ms 1500
-     :on-refresh (fn [] (hook/run :on-header-refresh))
-     :clipboard-fn clipboard/copy
-     :notify-fn (fn [msg] (ui/notification/send :info msg {:timeout-ms 1500}))
-     :mode-active-fn mode/active?
-     :mode-disable-fn mode/disable
-     :alive-fn (fn [bid] (util/buf-alive? bid))
-     # Unlike the library's native list, log motion/edge/word never guard on
-     # buffer liveness (log/buffer-id creates it on demand).
-     :motion-alive-fn (fn [_bid] true) })
-
-(defn- log/register-caret [bid]
-  "Hand this buffer's policy to the shared two-stage selection service."
-  (selection/register-list-policy log/list-spec bid)
-  true)
-(set log/register-caret-fn log/register-caret)
-
 (defcmd log/visual-enter "Enter VISUAL line selection in *Logs*" []
   (when-let [bid (log/buffer-id)]
     # Register this buffer's domain policy, then let the shared command own
@@ -273,9 +270,9 @@
 (defcmd log/open "Open unified *Logs* buffer" []
   (def bid (log/buffer-id))
   (ensure-log-mode bid)
-  # `v` goes straight to the shared command, so make sure this buffer's
-  # two-stage policy is registered even if the buffer predates the definition.
-  (when log/register-caret-fn (log/register-caret-fn bid))
+  # `v` goes straight to the shared command, so re-register this buffer's
+  # two-stage policy on every open (its handlers may have been dropped on close).
+  (log/register-caret bid)
   (when-let [fid (frame/window/current)
              pid (frame/focus/pane fid)]
     (pane/buffer/set pid bid)

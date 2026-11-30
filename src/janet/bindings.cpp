@@ -705,7 +705,7 @@ extern "C" Janet cfun_doc_set_zoom(int32_t argc, Janet *argv) { janet_fixarity(a
         if (!buf) return janet_wrap_nil();
         if (!std::isfinite(factor)) { throw std::runtime_error("doc/zoom/set: factor must be finite");
         }
-        buf->default_zoom = std::clamp(factor, 0.25, 5.0);
+        buf->default_zoom = std::clamp(factor, App::instance().zoom_min(), App::instance().zoom_max());
         if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
             lr_doc_view_set_zoom(LR_DOC_VIEW(pn->view_widget), buf->default_zoom);
         }
@@ -754,9 +754,10 @@ extern "C" Janet cfun_doc_set_view_opts(int32_t argc, Janet *argv) { janet_fixar
         // App::set_view_opts only keeps the range finite, positive and ordered.
         double zmin = jhelp::opt_number_field(opts, "zoom-min").value_or(App::instance().zoom_min());
         double zmax = jhelp::opt_number_field(opts, "zoom-max").value_or(App::instance().zoom_max());
+        double zstep = jhelp::opt_number_field(opts, "zoom-step").value_or(App::instance().zoom_step());
         bool wzc = jhelp::opt_bool_field(opts, "wheel-zoom-on-cursor").value_or(App::instance().wheel_zoom_on_cursor());
         bool smooth = jhelp::opt_bool_field(opts, "smooth-scroll").value_or(App::instance().smooth_scroll());
-        App::instance().set_view_opts(zmin, zmax, wzc, smooth); return janet_wrap_true();
+        App::instance().set_view_opts(zmin, zmax, wzc, smooth, zstep); return janet_wrap_true();
     });
 }
 
@@ -2001,6 +2002,20 @@ extern "C" Janet cfun_overlay_entry_text_set(int32_t argc, Janet *argv) { janet_
     });
 }
 
+extern "C" Janet cfun_overlay_entry_text(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
+        if (!f || !f->overlay().is_open()) return janet_wrap_nil();
+        return jhelp::make_str(f->overlay().entry_text());
+    });
+}
+
+extern "C" Janet cfun_overlay_activate_raw(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
+        if (!f || !f->overlay().is_open()) return janet_wrap_false();
+        f->overlay().activate_raw(); return janet_wrap_true();
+    });
+}
+
 extern "C" Janet cfun_overlay_completion_accept(int32_t argc, Janet * /*argv*/) { janet_fixarity(argc, 0);
     return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().current_frame();
         if (!f) return janet_wrap_false();
@@ -2025,7 +2040,9 @@ extern "C" Janet cfun_overlay_input_focus(int32_t argc, Janet * /*argv*/) { jane
 const JanetReg overlay_cfuns[] = { {"list/scroll", cfun_overlay_list_scroll, "(overlay/list/scroll dy)"},
     {"selection/move", cfun_overlay_selection_move, "(overlay/selection/move delta)"},
     {"selection/activate", cfun_overlay_activate, "(overlay/selection/activate)"},
+    {"activate-raw", cfun_overlay_activate_raw, "(overlay/activate-raw &opt frame-id)"},
     {"entry/text-set", cfun_overlay_entry_text_set, "(overlay/entry/text-set text)"},
+    {"entry/text", cfun_overlay_entry_text, "(overlay/entry/text &opt frame-id)"},
     {"completion/accept", cfun_overlay_completion_accept, "(overlay/completion/accept)"},
     {"completion/refresh", cfun_overlay_completion_refresh, "(overlay/completion/refresh)"},
     {"input/focus", cfun_overlay_input_focus, "(overlay/input/focus)"},

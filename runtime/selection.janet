@@ -138,21 +138,26 @@
   true)
 
 # mode/*, commands/register and ui/notification/send live in modules loaded
-# after this one (or are native cfuns). Look them up at call time via the
-# environment prototype chain so this file stays loadable from modes.janet,
-# which imports selection before defining any mode/* function.
+# after this one (or are native cfuns). The root cfuns are bound when this file
+# compiles; the module functions below are injected explicitly (see
+# selection/set-mode-fns). The (curenv) lookup here is only a fallback for
+# callers that evaluate in the root env (e.g. IPC `--client -e` dispatch).
 (defn- caret/root-fn [name]
   (when-let [entry (get (curenv) name)]
     (def f (if (or (table? entry) (struct? entry)) (get entry :value) entry))
     (when (or (function? f) (cfunction? f)) f)))
 
-# modes.janet imports selection *before* defining mode/enable, mode/disable and
-# mode/active?, so this file cannot import them back (circular import). Instead
-# modes.janet registers them explicitly at load time, before any key event can
-# arrive. That is the reliable path for the C++ Frame::on_key_pressed ->
-# JanetVm::call_global("input/handle", ...) fiber, where (curenv) does not reach
-# the root environment. The (curenv) lookup below is kept only as a fallback for
-# callers that evaluate in the root env (e.g. IPC `--client -e` dispatch).
+# This injection is REQUIRED, not a load-order workaround that can be removed
+# by reordering: modes.janet imports selection at its line 5 and only defines
+# mode/enable, mode/disable and mode/active? afterwards (lines 33-54). Importing
+# modes back here would be circular, and referring to mode/* directly would be
+# an unbound symbol when this file compiles. More importantly, the C++ key path
+# (Frame::on_key_pressed -> JanetVm::call_global("input/handle", ...)) runs in a
+# fiber whose (curenv) does not chain to this module's env or the root env, so
+# a runtime lookup cannot find those functions either. modes.janet therefore
+# calls selection/set-mode-fns at load time, before any key event can arrive.
+# Do not remove it: IPC tests evaluate in the root env and would hide a C++
+# fiber regression.
 (var caret/mode-fns @{})
 
 (defn selection/set-mode-fns

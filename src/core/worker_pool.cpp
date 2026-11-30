@@ -48,6 +48,12 @@ void WorkerPool::shutdown() {
     (void)s_active_pool.compare_exchange_strong(self, nullptr,
                                                 std::memory_order_acq_rel,
                                                 std::memory_order_acquire);
+    // Cancel callbacks queued before shutdown: once the main loop has stopped
+    // they would never fire, and firing them during teardown would touch
+    // already-released objects.  Work finishing while we join sees
+    // main_stopping_ == true and is dropped cleanly at schedule time instead;
+    // when shutdown was not requested post_main() keeps its normal behaviour.
+    cancel_pending_main();
     for (auto &w : workers_) {
         w.request_stop();
     }
@@ -89,28 +95,62 @@ void WorkerPool::worker_loop(std::stop_token st) {
 namespace {
 struct MainCallback {
     std::function<void()> fn;
+    WorkerPool *owner = nullptr;
+    unsigned int source_id = 0;
 };
+} // namespace
 
-gboolean invoke_on_main(gpointer user_data) {
+int WorkerPool::invoke_main_cb(void *user_data) {
     auto *cb = static_cast<MainCallback *>(user_data);
-    if (cb && cb->fn) {
-        cb->fn();
+    if (!cb) return G_SOURCE_REMOVE;
+    // Forget the id under the pool lock before running the task;
+    // cancel_pending_main() takes the same lock to snapshot pending ids, so a
+    // firing callback never leaves a stale id that could cancel a later source.
+    if (cb->owner && cb->source_id) {
+        std::lock_guard lk(cb->owner->mu_);
+        auto &pending = cb->owner->pending_main_sources_;
+        pending.erase(std::remove(pending.begin(), pending.end(), cb->source_id), pending.end());
     }
+    if (cb->fn) cb->fn();
     return G_SOURCE_REMOVE;
 }
 
-void destroy_main_cb(gpointer user_data) {
+void WorkerPool::destroy_main_cb(void *user_data) {
     delete static_cast<MainCallback *>(user_data);
 }
-} // namespace
 
 void WorkerPool::post_main(std::function<void()> ui_task) {
     WorkerPool *pool = s_active_pool.load(std::memory_order_acquire);
     // Deterministic: drop when no pool is live, or once the followed pool has
     // shut down.  A shut-down pool that was never active cannot block others.
     if (!pool || pool->main_stopping_.load(std::memory_order_acquire)) return;
-    auto *cb = new MainCallback{std::move(ui_task)};
-    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, invoke_on_main, cb, destroy_main_cb);
+    auto *cb = new MainCallback{std::move(ui_task), pool, 0};
+    {
+        std::lock_guard lk(pool->mu_);
+        // shutdown() may have flipped the stop flag between the load above and
+        // here; re-check while holding the lock that guards the pending list.
+        if (pool->main_stopping_.load(std::memory_order_acquire)) {
+            delete cb;
+            return;
+        }
+        guint id = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, invoke_main_cb, cb, destroy_main_cb);
+        cb->source_id = id;
+        pool->pending_main_sources_.push_back(id);
+    }
+}
+
+void WorkerPool::cancel_pending_main() {
+    std::vector<unsigned int> ids;
+    {
+        std::lock_guard lk(mu_);
+        ids.swap(pending_main_sources_);
+    }
+    // Remove sources after releasing mu_: a callback already being dispatched
+    // needs the lock to forget its own id, and shutdown() has already stopped
+    // new posts from arriving, so nothing can be added to the swapped-out list.
+    for (unsigned int id : ids) {
+        g_source_remove(static_cast<guint>(id));
+    }
 }
 
 } // namespace lr

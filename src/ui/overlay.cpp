@@ -556,6 +556,22 @@ void OverlayPanel::activate_selected() {
     }
 }
 
+void OverlayPanel::activate_raw() {
+    if (mode_ == OverlayMode::None || !entry_) return;
+    // Submit whatever is currently typed, regardless of the list selection.
+    const char *txt = gtk_editable_get_text(GTK_EDITABLE(entry_));
+    Janet payload = jhelp::make_str(txt ? txt : "");
+    JanetRoot payload_root(payload);
+    JanetRoot cb = on_select_;
+    bool close_after = (mode_ == OverlayMode::Picker || mode_ == OverlayMode::Password ||
+                        mode_ == OverlayMode::Search || mode_ == OverlayMode::Eval);
+    if (close_after) { close(false); }
+    if (JanetFunction *fn = cb.as_function()) {
+        Janet argv[1] = {payload_root.get()};
+        JanetVm::instance().pcall(fn, 1, argv);
+    }
+}
+
 void OverlayPanel::cycle_meta() {
     switch (meta_) {
     case MetaMode::Full: meta_ = MetaMode::Compact; break;
@@ -585,6 +601,11 @@ void OverlayPanel::focus_entry() {
 }
 
 std::string OverlayPanel::current_query() const {
+    const char *txt = entry_ ? gtk_editable_get_text(GTK_EDITABLE(entry_)) : nullptr;
+    return txt ? txt : "";
+}
+
+std::string OverlayPanel::entry_text() const {
     const char *txt = entry_ ? gtk_editable_get_text(GTK_EDITABLE(entry_)) : nullptr;
     return txt ? txt : "";
 }

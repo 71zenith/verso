@@ -354,10 +354,19 @@ AUDIT_RES=$("$BIN" --client --socket "$SOCK" -e "(do
   # The skip set is derived from prefixes/fragments of commands that quit the
   # daemon, spawn external work, or wrap cfuns removed by the trim -- not a
   # hard-coded list that silently rots as commands are added.
+  # LEGACY: most commands still come from the metadata-free defcmd, so safety
+  # is reconstructed from name strings. Once destructive commands are marked
+  # via defcmd-meta with :flags = {:destructive true}, replace unsafe-cmd?
+  # with a registry :flags lookup. Keep these exclusions intact until then.
   (def skip-exact @{\"ipc/daemon/quit\" true \"file/open-portal\" true \"yomitan/import-file\" true}) (def skip-prefixes @[\"ipc/daemon/\" \"tts/bake\" \"tts/clear\" \"tts/recast\" \"tts/export\"])
   (def skip-fragments @[\"zip/\" \"portal/backend\" \"ocr/image\" \"fuzzy/\"]) (defn- unsafe-cmd? [name] (or (get skip-exact name) (some |(string/has-prefix? $ name) skip-prefixes)
   (some |(string/find $ name) skip-fragments)
-  (string/find \"quit\" name) (string/find \"clear-all\" name))) (var cmd-count 0) (def sorted-cmds (sort (keys commands/registry))) (each cname sorted-cmds (def entry (get commands/registry cname))
+  (string/find \"quit\" name) (string/find \"clear-all\" name))) (var cmd-count 0) (def sorted-cmds (sort (keys commands/registry))) (def listed-cmds (commands/list))
+  # Metadata regression: the registry is the single record of command metadata.
+  (each listed listed-cmds (assert (not (nil? (get listed :flags))) (string \"commands/list omits :flags for \" (listed :id))))
+  (each cname sorted-cmds (def entry (get commands/registry cname))
+  (assert (not (nil? (get entry :flags))) (string \"Missing :flags for \" cname))
+  (assert (= (get (find |(= ($ :id) cname) listed-cmds) :flags) (get entry :flags)) (string \"commands/list :flags mismatch for \" cname))
   (assert (function? (entry :fn)))
   (assert (not (empty? (entry :desc))) (string \"Missing desc for \" cname)) (unless (unsafe-cmd? cname)
       # Ensure clean single-pane doc context before each command
@@ -2697,6 +2706,55 @@ test "$COPY18" = "true"
 echo "[PASS] 18n copy copies the active mouse selection into the clipboard"
 
 echo "[PASS] 18 all remaining S/N commands have behavioral assertions (comix query items documented S)"
+
+# 19. Permanent CLI/IPC path-inference regression. The CLI forwards file
+# arguments to `ipc/open-files`, which must NOT force the :document handler:
+# an image path belongs in the image gallery (never PDF mode) and a directory
+# belongs to the registered :directory handler (a populated directory
+# browser/gallery), never document-open treating it as a file.
+echo "[INFO] 19. ipc/open-files infers image vs directory handlers from the path"
+reset_input_state
+E '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
+IPC_OPEN_FIX_DIR="$TMP_ROOT/ipc-open-files-fixture"
+mkdir -p "$IPC_OPEN_FIX_DIR"
+cp "$FIXTURES/sample.png" "$IPC_OPEN_FIX_DIR/a.png"
+cp "$FIXTURES/ocr_sample.png" "$IPC_OPEN_FIX_DIR/b.jpg"
+
+# 19a. Image path from the CLI -> :grid gallery with loaded images, no :pdf-mode.
+IPC_OPEN_IMAGE=$(E "(do
+  (commands/run \"image/close\")
+  (ipc/open-files @[\"$IPC_OPEN_FIX_DIR/a.png\"])
+  (def bid (buf/focus/current))
+  (assert (= (buf/state/type bid) :grid) (string \"image CLI buffer type=\" (string (buf/state/type bid))))
+  (assert (> (image-viewer/state :total) 0) (string \"image CLI viewer total=\" (string (image-viewer/state :total))))
+  (assert (mode/active? bid :gallery-mode) \"image CLI buffer is not in :gallery-mode\")
+  (assert (not (mode/active? bid :pdf-mode)) \"image CLI path was forced into :pdf-mode\")
+  true)")
+test "$IPC_OPEN_IMAGE" = "true"
+echo "[PASS] 19a ipc/open-files image path -> :grid gallery (:total>0, :gallery-mode), not :pdf-mode"
+
+# 19b. Directory path from the CLI -> directory browser listing its files,
+# and no document buffer opened with that directory as its path.
+E "(ipc/open-files @[\"$IPC_OPEN_FIX_DIR\"])" >/dev/null
+wait_ipc_true '(and (overlay/state/open?) (> (get (overlay/state/get) :count) 1))' || {
+    echo "FAIL: ipc/open-files directory path did not open a populated directory browser"
+    exit 1
+}
+IPC_OPEN_DIR=$(E "(do
+  (def st (overlay/state/get))
+  (assert (st :open))
+  (assert (= (get st :mode) :picker) (string \"directory CLI overlay mode=\" (string (get st :mode))))
+  (assert (> (get st :count) 1) (string \"directory CLI browser count=\" (string (get st :count))))
+  # The directory must never be handed to document-open as if it were a file.
+  (each bid (buf/lifecycle/list)
+    (when (= :document (buf/state/type bid))
+      (when-let [inf (try (doc/state/info bid) ([_ _] nil))]
+        (assert (not= \"$IPC_OPEN_FIX_DIR\" (get inf :path)) (string \"directory opened as document: \" (string (get inf :path)))))))
+  (overlay/session/close)
+  true)")
+test "$IPC_OPEN_DIR" = "true"
+echo "[PASS] 19b ipc/open-files directory path -> populated directory browser, not a document opened as a file"
+echo "[PASS] 19 CLI path-inference regression verified for images and directories"
 
 "$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)" >/dev/null 2>&1 || true
 wait_daemon_gone

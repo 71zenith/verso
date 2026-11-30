@@ -13,9 +13,6 @@
 (var repl/root-env nil)
 (var repl/buf-id nil)
 (var repl/last-exit 0)
-# Set after the caret policy is defined below; `repl/ensure-buffer` calls it so
-# the `v` keybinding goes straight to the shared toggle with a registered policy.
-(var repl/register-caret-fn nil)
 
 # The two remaining C++ history primitives are pure UI accessors: one returns
 # the REPL transcript, the other clears the live transcript/entry. Neither
@@ -266,69 +263,6 @@
         (pane/focus/id npid)
         npid))))
 
-(defn repl/ensure-buffer []
-  (def alive? (util/buf-alive? repl/buf-id))
-  (unless alive? (set repl/buf-id (buf/lifecycle/create :repl {:title "*REPL*" :internal true})))
-  # The `v` binding calls selection/caret-toggle directly, so the REPL policy
-  # must already be registered when the buffer comes into existence.
-  (when repl/register-caret-fn (repl/register-caret-fn repl/buf-id))
-  repl/buf-id)
-
-(defcmd repl/popup "Open *REPL* in a new pane below the current one" []
-  (window/split-and-switch (repl/ensure-buffer) :horizontal))
-
-(var repl/return-buf nil)
-(defn- find-repl-pane [fid]
-  (when-let [bid repl/buf-id] (find (fn [pid] (= (pane/buffer/get pid) bid)) (frame/layout/panes fid))))
-
-(defn- repl/open-buffer [&opt fid]
-  "Open REPL as a normal buffer in the current pane. Never creates panes and
-   never steals focus for the input entry."
-  (when-let [f (or fid (frame/window/current))
-             pid (frame/focus/pane f)]
-    (def rbid (repl/ensure-buffer))
-    (unless (mode/active? rbid :repl-mode) (mode/enable rbid :repl-mode))
-    (def cur (pane/buffer/get pid))
-    (if (and cur (= cur rbid))
-      rbid
-      (do
-        (when (and cur (not= cur rbid)) (set repl/return-buf cur))
-        (pane/buffer/set pid rbid)
-        rbid))))
-
-(defn- repl/close-buffer [&opt fid pid]
-  (when-let [f (or fid (frame/window/current))
-             rbid repl/buf-id
-             target (or pid (frame/focus/pane f))]
-    (when (= (pane/buffer/get target) rbid)
-      (def back (or (and repl/return-buf (find |(= $ repl/return-buf) (buf/lifecycle/list)) repl/return-buf)
-                    (find |(and (number? $) (not= $ rbid) (not= (buf/state/title $) "scratch")) (buf/lifecycle/list))))
-      (when back (pane/buffer/set target back))
-      (set repl/return-buf nil)
-      back)))
-
-(defcmd repl/toggle "Open or close the REPL buffer in the current pane" [&opt fid]
-  (when-let [f (or fid (frame/window/current))]
-    (if-let [pid (find-repl-pane f)]
-      (repl/close-buffer f pid)
-      (repl/open-buffer f))))
-
-(defcmd repl/enter-insert "Enter INSERT mode in the REPL entry" []
-  # Ensure the REPL buffer/view (and therefore its entry widget) exists and the
-  # pane is focused. Focusing the pane installs the frame's active entry;
-  # repl/input/focus then grabs keyboard focus and flips capture off. Both are
-  # idempotent when already in a REPL pane. Key policy lives in :insert-mode.
-  (def fid (frame/window/current))
-  (when fid
-    (repl/open-buffer fid)
-    (when-let [pid (find (fn [p] (= (pane/buffer/get p) repl/buf-id))
-                         (frame/layout/panes fid))]
-      (when (not= pid (frame/focus/pane fid)) (pane/focus/id pid)))
-    (repl/input/focus fid))
-  (when-let [pid (when fid (frame/focus/pane fid))]
-    (when-let [bid (pane/buffer/get pid)] (mode/enable bid :insert-mode)))
-  true)
-
 # Editor cursor positions are UTF-8 *character* offsets (GTK iter offsets),
 # while string/slice takes byte offsets. Slice [a,b) by character index.
 (defn- repl/slice-chars [s a b]
@@ -483,7 +417,73 @@
       :on-exit (fn [&opt _b] (repl/exit-visual bid))})
   visual)
 
-(set repl/register-caret-fn repl/register-caret)
+# Plain alias for legacy callers (the E2E probe uses this name). Unlike the old
+# thunk this is bound at load time, so `repl/ensure-buffer` can call the real
+# function directly and no `(set ...)` after definition is involved.
+(def repl/register-caret-fn repl/register-caret)
+
+(defn repl/ensure-buffer []
+  (def alive? (util/buf-alive? repl/buf-id))
+  (unless alive? (set repl/buf-id (buf/lifecycle/create :repl {:title "*REPL*" :internal true})))
+  # The `v` binding calls selection/caret-toggle directly, so the REPL policy
+  # must already be registered when the buffer comes into existence.
+  (repl/register-caret repl/buf-id)
+  repl/buf-id)
+
+(defcmd repl/popup "Open *REPL* in a new pane below the current one" []
+  (window/split-and-switch (repl/ensure-buffer) :horizontal))
+
+(var repl/return-buf nil)
+(defn- find-repl-pane [fid]
+  (when-let [bid repl/buf-id] (find (fn [pid] (= (pane/buffer/get pid) bid)) (frame/layout/panes fid))))
+
+(defn- repl/open-buffer [&opt fid]
+  "Open REPL as a normal buffer in the current pane. Never creates panes and
+   never steals focus for the input entry."
+  (when-let [f (or fid (frame/window/current))
+             pid (frame/focus/pane f)]
+    (def rbid (repl/ensure-buffer))
+    (unless (mode/active? rbid :repl-mode) (mode/enable rbid :repl-mode))
+    (def cur (pane/buffer/get pid))
+    (if (and cur (= cur rbid))
+      rbid
+      (do
+        (when (and cur (not= cur rbid)) (set repl/return-buf cur))
+        (pane/buffer/set pid rbid)
+        rbid))))
+
+(defn- repl/close-buffer [&opt fid pid]
+  (when-let [f (or fid (frame/window/current))
+             rbid repl/buf-id
+             target (or pid (frame/focus/pane f))]
+    (when (= (pane/buffer/get target) rbid)
+      (def back (or (and repl/return-buf (find |(= $ repl/return-buf) (buf/lifecycle/list)) repl/return-buf)
+                    (find |(and (number? $) (not= $ rbid) (not= (buf/state/title $) "scratch")) (buf/lifecycle/list))))
+      (when back (pane/buffer/set target back))
+      (set repl/return-buf nil)
+      back)))
+
+(defcmd repl/toggle "Open or close the REPL buffer in the current pane" [&opt fid]
+  (when-let [f (or fid (frame/window/current))]
+    (if-let [pid (find-repl-pane f)]
+      (repl/close-buffer f pid)
+      (repl/open-buffer f))))
+
+(defcmd repl/enter-insert "Enter INSERT mode in the REPL entry" []
+  # Ensure the REPL buffer/view (and therefore its entry widget) exists and the
+  # pane is focused. Focusing the pane installs the frame's active entry;
+  # repl/input/focus then grabs keyboard focus and flips capture off. Both are
+  # idempotent when already in a REPL pane. Key policy lives in :insert-mode.
+  (def fid (frame/window/current))
+  (when fid
+    (repl/open-buffer fid)
+    (when-let [pid (find (fn [p] (= (pane/buffer/get p) repl/buf-id))
+                         (frame/layout/panes fid))]
+      (when (not= pid (frame/focus/pane fid)) (pane/focus/id pid)))
+    (repl/input/focus fid))
+  (when-let [pid (when fid (frame/focus/pane fid))]
+    (when-let [bid (pane/buffer/get pid)] (mode/enable bid :insert-mode)))
+  true)
 
 # :repl-mode binds "v" to the command *name* "selection/caret-toggle". The
 # shared service normally registers that name itself; ensure it exists in case
