@@ -58,10 +58,7 @@ focus_app() {
     for attempt in $(seq 1 100); do
         niri msg action focus-window --id "$wid" >/dev/null 2>&1 || fail "niri focus-window $wid failed"
         sleep 0.12
-        got=$(niri msg --json focused-window 2>/dev/null | python3 -c '
-import json, sys
-try: print(json.load(sys.stdin).get("id"))
-except Exception: print("")' 2>/dev/null)
+        got=$(focused_id)
         [[ "$got" == "$wid" ]] && return 0
     done
     fail "verso window $wid did not take keyboard focus (got $got)"
