@@ -177,7 +177,7 @@ add_test(NAME verso_token_stability
 # Portable IPC suites (no compositor needed) so `ctest` catches command-level
 # regressions, not just core/token stability. The wtype harnesses need niri and
 # are intentionally excluded; they are run by the full battery script.
-foreach(suite test_ipc_e2e.sh test_commands_b.sh test_pickers_grid.sh)
+foreach(suite test_ipc_e2e.sh test_commands_b.sh test_commands_c.sh test_pickers_grid.sh)
   add_test(NAME verso_${suite}
     COMMAND bash ${CMAKE_SOURCE_DIR}/tests/${suite}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
