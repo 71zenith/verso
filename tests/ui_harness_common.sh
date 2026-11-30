@@ -17,6 +17,11 @@
 #   UI_IMPORT_FAIL_MSG      note when it does not
 #   UI_DAEMON_RETRY_MSG     daemon-relaunch note (@ATTEMPT@ is expanded)
 #   UI_WINDOW_WAIT_TRIES    window-discovery poll attempts (default 120)
+#
+# Two-stage VISUAL helpers (enter_caret / enter_visual) live here too. Both
+# harnesses define key(), ev(), raw_ev(), assert_true(), note() and fail()
+# before invoking them, so the v -> CARET -> VISUAL sequence is asserted once,
+# centrally, for every buffer type.
 
 BIN="$ROOT_DIR/build/verso"
 FIXTURES="$ROOT_DIR/build/test_fixtures"
@@ -263,4 +268,92 @@ wait_for_app_window() {
         [[ -n "$(window_id)" ]] && break
         sleep 0.05
     done
+}
+
+# ---------------------------------------------------------------------------
+# Two-stage VISUAL entry (shared by both real-wtype harnesses)
+# ---------------------------------------------------------------------------
+#
+# Product flow: the first 'v' stages :caret-mode, the second 'v' promotes to
+# the shared :visual-mode (the REPL keeps its legacy :repl-visual-mode badge).
+# 'y' in CARET copies only the current item; 'y' in VISUAL copies the range;
+# v/ESC exits both. Every node of that state machine is asserted here so no
+# harness can silently regress to the old single-'v' VISUAL flow.
+
+# Focus the verso Wayland window (app_id == "org.verso.Daemon", owned by our
+# daemon pid), verify that niri reports it as the focused window, and inject a
+# real wtype key IMMEDIATELY afterwards. Nothing that can shift focus -- no
+# niri windows query, no daemon IPC eval, no pgrep, no sleep -- is placed
+# between the focused-id verification and wtype. An external window (the
+# OpenCode desktop on this compositor) steals focus in that gap and silently
+# swallows the key; keeping focus verification and key injection in one tight
+# shell command is the only reliable way to deliver staged-mode keys here.
+# Returns 0 only when the handoff from verified focus to wtype was made.
+focus_and_key() {
+    local tok="$1" wid got attempt
+    wid=$(window_id "$DAEMON_PID") || return 1
+    [[ -n "$wid" ]] || return 1
+    for attempt in $(seq 1 12); do
+        niri msg action focus-window --id "$wid" >/dev/null 2>&1 || { sleep 0.05; continue; }
+        got=$(focused_id)
+        if [[ "$got" == "$wid" ]]; then
+            # Verified: niri focused-window id == our verso window id. Send the
+            # key in this same command chain, before anything can steal focus.
+            inject_key_token "$tok" || return 1
+            KEY_COUNT=$((KEY_COUNT + 1))
+            # Let GTK process the focus event + key before any IPC poll.
+            sleep 0.12
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+# Press a real key until an IPC predicate holds. Every attempt re-focuses by
+# app_id, verifies the focused id, then sends the key immediately. A
+# stolen/dropped key must not turn into a weakened assertion; only delivery is
+# retried, never the expected state. On each failed attempt emit diagnostic
+# evidence: the target buffer's mode stack and the compositor's focused id.
+visual_key_until() {
+    local expr="$1" label="$2" tok="${3:-v}" bid="${4:-}" attempt out="" fid=""
+    local diag_expr="(mode/list (buf/focus/current))"
+    [[ -n "$bid" ]] && diag_expr="(mode/list $bid)"
+    for attempt in $(seq 1 12); do
+        if focus_and_key "$tok"; then
+            # Poll before deciding the key had no effect: overlays and smooth
+            # scrolling settle on a timer, not synchronously with the key press.
+            for _ in $(seq 1 30); do
+                out=$(raw_ev "$expr")
+                [[ "$out" == "true" ]] && return 0
+                sleep 0.05
+            done
+        else
+            out="focus-unverified"
+        fi
+        fid=$(focused_id)
+        note "$label: attempt $attempt: $diag_expr=$(raw_ev "$diag_expr") focused-id=$fid verso-id=$(window_id) (last: $out)"
+        # Short settle between attempts: let a competing wtype burst finish and
+        # give the compositor time to settle before re-focusing and resending.
+        sleep 0.1
+    done
+    fail "$label: real '$tok' never landed after 12 focus-verified attempts [$expr] ($diag_expr=$(raw_ev "$diag_expr") focused-id=$(focused_id); last: $out)"
+}
+
+# Stage 1: first 'v' enters CARET and must not enter any VISUAL mode.
+enter_caret() {
+    local bid="$1" label="${2:-CARET}"
+    ev '(do (ui/popover/hide) (completion/hide) (input/reset) true)' >/dev/null
+    visual_key_until "(mode/active? $bid :caret-mode)" "$label: first v entered CARET" v "$bid"
+    assert_true "(not (mode/active? $bid :visual-mode))" "$label: first v must not enter VISUAL"
+    assert_true "(not (mode/active? $bid :repl-visual-mode))" "$label: first v must not enter REPL VISUAL"
+}
+
+# Stage 1 + 2: first 'v' -> CARET, second 'v' -> VISUAL. Callers may pass an
+# alternative VISUAL predicate (REPL legacy :repl-visual-mode).
+enter_visual() {
+    local bid="$1" label="${2:-VISUAL}" visual_expr="${3:-}"
+    [[ -n "$visual_expr" ]] || visual_expr="(mode/active? $bid :visual-mode)"
+    enter_caret "$bid" "$label"
+    visual_key_until "$visual_expr" "$label: second v entered VISUAL" v "$bid"
 }

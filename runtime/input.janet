@@ -81,11 +81,12 @@
   # VISUAL is an absolute policy layer over every normal-mode keymap: it must
   # not depend on mode-list order. `mode/enable` prepends modes, so a normal
   # mode re-enabled by a refresh/buffer-set path can sit ahead of :visual-mode
-  # and shadow the shared motions/yank. Prefer the shared VISUAL keymap (and
-  # its legacy REPL/gallery aliases, which use the same keymap) whenever a
-  # VISUAL keyword is active on this buffer.
+  # and shadow the shared motions/yank. Prefer the shared VISUAL/CARET keymap
+  # (and the legacy REPL/gallery aliases, which use the same keymap) whenever a
+  # VISUAL or CARET keyword is active on this buffer. CARET must also outrank
+  # normal modes so its v->VISUAL promotion and point-copy are not shadowed.
   (var found nil)
-  (each mode-kw [:visual-mode :repl-visual-mode :gallery-visual-mode]
+  (each mode-kw [:visual-mode :repl-visual-mode :gallery-visual-mode :caret-mode]
     (when (and (nil? found) (mode/active? bid mode-kw))
       (when-let [spec (get modes/registry mode-kw)]
         (set found @{:keymap (spec :keymap) :source (string mode-kw)}))))

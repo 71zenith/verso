@@ -569,16 +569,27 @@
       (if (empty? txt)
         (ui/notification/send :info "Empty selection" {:timeout-ms 1200})
         (clipboard/record bid txt pg)))
+    # A zero-width CARET selection has no range to copy: fall back to the word
+    # (or single char) under the caret so `y` in CARET mode still copies an item.
+    (and (mode/active? bid :caret-mode) (selection/state :caret bid))
+    (let [st (selection/state :caret bid)
+          ch (doc/stext/char bid (st :page) (st :cursor))
+          ws (or (get ch :word-start) (st :cursor))
+          we (or (get ch :word-end) (+ ws 1))
+          txt (or (get (doc/stext/range bid (st :page) ws we) :text) "")]
+      (if (empty? (string/trim txt))
+        (ui/notification/send :info "No text at caret to copy" {:timeout-ms 1200})
+        (clipboard/record bid txt (st :page))))
     (selection/state :mouse bid)
     (let [ms (selection/state :mouse bid)] (clipboard/record bid (ms :text) (ms :page)))
     true
     (ui/notification/send :info "No active selection to copy" {:timeout-ms 1200})))
 
-# ---------- Document handlers for the shared VISUAL keymap ----------
+# ---------- Document handlers for the shared CARET/VISUAL keymaps ----------
 # Documents keep the familiar caret/line/word motions and the explicit-y copy;
-# only the *dispatch* now comes from selection/visual-keymap so :visual-mode is
-# the one badge/keymap used in every buffer type. Defined before vim/toggle-caret
-# so the calls below resolve at compile time.
+# only the *dispatch* now comes from selection/visual-keymap / selection/caret-keymap
+# so CARET and VISUAL are the one badge/keymap used in every buffer type.
+# Defined before vim/toggle-caret so the calls below resolve at compile time.
 
 (defn- visual-doc-move [cnt dx dy]
   (when-let [b (cur-buf)]
@@ -590,32 +601,37 @@
 (defn- visual-doc-edge [end?] (when-let [b (cur-buf)] (move-caret-line-edge b end?)))
 (defn- visual-doc-copy [] (when-let [b (cur-buf)] (copy-active-or-visual b)))
 (defn- visual-doc-exit [] (commands/run "vim/exit-modes"))
-(defn- register-doc-visual [bid]
-  (selection/register-visual bid
-                             @{:move visual-doc-move
-                               :word visual-doc-word
-                               :edge visual-doc-edge
-                               :copy visual-doc-copy
-                               :exit visual-doc-exit}))
 
-(defcmd vim/toggle-caret "Stage 1: V enters CARET mode; second V promotes CARET->VISUAL; third exits" []
-  (when-let [bid (cur-buf)]
-    (cond
-      (not= (buf/state/type bid) :document)
-      (ui/notification/send :warn "Caret/Visual mode requires a document buffer" {:timeout-ms 1200})
-      (mode/active? bid :visual-mode)
-      (exit-caret-visual bid)
-      (mode/active? bid :caret-mode)
-      (do
-        (register-doc-visual bid)
-        (when-let [st (selection/state :caret bid)]
-          (put st :anchor (st :cursor))
-          (mode/enable bid :visual-mode)
-          (draw-visual-selection bid)))
-      true
-      (do
-        (register-doc-visual bid)
-        (when (init-caret bid) (mode/enable bid :caret-mode))))))
+(defn- doc-visual-handlers []
+  @{:move visual-doc-move
+    :word visual-doc-word
+    :edge visual-doc-edge
+    :copy visual-doc-copy
+    :exit visual-doc-exit})
+
+(defn- doc-caret-handlers [bid visual]
+  @{:domain :caret
+    :position (fn [&opt _b] (get (or (selection/state :caret bid) (caret/state bid)) :cursor 0))
+    :move visual-doc-move
+    :point-copy (fn [&opt _b] (copy-active-or-visual bid))
+    :visual visual
+    :visual-mode :visual-mode
+    :on-enter (fn [&opt _b]
+                (def ok (init-caret bid))
+                (when ok (draw-caret bid))
+                ok)
+    :on-exit (fn [&opt _b] (exit-caret-visual bid))})
+
+# Registering the VISUAL handlers also registers the CARET handlers for the same
+# buffer: every call site that used to call register-doc-visual now hands the
+# shared two-stage service everything it needs to stage CARET -> VISUAL -> exit.
+(defn- register-doc-visual [bid]
+  (def visual (doc-visual-handlers))
+  (selection/register-visual bid visual)
+  (selection/register-caret bid (doc-caret-handlers bid visual)))
+
+(defcmd vim/toggle-caret "Two-stage selection: v enters CARET, v again promotes CARET->VISUAL, v/y/ESC exits (shared selection/caret-toggle)." []
+  (selection/caret-toggle))
 
 (defcmd copy "Copy active selection or VISUAL range to clipboard" []
   (when-let [bid (cur-buf)]
@@ -645,19 +661,11 @@
 # Vim-mode exits remain in the normal keymaps so that pending prefixes and
 # describe-key state are still unwound correctly by input/handle.
 
-# CARET and VISUAL share the same character/line/word navigation keys.
-(def- caret-nav-keymap
-  @{"h" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b (- c))))
-    "l" (fn [c _] (when-let [b (cur-buf)] (move-caret-by-char b c)))
-    "j" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b 1))))
-    "k" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-line b -1))))
-    "w" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b 1))))
-    "b" (fn [c _] (when-let [b (cur-buf)] (for _ 0 c (move-caret-by-word b -1))))
-    "0" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b false)))
-    "$" (fn [_ _] (when-let [b (cur-buf)] (move-caret-line-edge b true)))})
-
+# CARET uses the shared keymap: its h/j/k/l (+ arrows) call the registered
+# caret handlers' :move, while w/b/0/$ delegate to the same handlers' :word /
+# :edge used by :visual-mode. Only the mode-exit keys remain local.
 (defmode :caret-mode
-  {:keymap (merge caret-nav-keymap
+  {:keymap (merge selection/caret-keymap
                   @{"v" "vim/toggle-caret" "ESC" "vim/exit-modes" "C-g" "vim/exit-modes"})
    :modeline "CARET"})
 
@@ -936,7 +944,8 @@
     @{"SPC" "command-prompt" "," "completion/open-unified-switcher" "<" "completion/open-all-buffers"
     "/" "completion/open-search" ":" "eval/expression" "f" @{"f" "file/open-portal"
     "l" "library/open" "r" "completion/open-recents" "R" "config/reload"
-    "e" "doc/reload-active" :_label "+file"} "b" @{"b" "completion/open-buffers"
+    "e" "doc/reload-active" "g" "library/grid-mode" "p" "file/picker"
+    "i" "image/picker" :_label "+file"} "b" @{"b" "completion/open-buffers"
     "a" "completion/open-all-buffers" "k" "buf/kill" "n" "buf/next"
     "p" "buf/prev" "w" "welcome/open" :_label "+buffer"}
     "w" @{"h" "pane/focus-left" "j" "pane/focus-down" "k" "pane/focus-up"

@@ -9,6 +9,9 @@
 (import selection :prefix "")
 
 (var log/buf-id nil)
+# Set once the two-stage caret policy is defined below; log/buffer-id is
+# defined earlier in this file and registers the policy when it creates a buffer.
+(var log/register-caret-fn nil)
 (def log/entries @[])
 (def log/markup-entries @[])
 (def log/max-entries 2000)
@@ -52,7 +55,8 @@
   (unless (util/buf-alive? log/buf-id)
     (def bid (buf/lifecycle/create :text {:title "*Logs*" :internal true :content ""}))
     (set log/buf-id bid)
-    (ensure-log-mode bid))
+    (ensure-log-mode bid)
+    (when log/register-caret-fn (log/register-caret-fn bid)))
   log/buf-id)
 
 (defn log/append "Append a colorized, level-tagged, timestamped entry to *Logs*." [level msg]
@@ -176,44 +180,89 @@
       (selection/move :log (max 0 (min (dec n) (+ cur (* (max 1 cnt) step)))) bid))))
 
 (defn- log/visual-copy-fn [] (commands/run "log/visual-copy"))
-(defn- log/visual-exit-fn [] (commands/run "log/visual-exit"))
+(defn- log/visual-exit-fn [&opt _bid] (commands/run "log/visual-exit"))
+
+(defn- log/point-copy-fn [&opt _bid]
+  "Copy ONLY the current log line (CARET y), then leave CARET."
+  (def bid (or _bid (log/buffer-id)))
+  (when (and bid (util/buf-alive? bid))
+    (def idx (or (selection/cursor :log bid) 0))
+    (when-let [line (get log/entries idx)]
+      (def txt (string/trimr line "\n"))
+      (unless (empty? txt)
+        (clipboard/set txt)
+        (ui/notification/send :info "Copied 1 log line" {:timeout-ms 1500})
+        (log/visual-exit-fn bid)))))
+
 (def log/visual-handlers
   @{:move log/visual-move :copy log/visual-copy-fn :exit log/visual-exit-fn})
 
+(defn- log/register-caret [bid]
+  "Hand this buffer's two-stage CARET -> VISUAL policy to the shared service."
+  # Keep the direct VISUAL registration working too: the same table is the
+  # VISUAL stage of the shared two-stage toggle.
+  (selection/register-visual bid log/visual-handlers)
+  (selection/register-caret bid
+    @{:domain :log
+      :position (fn [&opt _b] (or (selection/cursor :log bid) 0))
+      :move (fn [cnt dx dy &opt _b] (log/visual-move cnt dx dy))
+      :point-copy log/point-copy-fn
+      :visual log/visual-handlers
+      :visual-mode :visual-mode
+      # log.janet loads before ui.janet: go through the hook ui registers for
+      # exactly this (avoids a circular import / forward-symbol compile error).
+      :on-enter (fn [&opt _b] (hook/run :on-header-refresh))
+      :on-exit log/visual-exit-fn})
+  true)
+(set log/register-caret-fn log/register-caret)
+
 (defcmd log/visual-enter "Enter VISUAL line selection in *Logs*" []
   (when-let [bid (log/buffer-id)]
-    (selection/start :log 0 bid)
-    (selection/register-visual bid log/visual-handlers)
-    (mode/enable bid :visual-mode)
-    # log.janet loads before ui.janet: go through the hook ui registers for
-    # exactly this (avoids a circular import / forward-symbol compile error).
-    (hook/run :on-header-refresh))
+    # Register this buffer's domain policy, then let the shared command own
+    # every stage: normal -> CARET -> VISUAL -> exit. Kept as a compat wrapper
+    # for callers that used to invoke it directly.
+    (log/register-caret bid)
+    (selection/caret-toggle))
   true)
 
 (defcmd log/visual-exit "Leave *Logs* VISUAL selection" []
   (when-let [bid (log/buffer-id)]
     (mode/disable bid :visual-mode)
+    (mode/disable bid :caret-mode)
     (selection/clear :log bid)
     (hook/run :on-header-refresh))
   true)
 
 (defcmd log/visual-copy "Copy the visually selected log lines" []
   (when-let [bid (log/buffer-id)]
-    (when (and (util/buf-alive? bid) (mode/active? bid :visual-mode))
-      (def n (length log/entries))
-      (when (> n 0)
-        (def rng (or (selection/range :log bid) @{:start 0 :end 0}))
-        (def a (max 0 (min (rng :start) (dec n))))
-        (def b (max a (min (rng :end) (dec n))))
-        (def lines @[])
-        (for i a (inc b) (array/push lines (string/trimr (log/entries i) "\n")))
-        (def txt (string/join lines "\n"))
-        (unless (empty? txt)
-          (clipboard/set txt)
-          (ui/notification/send :info
-            (string "Copied " (length lines) " log line(s)")
-            {:timeout-ms 1500})))
-      (log/visual-exit)))
+    (when (util/buf-alive? bid)
+      (cond
+        # CARET stage has no range yet: y copies just the current line.
+        (and (mode/active? bid :caret-mode) (not (mode/active? bid :visual-mode)))
+        (log/point-copy-fn bid)
+        (mode/active? bid :visual-mode)
+        (do
+          (def n (length log/entries))
+          (when (> n 0)
+            (def rng (or (selection/range :log bid) @{:start 0 :end 0}))
+            (def a (max 0 (min (rng :start) (dec n))))
+            (def b (max a (min (rng :end) (dec n))))
+            (def lines @[])
+            (for i a (inc b) (array/push lines (string/trimr (log/entries i) "\n")))
+            (def txt (string/join lines "\n"))
+            (unless (empty? txt)
+              (clipboard/set txt)
+              (ui/notification/send :info
+                (string "Copied " (length lines) " log line(s)")
+                {:timeout-ms 1500})))
+          (log/visual-exit)))))
+  true)
+
+(defcmd log/point-copy "Copy the current *Logs* line (all log text outside CARET)" []
+  (if-let [bid (log/buffer-id)]
+    (if (and (mode/active? bid :caret-mode) (not (mode/active? bid :visual-mode)))
+      (log/point-copy-fn bid)
+      (commands/run "log/copy-all")))
   true)
 
 (defmode :log-mode
@@ -244,14 +293,17 @@
              "N" (fn [cnt _] (log/search-prev cnt))
              "ESC" (fn [_ _] (log/clear-search))
              "C-g" (fn [_ _] (log/clear-search))
-             "v" "log/visual-enter"
-             "y" "log/copy-all"
+             "v" "selection/caret-toggle"
+             "y" "log/point-copy"
              "q" "log/close"}
    :modeline "LOG"})
 
 (defcmd log/open "Open unified *Logs* buffer" []
   (def bid (log/buffer-id))
   (ensure-log-mode bid)
+  # `v` goes straight to the shared command, so make sure this buffer's
+  # two-stage policy is registered even if the buffer predates the definition.
+  (when log/register-caret-fn (log/register-caret-fn bid))
   (when-let [fid (frame/window/current)
              pid (frame/focus/pane fid)]
     (pane/buffer/set pid bid)

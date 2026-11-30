@@ -197,46 +197,86 @@
         (selection/move :library (max 0 (+ cur (if (not= dx 0) dx (* dy 4)))) bid)))))
 
 (defn- library/visual-copy-fn [] (commands/run "library/visual-copy"))
-(defn- library/visual-exit-fn [] (commands/run "library/visual-exit"))
+(defn- library/visual-exit-fn [&opt _bid] (commands/run "library/visual-exit"))
+
+(defn- library/point-copy-fn [&opt _bid]
+  "Copy ONLY the path of the current library item (CARET y), then leave CARET."
+  (def bid (or _bid (when (and library/buf-id (util/buf-alive? library/buf-id))
+                      library/buf-id)
+               (buf/focus/current)))
+  (when (and bid (util/buf-alive? bid))
+    (when-let [item (library/items (library/current-index bid))]
+      (when-let [path (get item :path)]
+        (clipboard/set path)
+        (ui/notification/send :info "Copied 1 library path" {:timeout-ms 1800})
+        (library/visual-exit-fn bid)))))
+
 (def library/visual-handlers
   @{:move library/visual-move :copy library/visual-copy-fn :exit library/visual-exit-fn})
+
+(defn- library/register-caret [bid]
+  "Hand this buffer's two-stage CARET -> VISUAL policy to the shared service."
+  # Keep the direct VISUAL registration working too: the same table is the
+  # VISUAL stage of the shared two-stage toggle.
+  (selection/register-visual bid library/visual-handlers)
+  (selection/register-caret bid
+    @{:domain :library
+      :position (fn [&opt _b] (library/current-index bid))
+      :move (fn [cnt dx dy &opt _b] (library/visual-move cnt dx dy))
+      :point-copy library/point-copy-fn
+      :visual library/visual-handlers
+      :visual-mode :visual-mode
+      # library.janet loads before ui.janet; ui's :on-header-refresh hook is the
+      # deferred, cycle-free way to request a chrome refresh.
+      :on-enter (fn [&opt _b] (hook/run :on-header-refresh))
+      :on-exit library/visual-exit-fn})
+  true)
 
 (defcmd library/visual-enter "Enter VISUAL selection in *Library*" []
   (when-let [bid (if (and library/buf-id (util/buf-alive? library/buf-id))
                    library/buf-id (buf/focus/current))]
-    (def idx (library/current-index bid))
-    (selection/start :library idx bid {:index idx})
-    (selection/register-visual bid library/visual-handlers)
-    (mode/enable bid :visual-mode)
-    # library.janet loads before ui.janet; ui's :on-header-refresh hook is the
-    # deferred, cycle-free way to request a chrome refresh.
-    (hook/run :on-header-refresh))
+    # Register this buffer's domain policy, then let the shared command own
+    # every stage: normal -> CARET -> VISUAL -> exit. Kept as a compat wrapper
+    # for callers that used to invoke it directly.
+    (library/register-caret bid)
+    (selection/caret-toggle))
   true)
 
 (defcmd library/visual-exit "Leave *Library* VISUAL selection" []
   (when-let [bid library/buf-id]
     (when (util/buf-alive? bid)
       (mode/disable bid :visual-mode)
+      (mode/disable bid :caret-mode)
       (selection/clear :library bid)
       (hook/run :on-header-refresh)))
   true)
 
 (defcmd library/visual-copy "Copy paths of the visually selected library items" []
   (when-let [bid library/buf-id]
-    (when (and (util/buf-alive? bid) (mode/active? bid :visual-mode))
-      (def n (length library/items))
-      (when (> n 0)
-        (def rng (or (selection/range :library bid) @{:start 0 :end 0}))
-        (def a (max 0 (min (rng :start) (dec n))))
-        (def b (max a (min (rng :end) (dec n))))
-        (def paths @[])
-        (for i a (inc b) (when-let [p (get (library/items i) :path)] (array/push paths p)))
-        (unless (empty? paths)
-          (clipboard/set (string/join paths "\n"))
-          (ui/notification/send :info
-            (string "Copied " (length paths) " library path(s)")
-            {:timeout-ms 1800})))
-      (library/visual-exit)))
+    (when (util/buf-alive? bid)
+      (cond
+        # CARET stage has no range yet: y copies just the current item.
+        (and (mode/active? bid :caret-mode) (not (mode/active? bid :visual-mode)))
+        (library/point-copy-fn bid)
+        (mode/active? bid :visual-mode)
+        (do
+          (def n (length library/items))
+          (when (> n 0)
+            (def rng (or (selection/range :library bid) @{:start 0 :end 0}))
+            (def a (max 0 (min (rng :start) (dec n))))
+            (def b (max a (min (rng :end) (dec n))))
+            (def paths @[])
+            (for i a (inc b) (when-let [p (get (library/items i) :path)] (array/push paths p)))
+            (unless (empty? paths)
+              (clipboard/set (string/join paths "\n"))
+              (ui/notification/send :info
+                (string "Copied " (length paths) " library path(s)")
+                {:timeout-ms 1800})))
+          (library/visual-exit)))))
+  true)
+
+(defcmd library/point-copy "Copy the current *Library* item path" []
+  (library/point-copy-fn)
   true)
 
 (defmode :library-mode
@@ -249,7 +289,8 @@
              "DOWN" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 0 1)))
              "UP" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 0 -1)))
              "RET" (fn [_cnt _] (when library/buf-id (list/activation/trigger library/buf-id)))
-             "v" "library/visual-enter"
+             "v" "selection/caret-toggle"
+             "y" "library/point-copy"
              "V" "library/toggle-view"
              "/" "library/filter"
              "]" (fn [cnt _] (when library/buf-id (list/navigation/section library/buf-id (max 1 (or cnt 1)))))
@@ -292,6 +333,9 @@
                 pid (when fid (frame/focus/pane fid))]
             (open/resolve (item :path) {:target-pid pid :kind :document})))))
     (mode/enable library/buf-id :library-mode))
+  # The `v` binding goes straight to the shared command, so this buffer's
+  # domain policy must be registered before the first key press.
+  (library/register-caret library/buf-id)
   library/buf-id)
 
 (defn- library/open-impl []
@@ -305,6 +349,16 @@
 (open/register :library (fn [_p _o] (library/open-impl)))
 
 (defcmd library/open "Open *Library* book browser" [] (open/resolve nil {:kind :library}))
+
+(defcmd library/grid-mode "Force *Library* into grid layout and focus it" []
+  (def bid (library/ensure-buffer))
+  (set library/layout :grid)
+  (list/layout/set bid (library/layout-kind library/layout) {:cols 4 :thumb-h 190})
+  (library/refresh)
+  (when-let [fid (frame/window/current)
+             pid (frame/focus/pane fid)]
+    (pane/buffer/set pid bid))
+  bid)
 
 # C++ destroy_buffer fallback when no non-internal buffer remains open
 (defn buf/on-last-closed [&opt _closing-bid]

@@ -565,6 +565,10 @@ bool App::destroy_buffer(BufId bid) {
         }
     }
 
+    // Every buffer (documents, REPL, library/gallery, image, log) fires this
+    // generic hook so subscribers can drop per-id state before the id is
+    // recycled. on-doc-close below stays doc-only because it carries the path.
+    call_hook_safe("on-buf-close", {jhelp::make_id(bid)});
     if (owned->type == BufType::Document && owned->doc)
         call_hook_safe("on-doc-close", {jhelp::make_id(bid), jhelp::make_str(owned->doc->path())});
     return true;

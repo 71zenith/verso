@@ -602,6 +602,9 @@
                           (open/resolve full {:target-pid pid :kind :document}))))))}))
 
 
+(defcmd file/picker "Open in-app file picker (directories and documents)" [&opt start-dir]
+  (file/open-browser-impl start-dir))
+
 (open/register :directory
   (fn [p _o] (file/open-browser-impl p))
   (fn [p] (and (string? p) (= :directory (get (or (os/stat p) {}) :mode)))))

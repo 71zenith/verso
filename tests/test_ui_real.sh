@@ -90,7 +90,11 @@ settle_focus() {
             # niri reports focus before GTK has processed the focus event;
             # wtype sent in the same tick is delivered to the old surface.
             sleep 0.12
-            return 0
+            # Another window (the external OpenCode/Spotify windows on this
+            # compositor) can steal focus during that settle tick. Re-check
+            # immediately before returning so wtype is never sent elsewhere.
+            got=$(focused_id)
+            [[ "$got" == "$wid" ]] && return 0
         fi
         sleep 0.1
     done
@@ -455,12 +459,23 @@ else
     note "DIFF library selection skipped: fixture has only 1 item"
 fi
 
-# NEW: library VISUAL mode (redesigned: 'v' enters VISUAL, 'y' yanks paths,
-# ESC leaves). Verify the shared :visual-mode, selection domain and clipboard.
+# NEW: two-stage library CARET -> VISUAL flow. The first 'v' stages CARET and
+# 'y' there copies only the current item; the second 'v' enters shared VISUAL
+# where 'y' yanks the range. v/ESC exits both.
+ev '(clipboard/set "UI-REAL-LIB-CARET-SENTINEL")' >/dev/null
+keyseq "v (library CARET stage), y (copy current item)"
+enter_caret "library/buf-id" "library"
+key y
+wait_state '(not (mode/active? library/buf-id :caret-mode))' "CARET y ended library CARET mode"
+assert_true '(not (mode/active? library/buf-id :visual-mode))' "CARET y did not enter VISUAL"
+assert_true '(let [cp (clipboard/get)
+                   paths (map |(get $ :path) library/items)]
+               (and (nil? (string/find "\n" cp)) (some |(= $ cp) paths)))' "CARET y copied exactly one current library item path"
+note "CLIP library CARET y: $(ev '(clipboard/get)')"
+
 ev '(clipboard/set "UI-REAL-LIB-SENTINEL")' >/dev/null
-keyseq "v (library VISUAL mode)"
-key v
-wait_state '(mode/active? library/buf-id :visual-mode)' "v entered library VISUAL mode"
+keyseq "v, v (library CARET then VISUAL)"
+enter_visual "library/buf-id" "library"
 assert_true '(selection/active? :library library/buf-id)' "library selection domain active"
 snap library_05_visual
 keyseq "j (extend VISUAL range), y (yank paths)"
@@ -471,12 +486,12 @@ wait_state '(not (mode/active? library/buf-id :visual-mode))' "y copied and exit
 wait_state '(not (nil? (string/find (get (library/items 0) :path) (clipboard/get))))' "y copied library item paths"
 assert_true '(nil? (string/find "UI-REAL-LIB-SENTINEL" (clipboard/get)))' "clipboard sentinel replaced by yank"
 
-keyseq "v then ESC (exit library VISUAL)"
-key v
-wait_state '(mode/active? library/buf-id :visual-mode)' "v re-entered library VISUAL"
+keyseq "v, v then ESC (exit library VISUAL)"
+enter_visual "library/buf-id" "library re-entry"
 key Escape
 wait_state '(not (mode/active? library/buf-id :visual-mode))' "ESC exited library VISUAL"
-note "[PASS] Library: SPC f l open, V / g v layout toggle, hjkl selection, modeline counts, VISUAL v/y/ESC"
+wait_state '(not (mode/active? library/buf-id :caret-mode))' "ESC exited library CARET"
+note "[PASS] Library: SPC f l open, V / g v layout toggle, hjkl selection, modeline counts, CARET/VISUAL v/y/ESC"
 
 WALL_DIR="$HOME/pix/wallpapers"
 if [[ -d "$WALL_DIR" ]]; then
@@ -495,11 +510,11 @@ if [[ -d "$WALL_DIR" ]]; then
     key g
     wait_state '(= image-viewer/gallery-layout :grid)' "g toggled gallery layout back"
 
-    # NEW: gallery VISUAL mode uses the shared :visual-mode (v), not 'g'.
+    # NEW: gallery uses the two-stage shared flow: first v -> CARET, second
+    # v -> :visual-mode (not the old 'g' binding).
     ev '(clipboard/set "UI-REAL-GAL-SENTINEL")' >/dev/null
-    keyseq "v (gallery VISUAL mode)"
-    key v
-    wait_state '(mode/active? image-viewer/gallery-bid :visual-mode)' "v entered gallery VISUAL"
+    keyseq "v, v (gallery CARET then VISUAL)"
+    enter_visual "image-viewer/gallery-bid" "gallery"
     assert_true '(selection/active? :gallery image-viewer/gallery-bid)' "gallery selection domain active"
     snap gallery_03_visual
     keyseq "l (extend gallery VISUAL), y (yank paths)"
@@ -508,10 +523,11 @@ if [[ -d "$WALL_DIR" ]]; then
     key y
     wait_state '(not (mode/active? image-viewer/gallery-bid :visual-mode))' "y yanked and exited gallery VISUAL"
     wait_state '(not (nil? (string/find (get (image-viewer/state :paths) 0) (clipboard/get))))' "y copied gallery image path"
-    key v
-    wait_state '(mode/active? image-viewer/gallery-bid :visual-mode)' "v re-entered gallery VISUAL"
+    keyseq "v, v (gallery VISUAL re-entry)"
+    enter_visual "image-viewer/gallery-bid" "gallery re-entry"
     key Escape
     wait_state '(not (mode/active? image-viewer/gallery-bid :visual-mode))' "ESC exited gallery VISUAL"
+    wait_state '(not (mode/active? image-viewer/gallery-bid :caret-mode))' "ESC exited gallery CARET"
 
     keyseq "l j (gallery selection) then RET (open image)"
     key l j
@@ -575,19 +591,19 @@ if [[ -d "$WALL_DIR" ]]; then
     key k
     wait_state "(< (image-viewer/state :oy) $y1)" "k panned image up"
 
-    # NEW: image VISUAL mode (v) with shared yank/exit semantics.
+    # NEW: image VISUAL uses the same two-stage v -> CARET -> VISUAL flow.
     ev '(clipboard/set "UI-REAL-IMG-SENTINEL")' >/dev/null
-    keyseq "v / y (image VISUAL yank path), ESC exit"
-    key v
-    wait_state '(mode/active? image-viewer/image-bid :visual-mode)' "v entered image VISUAL"
+    keyseq "v, v / y (image VISUAL yank path), ESC exit"
+    enter_visual "image-viewer/image-bid" "image"
     snap image_05_visual
     key y
     wait_state '(not (mode/active? image-viewer/image-bid :visual-mode))' "y yanked and exited image VISUAL"
     wait_state '(not (nil? (string/find (image-viewer/state :path) (clipboard/get))))' "y copied current image path"
-    key v
-    wait_state '(mode/active? image-viewer/image-bid :visual-mode)' "v re-entered image VISUAL"
+    keyseq "v, v (image VISUAL re-entry)"
+    enter_visual "image-viewer/image-bid" "image re-entry"
     key Escape
     wait_state '(not (mode/active? image-viewer/image-bid :visual-mode))' "ESC exited image VISUAL"
+    wait_state '(not (mode/active? image-viewer/image-bid :caret-mode))' "ESC exited image CARET"
 
     keyseq "q (image/toggle back to gallery), image/toggle command, q again"
     key q

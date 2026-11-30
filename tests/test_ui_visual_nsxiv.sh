@@ -172,14 +172,12 @@ visual_clean_reset() {
 }
 
 # Documents stage CARET on the first 'v' and promote to shared VISUAL on the
-# second. Two identical wtype keys in quick succession can be coalesced by the
-# compositor, so wait for the intermediate state and retry once if needed.
+# second. The two-stage sequence and its intermediate assertions now live in
+# enter_visual() (ui_harness_common.sh), shared with the other real-wtype
+# harness; this wrapper only keeps the document-specific label/call site.
 doc_enter_visual() {
     clear_transient_ui
-    ev '(input/reset)' >/dev/null
-    key_until "(mode/active? $DOC_BID :caret-mode)" "v staged document CARET" v
-    sleep 0.3
-    key_until "(mode/active? $DOC_BID :visual-mode)" "v promoted document VISUAL" v
+    enter_visual "$DOC_BID" "document" "(mode/active? $DOC_BID :visual-mode)"
 }
 
 # ESC is consumed by normal-handle's cancellation policy (input.janet:227-242)
@@ -397,10 +395,11 @@ assert_true "(mode/active? $REPL_BID :repl-mode)" "REPL normal mode restored"
 snap repl_02_normal
 
 clip_sentinel "VN-REPL-SENTINEL"
-keyseq "v (REPL transcript VISUAL mode)"
-key_until "(or (mode/active? $REPL_BID :visual-mode) (mode/active? $REPL_BID :repl-visual-mode))" "v entered REPL VISUAL" v
-REPL_VISUAL=$(ev "(or (mode/active? $REPL_BID :visual-mode) (mode/active? $REPL_BID :repl-visual-mode))")
-[[ "$REPL_VISUAL" == "true" ]] || fail "v did not enter any VISUAL mode in REPL"
+REPL_VIS_EXPR="(or (mode/active? $REPL_BID :visual-mode) (mode/active? $REPL_BID :repl-visual-mode))"
+keyseq "v, v (REPL CARET then transcript VISUAL)"
+enter_visual "$REPL_BID" "REPL" "$REPL_VIS_EXPR"
+REPL_VISUAL=$(ev "$REPL_VIS_EXPR")
+[[ "$REPL_VISUAL" == "true" ]] || fail "second v did not enter any VISUAL mode in REPL"
 if [[ "$(ev "(mode/active? $REPL_BID :visual-mode)")" != "true" ]]; then
     bug "REPL 'v' enables legacy :repl-visual-mode instead of shared :visual-mode (runtime/repl.janet:390; runtime/modes.janet:235)"
 fi
@@ -426,8 +425,11 @@ assert_true "(not (mode/active? $REPL_BID :visual-mode))" "y left no shared VISU
 assert_clip_changed "VN-REPL-SENTINEL" "REPL VISUAL yank"
 snap repl_04_after_yank
 
-keyseq "v (REPL VISUAL toggle exit)"
-key_until "(not (mode/active? $REPL_BID :repl-visual-mode))" "second v exited REPL VISUAL" v
+keyseq "v, v, v (REPL VISUAL re-entry, then v exits both)"
+enter_visual "$REPL_BID" "REPL re-entry" "$REPL_VIS_EXPR"
+visual_key_until "(and (not (mode/active? $REPL_BID :visual-mode))
+                        (not (mode/active? $REPL_BID :repl-visual-mode))
+                        (not (mode/active? $REPL_BID :caret-mode)))" "v exited REPL VISUAL and CARET" v
 keyseq "i (REPL visual -> insert), ESC (insert -> normal)"
 REPL_LEN_BEFORE=$(ev '(get (repl/cursor/state) :len)')
 key_until "(mode/active? $REPL_BID :insert-mode)" "returned to REPL insert mode" i
@@ -476,9 +478,23 @@ wait_state '(> (length library/items) 1)' "library fixture has multiple items"
 LIB_BID=$(ev '(buf/focus/current)')
 snap lib_00_normal
 
+# Two-stage flow: the first v only stages CARET. y in CARET copies ONLY the
+# currently highlighted library item and ends CARET without entering VISUAL.
+clip_sentinel "VN-LIB-CARET-SENTINEL"
+keyseq "v (library CARET stage), y (copy current item)"
+enter_caret "$LIB_BID" "library"
+key y
+assert_true "(not (mode/active? $LIB_BID :caret-mode))" "CARET y ended library CARET mode"
+assert_true "(not (mode/active? $LIB_BID :visual-mode))" "CARET y did not enter VISUAL"
+assert_clip_changed "VN-LIB-CARET-SENTINEL" "library CARET yank"
+assert_true "(let [cp (input/clipboard/get)
+                   paths (map |(get $ :path) library/items)]
+               (and (nil? (string/find \"\\n\" cp)) (some |(= $ cp) paths)))" \
+    "CARET y copied exactly one current library item path"
+
 clip_sentinel "VN-LIB-SENTINEL"
-keyseq "v (library VISUAL mode)"
-key_until "(mode/active? $LIB_BID :visual-mode)" "v entered library VISUAL" v
+keyseq "v, v (library CARET then shared VISUAL)"
+enter_visual "$LIB_BID" "library"
 assert_true "(selection/active? :library $LIB_BID)" "library selection domain active"
 snap lib_01_visual
 assert_diff lib_00_normal lib_01_visual 15 "library VISUAL altered the rendered frame"
@@ -503,8 +519,10 @@ clip=$(clip_get)
 assert_clip_changed "VN-LIB-SENTINEL" "library VISUAL yank"
 snap lib_03_after_yank
 
-key_until "(mode/active? $LIB_BID :visual-mode)" "library VISUAL re-entered" v
+keyseq "v, v (library VISUAL re-entry)"
+enter_visual "$LIB_BID" "library re-entry"
 esc_exits_visual "(not (mode/active? $LIB_BID :visual-mode))" "ESC exited library VISUAL"
+assert_true "(not (mode/active? $LIB_BID :caret-mode))" "ESC cleared library CARET"
 assert_true "(not (selection/active? :library $LIB_BID))" "library selection cleared"
 snap lib_04_after_esc
 assert_alive "library visual section"
@@ -524,8 +542,8 @@ assert_true '(= (length log/entries) 6)' "six log lines seeded"
 snap log_00_normal
 
 clip_sentinel "VN-LOG-SENTINEL"
-keyseq "v (*Logs* VISUAL mode)"
-key_until "(mode/active? $LOG_BID :visual-mode)" "v entered *Logs* VISUAL" v
+keyseq "v, v (*Logs* CARET then VISUAL)"
+enter_visual "$LOG_BID" "*Logs*"
 assert_true "(selection/active? :log $LOG_BID)" "log selection domain active"
 snap log_01_visual
 assert_diff log_00_normal log_01_visual 15 "*Logs* VISUAL altered the rendered frame"
@@ -554,8 +572,10 @@ clip=$(clip_get)
 [[ "$clip" == *"VN log line 0"* ]] || fail "log yank lost selected lines: $clip"
 assert_clip_changed "VN-LOG-SENTINEL" "*Logs* VISUAL yank"
 snap log_03_after_yank
-key_until "(mode/active? $LOG_BID :visual-mode)" "*Logs* VISUAL re-entered" v
+keyseq "v, v (*Logs* VISUAL re-entry)"
+enter_visual "$LOG_BID" "*Logs* re-entry"
 esc_exits_visual "(not (mode/active? $LOG_BID :visual-mode))" "ESC exited *Logs* VISUAL"
+assert_true "(not (mode/active? $LOG_BID :caret-mode))" "ESC cleared *Logs* CARET"
 assert_true "(not (selection/active? :log $LOG_BID))" "log selection cleared"
 snap log_04_after_esc
 assert_alive "log visual section"
@@ -576,8 +596,8 @@ if [[ -d "$WALL_DIR" ]]; then
     snap gal_00_normal
 
     clip_sentinel "VN-GAL-SENTINEL"
-    keyseq "v (gallery VISUAL mode)"
-    key_until "(mode/active? $GAL_BID :visual-mode)" "v entered gallery VISUAL" v
+    keyseq "v, v (gallery CARET then VISUAL)"
+    enter_visual "$GAL_BID" "gallery"
     assert_true "(selection/active? :gallery $GAL_BID)" "gallery selection domain active"
     snap gal_01_visual
     assert_diff gal_00_normal gal_01_visual 15 "gallery VISUAL altered the rendered frame"
@@ -599,8 +619,10 @@ if [[ -d "$WALL_DIR" ]]; then
     [[ "$clip" == *"$GAL_PATH"* ]] || fail "gallery yank lost selected path ($GAL_PATH): $clip"
     assert_clip_changed "VN-GAL-SENTINEL" "gallery VISUAL yank"
     snap gal_03_after_yank
-    key_until "(mode/active? $GAL_BID :visual-mode)" "gallery VISUAL re-entered" v
+    keyseq "v, v (gallery VISUAL re-entry)"
+    enter_visual "$GAL_BID" "gallery re-entry"
     esc_exits_visual "(not (mode/active? $GAL_BID :visual-mode))" "ESC exited gallery VISUAL"
+    assert_true "(not (mode/active? $GAL_BID :caret-mode))" "ESC cleared gallery CARET"
     assert_true "(not (selection/active? :gallery $GAL_BID))" "gallery selection cleared"
     snap gal_04_after_esc
 else
@@ -688,8 +710,8 @@ if [[ "$GALLERY_OK" -eq 1 ]]; then
 
     # image VISUAL mode: v, motions, y (copy path), ESC.
     clip_sentinel "VN-IMG-SENTINEL"
-    keyseq "v (image VISUAL mode)"
-    key_until "(mode/active? $IMG_BID :visual-mode)" "v entered image VISUAL" v
+    keyseq "v, v (image CARET then VISUAL)"
+    enter_visual "$IMG_BID" "image"
     assert_true "(selection/active? :image $IMG_BID)" "image selection domain active"
     snap img_08_visual
     skip "image VISUAL pixel diff: the shared badge/selection is not painted into the canvas; mode/selection are asserted via IPC and both screenshots retained"
@@ -704,8 +726,10 @@ if [[ "$GALLERY_OK" -eq 1 ]]; then
     [[ "$clip" == *"$IMG_PATH"* ]] || fail "image yank did not copy path ($IMG_PATH): $clip"
     assert_clip_changed "VN-IMG-SENTINEL" "image VISUAL yank"
     snap img_09_after_yank
-    key_until "(mode/active? $IMG_BID :visual-mode)" "image VISUAL re-entered" v
+    keyseq "v, v (image VISUAL re-entry)"
+    enter_visual "$IMG_BID" "image re-entry"
     esc_exits_visual "(not (mode/active? $IMG_BID :visual-mode))" "ESC exited image VISUAL"
+    assert_true "(not (mode/active? $IMG_BID :caret-mode))" "ESC cleared image CARET"
     snap img_10_visual_esc
 
     # nsxiv q: return to gallery.

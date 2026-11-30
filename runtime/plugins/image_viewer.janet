@@ -22,6 +22,11 @@
     :info false                       # 'i' overlay (ext, size, idx/total, zoom)
     :lens-x 0 :lens-y 0 :lens-zoom 2.0})  # lens focus is in image pixels
 (defn image-viewer/state [key] (get viewer-state key))  # public read-only accessor
+# Caret registration helpers are defined below the VISUAL handlers, while the
+# lazily created buffers are set up earlier. Hold them in thunks (Janet has no
+# forward declarations) so call sites compile and resolve them at runtime.
+(var image-viewer/gallery-caret-register-fn nil)
+(var image-viewer/image-caret-register-fn nil)
 (def image-viewer/cache @[])       # LRU {:path :tex :w :h}, oldest entry first
 (def image-viewer/pending @{})
 (def image-viewer/extensions {"png" true "jpg" true "jpeg" true "gif" true "bmp" true
@@ -112,9 +117,14 @@
     (list/activation/set image-viewer/gallery-bid (fn [item]
         (when (and (or (table? item) (struct? item)) (get item :index))
           (put viewer-state :index (get item :index))) (commands/run "image/toggle")))
-    (mode/enable image-viewer/gallery-bid :gallery-mode)) image-viewer/gallery-bid)
+    (mode/enable image-viewer/gallery-bid :gallery-mode)
+    # Register the two-stage CARET handlers with the freshly created buffer so
+    # 'v' (bound to selection/caret-toggle) can stage CARET on the first press.
+    (when image-viewer/gallery-caret-register-fn (image-viewer/gallery-caret-register-fn)))
+  image-viewer/gallery-bid)
 (defn- image-viewer/ensure-image [] (unless (util/buf-alive? image-viewer/image-bid)
-    (set image-viewer/image-bid (buf/lifecycle/create :canvas {:title "*Image*" :internal true})))
+    (set image-viewer/image-bid (buf/lifecycle/create :canvas {:title "*Image*" :internal true}))
+    (when image-viewer/image-caret-register-fn (image-viewer/image-caret-register-fn)))
   image-viewer/image-bid)
 # ---- render -----------------------------------------------------------------
 (defn image-viewer/draw [&opt bid] (def target (or bid image-viewer/image-bid))
@@ -243,9 +253,94 @@
 (defn image-viewer/pan [dx dy] (def d (or (get-opt :image/viewer/pan-step 80) 80)) (def st viewer-state)
   (image-viewer/put-all st :ox (+ (get st :ox 0) (* dx d)) :oy (+ (get st :oy 0) (* dy d)))
   (image-viewer/draw))
+# ---- image file/folder picker -----------------------------------------------
+(defn- image-viewer/path-dirname [p]
+  (def clean (if (= p "/") "/" (string/trimr (string p) "/")))
+  (def slashes (or (string/find-all "/" clean) @[]))
+  (cond
+    (empty? slashes) "."
+    (= (last slashes) 0) "/"
+    true (string/slice clean 0 (last slashes))))
+
+(defn- image-viewer/picker-start-dir [&opt start-dir]
+  # Precedence: explicit argument, current image's dir, configured default, HOME.
+  (def raw (util/expand-home (or start-dir
+                                 (when-let [p (get viewer-state :path)]
+                                   (image-viewer/path-dirname p))
+                                 (get-opt :image/viewer/default-dir "")
+                                 (os/getenv "HOME")
+                                 "/")))
+  (if (= :directory (get (or (os/stat raw) {}) :mode))
+    (if (= raw "/") "/" (string/trimr raw "/"))
+    (or (os/getenv "HOME") "/")))
+
+(defn- image-viewer/picker-entries [dir]
+  (def entries @[])
+  (when (not= dir "/")
+    (def pdir (image-viewer/path-dirname dir))
+    (array/push entries
+      {:id pdir :frec-key pdir :title "../" :sub "Parent directory" :hint "DIR"
+       :path pdir :dir? true :dot? false}))
+  (each nm (try (sort (os/dir dir)) ([_ _] @[]))
+    (def full (if (= dir "/") (string "/" nm) (string dir "/" nm)))
+    (def st (try (os/stat full) ([_ _] nil)))
+    (when st
+      (def dot? (string/has-prefix? "." nm))
+      (cond
+        (= (st :mode) :directory)
+        (array/push entries
+          {:id full :frec-key full :title (string nm "/") :hint "DIR"
+           :path full :dir? true :dot? dot?})
+        (and (= (st :mode) :file) (image-viewer/local-ext? nm))
+        (array/push entries
+          {:id full :frec-key full :title nm :hint "IMG"
+           :meta (image-viewer/human-size (get st :size 0))
+           :path full :dir? false :dot? dot?}))))
+  entries)
+
+(defn- image-viewer/picker-open-image [path]
+  # Selecting a single image builds the (one-item) gallery, then switches into
+  # the canvas view so the picked file is actually displayed with :path set.
+  (open/resolve path {:kind :image})
+  (commands/run "image/toggle"))
+
+(defn- image-viewer/picker-open [dir]
+  (def entries (image-viewer/picker-entries dir))
+  (overlay/session/open
+    {:mode :picker
+     :preset :wide
+     :prompt ""
+     :items (fn [q]
+              (def show-dot? (string/has-prefix? "." (string/trim q)))
+              (def visible (if show-dot? entries (filter |(not ($ :dot?)) entries)))
+              (completion/rank-items "image-file" q visible 160))
+     :on-select (fn [item]
+                  (cond
+                    (and (or (table? item) (struct? item)) (item :dir?))
+                    (image-viewer/picker-open (item :path))
+                    (and (or (table? item) (struct? item)) (item :path))
+                    (do (completion/record-usage "image-file" (item :path))
+                        (image-viewer/picker-open-image (item :path)))
+                    (string? item)
+                    (let [p (util/expand-home (string/trim item))
+                          full (if (string/has-prefix? "/" p)
+                                 p
+                                 (if (= dir "/") (string "/" p) (string dir "/" p)))
+                          st (try (os/stat full) ([_ _] nil))]
+                      (when st
+                        (cond
+                          (= (st :mode) :directory)
+                          (open/resolve full {:kind :image})
+                          (and (= (st :mode) :file) (image-viewer/local-ext? full))
+                          (do (completion/record-usage "image-file" full)
+                              (image-viewer/picker-open-image full)))))))}))
+
+(defcmd image/picker "Open image file/folder picker" [&opt start-dir]
+  (image-viewer/picker-open (image-viewer/picker-start-dir start-dir)))
+
 # ---- commands ---------------------------------------------------------------
 (defn- image-viewer/open-command [path] (def src (or path (get-opt :image/viewer/default-dir "") ""))
-  (if (empty? (string/trim (string src))) (completion/open-unified-switcher)
+  (if (empty? (string/trim (string src))) (commands/run "image/picker")
     (open/resolve src {:kind :image})))
 (defcmd image/viewer-open "Open an image file or directory in the gallery viewer" [&opt path]
   (image-viewer/open-command path))
@@ -317,19 +412,75 @@
 
 (def image/visual-handlers @{:move image/visual-move :copy image/visual-copy-fn :exit image/visual-exit-fn})
 
-(defcmd image/visual-enter "Enter VISUAL selection in image view" []
-  (when-let [iid (image-viewer/ensure-image)] (def idx (get viewer-state :index 0))
-    (selection/start :image idx iid {:index idx}) (selection/register-visual iid image/visual-handlers)
-    (mode/enable iid :visual-mode) (image-viewer/refresh-modeline)) true)
+# ---- image CARET stage (shared two-stage flow) ------------------------------
+# The CARET stage keeps a point (the current image) and copies that one path on
+# 'y'. The VISUAL stage extends the :image range and copies it through the
+# existing image/visual-copy handler. Both stages share the :image domain.
+(defn- image/point-copy [&opt _bid]
+  (when-let [p (get viewer-state :path)]
+    (clipboard/set p)
+    (ui/notification/send :info (string "Copied image path: " (image-viewer/basename p)) {:timeout-ms 1600})
+    p))
 
-(defcmd image/visual-exit "Leave image VISUAL selection" [] (when-let [iid image-viewer/image-bid]
-    (when (util/buf-alive? iid) (mode/disable iid :visual-mode) (selection/clear :image iid)
-      (image-viewer/refresh-modeline))) true)
+(defn- image/caret-position [&opt _bid] (get viewer-state :index 0))
 
-(defcmd image/visual-copy "Copy the visually selected image path" [] (when-let [iid image-viewer/image-bid]
-    (when (and (util/buf-alive? iid) (mode/active? iid :visual-mode)) (when-let [p (get viewer-state :path)]
-        (clipboard/set p) (ui/notification/send :info (string "Copied image path: " (image-viewer/basename p))
-          {:timeout-ms 1600})) (commands/run "image/visual-exit"))) true)
+(defn- image/caret-move [cnt dx dy]
+  # dx is horizontal (next/prev image), dy is the vertical alias; both step.
+  (def step (cond (not= dx 0) dx (not= dy 0) dy 0))
+  (when (and (not= step 0) (> (get viewer-state :total 0) 0))
+    (for _ 0 (max 1 cnt) (image-viewer/step step))
+    (def iid (image-viewer/ensure-image))
+    (selection/move :image (get viewer-state :index 0) iid)))
+
+(defn- image/caret-enter [&opt _bid]
+  (when-let [iid (or _bid (image-viewer/ensure-image))]
+    (def idx (get viewer-state :index 0))
+    (selection/start :image idx iid {:index idx})
+    (selection/register-visual iid image/visual-handlers)
+    (mode/enable iid :caret-mode)
+    (image-viewer/refresh-modeline)))
+
+(defn- image/caret-exit [&opt _bid]
+  (when-let [iid (or _bid image-viewer/image-bid)]
+    (when (util/buf-alive? iid)
+      (mode/disable iid :visual-mode)
+      (mode/disable iid :caret-mode)
+      (selection/unregister-visual iid)
+      (selection/clear :image iid)
+      (image-viewer/refresh-modeline))))
+
+(defn image/image-caret-register []
+  (when-let [iid (image-viewer/ensure-image)]
+    (selection/register-visual iid image/visual-handlers)
+    (selection/register-caret iid
+      @{:domain :image
+        :position image/caret-position
+        :move image/caret-move
+        :point-copy image/point-copy
+        :visual image/visual-handlers
+        :visual-mode :visual-mode
+        :on-enter image/caret-enter
+        :on-exit image/caret-exit})))
+(set image-viewer/image-caret-register-fn image/image-caret-register)
+
+(defcmd image/visual-enter "Stage 1/2: register image caret handlers and toggle CARET -> VISUAL" []
+  (when image-viewer/image-caret-register-fn (image-viewer/image-caret-register-fn))
+  (selection/caret-toggle)
+  true)
+
+(defcmd image/visual-exit "Leave image CARET/VISUAL selection" [] (image/caret-exit) true)
+
+(defcmd image/visual-copy "Copy the selected image path (point in CARET, range in VISUAL)" []
+  (when-let [iid image-viewer/image-bid]
+    (when (util/buf-alive? iid)
+      (if (mode/active? iid :caret-mode)
+        (do (image/point-copy) (image/caret-exit))
+        (when (mode/active? iid :visual-mode)
+          (when-let [p (get viewer-state :path)] (clipboard/set p)
+            (ui/notification/send :info (string "Copied image path: " (image-viewer/basename p))
+              {:timeout-ms 1600}))
+          (image/caret-exit))))
+  true))
 
 (defn- image-viewer/image-buffer [] (if (and image-viewer/image-bid (util/buf-alive? image-viewer/image-bid))
     image-viewer/image-bid (image-viewer/ensure-image)))
@@ -394,25 +545,60 @@
 # Uses the same shared :visual-mode keymap/badge as documents, REPL, library and
 # log. :gallery is the selection domain. The old :gallery-visual-mode keyword
 # remains registered for compatibility but is no longer what 'v' enables.
-(defcmd image/gallery-visual-enter "Enter gallery VISUAL selection mode" []
-  (def bid (image-viewer/ensure-gallery)) (def idx (image/gallery-idx bid))
-  (selection/start :gallery idx bid {:index idx})
-  (selection/register-visual bid image/gallery-visual-handlers) (mode/enable bid :visual-mode)
-  (image-viewer/refresh-modeline) true)
-(defcmd image/gallery-visual-exit "Leave gallery VISUAL selection mode" []
-  (when-let [bid image-viewer/gallery-bid] (when (util/buf-alive? bid) (mode/disable bid :visual-mode)
-      (mode/disable bid :gallery-visual-mode) (selection/clear :gallery bid) (image-viewer/refresh-modeline)))
+# ---- gallery CARET stage (shared two-stage flow) ----------------------------
+# Native list/selection/current is authoritative when available; otherwise the
+# shared :gallery cursor is used. The point copy yanks exactly one path.
+(defn- image/gallery-point-copy [&opt _bid]
+  (def bid (or _bid (image-viewer/ensure-gallery)))
+  (def paths (get viewer-state :paths @[]))
+  (when (> (length paths) 0)
+    (def p (paths (mod (image/gallery-idx bid) (length paths))))
+    (clipboard/set p)
+    (ui/notification/send :info (string "Copied image path: " (image-viewer/basename p)) {:timeout-ms 1600})
+    p))
+
+(defn- image/gallery-caret-position [&opt _bid]
+  (image/gallery-idx (or _bid (image-viewer/ensure-gallery))))
+
+(defn- image/gallery-caret-enter [&opt _bid]
+  (when-let [bid (or _bid (image-viewer/ensure-gallery))]
+    (def idx (image/gallery-idx bid))
+    (selection/start :gallery idx bid {:index idx})
+    (selection/register-visual bid image/gallery-visual-handlers)
+    (mode/enable bid :caret-mode)
+    (image-viewer/refresh-modeline)))
+
+(defn- image/gallery-caret-exit [&opt _bid]
+  (when-let [bid (or _bid image-viewer/gallery-bid)]
+    (when (util/buf-alive? bid)
+      (mode/disable bid :visual-mode)
+      (mode/disable bid :caret-mode)
+      (mode/disable bid :gallery-visual-mode)
+      (selection/unregister-visual bid)
+      (selection/clear :gallery bid)
+      (image-viewer/refresh-modeline))))
+
+(defcmd image/gallery-visual-enter "Stage 1/2: register gallery caret handlers and toggle CARET -> VISUAL" []
+  (when image-viewer/gallery-caret-register-fn (image-viewer/gallery-caret-register-fn))
+  (selection/caret-toggle)
   true)
-(defcmd image/gallery-visual-copy "Copy paths of the visually selected images" []
-  (when-let [bid image-viewer/gallery-bid] (when (and (util/buf-alive? bid)
-               (or (mode/active? bid :visual-mode) (mode/active? bid :gallery-visual-mode)))
-      (def paths (get viewer-state :paths @[])) (def n (length paths)) (when (> n 0)
-        (def rng (or (selection/range :gallery bid) @{:start 0 :end 0}))
-        (def a (max 0 (min (get rng :start 0) (dec n)))) (def b (max a (min (get rng :end 0) (dec n))))
-        (def chosen @[]) (for i a (inc b) (array/push chosen (paths i))) (unless (empty? chosen)
-          (def txt (string/join chosen "\n")) (clipboard/set txt) (ui/notification/send :info
-            (string "Copied " (length chosen) " image path(s) to clipboard") {:timeout-ms 1800})))
-      (commands/run "image/gallery-visual-exit"))) true)
+(defcmd image/gallery-visual-exit "Leave gallery CARET/VISUAL selection mode" []
+  (image/gallery-caret-exit)
+  true)
+(defcmd image/gallery-visual-copy "Copy the selected image path(s) (point in CARET, range in VISUAL)" []
+  (when-let [bid image-viewer/gallery-bid]
+    (when (util/buf-alive? bid)
+      (if (mode/active? bid :caret-mode)
+        (do (image/gallery-point-copy) (image/gallery-caret-exit))
+        (do (when (or (mode/active? bid :visual-mode) (mode/active? bid :gallery-visual-mode))
+              (def paths (get viewer-state :paths @[])) (def n (length paths)) (when (> n 0)
+                (def rng (or (selection/range :gallery bid) @{:start 0 :end 0}))
+                (def a (max 0 (min (get rng :start 0) (dec n)))) (def b (max a (min (get rng :end 0) (dec n))))
+                (def chosen @[]) (for i a (inc b) (array/push chosen (paths i))) (unless (empty? chosen)
+                  (def txt (string/join chosen "\n")) (clipboard/set txt) (ui/notification/send :info
+                    (string "Copied " (length chosen) " image path(s) to clipboard") {:timeout-ms 1800}))))
+            (image/gallery-caret-exit))))
+  true))
 # ---- modes ------------------------------------------------------------------
 (defn- image-viewer/gallery-move [dx dy] (when (util/buf-alive? image-viewer/gallery-bid)
     (list/selection/move image-viewer/gallery-bid dx dy)
@@ -421,6 +607,19 @@
     # current position rather than at 0 (which would corrupt a visual yank).
     (unless (selection/active? :gallery image-viewer/gallery-bid)
       (selection/start :gallery (get viewer-state :index 0) image-viewer/gallery-bid))))
+(defn image/gallery-caret-register []
+  (when-let [bid (image-viewer/ensure-gallery)]
+    (selection/register-visual bid image/gallery-visual-handlers)
+    (selection/register-caret bid
+      @{:domain :gallery
+        :position image/gallery-caret-position
+        :move image-viewer/gallery-move
+        :point-copy image/gallery-point-copy
+        :visual image/gallery-visual-handlers
+        :visual-mode :visual-mode
+        :on-enter image/gallery-caret-enter
+        :on-exit image/gallery-caret-exit})))
+(set image-viewer/gallery-caret-register-fn image/gallery-caret-register)
 (defmode :gallery-visual-mode
   # Legacy alias: 'v' now enables :visual-mode, but anything still enabling
   # this keyword gets the same shared keymap and VISUAL badge.
@@ -434,7 +633,7 @@
              "UP" (fn [_ _] (image-viewer/gallery-move 0 -1))
              "RET" (fn [_ _] (when (util/buf-alive? image-viewer/gallery-bid)
                                 (list/activation/trigger image-viewer/gallery-bid))) "g" "image/layout-toggle"
-             "v" "image/gallery-visual-enter" "q" "image/close"} :modeline "GAL"})
+             "v" "selection/caret-toggle" "q" "image/close"} :modeline "GAL"})
 # nsxiv conventions: n/SPC/Right = next, p/Left = prev, q/ESC = back.
 # vim keys h/l/j/k (and the remaining arrows) still pan, so they are aliases
 # for panning rather than navigation. N remains a prev alias for old muscle
@@ -444,7 +643,7 @@
              "+" "image/zoom-in" "=" "image/zoom-in" "-" "image/zoom-out" "_" "image/zoom-out" "0" "image/fit"
              "h" "image/pan-left" "l" "image/pan-right" "j" "image/pan-down" "k" "image/pan-up"
              "UP" "image/pan-up" "DOWN" "image/pan-down" "i" "image/info-toggle" "f" "image/fullscreen-toggle"
-             "m" "image/magnifier-toggle" "v" "image/visual-enter" "o" "image/ocr"} :modeline "IMAGE"})
+             "m" "image/magnifier-toggle" "v" "selection/caret-toggle" "o" "image/ocr"} :modeline "IMAGE"})
 # Stacked on top of :image-mode while the lens is on, so focus/zoom keys have
 # their own meanings without disturbing the underlying pan/zoom state.
 (defmode :image-magnifier-mode {:keymap @{"h" "image/magnifier-left" "l" "image/magnifier-right"
@@ -478,6 +677,12 @@
 # ---- lifecycle hooks --------------------------------------------------------
 (hook/add :on-canvas-resize :image-viewer-resize (fn [bid _w _h]
     (when (= bid image-viewer/image-bid) (image-viewer/draw bid))) {:priority 40})
+# vim/exit-modes (the ESC binding in the shared CARET keymap) clears the document
+# :caret domain only; mirror that cleanup for the gallery/image selection
+# domains so ESC from CARET leaves no stale range behind.
+(hook/add :on-selection-clear :image-viewer-selection-clear (fn [bid]
+    (when (= bid image-viewer/gallery-bid) (selection/clear :gallery bid))
+    (when (= bid image-viewer/image-bid) (selection/clear :image bid))))
 (hook/add :on-doc-close :image-viewer-cleanup (fn [bid _path]
     (when (or (= bid image-viewer/image-bid) (= bid image-viewer/gallery-bid))
       (when (= bid image-viewer/image-bid) (mode/disable bid :image-magnifier-mode)

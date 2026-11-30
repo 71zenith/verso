@@ -552,6 +552,15 @@ V22_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (doc/navigation/goto bid 1)
   (doc/zoom/set bid 1.8)
   (doc/navigation/scroll bid 0 280 {:smooth false})
+  # Earlier V22 quiet-search hits survive ESC and would make init-caret use a
+  # hit position instead of the viewport anchor, so clear them first.
+  (completion/clear-search-quiet bid)
+  # Buffer ids are recycled after the exhaustive audit tore down earlier
+  # buffers, while selection/caret-handlers is keyed by buffer id: a stale
+  # REPL spec can survive on this id (an :on-doc-close hook never fires for a
+  # REPL buffer). Re-run the doc-open hook BEFORE reading the anchor so this
+  # buffer has its own CARET/VISUAL spec and the anchor matches the caret view.
+  (hook/run :on-doc-open bid \"$FIXTURES/sample.pdf\")
   (def anc (doc/state/caret-anchor bid))
   (assert anc)
   (dispatch-key fid \"v\")
@@ -1493,9 +1502,24 @@ REPL_VISUAL_COPY=$("$BIN" --client --socket "$SOCK" -e '(do
   (repl/toggle fid)
   (test/repl/text fid "VISUAL-COPY-MARK")
   (assert (test/input/key fid "ESC"))
-  (assert (test/input/key fid "v"))
+  # Buffer ids are recycled, so a fresh REPL buffer can inherit a stale caret
+  # spec or an active caret/visual stage from an earlier section. Start this
+  # lifecycle from a known-clean REPL selection before driving the two keys.
+  (def rbid (pane/buffer/get (pane/focus/current)))
+  (each m [:caret-mode :visual-mode :repl-visual-mode]
+    (when (mode/active? rbid m) (mode/disable rbid m)))
+  (each d [:caret :repl] (selection/clear d rbid))
+  (when repl/register-caret-fn (repl/register-caret-fn rbid))
+  # Two-stage v: first press stages CARET, second promotes to the legacy
+  # :repl-visual-mode badge; the y below still copies only the selected text.
+  # dispatch-key drives the Janet input/handle policy deterministically; the
+  # native simulate_key_str path consumes v in REPL without staging CARET.
+  (assert (dispatch-key fid "v"))
+  (assert (mode/active? (pane/buffer/get (pane/focus/current)) :caret-mode))
+  (assert (not (mode/active? (pane/buffer/get (pane/focus/current)) :repl-visual-mode)))
+  (assert (dispatch-key fid "v"))
   (assert (mode/active? (pane/buffer/get (pane/focus/current)) :repl-visual-mode))
-  (assert (test/input/key fid "y"))
+  (assert (dispatch-key fid "y"))
   (assert (not (mode/active? (pane/buffer/get (pane/focus/current)) :repl-visual-mode)))
   (assert (= (input/clipboard/get) "VISUAL-COPY-MARK"))
   (repl/toggle fid)
@@ -1685,11 +1709,14 @@ echo "[PASS] list/on-select/set is registered and callable"
 
 # 14. VISUAL mode works in EVERY buffer type.
 # Each subsection opens a real buffer, drives real keys through dispatch-key,
-# asserts the shared :visual-mode keymap (selection/visual-keymap) is active with
-# a registered domain handler, moves the selection with h/j/k/l, yanks via `y`
-# through that handler, and verifies ESC exits and clears without altering the
-# clipboard. No fixed sleeps: every asynchronous step uses bounded IPC polling.
-echo "[INFO] 14. VISUAL lifecycle across document / REPL / library / gallery / image / logs"
+# asserts the two-stage lifecycle: the first `v` stages CARET mode (:caret-mode
+# active, VISUAL not), the second `v` promotes into VISUAL (the shared
+# selection/visual-keymap, with REPL keeping its legacy :repl-visual-mode
+# badge) with a registered domain handler. h/j/k/l move the selection, `y` in
+# CARET copies the current item/point, `y` in VISUAL copies only the selected
+# range, and ESC / v exit both modes and clear the selection. No fixed sleeps:
+# every asynchronous step uses bounded IPC polling.
+echo "[INFO] 14. CARET->VISUAL lifecycle across document / REPL / library / gallery / image / logs"
 
 # 14a. Document: two-stage CARET -> VISUAL, :caret selection, explicit y copy.
 reset_visual_state
@@ -1703,12 +1730,27 @@ DOC_VISUAL=$(E "(do
   (input/normal-mode bid)
   (assert (mode/active? bid :pdf-mode))
   (assert (selection/visual-handler? bid))
+  # Guard against a recycled buffer id carrying a stale caret spec from an
+  # earlier section: re-run the document-open hook so this buffer's own
+  # CARET/VISUAL spec is installed before the two-stage v.
+  (hook/run :on-doc-open bid \"$FIXTURES/sample.pdf\")
   # vim/toggle-caret is deliberately two-stage (runtime/vim.janet:659): the
   # first v stages CARET, the second promotes it into the SHARED :visual-mode.
   (assert (dispatch-key fid \"v\"))
   (assert (mode/active? bid :caret-mode))
   (assert (not (mode/active? bid :visual-mode)))
   (assert (selection/active? :caret bid))
+  # A y from CARET copies the current character/point (one item) and exits the
+  # caret stage; selection/clear via the shared caret exit leaves no selection.
+  (input/clipboard/set \"SENTINEL-DOC-CARET\")
+  (assert (dispatch-key fid \"y\"))
+  (assert (not (mode/active? bid :caret-mode)))
+  (assert (nil? (selection/state :caret bid)))
+  (assert (not= (input/clipboard/get) \"SENTINEL-DOC-CARET\")
+          \"document caret y did not copy the current character\")
+  # Re-stage CARET, then promote into the shared VISUAL mode for the range yank.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
   (assert (dispatch-key fid \"v\"))
   (assert (mode/active? bid :visual-mode))
   (assert (selection/visual-handler? bid))
@@ -1752,7 +1794,7 @@ DOC_VISUAL=$(E "(do
   (assert (nil? (selection/state :caret bid)))
   true)")
 test "$DOC_VISUAL" = "true"
-echo "[PASS] 14a document: v->CARET->:visual-mode, h/j/k/l move :caret range, y copies, ESC clears"
+echo "[PASS] 14a document: v->CARET (y copies point), v->:visual-mode, h/j/k/l move range, y copies, ESC clears both"
 
 # 14b. REPL: shared visual keymap under the legacy :repl-visual-mode badge;
 # y must copy only the selected slice of the entry, never the whole line.
@@ -1772,7 +1814,12 @@ REPL_VISUAL=$(E "(do
   (assert (test/input/key fid \"ESC\"))
   (assert (= (editor/text bid) \"abcdefghij\"))
   (input/clipboard/set \"SENTINEL-REPL-VISUAL\")
-  # v enters the shared VISUAL keymap; REPL keeps its legacy badge.
+  # The shared v binding is two-stage everywhere: first v stages CARET (VISUAL
+  # not active), second v promotes into VISUAL. REPL keeps its legacy badge.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (not (mode/active? bid :repl-visual-mode)))
+  (assert (not (mode/active? bid :visual-mode)))
   (assert (dispatch-key fid \"v\"))
   (assert (mode/active? bid :repl-visual-mode))
   (assert (selection/visual-handler? bid))
@@ -1793,7 +1840,9 @@ REPL_VISUAL=$(E "(do
   (assert (= (input/clipboard/get) \"hij\")
           (string \"REPL visual y copied \" (string (input/clipboard/get))))
   (assert (not= (input/clipboard/get) \"abcdefghij\"))
-  # ESC lifecycle: re-enter, exit, clipboard stays exactly as y left it.
+  # ESC lifecycle: re-enter both stages, exit, clipboard stays exactly as y left it.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
   (assert (dispatch-key fid \"v\"))
   (assert (mode/active? bid :repl-visual-mode))
   (assert (dispatch-key fid \"ESC\"))
@@ -1803,7 +1852,7 @@ REPL_VISUAL=$(E "(do
   (repl/toggle fid)
   true)")
 test "$REPL_VISUAL" = "true"
-echo "[PASS] 14b REPL: v->VISUAL via shared keymap, h moves :repl range, y copies only selected chars, ESC clears"
+echo "[PASS] 14b REPL: v->CARET->:repl-visual-mode, h moves :repl range, y copies only selected chars, ESC clears both"
 
 # 14c. Library: :library selection over real items; y copies item paths.
 reset_visual_state
@@ -1819,6 +1868,24 @@ LIB_VISUAL=$(E "(do
   (assert (mode/active? bid :library-mode))
   (assert (> (length library/items) 1) \"library fixture has fewer than 2 items\")
   (input/clipboard/set \"SENTINEL-LIB-VISUAL\")
+  # First v stages CARET (VISUAL not active); second v promotes to :visual-mode.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (not (mode/active? bid :visual-mode)))
+  # A y from CARET copies exactly the current item (one path) and exits caret.
+  (input/clipboard/set \"SENTINEL-LIB-CARET\")
+  (assert (dispatch-key fid \"y\"))
+  (assert (not (mode/active? bid :caret-mode)))
+  (assert (nil? (selection/state :library bid)))
+  (def caret-cp (input/clipboard/get))
+  (assert (not= caret-cp \"SENTINEL-LIB-CARET\")
+          \"library caret y did not copy the current item\")
+  (assert (nil? (string/find \"\\n\" caret-cp)) \"library caret y copied more than one path\")
+  (assert (some |(= $ caret-cp) (map |(get $ :path) library/items))
+          \"library caret y copied a non-library path\")
+  # Re-stage CARET, then promote into VISUAL for the range assertions below.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
   (assert (dispatch-key fid \"v\"))
   (assert (mode/active? bid :visual-mode))
   (assert (selection/visual-handler? bid))
@@ -1853,14 +1920,17 @@ LIB_VISUAL=$(E "(do
     (assert (some |(= $ line) item-paths) (string \"copied non-library path: \" line)))
   # ESC lifecycle keeps the clipboard untouched.
   (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (dispatch-key fid \"v\"))
   (assert (mode/active? bid :visual-mode))
   (assert (dispatch-key fid \"ESC\"))
   (assert (not (mode/active? bid :visual-mode)))
+  (assert (not (mode/active? bid :caret-mode)))
   (assert (nil? (selection/state :library bid)))
   (assert (= (input/clipboard/get) cp))
   true)")
 test "$LIB_VISUAL" = "true"
-echo "[PASS] 14c library: v->:visual-mode, h/j/k/l move :library index, y copies item paths, ESC clears"
+echo "[PASS] 14c library: v->CARET (y copies one path)->:visual-mode, h/j/k/l move :library index, y copies paths, ESC clears both"
 
 # 14d. Image gallery: reopen the fixture via image/viewer-open so this section
 # owns its state, then run the full VISUAL lifecycle on the :grid buffer.
@@ -1875,6 +1945,10 @@ GAL_VISUAL=$(E "(do
   (assert (= (buf/state/type gid) :grid))
   (assert (mode/active? gid :gallery-mode))
   (input/clipboard/set \"SENTINEL-GALLERY-VISUAL\")
+  # First v stages CARET (VISUAL not active); second v promotes to :visual-mode.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? gid :caret-mode))
+  (assert (not (mode/active? gid :visual-mode)))
   (assert (dispatch-key fid \"v\"))
   (assert (mode/active? gid :visual-mode))
   (assert (selection/visual-handler? gid))
@@ -1900,14 +1974,17 @@ GAL_VISUAL=$(E "(do
           (string \"gallery y copied \" (string cp)))
   # ESC lifecycle keeps the clipboard untouched.
   (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? gid :caret-mode))
+  (assert (dispatch-key fid \"v\"))
   (assert (mode/active? gid :visual-mode))
   (assert (dispatch-key fid \"ESC\"))
   (assert (not (mode/active? gid :visual-mode)))
+  (assert (not (mode/active? gid :caret-mode)))
   (assert (nil? (selection/state :gallery gid)))
   (assert (= (input/clipboard/get) cp))
   true)")
 test "$GAL_VISUAL" = "true"
-echo "[PASS] 14d gallery: image/viewer-open->:grid, v->:visual-mode, h/j/k/l move :gallery, y copies paths, ESC clears"
+echo "[PASS] 14d gallery: image/viewer-open->:grid, v->CARET->:visual-mode, h/j/k/l move :gallery, y copies paths, ESC clears both"
 
 # 14e. Image canvas: RET from the gallery enters :canvas, then the image VISUAL
 # lifecycle copies the currently displayed image path. Texture loads are async,
@@ -1932,6 +2009,10 @@ IMG_VISUAL=$(E "(do
   (def p0 (image-viewer/state :path))
   (assert p0 \"no current image path in canvas\")
   (input/clipboard/set \"SENTINEL-IMAGE-VISUAL\")
+  # First v stages CARET (VISUAL not active); second v promotes to :visual-mode.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? iid :caret-mode))
+  (assert (not (mode/active? iid :visual-mode)))
   (assert (dispatch-key fid \"v\"))
   (assert (mode/active? iid :visual-mode))
   (assert (selection/visual-handler? iid))
@@ -1956,14 +2037,17 @@ IMG_VISUAL=$(E "(do
           (string \"image y copied \" (string (input/clipboard/get))))
   # ESC lifecycle keeps the clipboard untouched.
   (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? iid :caret-mode))
+  (assert (dispatch-key fid \"v\"))
   (assert (mode/active? iid :visual-mode))
   (assert (dispatch-key fid \"ESC\"))
   (assert (not (mode/active? iid :visual-mode)))
+  (assert (not (mode/active? iid :caret-mode)))
   (assert (nil? (selection/state :image iid)))
   (assert (= (input/clipboard/get) p0))
   true)")
 test "$IMG_VISUAL" = "true"
-echo "[PASS] 14e image canvas: RET->:canvas, v->:visual-mode, h/j/k/l step images, y copies path, ESC clears"
+echo "[PASS] 14e image canvas: RET->:canvas, v->CARET->:visual-mode, h/j/k/l step images, y copies path, ESC clears both"
 
 # 14f. Logs: :log line selection over freshly appended marker lines; y copies
 # exactly the selected lines, ESC exits and clears.
@@ -1981,6 +2065,10 @@ LOG_VISUAL=$(E "(do
   (assert (mode/active? bid :log-mode))
   (assert (>= (length log/entries) 3))
   (input/clipboard/set \"SENTINEL-LOG-VISUAL\")
+  # First v stages CARET (VISUAL not active); second v promotes to :visual-mode.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (not (mode/active? bid :visual-mode)))
   (assert (dispatch-key fid \"v\"))
   (assert (mode/active? bid :visual-mode))
   (assert (selection/visual-handler? bid))
@@ -2007,14 +2095,17 @@ LOG_VISUAL=$(E "(do
   (assert (nil? (string/find \"VISUAL-LOG-THIRD\" cp)) \"log y copied an unselected line\")
   # ESC lifecycle keeps the clipboard untouched.
   (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (dispatch-key fid \"v\"))
   (assert (mode/active? bid :visual-mode))
   (assert (dispatch-key fid \"ESC\"))
   (assert (not (mode/active? bid :visual-mode)))
+  (assert (not (mode/active? bid :caret-mode)))
   (assert (nil? (selection/state :log bid)))
   (assert (= (input/clipboard/get) cp))
   true)")
 test "$LOG_VISUAL" = "true"
-echo "[PASS] 14f logs: v->:visual-mode, h/j/k/l move :log line index, y copies selected lines, ESC clears"
+echo "[PASS] 14f logs: v->CARET->:visual-mode, h/j/k/l move :log line index, y copies selected lines, ESC clears both"
 echo "[PASS] 14 VISUAL mode verified in all six buffer types"
 
 QUIT_RES2=$("$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)")

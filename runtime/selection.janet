@@ -5,6 +5,9 @@
 # existing callers and E2E assertions keep working, but every selection is
 # created, moved, queried and cleared through the API below.
 
+(import commands :prefix "")
+(import hooks :prefix "")
+
 (def selection/domains @{})
 (defn selection/table "Return (creating if needed) the per-buffer state table for DOMAIN." [domain]
   (def k (keyword domain))
@@ -110,6 +113,188 @@
     "ESC" (fn [_ _] (visual/exit))
     "C-g" (fn [_ _] (visual/exit))
     :any (fn [_ _] false)})
+
+# ---------- Shared two-stage CARET -> VISUAL selection service ----------
+#
+# `v` is a single command everywhere: normal -> CARET (point) -> VISUAL
+# (range) -> exit. Each buffer domain supplies its own policy through
+# selection/register-caret; the shared command and keymap below only dispatch.
+# All anchor/cursor state still flows through selection/start/move/range/clear
+# above -- handlers must never keep a second selection of their own.
+
+(def selection/caret-handlers @{})
+
+(defn selection/register-caret
+  "Bind BUF-ID's two-stage selection handlers. Expected keys: :domain,
+   :position (fn [] pos), :move (fn [cnt dx dy]), :point-copy (fn []),
+   :visual (the visual-handlers table), :visual-mode (default :visual-mode),
+   :on-enter / :on-exit (optional fns). Returns HANDLERS."
+  [buf-id handlers]
+  (put selection/caret-handlers buf-id handlers)
+  handlers)
+
+(defn selection/unregister-caret [buf-id]
+  (put selection/caret-handlers buf-id nil)
+  true)
+
+(defn selection/caret-handler? [buf-id]
+  (not (nil? (get selection/caret-handlers buf-id))))
+
+# mode/*, commands/register and ui/notification/send live in modules loaded
+# after this one (or are native cfuns). Look them up at call time via the
+# environment prototype chain so this file stays loadable from modes.janet,
+# which imports selection before defining any mode/* function.
+(defn- caret/root-fn [name]
+  (when-let [entry (get (curenv) name)]
+    (def f (if (or (table? entry) (struct? entry)) (get entry :value) entry))
+    (when (or (function? f) (cfunction? f)) f)))
+
+(defn- caret/mode-active? [bid kw]
+  (if-let [f (caret/root-fn 'mode/active?)] (f bid kw) false))
+(defn- caret/mode-enable [bid kw]
+  (when-let [f (caret/root-fn 'mode/enable)] (f bid kw))
+  true)
+(defn- caret/mode-disable [bid kw]
+  (when-let [f (caret/root-fn 'mode/disable)] (f bid kw))
+  true)
+(defn- caret/notify [msg]
+  (when-let [f (caret/root-fn 'ui/notification/send)]
+    (f :warn msg {:timeout-ms 1200}))
+  true)
+
+(defn caret/bid [] (or (get (or (dyn :input/ctx) {}) :buf) (buf/focus/current)))
+
+(defn caret/handlers [&opt bid]
+  (get selection/caret-handlers (or bid (caret/bid))))
+
+(defn caret/move [cnt dx dy]
+  (when-let [h (caret/handlers)]
+    (when-let [f (h :move)] (f (max 1 (or cnt 1)) dx dy))
+    # Keep the domain cursor in step with the current item so promoting the
+    # point to a range in caret-toggle sees the right :cursor.
+    (when-let [domain (h :domain)]
+      (when-let [pos-fn (h :position)]
+        (try
+          (when-let [pos (pos-fn)] (selection/move (keyword domain) pos (caret/bid)))
+          ([_ _] nil)))))
+  true)
+
+(defn caret/exit []
+  (when-let [h (caret/handlers)]
+    (when-let [f (h :on-exit)] (f))
+    (when-let [domain (h :domain)] (selection/clear (keyword domain) (caret/bid))))
+  (caret/mode-disable (caret/bid) :caret-mode)
+  true)
+
+(defn caret/point-copy []
+  (when-let [h (caret/handlers)]
+    (when-let [f (h :point-copy)] (f))
+    # A CARET yank copies the current item and returns to normal mode, uniformly
+    # across all buffers (documents, REPL, library, gallery, image, logs).
+    (caret/exit))
+  true)
+
+# Word/edge motions are supplied by the domain's VISUAL handlers even while
+# CARET is active (VISUAL handlers are only registered on promotion).
+(defn- caret/visual-fn [key]
+  (def h (caret/handlers))
+  (def vh (and h (h :visual)))
+  (get vh key))
+
+(defn- caret/word [cnt dir]
+  (when-let [f (caret/visual-fn :word)] (f (max 1 (or cnt 1)) dir))
+  true)
+
+(defn- caret/edge [end?]
+  (when-let [f (caret/visual-fn :edge)] (f end?))
+  true)
+
+(defn selection/caret-toggle
+  "The single `v` command: normal -> CARET -> VISUAL -> exit."
+  []
+  (def bid (caret/bid))
+  (if-let [h (caret/handlers bid)]
+    (let [domain (keyword (or (h :domain) :caret))
+          vmode (or (h :visual-mode) :visual-mode)
+          vh (h :visual)
+          visual-active (or (caret/mode-active? bid :visual-mode)
+                            (caret/mode-active? bid vmode))]
+      (cond
+        visual-active
+        (do
+          (def exit-fn (or (get vh :exit)
+                           (get (or (get selection/visual-handlers bid) {}) :exit)))
+          (when exit-fn (exit-fn))
+          (selection/clear domain bid)
+          (caret/mode-disable bid vmode)
+          (caret/mode-disable bid :visual-mode)
+          (caret/mode-disable bid :caret-mode)
+          true)
+
+        (caret/mode-active? bid :caret-mode)
+        (do
+          (when (table? vh) (selection/register-visual bid vh))
+          (when-let [st (selection/state domain bid)]
+            (put st :anchor (get st :cursor)))
+          (caret/mode-disable bid :caret-mode)
+          (caret/mode-enable bid vmode)
+          true)
+
+        (do
+          (def pos
+            (if-let [pos-fn (h :position)]
+              (try (or (pos-fn) 0) ([_ _] (or (selection/cursor domain bid) 0)))
+              0))
+          (selection/start domain pos bid)
+          (caret/mode-enable bid :caret-mode)
+          (when-let [f (h :on-enter)] (f))
+          true)))
+    (do (caret/notify "No caret handlers registered for this buffer") true))
+  true)
+
+(def selection/caret-keymap
+  @{"h" (fn [c _] (caret/move c -1 0))
+    "l" (fn [c _] (caret/move c 1 0))
+    "j" (fn [c _] (caret/move c 0 1))
+    "k" (fn [c _] (caret/move c 0 -1))
+    "LEFT" (fn [c _] (caret/move c -1 0))
+    "RIGHT" (fn [c _] (caret/move c 1 0))
+    "DOWN" (fn [c _] (caret/move c 0 1))
+    "UP" (fn [c _] (caret/move c 0 -1))
+    "w" (fn [c _] (caret/word c 1))
+    "b" (fn [c _] (caret/word c -1))
+    "0" (fn [_ _] (caret/edge false))
+    "$" (fn [_ _] (caret/edge true))
+    "y" (fn [_ _] (caret/point-copy))
+    "v" (fn [_ _] (selection/caret-toggle))
+    "ESC" (fn [_ _] (caret/exit))
+    "C-g" (fn [_ _] (caret/exit))
+    :any (fn [_ _] false)})
+
+# Normal-mode keymaps name this command as a string; register it at load time.
+(commands/register "selection/caret-toggle"
+                   "Two-stage selection: CARET -> VISUAL -> exit"
+                   selection/caret-toggle)
+
+# Buffer ids are recycled. Drop every per-id spec/state for BID. Shared by the
+# generic on-buf-close hook (fires for ALL buffer types) and the legacy
+# on-doc-close hook (docs only), so a stale spec (e.g. :repl) cannot stage the
+# wrong domain on a new buffer that reuses the id.
+(defn- selection/drop-bid-handlers [bid]
+  (selection/unregister-caret bid)
+  (selection/unregister-visual bid)
+  (each [_ table] (pairs selection/domains) (put table bid nil))
+  true)
+
+(hook/add :on-buf-close :selection-drop-handlers-all
+          (fn [bid] (selection/drop-bid-handlers bid))
+          {:priority 20})
+
+# Kept for documents: harmless duplicate cleanup, but on-doc-close also carries
+# the path that other doc subscribers rely on.
+(hook/add :on-doc-close :selection-drop-handlers
+          (fn [bid _path] (selection/drop-bid-handlers bid))
+          {:priority 20})
 
 # Native cfunctions are registered as flat symbols in the root env by
 # janet_cfuns_prefix. Checking before *mentioning* a not-yet-landed primitive
