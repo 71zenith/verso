@@ -167,3 +167,10 @@ target_compile_definitions(verso-tests PRIVATE
   VERSO_FIXTURES_DIR="${CMAKE_BINARY_DIR}/test_fixtures"
 )
 add_test(NAME verso_core_tests COMMAND verso-tests)
+# Guard the compaction claim: bindings.cpp was pure layout reflow and must stay
+# token-identical to the pre-trim commit. The checker is a manual tool; this
+# test enforces one known-good case so a future token-level change is caught.
+add_test(NAME verso_token_stability
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check_token_stability.sh
+          src/janet/bindings.cpp f9ba265^
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

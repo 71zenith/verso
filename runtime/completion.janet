@@ -594,13 +594,16 @@
                           full (if (string/has-prefix? "/" p) p (if (= dir "/") (string "/" p) (string dir "/" p)))
                           st (try (os/stat full) ([_ _] nil))]
                       (cond
-                        (and st (= (st :mode) :directory))
+                        (nil? st)
+                        (ui/notification/send :warn (string "Path does not exist: " full))
+                        (= (st :mode) :directory)
                         (file/open-browser full)
-                        (and st (= (st :mode) :file))
+                        (= (st :mode) :file)
                         (do
                           (completion/record-usage "file" full)
                           (open/resolve full {:target-pid pid :kind :document}))
-                        (ui/notification/send :warn (string "Path does not exist: " full))))))}))
+                        :else
+                        (ui/notification/send :warn (string "Not a file or directory: " full))))))}))
 
 
 (defcmd file/picker "Open in-app file picker (directories and documents)" [&opt start-dir]

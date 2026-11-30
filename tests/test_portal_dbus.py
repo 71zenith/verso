@@ -183,18 +183,57 @@ int main(int argc, char **argv) {
 
 
 def pkg_config_gio(flag: str) -> list[str]:
-    """Resolve gio-2.0 flags; fall back to the Nix dev output outside `nix develop`."""
+    """Resolve gio-2.0 flags; fall back to Nix dev outputs outside `nix develop`."""
     try:
         return subprocess.check_output(
             ["pkg-config", flag, "gio-2.0"], text=True, stderr=subprocess.DEVNULL
         ).split()
     except subprocess.CalledProcessError:
-        pcs = sorted(glob.glob("/nix/store/*/lib/pkgconfig/gio-2.0.pc"))
-        if not pcs:
-            raise
+        pass
+
+    def with_pc_dir(pc_dir: str) -> list[str]:
         env = os.environ.copy()
-        env["PKG_CONFIG_PATH"] = str(Path(pcs[0]).parent)
-        return subprocess.check_output(["pkg-config", flag, "gio-2.0"], text=True, env=env).split()
+        env["PKG_CONFIG_PATH"] = os.pathsep.join(
+            part for part in (pc_dir, env.get("PKG_CONFIG_PATH", "")) if part
+        )
+        return subprocess.check_output(
+            ["pkg-config", flag, "gio-2.0"], text=True, env=env, stderr=subprocess.DEVNULL
+        ).split()
+
+    # Let pkg-config report where its gio-2.0.pc lives when it can resolve the
+    # package: deterministic, and it avoids guessing among Nix store revisions.
+    try:
+        pc_dir = subprocess.check_output(
+            ["pkg-config", "--variable=pcfiledir", "gio-2.0"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        if pc_dir:
+            try:
+                return with_pc_dir(pc_dir)
+            except subprocess.CalledProcessError:
+                pass
+    except subprocess.CalledProcessError:
+        pass
+
+    # Outside `nix develop`, scan both classic and multiarch Nix pkgconfig
+    # layouts. Accept only a candidate that actually satisfies the query,
+    # instead of blindly taking the lexicographically first store path.
+    candidates = [
+        Path(p)
+        for pattern in ("/nix/store/*/lib/pkgconfig/gio-2.0.pc",
+                        "/nix/store/*/lib/*/pkgconfig/gio-2.0.pc")
+        for p in glob.glob(pattern)
+        if Path(p).is_file()
+    ]
+    for pc in candidates:
+        try:
+            return with_pc_dir(str(pc.parent))
+        except subprocess.CalledProcessError:
+            continue
+    raise RuntimeError(
+        f"pkg-config could not resolve gio-2.0 {flag} "
+        f"(tried {len(candidates)} Nix pkgconfig candidate(s))"
+    )
 
 
 def compile_mock(tmp_dir: Path) -> Path:
@@ -289,6 +328,30 @@ def wait_for(pred, timeout: float = 10.0) -> bool:
             return True
         time.sleep(0.05)
     return bool(pred())
+
+
+def wait_bus_name_unowned(bus_name: str, env: dict, timeout: float = 3.0) -> None:
+    """Wait (bounded) until no client owns `bus_name` on the isolated session bus.
+
+    Killing a mock process can leave its well-known name owned for a short
+    while on dbus-daemon; asking the bus is more reliable than a fixed sleep
+    before another mock claims the same name.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            res = subprocess.run(
+                ["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.DBus",
+                 "/org/freedesktop/DBus", "org.freedesktop.DBus.NameHasOwner",
+                 f"string:{bus_name}"],
+                env=env, capture_output=True, text=True, timeout=1,
+            )
+            if res.returncode == 0 and "boolean false" in res.stdout:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(0.05)
+    raise AssertionError(f"Timed out waiting for D-Bus name {bus_name} to be released")
 
 
 def yomitan_counts(sock: Path, env: dict) -> tuple[int, int]:
@@ -592,7 +655,9 @@ def main():
         print("[PASS] Portal Tier 3: Zero portals available -> file/open-portal command falls back to internal file/open-browser picker")
 
         # Audit-uncovered commands that naturally depend on the mocked portal / HTTP surface.
-        time.sleep(0.1)  # let Tier-2's dbus name go before re-using the Tier-1 mock
+        # The yomitan test re-claims Tier-1's well-known name; wait until the bus
+        # has actually released it instead of hoping a fixed sleep is long enough.
+        wait_bus_name_unowned("org.freedesktop.portal.Desktop", env)
         test_yomitan_import_file(verso_sock, env, tmp_dir, mock_exe)
         test_comix_commands(verso_sock, env, tmp_dir, cfg_home, comix_server)
 

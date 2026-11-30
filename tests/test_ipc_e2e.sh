@@ -2516,7 +2516,110 @@ RING_AFTER=$(E "(do
 test "$RING_AFTER" = "true"
 echo "[PASS] 15h M7: library CARET + log VISUAL yanks add exactly 2 clipboard-ring entries"
 
-echo "[PASS] 15 all eight audited IPC regressions verified"
+# 15i (HIGH). image/picker typed-path warning branches. Section 15g covered
+# only file/picker's "Path does not exist" and image/picker with a directory;
+# the string-item branches at image_viewer.janet:337-346 (missing path and the
+# :else "Not an image") had no IPC assertion anywhere. OverlayPanel closes the
+# picker on activation BEFORE on-select runs, so assert the *Logs* warning (not
+# "still open"), mirroring the 15g file/picker pattern.
+reset_visual_state
+IMG_MISSING="$TMP_ROOT/e2e15i-no-such-image.png"
+E '(commands/run "image/close")' >/dev/null
+E '(commands/run "image/picker")' >/dev/null
+wait_overlay_open || { echo "FAIL: image/picker did not open for the missing-path warning branch"; exit 1; }
+IMG_MISSING_SET=$(E "(do
+  (assert (overlay/state/open?) \"image/picker did not open\")
+  (assert (= (get (overlay/state/get) :mode) :picker))
+  (assert (overlay/entry/text-set \"$IMG_MISSING\") \"entry/text-set failed\")
+  (assert (= (get (overlay/state/get) :query) \"$IMG_MISSING\")
+          (string \"query=\" (string (get (overlay/state/get) :query))))
+  (overlay/completion/refresh)
+  (assert (= (get (overlay/state/get) :count) 0)
+          (string \"unexpected picker candidates for missing path: \" (string (get (overlay/state/get) :count))))
+  (log/clear)
+  true)")
+test "$IMG_MISSING_SET" = "true"
+IMG_MISSING_WARN=$(E "(do
+  (assert (overlay/selection/activate))
+  (assert (not (overlay/state/open?)) \"picker stayed open after missing-path activation\")
+  (def txt (log/get-text))
+  (assert (not (nil? (string/find \"[WARN]\" txt))) (string \"no [WARN] in log: \" (string txt)))
+  (assert (not (nil? (string/find \"Path does not exist: $IMG_MISSING\" txt)))
+          (string \"missing path warning not logged: \" (string txt)))
+  (assert (some |(not (nil? (string/find \"[WARN] Path does not exist: $IMG_MISSING\" \$))) log/entries)
+          \"missing path warning line absent from log/entries\")
+  true)")
+test "$IMG_MISSING_WARN" = "true"
+echo "[PASS] 15i image/picker typed nonexistent path: warns '[WARN] Path does not exist: $IMG_MISSING' in *Logs*"
+
+E '(commands/run "image/picker")' >/dev/null
+wait_overlay_open || { echo "FAIL: image/picker did not open for the non-image warning branch"; exit 1; }
+IMG_NONIMG_SET=$(E "(do
+  (assert (overlay/state/open?) \"image/picker did not open\")
+  (assert (= (get (overlay/state/get) :mode) :picker))
+  (assert (overlay/entry/text-set \"$FIXTURES/sample.pdf\") \"entry/text-set failed\")
+  (assert (= (get (overlay/state/get) :query) \"$FIXTURES/sample.pdf\")
+          (string \"query=\" (string (get (overlay/state/get) :query))))
+  (overlay/completion/refresh)
+  (assert (= (get (overlay/state/get) :count) 0)
+          (string \"unexpected picker candidates for sample.pdf: \" (string (get (overlay/state/get) :count))))
+  (log/clear)
+  true)")
+test "$IMG_NONIMG_SET" = "true"
+IMG_NONIMG_WARN=$(E "(do
+  (assert (overlay/selection/activate))
+  (assert (not (overlay/state/open?)) \"picker stayed open after non-image activation\")
+  (def txt (log/get-text))
+  (assert (not (nil? (string/find \"[WARN]\" txt))) (string \"no [WARN] in log: \" (string txt)))
+  (assert (not (nil? (string/find \"Not an image: $FIXTURES/sample.pdf\" txt)))
+          (string \"non-image warning not logged: \" (string txt)))
+  (assert (some |(not (nil? (string/find \"[WARN] Not an image: $FIXTURES/sample.pdf\" \$))) log/entries)
+          \"non-image warning line absent from log/entries\")
+  true)")
+test "$IMG_NONIMG_WARN" = "true"
+echo "[PASS] 15i image/picker typed existing non-image file: :else branch warns '[WARN] Not an image: $FIXTURES/sample.pdf' in *Logs*"
+
+E '(commands/run "image/close")' >/dev/null
+E '(commands/run "image/picker")' >/dev/null
+wait_overlay_open || { echo "FAIL: image/picker did not open for the valid-image branch"; exit 1; }
+IMG_VALID_SET=$(E "(do
+  (assert (overlay/state/open?) \"image/picker did not open\")
+  (assert (= (get (overlay/state/get) :mode) :picker))
+  (assert (overlay/entry/text-set \"$IMG_CANVAS_DIR/01.png\") \"entry/text-set failed\")
+  (assert (= (get (overlay/state/get) :query) \"$IMG_CANVAS_DIR/01.png\")
+          (string \"query=\" (string (get (overlay/state/get) :query))))
+  (overlay/completion/refresh)
+  (assert (= (get (overlay/state/get) :count) 0)
+          (string \"unexpected picker candidates for valid image: \" (string (get (overlay/state/get) :count))))
+  (log/clear)
+  true)")
+test "$IMG_VALID_SET" = "true"
+IMG_VALID_ACT=$(E "(do
+  (assert (overlay/selection/activate))
+  (assert (not (overlay/state/open?)) \"picker stayed open after valid-image activation\")
+  true)")
+test "$IMG_VALID_ACT" = "true"
+wait_ipc_true '(let [b (buf/focus/current)] (and (= :canvas (buf/state/type b)) (mode/active? b :image-mode)))' || {
+  echo "FAIL: image/picker typed valid image did not open the viewer canvas"
+  exit 1
+}
+IMG_VALID_VIEW=$(E "(do
+  (def iid (buf/focus/current))
+  (assert (= (buf/state/type iid) :canvas))
+  (assert (mode/active? iid :image-mode))
+  (assert (= (image-viewer/state :total) 1)
+          (string \"total=\" (string (image-viewer/state :total))))
+  (assert (= (get (image-viewer/state :paths) 0) \"$IMG_CANVAS_DIR/01.png\")
+          (string \"path0=\" (string (get (image-viewer/state :paths) 0))))
+  (assert (not (nil? (string/find \"01.png\" (string (image-viewer/state :path)))))
+          (string \"current image=\" (string (image-viewer/state :path))))
+  true)")
+test "$IMG_VALID_VIEW" = "true"
+echo "[PASS] 15i image/picker typed valid image: opens the :canvas viewer showing that image"
+E '(commands/run "image/close")' >/dev/null
+echo "[PASS] 15i image/picker warning branches: missing path + non-image warn in *Logs*; valid image opens viewer"
+
+echo "[PASS] 15 all nine audited IPC regressions verified"
 
 # 16. Permanent behavioral coverage for high-value commands from the coverage
 # audit that previously had only smoke-level or no assertions. Every subsection
