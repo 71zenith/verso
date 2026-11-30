@@ -332,7 +332,7 @@ visual_key_until() {
             out="focus-unverified"
         fi
         fid=$(focused_id)
-        note "$label: attempt $attempt: $diag_expr=$(raw_ev "$diag_expr") focused-id=$fid verso-id=$(window_id) (last: $out)"
+        note "$label: attempt $attempt: $diag_expr=$(raw_ev "$diag_expr") focused-id=$fid verso-id=$(window_id) focus-buf=$(raw_ev '(buf/focus/current)') focus-modes=$(raw_ev '(mode/list (buf/focus/current))') ov=$(raw_ev '(get (overlay/state/get) :mode)') (last: $out)"
         # Short settle between attempts: let a competing wtype burst finish and
         # give the compositor time to settle before re-focusing and resending.
         sleep 0.1
