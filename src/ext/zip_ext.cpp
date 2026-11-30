@@ -77,19 +77,10 @@ std::string read_opened_zip_index(zip_t *za, zip_uint64_t index, uint64_t *total
     return read_zip_entry_limited(zf, (st.valid & ZIP_STAT_SIZE) != 0, st.size, total, "zip_fread failed");
 }
 
-std::string trim_ascii(const char *s, size_t len) {
-    if (!s || len == 0) return {};
-    size_t b = 0;
-    while (b < len && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
-    size_t e = len;
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
-    return std::string(s + b, e - b);
-}
-
 void flatten_glossary_val(yyjson_val *v, std::vector<std::string> &out, int depth = 0) {
     if (!v || depth > 64 || out.size() > 64) return;
     if (yyjson_is_str(v)) {
-        std::string s = trim_ascii(yyjson_get_str(v), yyjson_get_len(v));
+        std::string s = jhelp::trim_ws(yyjson_get_str(v), yyjson_get_len(v));
         if (!s.empty()) out.push_back(std::move(s));
         return;
     }
@@ -368,9 +359,7 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
 extern "C" Janet cfun_yomitan_import_zip_async(int32_t argc, Janet *argv) {
     janet_arity(argc, 1, 2);
     const char *path_c = janet_getcstring(argv, 0);
-    Janet cb_val = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL))
-                       ? janet_wrap_function(janet_getfunction(argv, 1))
-                       : janet_wrap_nil();
+    Janet cb_val = jhelp::opt_callback(argc, argv, 1);
     return jhelp::safe_cfun([&]() -> Janet {
         std::string zip_path = path_c ? path_c : "";
         std::string db_path = Database::instance().current_path().string();

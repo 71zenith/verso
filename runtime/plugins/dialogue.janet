@@ -3,13 +3,14 @@
 (import commands :prefix "")
 (import modes :prefix "")
 (import config :prefix "")
+(import util :prefix "")
 (defn- extract-page-codepoints [buf-id page] (def r0 (doc/stext/range buf-id page 0 -1))
 (def total (or (get r0 :total) 0)) (def chars (array/new-filled total "")) (when (> total 0)
 (var i 0) (while (< i total) (def info (doc/stext/char buf-id page i))
 (def le (min total (max (+ i 1) (or (get info :line-end) (+ i 1)))))
 (def lr (doc/stext/range buf-id page i le)) (def txt (or (get lr :text) "")) (var b 0)
-(def blen (length txt)) (var k i) (while (and (< b blen) (< k le)) (def c0 (txt b)) (def step (cond
-(< c0 0x80) 1 (< c0 0xE0) 2 (< c0 0xF0) 3 true 4)) (def stop (min blen (+ b step)))
+(def blen (length txt)) (var k i) (while (and (< b blen) (< k le)) (def c0 (txt b))
+(def stop (min blen (+ b (util/utf8-byte-step c0))))
 (put chars k (string/slice txt b stop)) (set b stop) (+= k 1)) (set i le))) chars)
 (defn dialogue/find-spans
 "Find matching quoted spans [[start end] ...] in sequence of single-char strings." [chars pairs]
@@ -20,7 +21,7 @@
 (defn dialogue/highlight-page
 "Compute and apply :dialogue layer highlights on `buf-id` for `page`. Returns span count."
 [buf-id page] (def chars (extract-page-codepoints buf-id page))
-(def pairs (or (get-opt :dialogue/quote-pairs) @[["\"" "\""] ["“" "”"] ["«" "»"]]))
+(def pairs (or (get-opt :dialogue/quote-pairs) util/default-quote-pairs))
 (def dim-narration (true? (get-opt :dialogue/dim-narration)))
 (def spans (dialogue/find-spans chars pairs)) (def ops @[])
 (when (and dim-narration (> (length chars) 0)) (var cursor 0) (each [s e] spans (when (> s cursor)

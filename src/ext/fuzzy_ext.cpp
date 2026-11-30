@@ -1,3 +1,4 @@
+#include "doc/doc_backend.hpp"
 #include "ext/extensions.hpp"
 #include "janet/helpers.hpp"
 
@@ -11,12 +12,6 @@
 namespace lr {
 
 namespace {
-
-std::string ascii_lower(std::string_view sv) {
-    std::string out(sv);
-    for (char &c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
-}
 
 std::string extract_candidate_text(Janet item, const std::string &key_field) {
     if (janet_checktype(item, JANET_STRING) || janet_checktype(item, JANET_SYMBOL) ||
@@ -117,7 +112,7 @@ extern "C" Janet cfun_orderless_filter(int32_t argc, Janet *argv) {
                 }
             }
             t.raw = tok;
-            t.lower = ascii_lower(tok);
+            t.lower = doc_ascii_lower(tok);
             tokens.push_back(std::move(t));
         }
 
@@ -131,8 +126,8 @@ extern "C" Janet cfun_orderless_filter(int32_t argc, Janet *argv) {
         for (int32_t i = 0; i < len; ++i) {
             std::string primary = extract_candidate_text(items[i], key_field);
             std::string hay = extract_orderless_haystack(items[i], key_field);
-            std::string hay_lo = ascii_lower(hay);
-            std::string prim_lo = ascii_lower(primary);
+            std::string hay_lo = doc_ascii_lower(hay);
+            std::string prim_lo = doc_ascii_lower(primary);
 
             if (tokens.empty()) {
                 ranked.push_back(Ranked{i, 0});

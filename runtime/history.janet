@@ -16,6 +16,7 @@
 # DB never breaks UI, including schema registration at import time.
 
 (import schema :prefix "")
+(import util :prefix "")
 
 (def history/sep "\x1f")
 (def history/domains
@@ -23,15 +24,10 @@
 
 (def history/cursor-states @{})
 (var history/clock 0)
-(defn- safe-exec [sql &opt params]
-  (try
-    (if params (db/sql/exec sql params) (db/sql/exec sql))
-    ([_ _] nil)))
 
-(defn- safe-query [sql &opt params]
-  (try
-    (if params (db/sql/query sql params) (db/sql/query sql))
-    ([_ _] @[])))
+(defn- history/delete-row [domain item-key]
+  (util/safe-exec "DELETE FROM history_events WHERE domain = ?1 AND item_key = ?2;"
+                  @[(string domain) item-key]))
 
 (defn- next-stamp []
   # Monotonic Unix-seconds stamp: same unit as `last_used` (completion.janet
@@ -65,7 +61,7 @@
         (if (nil? payload) nil (json/value/encode payload))
         ([_ _] nil)))
     (def stamp (next-stamp))
-    (safe-exec
+    (util/safe-exec
       "INSERT INTO history_events(domain, item_key, payload, use_count, last_used, created_at)
        VALUES(?1, ?2, ?3, 1, ?4, ?5)
        ON CONFLICT(domain, item_key) DO UPDATE SET
@@ -84,7 +80,7 @@
    applied after that restriction (so a scoped list is never short)."
   [domain &opt limit subkey]
   (def rows
-    (safe-query
+    (util/safe-query
       "SELECT domain, item_key, payload, use_count, last_used, created_at
        FROM history_events WHERE domain = ?1
        ORDER BY last_used ASC, rowid ASC;"
@@ -146,12 +142,6 @@
   draft)
 
 (defn history/draft [domain &opt subkey] (get (cursor-state domain subkey) :draft))
-(defn history/entry "Row under the current cursor, or nil when the cursor sits on the draft."
-  [domain &opt subkey]
-  (def items (history/list domain nil subkey))
-  (def idx (get (cursor-state domain subkey) :index (length items)))
-  (if (and (>= idx 0) (< idx (length items))) (items idx) nil))
-
 (defn history/prev "Move the cursor one entry back and return its value (nil at the start)."
   [domain &opt subkey]
   (def items (history/list domain nil subkey))
@@ -183,8 +173,7 @@
   [domain &opt subkey]
   (if-let [row (last (history/list domain nil subkey))]
     (do
-      (safe-exec "DELETE FROM history_events WHERE domain = ?1 AND item_key = ?2;"
-                 @[(string domain) (get row :item_key)])
+      (history/delete-row domain (get row :item_key))
       (put (cursor-state domain subkey) :index 0)
       (history/payload row))
     nil))
@@ -195,57 +184,46 @@
   [domain &opt subkey]
   (if-let [row (first (history/list domain nil subkey))]
     (do
-      (safe-exec "DELETE FROM history_events WHERE domain = ?1 AND item_key = ?2;"
-                 @[(string domain) (get row :item_key)])
+      (history/delete-row domain (get row :item_key))
       (put (cursor-state domain subkey) :index 0)
       (history/payload row))
     nil))
 
-(defn history/truncate "Drop every entry after INDEX and place the cursor at INDEX."
-  [domain index &opt subkey]
-  (def items (history/list domain nil subkey))
-  (for i (inc index) (length items)
-    (safe-exec "DELETE FROM history_events WHERE domain = ?1 AND item_key = ?2;"
-               @[(string domain) (get (items i) :item_key)]))
-  (history/set-cursor domain (max 0 (min index (length items))) subkey)
-  nil)
-
 (defn history/clear "Clear a whole domain, or just one SUBKEY namespace, and reset its cursor."
   [domain &opt subkey]
   (if (nil? (norm-subkey subkey))
-    (safe-exec "DELETE FROM history_events WHERE domain = ?1;" @[(string domain)])
+    (util/safe-exec "DELETE FROM history_events WHERE domain = ?1;" @[(string domain)])
     (each r (history/list domain nil subkey)
-      (safe-exec "DELETE FROM history_events WHERE domain = ?1 AND item_key = ?2;"
-                 @[(string domain) (get r :item_key)])))
+      (history/delete-row domain (get r :item_key))))
   (put history/cursor-states (state-key domain subkey) nil)
   true)
 
 (defn- domain-empty? [domain]
-  (empty? (safe-query "SELECT item_key FROM history_events WHERE domain = ?1 LIMIT 1;" @[(string domain)])))
+  (empty? (util/safe-query "SELECT item_key FROM history_events WHERE domain = ?1 LIMIT 1;" @[(string domain)])))
 
 (defn- migrate-legacy! []
   # Legacy repl_history -> :repl
   (when (domain-empty? :repl)
     (try
-      (each r (safe-query "SELECT cmd, created_at FROM repl_history;")
+      (each r (util/safe-query "SELECT cmd, created_at FROM repl_history;")
         (def c (string/trim (string (or (get r :cmd) ""))))
         (unless (empty? c)
           (history/push :repl c)
           (def ts (or (get r :created_at) (os/time)))
-          (safe-exec "UPDATE history_events SET use_count = 1, last_used = ?2, created_at = ?2
+          (util/safe-exec "UPDATE history_events SET use_count = 1, last_used = ?2, created_at = ?2
                       WHERE domain = 'repl' AND item_key = ?1;"
                      @[c ts])))
       ([_ _] nil)))
   # Legacy completion_history -> :completion (scope becomes the subkey)
   (when (domain-empty? :completion)
     (try
-      (each r (safe-query "SELECT scope, item_key, use_count, last_used FROM completion_history;")
+      (each r (util/safe-query "SELECT scope, item_key, use_count, last_used FROM completion_history;")
         (def scope (string (or (get r :scope) "")))
         (def item (string (or (get r :item_key) "")))
         (when (and (not (empty? scope)) (not (empty? item)))
           (history/push :completion item {:scope scope :item-key item} scope)
           (def ts (or (get r :last_used) (os/time)))
-          (safe-exec "UPDATE history_events SET use_count = ?2, last_used = ?3, created_at = ?3
+          (util/safe-exec "UPDATE history_events SET use_count = ?2, last_used = ?3, created_at = ?3
                       WHERE domain = 'completion' AND item_key = ?1;"
                      @[(scoped-key scope item) (get r :use_count 1) ts])))
       ([_ _] nil)))
@@ -253,7 +231,7 @@
   (when (domain-empty? :recent)
     (try
       (each r
-        (safe-query
+        (util/safe-query
           "SELECT d.hash, d.path, d.title, d.updated_at,
                   COALESCE(s.page, 1) AS page,
                   COALESCE(lb.total_pages, 0) AS total_pages
@@ -271,7 +249,7 @@
                          :updated_at ts
                          :page (get r :page 1)
                          :total_pages (get r :total_pages 0)})
-          (safe-exec "UPDATE history_events SET use_count = 1, last_used = ?2, created_at = ?2
+          (util/safe-exec "UPDATE history_events SET use_count = 1, last_used = ?2, created_at = ?2
                       WHERE domain = 'recent' AND item_key = ?1;"
                      @[h ts])))
       ([_ _] nil))))

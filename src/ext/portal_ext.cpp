@@ -204,13 +204,6 @@ void on_portal_response(GDBusConnection * /*conn*/, const gchar * /*sender_name*
     finish_portal_req(req, out_arg);
 }
 
-std::string trim_ws(std::string s) {
-    auto not_space = [](unsigned char c) { return !std::isspace(c); };
-    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
-    s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
-    return s;
-}
-
 void push_unique_backend(std::vector<std::string> &out, std::unordered_set<std::string> &seen, const std::string &name) {
     if (name.empty() || name == "none" || name == "*") return;
     std::string full = (name.find('.') != std::string::npos)
@@ -229,17 +222,17 @@ void parse_portals_conf_file(const std::filesystem::path &path, std::vector<std:
     if (!in.is_open()) return;
     std::string line;
     while (std::getline(in, line)) {
-        std::string t = trim_ws(line);
+        std::string t = jhelp::trim_ws(line);
         if (t.empty() || t[0] == '#' || t[0] == '[') continue;
         auto eq = t.find('=');
         if (eq == std::string::npos) continue;
-        std::string key = trim_ws(t.substr(0, eq));
-        std::string val = trim_ws(t.substr(eq + 1));
+        std::string key = jhelp::trim_ws(t.substr(0, eq));
+        std::string val = jhelp::trim_ws(t.substr(eq + 1));
         if (key == "org.freedesktop.impl.portal.FileChooser" || key == "default") {
             size_t start = 0;
             while (start < val.size()) {
                 size_t semi = val.find(';', start);
-                std::string tok = trim_ws(semi == std::string::npos ? val.substr(start) : val.substr(start, semi - start));
+                std::string tok = jhelp::trim_ws(semi == std::string::npos ? val.substr(start) : val.substr(start, semi - start));
                 push_unique_backend(out, seen, tok);
                 if (semi == std::string::npos) break;
                 start = semi + 1;
@@ -521,9 +514,7 @@ void on_open_uri_done(GObject *source, GAsyncResult *res, gpointer user_data) {
 extern "C" Janet cfun_portal_open_uri(int32_t argc, Janet *argv) {
     janet_arity(argc, 1, 2);
     const char *uri_c = janet_getcstring(argv, 0);
-    Janet cb_val = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL))
-                       ? janet_wrap_function(janet_getfunction(argv, 1))
-                       : janet_wrap_nil();
+    Janet cb_val = jhelp::opt_callback(argc, argv, 1);
     return jhelp::safe_cfun([&]() -> Janet {
         std::string uri = uri_c ? uri_c : "";
         uint64_t cb_id = MainCallbackStore::instance().store(cb_val);

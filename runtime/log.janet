@@ -171,68 +171,45 @@
     (def vp (or (text/view/size bid) @{:width 800 :height 600}))
     (text/scroll/by bid 0 (* frac (max 120 (get vp :height 600))))))
 
-# ---- Log VISUAL selection --------------------------------------------------
-# The :log domain holds a line index into log/entries; all state goes through
-# the shared selection service and the shared :visual-mode keymap.
-(defn- log/visual-move [cnt dx dy]
-  (when-let [bid (log/buffer-id)]
-    (def n (length log/entries))
-    (when (> n 0)
-      (def cur (or (selection/cursor :log bid) 0))
-      (def step (if (not= dy 0) dy dx))
-      (selection/move :log (max 0 (min (dec n) (+ cur (* (max 1 cnt) step)))) bid))))
+# ---- Log two-stage CARET/VISUAL policy -------------------------------------
+# The :log domain holds a line index into log/entries; selection.janet owns the
+# handler/state machine, this module only describes the line list and keeps the
+# command wrappers. Plain domain-cursor motion is the factory's default.
+(defn- log/current-index [bid] (or (selection/cursor :log bid) 0))
 
-(defn- log/visual-word [cnt dir]
-  "Move one log line (or CNT lines) forward/backward."
-  (when-let [bid (log/buffer-id)]
-    (def n (length log/entries))
-    (when (> n 0)
-      (def cur (or (selection/cursor :log bid) 0))
-      (def idx (max 0 (min (dec n) (+ cur (* (max 1 (or cnt 1)) (if (neg? dir) -1 1))))))
-      (selection/move :log idx bid))))
-
-(defn- log/visual-edge [end?]
-  "Jump to the first (or last) log line."
-  (when-let [bid (log/buffer-id)]
-    (def n (length log/entries))
-    (when (> n 0)
-      (selection/move :log (if end? (dec n) 0) bid))))
-
-(defn- log/visual-copy-fn [] (commands/run "log/visual-copy"))
-(defn- log/visual-exit-fn [&opt _bid] (commands/run "log/visual-exit"))
-
-(defn- log/point-copy-fn [&opt _bid]
-  "Copy ONLY the current log line (CARET y), then leave CARET."
-  (def bid (or _bid (log/buffer-id)))
-  (when (and bid (util/buf-alive? bid))
-    (def idx (or (selection/cursor :log bid) 0))
-    (when-let [line (get log/entries idx)]
-      (def txt (string/trimr line "\n"))
-      (unless (empty? txt)
-        (clipboard/copy txt bid 1)
-        (ui/notification/send :info "Copied 1 log line" {:timeout-ms 1500})
-        (log/visual-exit-fn bid)))))
-
-(def log/visual-handlers
-  @{:move log/visual-move :word log/visual-word :edge log/visual-edge
-    :copy log/visual-copy-fn :exit log/visual-exit-fn})
+(def log/list-spec
+  @{ :domain :log
+     :name "log"
+     :bid-fn (fn [] (log/buffer-id))
+     :count-fn (fn [] (length log/entries))
+     :index-fn (fn [bid] (log/current-index bid))
+     :set-index-fn (fn [bid idx] (selection/move :log idx bid))
+     :point-text-fn (fn [_bid idx]
+                      (when-let [line (get log/entries idx)]
+                        (def txt (string/trimr line "\n"))
+                        (unless (empty? txt) txt)))
+     :range-text-fn (fn [_bid a b]
+                      (def lines @[])
+                      (for i a (inc b)
+                        (array/push lines (string/trimr (or (get log/entries i) "") "\n")))
+                      (string/join lines "\n"))
+     :page-fn (fn [_idx] 1)
+     :notify-single "Copied 1 log line"
+     :notify-multi "Copied %d log line(s)"
+     :timeout-ms 1500
+     :on-refresh (fn [] (hook/run :on-header-refresh))
+     :clipboard-fn clipboard/copy
+     :notify-fn (fn [msg] (ui/notification/send :info msg {:timeout-ms 1500}))
+     :mode-active-fn mode/active?
+     :mode-disable-fn mode/disable
+     :alive-fn (fn [bid] (util/buf-alive? bid))
+     # Unlike the library's native list, log motion/edge/word never guard on
+     # buffer liveness (log/buffer-id creates it on demand).
+     :motion-alive-fn (fn [_bid] true) })
 
 (defn- log/register-caret [bid]
-  "Hand this buffer's two-stage CARET -> VISUAL policy to the shared service."
-  # Keep the direct VISUAL registration working too: the same table is the
-  # VISUAL stage of the shared two-stage toggle.
-  (selection/register-visual bid log/visual-handlers)
-  (selection/register-caret bid
-    @{:domain :log
-      :position (fn [&opt _b] (or (selection/cursor :log bid) 0))
-      :move (fn [cnt dx dy &opt _b] (log/visual-move cnt dx dy))
-      :point-copy log/point-copy-fn
-      :visual log/visual-handlers
-      :visual-mode :visual-mode
-      # log.janet loads before ui.janet: go through the hook ui registers for
-      # exactly this (avoids a circular import / forward-symbol compile error).
-      :on-enter (fn [&opt _b] (hook/run :on-header-refresh))
-      :on-exit log/visual-exit-fn})
+  "Hand this buffer's policy to the shared two-stage selection service."
+  (selection/register-list-policy log/list-spec bid)
   true)
 (set log/register-caret-fn log/register-caret)
 
@@ -246,42 +223,17 @@
   true)
 
 (defcmd log/visual-exit "Leave *Logs* VISUAL selection" []
-  (when-let [bid (log/buffer-id)]
-    (mode/disable bid :visual-mode)
-    (mode/disable bid :caret-mode)
-    (selection/clear :log bid)
-    (hook/run :on-header-refresh))
+  (selection/list-exit log/list-spec)
   true)
 
 (defcmd log/visual-copy "Copy the visually selected log lines" []
-  (when-let [bid (log/buffer-id)]
-    (when (util/buf-alive? bid)
-      (cond
-        # CARET stage has no range yet: y copies just the current line.
-        (and (mode/active? bid :caret-mode) (not (mode/active? bid :visual-mode)))
-        (log/point-copy-fn bid)
-        (mode/active? bid :visual-mode)
-        (do
-          (def n (length log/entries))
-          (when (> n 0)
-            (def rng (or (selection/range :log bid) @{:start 0 :end 0}))
-            (def a (max 0 (min (rng :start) (dec n))))
-            (def b (max a (min (rng :end) (dec n))))
-            (def lines @[])
-            (for i a (inc b) (array/push lines (string/trimr (or (log/entries i) "") "\n")))
-            (def txt (string/join lines "\n"))
-            (unless (empty? txt)
-              (clipboard/copy txt bid 1)
-              (ui/notification/send :info
-                (string "Copied " (length lines) " log line(s)")
-                {:timeout-ms 1500})))
-          (log/visual-exit)))))
+  (selection/list-visual-copy log/list-spec)
   true)
 
 (defcmd log/point-copy "Copy the current *Logs* line (all log text outside CARET)" []
   (if-let [bid (log/buffer-id)]
     (if (and (mode/active? bid :caret-mode) (not (mode/active? bid :visual-mode)))
-      (log/point-copy-fn bid)
+      (selection/list-point-copy log/list-spec bid)
       (commands/run "log/copy-all")))
   true)
 

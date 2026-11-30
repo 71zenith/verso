@@ -7,7 +7,6 @@
 (import storage :prefix "")
 (var yomitan/last-hover nil)
 (var yomitan/auto-running false)
-(var yomitan/schema-initialized false)
 (var yomitan/internal-has-meta nil)
 (def yomitan/lookup-cache @{})
 (defn yomitan/preload
@@ -57,10 +56,7 @@ registered at import time, so they always exist here." [&opt callback]
          title TEXT DEFAULT '',
          installed_at INTEGER NOT NULL
        );"])
-# Thin idempotent wrapper kept for the callers below; the schema is registered
-# at import time above.
-(defn yomitan/init-schema [] (set yomitan/schema-initialized true) true)
-(defn yomitan/download-zip [url &opt dest-name on-done] (yomitan/init-schema)
+(defn yomitan/download-zip [url &opt dest-name on-done]
 (def dir (util/expand-home (get-opt :yomitan/dict-dir))) (util/mkdir-p dir)
 (def fname (or dest-name "downloaded-yomitan.zip")) (def out-path (string dir "/" fname))
 (ui/notification/send :info (string "Downloading Yomitan zip: " fname) {:timeout-ms 2500})
@@ -77,7 +73,7 @@ registered at import time, so they always exist here." [&opt callback]
 (db/sql/query "SELECT COUNT(*) AS c FROM yomitan_terms;" @[])
 (db/sql/query "SELECT id FROM yomitan_dicts WHERE title = ?1;" @[t]))] (if (empty? t)
 (> (get (drows 0) :c 0) 0) (> (length drows) 0)))))
-(defn yomitan/ensure-default-dicts [&opt force on-all-done] (yomitan/init-schema)
+(defn yomitan/ensure-default-dicts [&opt force on-all-done]
 (def no-env? (not (empty? (or (os/getenv "VERSO_NO_AUTO_DOWNLOAD") "")))) (cond
 (and (not force) (or no-env? (not (true? (get-opt :yomitan/auto-download true)))))
 (do (when on-all-done (on-all-done :skipped)) :skipped) yomitan/auto-running
@@ -110,20 +106,8 @@ dir (util/expand-home (get-opt :yomitan/dict-dir)) zpath (string dir "/" fnm)] (
 (step-fn (+ idx 1)))}))))))) (step-fn 0) :started)))))
 (defcmd yomitan/download-defaults "Download & import default EN + JP Yomitan dictionaries" []
 (yomitan/ensure-default-dicts true))
-(defn- decode-utf8-codepoints [s] (def cps @[]) (var i 0) (def n (length s)) (while (< i n)
-(def b0 (s i)) (cond (< b0 0x80) (do (array/push cps b0) (+= i 1))
-(and (>= b0 0xC0) (< b0 0xE0) (< (+ i 1) n))
-(do (array/push cps (bor (blshift (band b0 0x1F) 6) (band (s (+ i 1)) 0x3F))) (+= i 2))
-(and (>= b0 0xE0) (< b0 0xF0) (< (+ i 2) n)) (do (array/push cps (bor (blshift (band b0 0x0F) 12)
-(blshift (band (s (+ i 1)) 0x3F) 6) (band (s (+ i 2)) 0x3F))) (+= i 3))
-(and (>= b0 0xF0) (< (+ i 3) n)) (do (array/push cps (bor (blshift (band b0 0x07) 18)
-(blshift (band (s (+ i 1)) 0x3F) 12) (blshift (band (s (+ i 2)) 0x3F) 6) (band (s (+ i 3)) 0x3F)))
-(+= i 4)) true (+= i 1))) cps)
-(defn- utf8-prefix-slices [s max-chars] (def offsets @[0]) (var i 0) (def n (length s))
-(while (and (< i n) (< (length offsets) (+ max-chars 1))) (def b0 (s i))
-(def step (cond (< b0 0x80) 1 (< b0 0xE0) 2 (< b0 0xF0) 3 true 4)) (+= i step)
-(when (<= i n) (array/push offsets i))) (def out @[]) (var k (- (length offsets) 1)) (while (> k 0)
-(array/push out (string/slice s 0 (offsets k))) (-= k 1)) out)
+(defn- decode-utf8-codepoints [s] (util/codepoints s))
+(defn- utf8-prefix-slices [s max-chars] (util/utf8-prefix-slices s max-chars))
 (defn yomitan/japanese-script? [s] (prompt :jp (each cp (decode-utf8-codepoints s)
 (when (or (and (>= cp 0x3040) (<= cp 0x309F)) (and (>= cp 0x30A0) (<= cp 0x30FF))
 (and (>= cp 0x4E00) (<= cp 0x9FFF)) (and (>= cp 0x3400) (<= cp 0x4DBF))) (return :jp true))) false))
@@ -185,7 +169,7 @@ dir (util/expand-home (get-opt :yomitan/dict-dir)) zpath (string dir "/" fnm)] (
 :max-w (get-opt :ui/chrome/overlay-width 620)}))
 (defn yomitan/lookup
 "Look up `word` in imported SQLite Yomitan dictionaries with batched indexed SQL & Base16 popover."
-[word &opt buf-id bbox page] (yomitan/init-schema) (def raw-w (string/trim (or word "")))
+[word &opt buf-id bbox page] (def raw-w (string/trim (or word "")))
 (def max-res (max 1 (or (get-opt :yomitan/max-results) 8)))
 (def cache-key (string (string/ascii-lower raw-w) "|" max-res))
 (def cached (get yomitan/lookup-cache cache-key)) (def pal (theme/palette)) (def results (if cached
@@ -233,7 +217,7 @@ params @[;lo-cands fetch-lim] raw-rows (db/sql/query sql params)] (sort raw-rows
 (when-let [browser (or commands/file-browser (dyn :verso/file-browser))] (browser))))))
 (defcmd yomitan/download-prompt "Download and import a Yomitan .zip dictionary URL" []
 (overlay/session/open {:mode :picker :preset :wide :placeholder "Yomitan ZIP URL" :items @[]
-:on-select (fn [u] (def url (string/trim (if (string? u) u (get u :title ""))))
+:on-select (fn [u] (def url (util/selected-text u))
 (when (not (empty? url)) (yomitan/download-zip url)))}))
 (defcmd yomitan/lookup-prompt "Look up word or term in Yomitan SQLite dictionaries" []
 (overlay/session/open {:mode :picker :preset :compact :placeholder "Lookup Word" :items @[]

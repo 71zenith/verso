@@ -22,6 +22,20 @@
 #include <string>
 #include <vector>
 
+namespace lr::jhelp {
+
+Frame *frame_arg(int32_t argc, Janet *argv, int32_t idx) {
+    return (argc == idx + 1 && !janet_checktype(argv[idx], JANET_NIL))
+               ? App::instance().get_frame(janet_getuinteger64(argv, idx)) : App::instance().current_frame();
+}
+
+Frame *frame_arg_leading(int32_t argc, Janet *argv, int32_t idx) {
+    return argc > idx + 1 ? App::instance().get_frame(janet_getuinteger64(argv, idx))
+                          : App::instance().current_frame();
+}
+
+} // namespace lr::jhelp
+
 namespace lr {
 
 namespace {
@@ -36,15 +50,6 @@ PaneNode *active_pane_for_buffer(BufId bid) { auto &app = App::instance();
         }
     }
     return nullptr;
-}
-
-// janet_unwrap_number() is only valid for JANET_NUMBER values; an indexed view may
-// contain arbitrary Janet values, so validate each element before unwrapping.
-double checked_bbox_coord(const Janet *coords, int32_t i, const char *fn) {
-    if (!janet_checktype(coords[i], JANET_NUMBER)) {
-        throw std::runtime_error(std::string(fn) + ": bbox coordinates must be numbers");
-    }
-    return janet_unwrap_number(coords[i]);
 }
 
 Janet toc_to_janet(const std::vector<TocNode> &nodes) {
@@ -123,9 +128,7 @@ extern "C" Janet cfun_frame_panes(int32_t argc, Janet *argv) { janet_fixarity(ar
     FrameId fid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
         Frame *f = App::instance().get_frame(fid); if (!f) return janet_wrap_array(janet_array(0));
         std::vector<PaneId> pids; f->panes().collect_panes(pids);
-        JanetArray *arr = janet_array(static_cast<int32_t>(pids.size()));
-        for (PaneId pid : pids) janet_array_push(arr, jhelp::make_id(pid));
-        return janet_wrap_array(arr);
+        return jhelp::make_id_array(pids);
     });
 }
 
@@ -137,9 +140,7 @@ extern "C" Janet cfun_frame_active_pane(int32_t argc, Janet *argv) { janet_fixar
 
 extern "C" Janet cfun_frame_list(int32_t argc, Janet *argv) { janet_fixarity(argc, 0);
     return jhelp::safe_cfun([&]() -> Janet { auto fids = App::instance().frame_ids();
-        JanetArray *arr = janet_array(static_cast<int32_t>(fids.size()));
-        for (FrameId fid : fids) janet_array_push(arr, jhelp::make_id(fid));
-        return janet_wrap_array(arr);
+        return jhelp::make_id_array(fids);
     });
 }
 
@@ -353,9 +354,7 @@ extern "C" Janet cfun_buf_destroy(int32_t argc, Janet *argv) { janet_fixarity(ar
 
 extern "C" Janet cfun_buf_list(int32_t argc, Janet *argv) { janet_fixarity(argc, 0);
     return jhelp::safe_cfun([&]() -> Janet { auto ids = App::instance().list_buffers();
-        JanetArray *arr = janet_array(static_cast<int32_t>(ids.size()));
-        for (BufId id : ids) janet_array_push(arr, jhelp::make_id(id));
-        return janet_wrap_array(arr);
+        return jhelp::make_id_array(ids);
     });
 }
 
@@ -763,8 +762,8 @@ extern "C" Janet cfun_doc_set_view_opts(int32_t argc, Janet *argv) { janet_fixar
 
 extern "C" Janet cfun_doc_set_epub_layout(int32_t argc, Janet *argv) { janet_arity(argc, 2, 3);
     BufId bid = janet_getuinteger64(argv, 0); Janet opts = argv[1];
-    Janet cb_val = (argc >= 3 && !janet_checktype(argv[2], JANET_NIL)) ? janet_wrap_function(janet_getfunction(argv, 2))
-                       : janet_wrap_nil(); return jhelp::safe_cfun([&]() -> Janet {
+    Janet cb_val = jhelp::opt_callback(argc, argv, 2);
+    return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid); if (!buf || !buf->doc) return janet_wrap_false();
         float lw = static_cast<float>(jhelp::opt_number_field(opts, "width").value_or(595.0));
         float lh = static_cast<float>(jhelp::opt_number_field(opts, "height").value_or(842.0));
@@ -793,10 +792,10 @@ extern "C" Janet cfun_doc_render_region(int32_t argc, Janet *argv) { janet_fixar
         if (!janet_indexed_view(bbox_val, &coords, &clen) || clen < 4) {
             throw std::runtime_error("doc/region/render expects [x0 y0 x1 y1] bbox");
         }
-        RectF bbox{ static_cast<float>(checked_bbox_coord(coords, 0, "doc/region/render")),
-            static_cast<float>(checked_bbox_coord(coords, 1, "doc/region/render")),
-            static_cast<float>(checked_bbox_coord(coords, 2, "doc/region/render")),
-            static_cast<float>(checked_bbox_coord(coords, 3, "doc/region/render")),
+        RectF bbox{ static_cast<float>(jhelp::checked_bbox_coord(coords, 0, "doc/region/render")),
+            static_cast<float>(jhelp::checked_bbox_coord(coords, 1, "doc/region/render")),
+            static_cast<float>(jhelp::checked_bbox_coord(coords, 2, "doc/region/render")),
+            static_cast<float>(jhelp::checked_bbox_coord(coords, 3, "doc/region/render")),
         };
         DocRecolorMode rec_mode = buf->doc_recolor; RgbaColor rec_bg = buf->recolor_bg;
         RgbaColor rec_fg = buf->recolor_fg; float rec_contrast = buf->recolor_contrast;
@@ -974,8 +973,7 @@ extern "C" Janet cfun_doc_links(int32_t argc, Janet *argv) { janet_fixarity(argc
 }
 
 extern "C" Janet cfun_doc_reload(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    BufId bid = janet_getuinteger64(argv, 0); Janet cb_val = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL))
-                       ? janet_wrap_function(janet_getfunction(argv, 1)) : janet_wrap_nil();
+    BufId bid = janet_getuinteger64(argv, 0); Janet cb_val = jhelp::opt_callback(argc, argv, 1);
     return jhelp::safe_cfun([&]() -> Janet { auto buf = App::instance().get_buffer(bid);
         if (!buf || !buf->doc) return janet_wrap_false();
 
@@ -1531,10 +1529,10 @@ extern "C" Janet cfun_ui_popover_show(int32_t argc, Janet *argv) { janet_fixarit
 
         double ax = 28.0, ay = 48.0, aw = 0.0, ah = 20.0; const Janet *coords = nullptr;
         int32_t clen = 0; if (janet_indexed_view(bbox_val, &coords, &clen) && clen >= 4) {
-            RectF doc_r{ static_cast<float>(checked_bbox_coord(coords, 0, "ui/popover/show")),
-                static_cast<float>(checked_bbox_coord(coords, 1, "ui/popover/show")),
-                static_cast<float>(checked_bbox_coord(coords, 2, "ui/popover/show")),
-                static_cast<float>(checked_bbox_coord(coords, 3, "ui/popover/show")),
+            RectF doc_r{ static_cast<float>(jhelp::checked_bbox_coord(coords, 0, "ui/popover/show")),
+                static_cast<float>(jhelp::checked_bbox_coord(coords, 1, "ui/popover/show")),
+                static_cast<float>(jhelp::checked_bbox_coord(coords, 2, "ui/popover/show")),
+                static_cast<float>(jhelp::checked_bbox_coord(coords, 3, "ui/popover/show")),
             };
             int page = (int)jhelp::bounded_number(jhelp::opt_number_field(opts, "page").value_or(0.0), 0, 1000000, 0);
             if (auto buf = App::instance().get_buffer(bid); page <= 0 && buf) { page = buf->default_page;
@@ -1610,8 +1608,8 @@ extern "C" Janet cfun_input_clipboard_set(int32_t argc, Janet *argv) { janet_fix
 }
 
 extern "C" Janet cfun_input_clipboard_get(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    Janet cb = (argc >= 1 && !janet_checktype(argv[0], JANET_NIL)) ? janet_wrap_function(janet_getfunction(argv, 0))
-                   : janet_wrap_nil(); return jhelp::safe_cfun([&]() -> Janet {
+    Janet cb = jhelp::opt_callback(argc, argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
         if (!janet_checktype(cb, JANET_NIL)) { App::instance().clipboard_get_async(cb); return janet_wrap_nil();
         }
         return jhelp::make_str(App::instance().clipboard_get_sync());
@@ -1716,11 +1714,8 @@ extern "C" Janet cfun_daemon_set_activation_token(int32_t argc, Janet *argv) { j
 // ---------- test / simulation / visual audit helpers ----------
 
 extern "C" Janet cfun_frame_screenshot(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = nullptr; const char *path_c = nullptr; if (argc == 1) {
-            f = App::instance().current_frame(); path_c = janet_getcstring(argv, 0);
-        } else { FrameId fid = janet_getuinteger64(argv, 0);
-            f = App::instance().get_frame(fid); path_c = janet_getcstring(argv, 1);
-        }
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg_leading(argc, argv, 0);
+        const char *path_c = janet_getcstring(argv, argc - 1);
         if (!f || !path_c) return janet_wrap_false();
         return janet_wrap_boolean(f->save_screenshot(path_c) ? 1 : 0);
     });
@@ -1734,10 +1729,10 @@ extern "C" Janet cfun_doc_screen_point(int32_t argc, Janet *argv) { janet_fixari
         }
         RectF box{}; const Janet *coords = nullptr;
         int32_t clen = 0; if (janet_indexed_view(bbox_val, &coords, &clen) && clen >= 4) {
-            box.x0 = static_cast<float>(checked_bbox_coord(coords, 0, "doc/region/screen-point"));
-            box.y0 = static_cast<float>(checked_bbox_coord(coords, 1, "doc/region/screen-point"));
-            box.x1 = static_cast<float>(checked_bbox_coord(coords, 2, "doc/region/screen-point"));
-            box.y1 = static_cast<float>(checked_bbox_coord(coords, 3, "doc/region/screen-point"));
+            box.x0 = static_cast<float>(jhelp::checked_bbox_coord(coords, 0, "doc/region/screen-point"));
+            box.y0 = static_cast<float>(jhelp::checked_bbox_coord(coords, 1, "doc/region/screen-point"));
+            box.x1 = static_cast<float>(jhelp::checked_bbox_coord(coords, 2, "doc/region/screen-point"));
+            box.y1 = static_cast<float>(jhelp::checked_bbox_coord(coords, 3, "doc/region/screen-point"));
         } else if (janet_checktype(bbox_val, JANET_TABLE) || janet_checktype(bbox_val, JANET_STRUCT)) {
             box.x0 = static_cast<float>(jhelp::opt_number_field(bbox_val, "x0").value_or(0.0));
             box.y0 = static_cast<float>(jhelp::opt_number_field(bbox_val, "y0").value_or(0.0));
@@ -1816,52 +1811,39 @@ extern "C" Janet cfun_overlay_activate(int32_t argc, Janet *argv) { janet_fixari
 }
 
 extern "C" Janet cfun_sim_key(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = nullptr; const char *k = nullptr; if (argc == 1) {
-            f = App::instance().current_frame(); k = janet_getcstring(argv, 0);
-        } else { FrameId fid = janet_getuinteger64(argv, 0);
-            f = App::instance().get_frame(fid); k = janet_getcstring(argv, 1);
-        }
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg_leading(argc, argv, 0);
+        const char *k = janet_getcstring(argv, argc - 1);
         if (!f || !k) return janet_wrap_false();
         return janet_wrap_boolean(f->simulate_key_str(k) ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_sim_repl_text(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = nullptr; const char *txt = nullptr; if (argc == 1) {
-            f = App::instance().current_frame(); txt = janet_getcstring(argv, 0);
-        } else { FrameId fid = janet_getuinteger64(argv, 0);
-            f = App::instance().get_frame(fid); txt = janet_getcstring(argv, 1);
-        }
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg_leading(argc, argv, 0);
+        const char *txt = janet_getcstring(argv, argc - 1);
         if (!f || !txt) return janet_wrap_false();
         return janet_wrap_boolean(f->simulate_repl_text(txt) ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_sim_repl_eval(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = nullptr; const char *code = nullptr; if (argc == 1) {
-            f = App::instance().current_frame(); code = janet_getcstring(argv, 0);
-        } else { FrameId fid = janet_getuinteger64(argv, 0);
-            f = App::instance().get_frame(fid); code = janet_getcstring(argv, 1);
-        }
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg_leading(argc, argv, 0);
+        const char *code = janet_getcstring(argv, argc - 1);
         if (!f || !code) return janet_wrap_false();
         return janet_wrap_boolean(f->simulate_repl_eval(code) ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_sim_completion_hover(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = nullptr; int idx = -1; if (argc == 1) {
-            f = App::instance().current_frame(); idx = janet_getinteger(argv, 0);
-        } else { FrameId fid = janet_getuinteger64(argv, 0);
-            f = App::instance().get_frame(fid); idx = janet_getinteger(argv, 1);
-        }
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg_leading(argc, argv, 0);
+        int idx = janet_getinteger(argv, argc - 1);
         if (!f) return janet_wrap_false();
         return janet_wrap_boolean(f->simulate_completion_hover(idx) ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_sim_completion_state(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         if (!f) return janet_wrap_nil();
         JanetTable *tbl = janet_table(4);
         janet_table_put(tbl, janet_ckeywordv("visible"), janet_wrap_boolean(f->is_completion_visible() ? 1 : 0));
@@ -2103,18 +2085,15 @@ const JanetReg daemon_cfuns[] = { {"daemon/quit", cfun_daemon_quit, "(ipc/daemon
 };
 
 extern "C" Janet cfun_repl_clear_history(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         if (!f) return janet_wrap_false();
         f->clear_repl_transcript(); return janet_wrap_true();
     });
 }
 
 extern "C" Janet cfun_repl_print_markup(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = nullptr; JanetByteView bv{}; if (argc == 1) {
-            f = App::instance().current_frame(); bv = janet_getbytes(argv, 0);
-        } else { f = App::instance().get_frame(janet_getuinteger64(argv, 0)); bv = janet_getbytes(argv, 1);
-        }
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg_leading(argc, argv, 0);
+        JanetByteView bv = janet_getbytes(argv, argc - 1);
         if (!f) return janet_wrap_false();
         f->append_repl_markup(std::string(reinterpret_cast<const char *>(bv.bytes), static_cast<size_t>(bv.len)));
         return janet_wrap_true();
@@ -2122,10 +2101,8 @@ extern "C" Janet cfun_repl_print_markup(int32_t argc, Janet *argv) { janet_arity
 }
 
 extern "C" Janet cfun_repl_print_raw(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = nullptr; JanetByteView bv{}; if (argc == 1) {
-            f = App::instance().current_frame(); bv = janet_getbytes(argv, 0);
-        } else { f = App::instance().get_frame(janet_getuinteger64(argv, 0)); bv = janet_getbytes(argv, 1);
-        }
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg_leading(argc, argv, 0);
+        JanetByteView bv = janet_getbytes(argv, argc - 1);
         if (!f) return janet_wrap_false();
         f->append_repl_raw(std::string(reinterpret_cast<const char *>(bv.bytes), static_cast<size_t>(bv.len)));
         return janet_wrap_true();
@@ -2178,23 +2155,20 @@ extern "C" Janet cfun_repl_set_height(int32_t argc, Janet *argv) { janet_arity(a
 }
 
 extern "C" Janet cfun_repl_focus_input(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         return janet_wrap_boolean(f && f->focus_repl_input() ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_repl_cursor_move(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
     int delta = static_cast<int>(jhelp::bounded_number(janet_getnumber(argv, 0), -10000, 10000, 0));
-    Frame *f = (argc == 2 && !janet_checktype(argv[1], JANET_NIL))
-        ? App::instance().get_frame(janet_getuinteger64(argv, 1)) : App::instance().current_frame();
+    Frame *f = jhelp::frame_arg(argc, argv, 1);
     if (!f) return janet_wrap_false();
     f->repl_cursor_move(delta); return janet_wrap_true();
 }
 
 extern "C" Janet cfun_repl_cursor_state(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-        ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    Frame *f = jhelp::frame_arg(argc, argv, 0);
     if (!f) return janet_wrap_nil();
     JanetTable *t = janet_table(3);
     janet_table_put(t, janet_ckeywordv("pos"), janet_wrap_integer(f->repl_cursor_pos()));
@@ -2204,8 +2178,7 @@ extern "C" Janet cfun_repl_cursor_state(int32_t argc, Janet *argv) { janet_arity
 
 extern "C" Janet cfun_repl_scroll(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
     double dy = janet_getnumber(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        Frame *f = (argc == 2 && !janet_checktype(argv[1], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 1)) : App::instance().current_frame();
+        Frame *f = jhelp::frame_arg(argc, argv, 1);
         if (!f) return janet_wrap_false();
         f->scroll_repl_by(dy); return janet_wrap_true();
     });
@@ -2222,70 +2195,61 @@ extern "C" Janet cfun_repl_history_move(int32_t argc, Janet *argv) { janet_arity
 }
 
 extern "C" Janet cfun_repl_history_text(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         return f ? jhelp::make_str(f->repl_transcript_text()) : jhelp::make_str("");
     });
 }
 
 extern "C" Janet cfun_repl_input_exit(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         if (!f) return janet_wrap_false();
         f->repl_exit_input(); return janet_wrap_true();
     });
 }
 
 extern "C" Janet cfun_repl_display_clear(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         if (!f) return janet_wrap_false();
         f->clear_repl_display(); return janet_wrap_true();
     });
 }
 
 extern "C" Janet cfun_completion_visible(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         return janet_wrap_boolean(f && f->is_completion_visible() ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_completion_doc_visible(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         return janet_wrap_boolean(f && f->is_completion_doc_visible() ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_completion_move(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
     int delta = (int)jhelp::bounded_number(janet_getnumber(argv, 0), -100000, 100000, 0);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 2 && !janet_checktype(argv[1], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 1)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 1);
         if (!f) return janet_wrap_false();
         f->completion_move(delta); return janet_wrap_true();
     });
 }
 
 extern "C" Janet cfun_completion_accept(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         if (!f) return janet_wrap_false();
         f->completion_accept(); return janet_wrap_true();
     });
 }
 
 extern "C" Janet cfun_completion_hide(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         if (!f) return janet_wrap_false();
         f->completion_hide(); return janet_wrap_true();
     });
 }
 
 extern "C" Janet cfun_completion_show(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = (argc == 1 && !janet_checktype(argv[0], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 0)) : App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         if (!f) return janet_wrap_false();
         f->completion_show(); return janet_wrap_true();
     });
@@ -2293,8 +2257,7 @@ extern "C" Janet cfun_completion_show(int32_t argc, Janet *argv) { janet_arity(a
 
 extern "C" Janet cfun_completion_doc_scroll(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
     double dy = janet_getnumber(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        Frame *f = (argc == 2 && !janet_checktype(argv[1], JANET_NIL))
-            ? App::instance().get_frame(janet_getuinteger64(argv, 1)) : App::instance().current_frame();
+        Frame *f = jhelp::frame_arg(argc, argv, 1);
         if (!f) return janet_wrap_false();
         f->completion_doc_scroll(dy); return janet_wrap_true();
     });

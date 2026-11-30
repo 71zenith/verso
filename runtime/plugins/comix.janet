@@ -390,13 +390,21 @@
 
                   true nil)))))))))
 
+(defn- comix/url-prompt [placeholder save-only]
+  (comix/pick @[] placeholder (fn [sel]
+    (def raw (util/selected-text sel))
+    (unless (empty? raw)
+      (if-let [cid (comix/chapter-in-url raw)] (comix/download-chapter cid nil save-only) (cond
+        (string/find "/title/" raw) (comix/chapters-picker (comix/hid-from-url raw) raw save-only)
+        (comix/digits-only? raw) (comix/download-chapter raw nil save-only)
+        true (ui/notification/send :error "Not a comix.to URL or chapter id")))))))
+
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
 
-(defcmd comix/search "Search comix.to, pick a title and chapter, and open it as CBZ" [] (overlay/session/open
-    {:mode :picker :preset :compact :placeholder "Search comix.to" :items @[] :on-select (fn [sel]
-                  (def q (string/trim (if (string? sel) sel (get sel :title "")))) (unless (empty? q)
+(defcmd comix/search "Search comix.to, pick a title and chapter, and open it as CBZ" [] (comix/pick @[] "Search comix.to" (fn [sel]
+                  (def q (util/selected-text sel)) (unless (empty? q)
                     (ui/notification/send :info (string "Searching comix.to: " q) {:timeout-ms 2000})
                     (comix/api "/manga" @[["content_rating[0]" "safe"] ["content_rating[1]" "suggestive"]
                         ["keyword" q] ["limit" (get-opt :comix/search-limit 20)] ["order[relevance]" "desc"]
@@ -412,26 +420,13 @@
                                          :meta (string/format "%.2f" score) :hid hid}) items)
                                 "Select a comix.to title" (fn [sel2] (when-let [hid (get sel2 :hid)]
                                     (unless (empty? hid)
-                                      (comix/chapters-picker hid (get sel2 :title)))))))))))))}))
+                                      (comix/chapters-picker hid (get sel2 :title)))))))))))))))
 
-(defcmd comix/open-url "Open a comix.to title/chapter URL or a chapter id" [] (overlay/session/open
-    {:mode :picker :preset :compact :placeholder "comix.to URL or chapter id" :items @[] :on-select (fn [sel]
-                  (def raw (string/trim (if (string? sel) sel (get sel :title "")))) (unless (empty? raw)
-                    (if-let [cid (comix/chapter-in-url raw)] (comix/download-chapter cid) (cond
-                        (string/find "/title/" raw) (comix/chapters-picker (comix/hid-from-url raw) raw)
-
-                        (comix/digits-only? raw) (comix/download-chapter raw)
-
-                        true (ui/notification/send :error "Not a comix.to URL or chapter id")))))}))
+(defcmd comix/open-url "Open a comix.to title/chapter URL or a chapter id" []
+  (comix/url-prompt "comix.to URL or chapter id" nil))
 
 # Standalone/REPL entry point: `verso -e '(comix/download-to "6024431")'`.
 (defn comix/download-to [cid &opt callback] (comix/download-chapter cid callback true))
 
 (defcmd comix/download-only "Download a comix.to chapter to the download folder without opening" []
-  (overlay/session/open {:mode :picker :preset :compact
-     :placeholder "comix.to URL or chapter id (download only)" :items @[] :on-select (fn [sel]
-                  (def raw (string/trim (if (string? sel) sel (get sel :title "")))) (unless (empty? raw)
-                    (if-let [cid (comix/chapter-in-url raw)] (comix/download-chapter cid nil true) (cond
-                        (string/find "/title/" raw) (comix/chapters-picker (comix/hid-from-url raw) raw true)
-                        (comix/digits-only? raw) (comix/download-chapter raw nil true) true
-                        (ui/notification/send :error "Not a comix.to URL or chapter id")))))}))
+  (comix/url-prompt "comix.to URL or chapter id (download only)" true))

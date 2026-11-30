@@ -102,11 +102,7 @@ template <typename Result>
 void emit_success(JanetFunction *fn, const Result &res, Janet value, const Options<Result> &opts) {
     if (!fn) return;
     switch (opts.emit) {
-    case Emit::ValueAndError: {
-        Janet args[2] = {value, janet_wrap_nil()};
-        JanetVm::instance().pcall(fn, 2, args);
-        break;
-    }
+    case Emit::ValueAndError:
     case Emit::BoolAndError:
     case Emit::BoolOrNilAndError: {
         Janet args[2] = {value, janet_wrap_nil()};

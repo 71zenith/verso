@@ -137,9 +137,6 @@
   (put selection/caret-handlers buf-id nil)
   true)
 
-(defn selection/caret-handler? [buf-id]
-  (not (nil? (get selection/caret-handlers buf-id))))
-
 # mode/*, commands/register and ui/notification/send live in modules loaded
 # after this one (or are native cfuns). Look them up at call time via the
 # environment prototype chain so this file stays loadable from modes.janet,
@@ -297,6 +294,176 @@
 (commands/register "selection/caret-toggle"
                    "Two-stage selection: CARET -> VISUAL -> exit"
                    selection/caret-toggle)
+
+# ---------- Shared ordered-list CARET/VISUAL policy factory ----------
+#
+# Library and Logs are the same interaction: an ordered list of text items
+# addressed by an integer index. The factory below builds BOTH the VISUAL and
+# CARET handler tables from a small spec, so those modules only describe how
+# to read/write their own data and keep their command wrappers. Selection state
+# still flows exclusively through selection/start/move/range/clear above.
+
+(defn- list/page [spec idx]
+  (def pf (spec :page-fn))
+  (if (or (function? pf) (cfunction? pf)) (pf idx) (or pf 1)))
+
+(defn- list/bid [spec &opt _bid]
+  (or _bid ((spec :bid-fn))))
+
+(defn- list/alive? [spec bid]
+  (if-let [f (spec :alive-fn)] (f bid) true))
+
+(defn- list/motion-alive? [spec bid]
+  (if-let [f (spec :motion-alive-fn)] (f bid) (list/alive? spec bid)))
+
+(defn- list/set-index [spec bid idx]
+  ((spec :set-index-fn) bid idx)
+  true)
+
+(defn- list/clipboard [spec text bid page]
+  (if-let [f (spec :clipboard-fn)] (f text bid page)
+    (when-let [f (caret/root-fn 'clipboard/copy)] (f text bid page))))
+
+(defn- list/notify [spec msg]
+  (if-let [f (spec :notify-fn)] (f msg)
+    (when-let [f (caret/root-fn 'ui/notification/send)]
+      (f :info msg {:timeout-ms (spec :timeout-ms)}))))
+
+(defn- list/mode-active? [spec bid kw]
+  (if-let [f (spec :mode-active-fn)] (f bid kw) (caret/mode-active? bid kw)))
+
+(defn- list/exit-cmd [spec]
+  (or (spec :exit-cmd)
+      (string (or (spec :name) (string (spec :domain))) "/visual-exit")))
+
+(defn- list/copy-cmd [spec]
+  (or (spec :copy-cmd)
+      (string (or (spec :name) (string (spec :domain))) "/visual-copy")))
+
+# Handlers exit through the domain's registered command, exactly as before;
+# the command body itself is the generic list-exit below. Keeping both paths
+# distinct avoids recursion while preserving the original double-refresh on a
+# CARET yank (point-copy exits, then caret/exit exits again).
+(defn- list/exit-cmd-fn [spec]
+  (or (spec :exit-fn) (fn [&opt _bid] (commands/run (list/exit-cmd spec)))))
+
+(defn- list/word [spec cnt dir]
+  (when-let [bid ((spec :bid-fn))]
+    (when (list/motion-alive? spec bid)
+      (def n (or ((spec :count-fn)) 0))
+      (when (> n 0)
+        (def cur (or ((spec :index-fn) bid) 0))
+        (def idx (max 0 (min (dec n) (+ cur (* (max 1 (or cnt 1)) (if (neg? dir) -1 1))))))
+        (list/set-index spec bid idx))))
+  true)
+
+(defn- list/edge [spec end?]
+  (when-let [bid ((spec :bid-fn))]
+    (when (list/motion-alive? spec bid)
+      (def n (or ((spec :count-fn)) 0))
+      (when (> n 0)
+        (list/set-index spec bid (if end? (dec n) 0)))))
+  true)
+
+# Default motion: plain domain-cursor stepping (the Logs policy). A domain
+# whose native list owns the highlight can override it through :extra :move-fn.
+(defn- list/move [spec cnt dx dy]
+  (when-let [bid ((spec :bid-fn))]
+    (when (list/motion-alive? spec bid)
+      (def n (or ((spec :count-fn)) 0))
+      (when (> n 0)
+        (def cur (or ((spec :index-fn) bid) 0))
+        (def step (if (not= dy 0) dy dx))
+        (list/set-index spec bid
+                        (max 0 (min (dec n) (+ cur (* (max 1 (or cnt 1)) step))))))))
+  true)
+
+(defn selection/list-point-copy
+  "CARET-stage y: copy the single item at the current index, then exit."
+  [spec &opt _bid]
+  (def bid (or _bid ((spec :bid-fn)) (buf/focus/current)))
+  (when (and bid (list/alive? spec bid))
+    (def idx (or ((spec :index-fn) bid) 0))
+    (when-let [txt ((spec :point-text-fn) bid idx)]
+      (list/clipboard spec txt bid (list/page spec idx))
+      (list/notify spec (spec :notify-single))
+      ((list/exit-cmd-fn spec) bid)))
+  true)
+
+(defn selection/list-visual-copy
+  "VISUAL-stage y: copy the inclusive range a..b (or one item in CARET), then exit."
+  [spec &opt _bid]
+  (def bid (list/bid spec _bid))
+  (when (and bid (list/alive? spec bid))
+    (cond
+      (and (list/mode-active? spec bid :caret-mode)
+           (not (list/mode-active? spec bid :visual-mode)))
+      (selection/list-point-copy spec bid)
+
+      (list/mode-active? spec bid :visual-mode)
+      (do
+        (def n (or ((spec :count-fn)) 0))
+        (when (> n 0)
+          (def rng (or (selection/range (keyword (spec :domain)) bid)
+                       @{:start 0 :end 0}))
+          (def a (max 0 (min (rng :start) (dec n))))
+          (def b (max a (min (rng :end) (dec n))))
+          (def info ((spec :range-text-fn) bid a b))
+          (def txt (if (string? info) info (get info :text)))
+          (def cnt (if (string? info) (- (inc b) a) (or (get info :count) 0)))
+          (unless (empty? txt)
+            (list/clipboard spec txt bid (list/page spec a))
+            (def notify (spec :notify-multi))
+            (def msg (if (string? notify) (string/format notify cnt) (notify cnt)))
+            (list/notify spec msg)))
+        ((list/exit-cmd-fn spec) bid))))
+  true)
+
+(defn selection/list-exit
+  "Body of <domain>/visual-exit: leave both stages, clear the selection, refresh."
+  [spec]
+  (def bid ((spec :bid-fn)))
+  (when (and bid (list/motion-alive? spec bid))
+    (def disable (or (spec :mode-disable-fn) caret/mode-disable))
+    (disable bid :visual-mode)
+    (disable bid :caret-mode)
+    (selection/clear (keyword (spec :domain)) bid)
+    ((spec :on-refresh)))
+  true)
+
+(defn selection/register-list-policy
+  "Register the two-stage CARET -> VISUAL policy described by SPEC for BID
+   (default: (SPEC :bid-fn)). Required spec keys: :domain :bid-fn :count-fn
+   :index-fn :set-index-fn :point-text-fn :range-text-fn :page-fn
+   :notify-single :notify-multi :timeout-ms :on-refresh. Optional: :name
+   :visual-mode :extra (:move-fn override) :alive-fn :motion-alive-fn
+   :clipboard-fn :notify-fn :mode-active-fn :mode-disable-fn :exit-cmd
+   :copy-cmd. Returns @{ :visual ... :caret ... :bid ... }."
+  [spec &opt bid]
+  (def target (or bid ((spec :bid-fn))))
+  (def custom-move (get (or (spec :extra) @{}) :move-fn))
+  (def move-fn (if custom-move
+                 (fn [cnt dx dy] (custom-move cnt dx dy))
+                 (fn [cnt dx dy] (list/move spec cnt dx dy))))
+  (def exit-fn (list/exit-cmd-fn spec))
+  (def visual
+    @{:move move-fn
+      :word (fn [cnt dir] (list/word spec cnt dir))
+      :edge (fn [end?] (list/edge spec end?))
+      :copy (fn [] (commands/run (list/copy-cmd spec)))
+      :exit exit-fn})
+  (when target
+    (selection/register-visual target visual)
+    (selection/register-caret target
+      @{:domain (keyword (spec :domain))
+        :position (fn [&opt _b] (or ((spec :index-fn) target) 0))
+        :move move-fn
+        :point-copy (fn [&opt b] (selection/list-point-copy spec b))
+        :visual visual
+        :visual-mode (or (spec :visual-mode) :visual-mode)
+        :on-enter (fn [&opt _b] ((spec :on-refresh)))
+        :on-exit exit-fn}))
+  @{ :visual visual :bid target})
 
 # Buffer ids are recycled. Drop every per-id spec/state for BID. Shared by the
 # generic on-buf-close hook (fires for ALL buffer types) and the legacy

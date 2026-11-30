@@ -375,32 +375,7 @@
 # repl/cursor/state are UTF-8 character indices, so classify one entry per
 # codepoint (not per byte) and index the resulting array with those same
 # character indices.
-(defn- repl/codepoints [s]
-  (def cps @[])
-  (def n (length s))
-  (var i 0)
-  (while (< i n)
-    (def b0 (s i))
-    (cond
-      (< b0 0x80)
-      (do (array/push cps b0) (++ i))
-      (and (>= b0 0xC0) (< b0 0xE0) (< (+ i 1) n))
-      (do (array/push cps (bor (blshift (band b0 0x1F) 6)
-                               (band (s (+ i 1)) 0x3F)))
-          (+= i 2))
-      (and (>= b0 0xE0) (< b0 0xF0) (< (+ i 2) n))
-      (do (array/push cps (bor (blshift (band b0 0x0F) 12)
-                               (blshift (band (s (+ i 1)) 0x3F) 6)
-                               (band (s (+ i 2)) 0x3F)))
-          (+= i 3))
-      (and (>= b0 0xF0) (< (+ i 3) n))
-      (do (array/push cps (bor (blshift (band b0 0x07) 18)
-                               (blshift (band (s (+ i 1)) 0x3F) 12)
-                               (blshift (band (s (+ i 2)) 0x3F) 6)
-                               (band (s (+ i 3)) 0x3F)))
-          (+= i 4))
-      true (do (array/push cps b0) (++ i))))
-  cps)
+(defn- repl/codepoints [s] (util/codepoints s true))
 
 (defn- repl/word-class [cp]
   (cond

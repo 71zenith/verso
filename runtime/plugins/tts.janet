@@ -11,11 +11,12 @@
 (defn- cur-fid [] (frame/window/current))
 (defn- cur-pid [] (when-let [fid (cur-fid)] (frame/focus/pane fid)))
 (defn- cur-buf [] (when-let [pid (cur-pid)] (pane/buffer/get pid)))
-(def tts/default-quote-pairs
-@[["\"" "\""] ["\u201c" "\u201d"] ["\u300c" "\u300d"] ["\u300e" "\u300f"] ["\u00ab" "\u00bb"] ["\u2039" "\u203a"]])
-(def tts/voice-pools @{:pocket @["alba" "fantine" "cosette" "eponine" "azelma" "marius" "javert" "jean"]
-:kitten @["Bella" "Luna" "Rosie" "Kiki" "Jasper" "Bruno" "Hugo" "Leo"]})
+(def tts/default-quote-pairs util/default-quote-pairs)
+# Voice pools live in the :tts config group so the config default is the single
+# source of truth (the old local :kitten list had drifted from it).
+(def tts/voice-pools (get-opt :tts/voice-pools))
 (def tts/speed-cycle @[1.0 1.25 1.5 1.75 2.0 0.75])
+(def tts/chapter-cols "doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine")
 (def tts/state @{:status :stopped :buf-id nil :doc-hash nil :chapter-idx nil :chapter-title ""
 :start-page 1 :end-page 1 :audio-path "" :duration-ms 0 :speed 1.0 :user-speed nil :words @[]
 :cast-colors @{} :last-seq -1 :last-ops @[] :speaker "" :speaker-color "#5fafff" :bar-visible false
@@ -223,12 +224,12 @@ cy (* 0.5 (+ (target-bbox 1) (target-bbox 3)))] (var matched-idx nil)
 (put tts/state :last-ops @[]) (put tts/state :speaker "") (put tts/state :bar-visible false)
 (put tts/state :bar-user-hidden false) (sync-audio-bar-frames) (ui/refresh-chrome))
 (defn- find-next-baked-chapter [doc-hash cur-idx] (def rows (db/sql/query
-"SELECT doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine
-       FROM tts_chapters WHERE doc_hash = ?1 AND chapter_idx > ?2 ORDER BY chapter_idx ASC LIMIT 1;"
+(string "SELECT " tts/chapter-cols
+        " FROM tts_chapters WHERE doc_hash = ?1 AND chapter_idx > ?2 ORDER BY chapter_idx ASC LIMIT 1;")
 @[doc-hash cur-idx])) (when (> (length rows) 0) (rows 0)))
 (defn- find-prev-baked-chapter [doc-hash cur-idx] (def rows (db/sql/query
-"SELECT doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine
-       FROM tts_chapters WHERE doc_hash = ?1 AND chapter_idx < ?2 ORDER BY chapter_idx DESC LIMIT 1;"
+(string "SELECT " tts/chapter-cols
+        " FROM tts_chapters WHERE doc_hash = ?1 AND chapter_idx < ?2 ORDER BY chapter_idx DESC LIMIT 1;")
 @[doc-hash cur-idx])) (when (> (length rows) 0) (rows 0)))
 (set tts/start-chapter-fn (fn [bid dh ch-row &opt start-ms show-bar?]
 (def cidx (math/round (ch-row :chapter_idx))) (def apath (ch-row :audio_path))
@@ -257,14 +258,14 @@ cy (* 0.5 (+ (target-bbox 1) (target-bbox 3)))] (var matched-idx nil)
 (put tts/state :bar-user-hidden false)) (put tts/state :bar-visible true) (tts/sync-highlight true)
 (schedule-tick-timer) (ui/refresh-chrome) true))))
 (defn- find-chapter-in-db-for-page [dh page] (def exact (db/sql/query
-"SELECT doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine
-       FROM tts_chapters
+(string "SELECT " tts/chapter-cols
+        " FROM tts_chapters
        WHERE doc_hash = ?1 AND ((start_page <= ?2 AND end_page >= ?2) OR (start_page IS NULL AND end_page IS NULL))
-       ORDER BY chapter_idx ASC LIMIT 1;"
+       ORDER BY chapter_idx ASC LIMIT 1;")
 @[dh page])) (if (> (length exact) 0) (exact 0) (let [preceding (db/sql/query
-"SELECT doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine
-                       FROM tts_chapters WHERE doc_hash = ?1 AND start_page <= ?2
-                       ORDER BY start_page DESC LIMIT 1;"
+(string "SELECT " tts/chapter-cols
+        " FROM tts_chapters WHERE doc_hash = ?1 AND start_page <= ?2
+                       ORDER BY start_page DESC LIMIT 1;")
 @[dh page])] (when (> (length preceding) 0) (preceding 0)))))
 (defcmd tts/toggle-play "Play or pause TTS read-along for current chapter / caret word" []
 (def bid (cur-buf)) (if (or (nil? bid) (not= (buf/state/type bid) :document)) (cond
@@ -396,18 +397,26 @@ baked-set @{}] (each r baked-rows (put baked-set (math/round (r :chapter_idx)) t
 (bake-single-chapter bid dh (pending i) (fn [ok _err] (when ok (run-idx (+ i 1)))))))) (run-idx 0))))))))
 (defn- format-ms-short [ms] (def sec (max 0 (math/round (/ ms 1000))))
 (string/format "%02d:%02d" (math/floor (/ sec 60)) (mod sec 60)))
+(defn- tts/rank-on-change
+  "Return an overlay :on-change callback that re-ranks ITEMS for SCOPE and
+   sets the item list plus LABEL-FN's status text."
+  [scope items label-fn]
+  (fn [q]
+    (def ranked (completion/rank-items scope q items))
+    (overlay/items/set ranked (label-fn ranked q))))
+
 (defn- open-voice-assign-overlay [dh speaker cur-voice] (def eng (keyword (or (get-opt :tts/engine) :pocket)))
 (def pools (or (get-opt :tts/voice-pools) tts/voice-pools))
 (def pool (or (get pools eng) (get pools :pocket) @[])) (def items (map (fn [v] @{:id v :title v
 :sub (if (= v cur-voice) "current voice" "")}) pool)) (overlay/session/open {:mode :picker
 :preset :default :placeholder (string "Voice for " speaker)
-:items (completion/rank-items "tts-voice" "" items) :on-change (fn [q]
-(def ranked (completion/rank-items "tts-voice" q items))
+:items (completion/rank-items "tts-voice" "" items)
+:on-change (tts/rank-on-change "tts-voice" items (fn [ranked q]
 (def exact? (some |(= (string/ascii-lower ($ :title)) (string/ascii-lower (string/trim q))) ranked))
 (when (and (not exact?) (not (empty? (string/trim q))))
 (array/push ranked @{:id (string/trim q) :title (string/trim q) :sub "custom voice"}))
-(overlay/items/set ranked (string (length ranked)))) :on-select (fn [sel]
-(def chosen (string/trim (if (string? sel) sel (or (get sel :id) (get sel :title) ""))))
+(string (length ranked)))) :on-select (fn [sel]
+(def chosen (util/selected-text sel :id))
 (when (not (empty? chosen)) (completion/record-usage "tts-voice" chosen) (db/sql/exec
 "INSERT INTO tts_cast (doc_hash, speaker, voice_id, color_hex, locked)
                        VALUES (?1, ?2, ?3, ?4, 1)
@@ -452,25 +461,25 @@ baked-set @{}] (each r baked-rows (put baked-set (math/round (r :chapter_idx)) t
 (let [items (map (fn [c] @{:id (c :speaker) :title (c :speaker)
 :sub (string (c :voice_id) " · " (c :speed) "x" (if (c :locked) " [locked]" "")) :cast c}) cast)]
 (overlay/session/open {:mode :picker :preset :default
-:items (completion/rank-items "tts-cast" "" items) :on-change (fn [q]
-(def r (completion/rank-items "tts-cast" q items))
-(overlay/items/set r (string (length r) " / " (length items)))) :on-select (fn [sel]
+:items (completion/rank-items "tts-cast" "" items)
+:on-change (tts/rank-on-change "tts-cast" items (fn [r _q]
+(string (length r) " / " (length items)))) :on-select (fn [sel]
 (when-let [c (get sel :cast)] (completion/record-usage "tts-cast" (c :speaker))
 (sys/timer/set 10 (fn [] (tts/cast-actions dh c)))))})))))))
 (defcmd tts/chapter-picker "Jump to and play a baked chapter (SPC a j)" [] (when-let [bid (cur-buf)]
 (if (not= (buf/state/type bid) :document)
 (ui/notification/send :info "Open a document first" {:timeout-ms 1400})
 (let [dh (storage/doc-hash bid) rows (db/sql/query
-"SELECT doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine
-                    FROM tts_chapters WHERE doc_hash = ?1 ORDER BY chapter_idx ASC;" @[dh])] (if (empty? rows)
+(string "SELECT " tts/chapter-cols
+        " FROM tts_chapters WHERE doc_hash = ?1 ORDER BY chapter_idx ASC;") @[dh])] (if (empty? rows)
 (ui/notification/send :info "No baked chapters found for this book" {:timeout-ms 2000})
 (let [items (map (fn [r] (def cidx (math/round (r :chapter_idx))) @{:id (string cidx)
 :title (or (get r :title) (string "Chapter " (+ cidx 1)))
 :sub (string (format-ms-short (or (get r :duration_ms) 0))
 " · p." (math/round (or (get r :start_page) 1))) :row r}) rows)] (overlay/session/open
 {:mode :picker :preset :default :items (completion/rank-items "tts-chapter" "" items)
-:on-change (fn [q] (def r (completion/rank-items "tts-chapter" q items))
-(overlay/items/set r (string (length r) " / " (length items)))) :on-select (fn [sel]
+:on-change (tts/rank-on-change "tts-chapter" items (fn [r _q]
+(string (length r) " / " (length items)))) :on-select (fn [sel]
 (when-let [ch-row (get sel :row)] (completion/record-usage "tts-chapter" (sel :id))
 (when (number? (ch-row :start_page)) (doc/navigation/goto bid (math/round (ch-row :start_page)) 0.0))
 (tts/start-chapter-fn bid dh ch-row 0 true)))})))))))
@@ -530,7 +539,7 @@ nil) (if (tts/state :bake-proc-id)
 (def pool (or (get pools (keyword (or (get-opt :tts/engine) :pocket))) (get pools :pocket) @[]))
 (def items (map |@{:id $ :title $} pool)) (overlay/session/open {:mode :picker :preset :default
 :placeholder "Voice to preview" :items (completion/rank-items "tts-voice" "" items)
-:on-select (fn [sel] (def vid (string/trim (if (string? sel) sel (or (get sel :id) ""))))
+:on-select (fn [sel] (def vid (util/selected-text sel :id))
 (when (not (empty? vid)) (def argv @["voices" "--preview-voice" vid])
 (tts/push-opt argv "--engine" :tts/engine "pocket") (tts/push-opt argv "--model" :tts/model)
 (tts/run-baker-sub (string "Previewing voice " vid "...") argv)))}))

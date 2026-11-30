@@ -177,17 +177,18 @@
   (library/rebuild-items)
   (when library/buf-id (list/selection/index library/buf-id 0)))
 
-# ---- Library VISUAL selection ---------------------------------------------
-# Uses the shared :visual-mode keymap/selection service. :library is the
-# selection domain; the native list owns the highlighted row. The native
-# `list/selection/current` primitive is preferred when the C++ side has landed
-# it; until then the shared domain cursor is authoritative.
+# ---- Library two-stage CARET/VISUAL policy --------------------------------
+# selection.janet owns the word/edge/copy/exit handlers and the state machine.
+# :library is the selection domain; the native list owns the highlighted row.
+# `list/selection/current` is preferred when the C++ side has landed it; until
+# then the shared domain cursor is authoritative.
 (defn- library/current-index [bid]
   (if (selection/native? 'list/selection/current)
     (or (selection/native-call 'list/selection/current bid) 0)
     (or (selection/cursor :library bid) 0)))
 
 (defn- library/visual-move [cnt dx dy]
+  "Native list motion (dx/dy) with domain-cursor fallback; library-only."
   (when (and library/buf-id (util/buf-alive? library/buf-id))
     (def bid library/buf-id)
     (for _ 0 cnt (list/selection/move bid dx dy))
@@ -196,62 +197,37 @@
       (let [cur (or (selection/cursor :library bid) 0)]
         (selection/move :library (max 0 (+ cur (if (not= dx 0) dx (* dy 4)))) bid)))))
 
-(defn- library/visual-word [cnt dir]
-  "Move one item (or CNT items) forward/backward in the catalog."
-  (when (and library/buf-id (util/buf-alive? library/buf-id))
-    (def bid library/buf-id)
-    (def n (length library/items))
-    (when (> n 0)
-      (def cur (library/current-index bid))
-      (def idx (max 0 (min (dec n) (+ cur (* (max 1 (or cnt 1)) (if (neg? dir) -1 1))))))
-      (list/selection/index bid idx)
-      (selection/move :library idx bid))))
-
-(defn- library/visual-edge [end?]
-  "Jump to the first (or last) catalog item."
-  (when (and library/buf-id (util/buf-alive? library/buf-id))
-    (def bid library/buf-id)
-    (def n (length library/items))
-    (when (> n 0)
-      (def idx (if end? (dec n) 0))
-      (list/selection/index bid idx)
-      (selection/move :library idx bid))))
-
-(defn- library/visual-copy-fn [] (commands/run "library/visual-copy"))
-(defn- library/visual-exit-fn [&opt _bid] (commands/run "library/visual-exit"))
-
-(defn- library/point-copy-fn [&opt _bid]
-  "Copy ONLY the path of the current library item (CARET y), then leave CARET."
-  (def bid (or _bid (when (and library/buf-id (util/buf-alive? library/buf-id))
-                      library/buf-id)
-               (buf/focus/current)))
-  (when (and bid (util/buf-alive? bid))
-    (when-let [item (library/items (library/current-index bid))]
-      (when-let [path (get item :path)]
-        (clipboard/copy path bid (or (get item :page) 1))
-        (ui/notification/send :info "Copied 1 library path" {:timeout-ms 1800})
-        (library/visual-exit-fn bid)))))
-
-(def library/visual-handlers
-  @{:move library/visual-move :word library/visual-word :edge library/visual-edge
-    :copy library/visual-copy-fn :exit library/visual-exit-fn})
+(def library/list-spec
+  @{ :domain :library
+     :name "library"
+     :bid-fn (fn [] (when (and library/buf-id (util/buf-alive? library/buf-id)) library/buf-id))
+     :count-fn (fn [] (length library/items))
+     :index-fn (fn [bid] (library/current-index bid))
+     :set-index-fn (fn [bid idx]
+                     (list/selection/index bid idx)
+                     (selection/move :library idx bid))
+     :point-text-fn (fn [_bid idx] (when-let [item (library/items idx)] (get item :path)))
+     :range-text-fn (fn [_bid a b]
+                      (def paths @[])
+                      (for i a (inc b) (when-let [p (get (library/items i) :path)] (array/push paths p)))
+                      @{:text (string/join paths "\n") :count (length paths)})
+     :page-fn (fn [idx] (or (get (library/items idx) :page) 1))
+     :notify-single "Copied 1 library path"
+     :notify-multi "Copied %d library path(s)"
+     :timeout-ms 1800
+     :on-refresh (fn [] (hook/run :on-header-refresh))
+     :clipboard-fn clipboard/copy
+     :notify-fn (fn [msg] (ui/notification/send :info msg {:timeout-ms 1800}))
+     :mode-active-fn mode/active?
+     :mode-disable-fn mode/disable
+     :alive-fn (fn [bid] (util/buf-alive? bid))
+     # library.janet loads before ui.janet; ui's :on-header-refresh hook is the
+     # deferred, cycle-free way to request a chrome refresh.
+     :extra @{ :move-fn library/visual-move }})
 
 (defn- library/register-caret [bid]
-  "Hand this buffer's two-stage CARET -> VISUAL policy to the shared service."
-  # Keep the direct VISUAL registration working too: the same table is the
-  # VISUAL stage of the shared two-stage toggle.
-  (selection/register-visual bid library/visual-handlers)
-  (selection/register-caret bid
-    @{:domain :library
-      :position (fn [&opt _b] (library/current-index bid))
-      :move (fn [cnt dx dy &opt _b] (library/visual-move cnt dx dy))
-      :point-copy library/point-copy-fn
-      :visual library/visual-handlers
-      :visual-mode :visual-mode
-      # library.janet loads before ui.janet; ui's :on-header-refresh hook is the
-      # deferred, cycle-free way to request a chrome refresh.
-      :on-enter (fn [&opt _b] (hook/run :on-header-refresh))
-      :on-exit library/visual-exit-fn})
+  "Hand this buffer's policy to the shared two-stage selection service."
+  (selection/register-list-policy library/list-spec bid)
   true)
 
 (defcmd library/visual-enter "Enter VISUAL selection in *Library*" []
@@ -265,41 +241,15 @@
   true)
 
 (defcmd library/visual-exit "Leave *Library* VISUAL selection" []
-  (when-let [bid library/buf-id]
-    (when (util/buf-alive? bid)
-      (mode/disable bid :visual-mode)
-      (mode/disable bid :caret-mode)
-      (selection/clear :library bid)
-      (hook/run :on-header-refresh)))
+  (selection/list-exit library/list-spec)
   true)
 
 (defcmd library/visual-copy "Copy paths of the visually selected library items" []
-  (when-let [bid library/buf-id]
-    (when (util/buf-alive? bid)
-      (cond
-        # CARET stage has no range yet: y copies just the current item.
-        (and (mode/active? bid :caret-mode) (not (mode/active? bid :visual-mode)))
-        (library/point-copy-fn bid)
-        (mode/active? bid :visual-mode)
-        (do
-          (def n (length library/items))
-          (when (> n 0)
-            (def rng (or (selection/range :library bid) @{:start 0 :end 0}))
-            (def a (max 0 (min (rng :start) (dec n))))
-            (def b (max a (min (rng :end) (dec n))))
-            (def paths @[])
-            (for i a (inc b) (when-let [p (get (library/items i) :path)] (array/push paths p)))
-            (unless (empty? paths)
-              (clipboard/copy (string/join paths "\n") bid
-                              (or (get (library/items a) :page) 1))
-              (ui/notification/send :info
-                (string "Copied " (length paths) " library path(s)")
-                {:timeout-ms 1800})))
-          (library/visual-exit)))))
+  (selection/list-visual-copy library/list-spec)
   true)
 
 (defcmd library/point-copy "Copy the current *Library* item path" []
-  (library/point-copy-fn)
+  (selection/list-point-copy library/list-spec)
   true)
 
 (defmode :library-mode

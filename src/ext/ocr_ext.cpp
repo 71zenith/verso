@@ -43,14 +43,6 @@ const char *resolve_tessdata_prefix() {
     return nullptr;
 }
 
-// janet_indexed_view() only guarantees an indexed container, not numeric elements.
-double checked_bbox_coord(const Janet *coords, int32_t i) {
-    if (!janet_checktype(coords[i], JANET_NUMBER)) {
-        throw std::runtime_error("ocr/region/run: bbox coordinates must be numbers");
-    }
-    return janet_unwrap_number(coords[i]);
-}
-
 OcrResult run_tesseract_rgba(const uint8_t *rgba, int w, int h,
                              const RectF &coord_rect, int page_1b,
                              const std::string &lang) {
@@ -162,8 +154,8 @@ extern "C" Janet cfun_ocr_region(int32_t argc, Janet *argv) {
             throw std::runtime_error("ocr/region/run expects [x0 y0 x1 y1] bbox");
         }
         RectF bbox{
-            static_cast<float>(checked_bbox_coord(coords, 0)), static_cast<float>(checked_bbox_coord(coords, 1)),
-            static_cast<float>(checked_bbox_coord(coords, 2)), static_cast<float>(checked_bbox_coord(coords, 3)),
+            static_cast<float>(jhelp::checked_bbox_coord(coords, 0, "ocr/region/run")), static_cast<float>(jhelp::checked_bbox_coord(coords, 1, "ocr/region/run")),
+            static_cast<float>(jhelp::checked_bbox_coord(coords, 2, "ocr/region/run")), static_cast<float>(jhelp::checked_bbox_coord(coords, 3, "ocr/region/run")),
         };
         std::string lang = lang_c ? lang_c : "eng";
         uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
@@ -200,9 +192,7 @@ extern "C" Janet cfun_ocr_document(int32_t argc, Janet *argv) {
     janet_arity(argc, 1, 3);
     BufId bid = janet_getuinteger64(argv, 0);
     const char *lang_c = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) ? janet_getcstring(argv, 1) : "eng";
-    Janet cb_val = (argc >= 3 && !janet_checktype(argv[2], JANET_NIL))
-                       ? janet_wrap_function(janet_getfunction(argv, 2))
-                       : janet_wrap_nil();
+    Janet cb_val = jhelp::opt_callback(argc, argv, 2);
     return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid);
         if (!buf || !buf->doc) throw std::runtime_error("ocr/document/run: invalid document buffer");

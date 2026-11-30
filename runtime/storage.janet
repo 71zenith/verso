@@ -10,12 +10,6 @@
 (def storage/doc-hashes @{})
 (def storage/file-watches @{})
 (def storage/reload-timers @{})
-(defn- safe-exec [sql &opt params]
-  (try
-    (if params
-      (db/sql/exec sql params)
-      (db/sql/exec sql))
-    ([_ _] nil)))
 
 (defn storage/register-schema "Register DOMAIN's schema with the shared `schema_migrations` ledger."
   [domain ddl &opt migration-fn]
@@ -23,12 +17,12 @@
 
 (defn- storage/migrate-legacy []
   # One-shot data migrations: legacy clipboard rows and older library columns.
-  (safe-exec "INSERT INTO clipboard_ring(doc_hash, page, text, created_at)
+  (util/safe-exec "INSERT INTO clipboard_ring(doc_hash, page, text, created_at)
               SELECT doc_hash, page, text, created_at FROM yank_history
               WHERE NOT EXISTS (SELECT 1 FROM clipboard_ring);")
-  (safe-exec "ALTER TABLE library_books ADD COLUMN series TEXT DEFAULT '';")
-  (safe-exec "ALTER TABLE library_books ADD COLUMN total_pages INTEGER DEFAULT 0;")
-  (safe-exec "ALTER TABLE library_books ADD COLUMN added_at INTEGER DEFAULT 0;"))
+  (util/safe-exec "ALTER TABLE library_books ADD COLUMN series TEXT DEFAULT '';")
+  (util/safe-exec "ALTER TABLE library_books ADD COLUMN total_pages INTEGER DEFAULT 0;")
+  (util/safe-exec "ALTER TABLE library_books ADD COLUMN added_at INTEGER DEFAULT 0;"))
 
 (schema/register :storage
   @["CREATE TABLE IF NOT EXISTS documents (

@@ -3,11 +3,18 @@
 #include <janet.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+
+namespace lr {
+class Frame;
+}
 
 namespace lr::jhelp {
 
@@ -102,6 +109,51 @@ inline Janet make_str(std::string_view sv) {
 
 inline Janet make_id(uint64_t id) {
     return id == 0 ? janet_wrap_nil() : janet_wrap_number(static_cast<double>(id));
+}
+
+// Resolve the optional frame id of a `(cmd &opt frame-id)` cfun. The id lives at
+// `idx` and is the last argument; an absent or nil id means the current frame.
+// Declared here (defined in janet/bindings.cpp) so this header stays free of the
+// GTK/App dependency.
+Frame *frame_arg(int32_t argc, Janet *argv, int32_t idx);
+
+// Same for the `(cmd frame-id payload)` / `(cmd payload)` convention used by the
+// simulation and REPL output cfuns: the id is leading, so a single argument is
+// the payload and means "current frame".
+Frame *frame_arg_leading(int32_t argc, Janet *argv, int32_t idx);
+
+// Optional callback argument: nil when absent/nil, otherwise a wrapped function.
+// A non-function value still fails through janet_getfunction, as at the call sites.
+inline Janet opt_callback(int32_t argc, Janet *argv, int32_t idx) {
+    return (argc > idx && !janet_checktype(argv[idx], JANET_NIL))
+               ? janet_wrap_function(janet_getfunction(argv, idx)) : janet_wrap_nil();
+}
+
+template <typename Range>
+Janet make_id_array(const Range &ids) {
+    JanetArray *arr = janet_array(static_cast<int32_t>(ids.size()));
+    for (auto id : ids) janet_array_push(arr, make_id(id));
+    return janet_wrap_array(arr);
+}
+
+// janet_unwrap_number() is only valid for JANET_NUMBER values; an indexed view
+// may contain arbitrary Janet values, so validate each element before unwrapping.
+inline double checked_bbox_coord(const Janet *coords, int32_t i, const char *fn_name) {
+    if (!janet_checktype(coords[i], JANET_NUMBER)) {
+        throw std::runtime_error(std::string(fn_name) + ": bbox coordinates must be numbers");
+    }
+    return janet_unwrap_number(coords[i]);
+}
+
+inline std::string trim_ws(std::string s) {
+    auto not_space = [](unsigned char c) { return !std::isspace(c); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
+    s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
+    return s;
+}
+
+inline std::string trim_ws(const char *s, size_t len) {
+    return (!s || len == 0) ? std::string{} : trim_ws(std::string(s, len));
 }
 
 // Safely invoke a C++ lambda inside an extern "C" janet cfun without leaving live C++ objects on the stack if janet_panic is needed.
