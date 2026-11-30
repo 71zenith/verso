@@ -3178,6 +3178,437 @@ echo "[PASS] 17h repl/enter-visual stages CARET then :repl-visual-mode; repl/vis
 
 echo "[PASS] 17 all twelve previously smoke-only commands have behavioral state assertions"
 
+# 18. Behavioral assertions for the remaining S/N commands surfaced by the
+# coverage audit. Every subsection resets overlay/input/selection state, runs
+# the real registered command through `commands/run` (or the exact key the
+# command is bound to) and reads back concrete daemon state. Async work (baker
+# spawn, document reload, debounced search) is bounded-polled, never slept on.
+echo "[INFO] 18. Behavioral assertions for remaining S/N commands"
+
+# 18a. tts/rebake: use a dedicated argv-logging baker (the section 10D mock does
+# not record its arguments). Assert the baker received the `rebake` subcommand
+# with the current chapter/path and that the already-baked chapters table is
+# still populated afterwards.
+reset_input_state
+TTS18_ARGV="$TMP_ROOT/rebake18-argv.log"
+rm -f "$TTS18_ARGV"
+cat > "$TMP_ROOT/baker18.sh" <<EOF
+#!/usr/bin/env python3
+import sys
+from pathlib import Path
+Path("$TTS18_ARGV").write_text(" ".join(sys.argv[1:]))
+EOF
+chmod +x "$TMP_ROOT/baker18.sh"
+TTS18_SETUP=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def bid (doc/lifecycle/open \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (doc/navigation/goto bid 1)
+  (set-opt :tts/baker-cmd \"$TMP_ROOT/baker18.sh\")
+  (commands/run \"tts/rebake\")
+  true)")
+test "$TTS18_SETUP" = "true"
+ARGV18_READY=""
+for _ in $(seq 1 60); do
+    if [[ -s "$TTS18_ARGV" ]]; then ARGV18_READY="true"; break; fi
+    sleep 0.1
+done
+test "$ARGV18_READY" = "true"
+grep -q "rebake $FIXTURES/sample.pdf --chapters 0" "$TTS18_ARGV"
+TTS18_CHAPTERS=$(E "(do
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (def dh (storage/doc-hash bid))
+  (def chs (db/sql/query \"SELECT chapter_idx FROM tts_chapters WHERE doc_hash = ?1;\" @[dh]))
+  (assert (> (length chs) 0) (string \"chapters=\" (string (length chs))))
+  true)")
+test "$TTS18_CHAPTERS" = "true"
+E "(set-opt :tts/baker-cmd \"$TMP_ROOT/mock-baker.sh\")" >/dev/null
+echo "[PASS] 18a tts/rebake logs 'rebake <path> --chapters 0' via the baker CLI and keeps tts_chapters populated"
+
+# 18b. comix/search: the picker itself is fully deterministic. Query results
+# are NOT: `comix/api-base` is a compile-time `def` (runtime/plugins/comix.janet:15)
+# with no registered Janet option, and the signed-URL/key-cache flow cannot be
+# redirected from the IPC suite. The module environment is also not mutable
+# from a client eval (``(get (curenv) 'comix/api)`` exposes only :private, and
+# overwriting it does not affect the compiled comix/search closure), so no
+# loopback API mock can be installed. Assert the picker contract and the
+# on-select query dispatch; the network/query-items branch stays S for this
+# reason.
+reset_input_state
+E '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
+COMIX18_OPEN=$(E '(do
+  (commands/run "comix/search")
+  (assert (overlay/state/open?))
+  (def st (overlay/state/get))
+  (assert (= (get st :mode) :picker) (string "mode=" (string (get st :mode))))
+  (assert (= (get st :placeholder) "Search comix.to")
+          (string "placeholder=" (string (get st :placeholder))))
+  true)')
+test "$COMIX18_OPEN" = "true"
+E '(do (overlay/entry/text-set "E2E18-COMIX") (log/clear) (overlay/selection/activate) true)' >/dev/null
+COMIX18_SELECT=$(E '(do
+  (assert (not (overlay/state/open?)))
+  (def txt (log/get-text))
+  (assert (not (nil? (string/find "Searching comix.to: E2E18-COMIX" txt)))
+          (string "log=" (string txt)))
+  true)')
+test "$COMIX18_SELECT" = "true"
+echo "[PASS] 18b comix/search opens the 'Search comix.to' :picker and dispatches the typed query (API query items stay S: no :comix/api-base option)"
+
+# 18c. completion/open-search opens a :search overlay (its mode is :search, not
+# :picker), populates grouped hits via the real debounce/timer path when the
+# query is typed through the key router, and activation keeps the search state.
+reset_input_state
+E '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
+SEARCH18_OPEN=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (input/normal-mode)
+  (doc/navigation/goto bid 1)
+  (commands/run \"completion/open-search\")
+  (assert (overlay/state/open?))
+  (def st (overlay/state/get))
+  (assert (= (get st :mode) :search) (string \"mode=\" (string (get st :mode))))
+  true)")
+test "$SEARCH18_OPEN" = "true"
+for ch in A l i c e; do
+    E "(test/input/key (frame/window/current) \"$ch\")" >/dev/null
+done
+wait_ipc_true '(let [s (overlay/state/get)] (and (s :open) (> (s :count) 0) (= (get s :query) "Alice")))' || {
+    echo "FAIL: completion/open-search never populated grouped hits for Alice"
+    exit 1
+}
+SEARCH18_ACT=$(E '(do
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (def st (completion/search-status-for-buf bid))
+  (assert st "no search status after typing")
+  (assert (> (get st :total) 0) (string "total=" (string (get st :total))))
+  (assert (= (get st :query) "Alice"))
+  (assert (overlay/selection/activate))
+  (assert (not (overlay/state/open?)))
+  (def st2 (completion/search-status-for-buf bid))
+  (assert st2 "activation cleared search state")
+  (assert (= (get st2 :total) (get st :total)))
+  (completion/clear-search-quiet bid)
+  true)')
+test "$SEARCH18_ACT" = "true"
+echo "[PASS] 18c completion/open-search opens a :search overlay, groups typed hits and preserves search state on activation"
+
+# 18d. completion/open-buffers excludes internal buffers; filtering the unique
+# non-internal text buffer and activating it must switch the focused pane.
+reset_input_state
+E '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
+BUFFER18_SETUP=$(E "(do
+  (buf/lifecycle/create :text {:title \"B18-UNIQUE\" :internal false})
+  (def fid (frame/window/current))
+  (def d (doc/lifecycle/open \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) d)
+  true)")
+test "$BUFFER18_SETUP" = "true"
+BUFFER18_OPEN=$(E '(do
+  (commands/run "completion/open-buffers")
+  (assert (overlay/state/open?))
+  (def st (overlay/state/get))
+  (assert (= (get st :mode) :picker) (string "mode=" (string (get st :mode))))
+  (assert (> (get st :count) 0) (string "count=" (string (get st :count))))
+  true)')
+test "$BUFFER18_OPEN" = "true"
+E '(do (overlay/entry/text-set "B18-UNIQUE") (overlay/completion/refresh) true)' >/dev/null
+BUFFER18_ACT=$(E '(do
+  (def st (overlay/state/get))
+  (assert (>= (get st :count) 1) (string "count=" (string (get st :count))))
+  (assert (= (get st :selected-title) "B18-UNIQUE")
+          (string "selected=" (string (get st :selected-title))))
+  (assert (overlay/selection/activate))
+  (assert (not (overlay/state/open?)))
+  (assert (= (buf/state/title (pane/buffer/get (pane/focus/current))) "B18-UNIQUE")
+          (string "focused=" (string (buf/state/title (pane/buffer/get (pane/focus/current))))))
+  true)')
+test "$BUFFER18_ACT" = "true"
+echo "[PASS] 18d completion/open-buffers lists user buffers, filters to B18-UNIQUE and switches the focused pane"
+
+# 18e. completion/open-all-buffers includes internal buffers: the *ALL18*
+# internal buffer is absent from the clean picker but selectable here.
+reset_input_state
+E '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
+E '(buf/lifecycle/create :text {:title "*ALL18*" :internal true})' >/dev/null
+E '(commands/run "completion/open-buffers")' >/dev/null
+ALL18_CLEAN=$(E '(do
+  (overlay/entry/text-set "*ALL18*")
+  (overlay/completion/refresh)
+  (assert (= (get (overlay/state/get) :count) 0)
+          (string "clean picker leaked internal buffer: " (string (get (overlay/state/get) :count))))
+  (overlay/session/close)
+  (assert (not (overlay/state/open?)))
+  true)')
+test "$ALL18_CLEAN" = "true"
+ALL18_OPEN=$(E '(do
+  (commands/run "completion/open-all-buffers")
+  (assert (overlay/state/open?))
+  (def st (overlay/state/get))
+  (assert (= (get st :mode) :picker) (string "mode=" (string (get st :mode))))
+  (assert (> (get st :count) 1) (string "count=" (string (get st :count))))
+  true)')
+test "$ALL18_OPEN" = "true"
+E '(do (overlay/entry/text-set "*ALL18*") (overlay/completion/refresh) true)' >/dev/null
+ALL18_ACT=$(E '(do
+  (assert (= (get (overlay/state/get) :count) 1))
+  (assert (= (get (overlay/state/get) :selected-title) "*ALL18*"))
+  (assert (overlay/selection/activate))
+  (assert (not (overlay/state/open?)))
+  (assert (= (buf/state/title (pane/buffer/get (pane/focus/current))) "*ALL18*"))
+  true)')
+test "$ALL18_ACT" = "true"
+echo "[PASS] 18e completion/open-all-buffers exposes internal *ALL18* (absent from open-buffers) and activates it"
+
+# 18f. completion/open-recents: seed a recent entry with storage/save-session,
+# focus a different document, then filter by the recent title and activate to
+# open that document path in the captured pane.
+reset_input_state
+E '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
+REC18_SETUP=$(E "(do
+  (def fid (frame/window/current))
+  (def epub (verso/open-path \"$FIXTURES/sample.epub\"))
+  (storage/save-session epub)
+  (def pdf (doc/lifecycle/open \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) pdf)
+  (assert (>= (length (storage/list-recent-docs 60)) 1))
+  true)")
+test "$REC18_SETUP" = "true"
+REC18_OPEN=$(E '(do
+  (commands/run "completion/open-recents")
+  (assert (overlay/state/open?))
+  (def st (overlay/state/get))
+  (assert (= (get st :mode) :picker) (string "mode=" (string (get st :mode))))
+  (assert (> (get st :count) 0) (string "count=" (string (get st :count))))
+  true)')
+test "$REC18_OPEN" = "true"
+E '(do (overlay/entry/text-set "Sample Reflowable EPUB") (overlay/completion/refresh) true)' >/dev/null
+REC18_ACT=$(E "(do
+  (assert (>= (get (overlay/state/get) :count) 1))
+  (assert (= (get (overlay/state/get) :selected-title) \"Sample Reflowable EPUB\")
+          (string \"selected=\" (string (get (overlay/state/get) :selected-title))))
+  (assert (overlay/selection/activate))
+  (assert (not (overlay/state/open?)))
+  (def p (get (doc/state/info (pane/buffer/get (pane/focus/current))) :path))
+  (assert (not (nil? (string/find \"sample.epub\" (string p)))) (string \"path=\" (string p)))
+  true)")
+test "$REC18_ACT" = "true"
+echo "[PASS] 18f completion/open-recents lists seeded recents and activation opens the selected recent document"
+
+# 18g. completion/open-bookmarks: seed a bookmark for page 2, move to page 1,
+# then activate the filtered bookmark and assert the document lands on page 2.
+reset_input_state
+E '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
+BM18_SETUP=$(E "(do
+  (def fid (frame/window/current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (doc/navigation/goto bid 2)
+  (storage/add-bookmark bid \"E2E18-BM\" \"audit\")
+  (doc/navigation/goto bid 1)
+  (assert (>= (length (storage/list-bookmarks bid)) 1))
+  true)")
+test "$BM18_SETUP" = "true"
+BM18_OPEN=$(E '(do
+  (commands/run "completion/open-bookmarks")
+  (assert (overlay/state/open?))
+  (def st (overlay/state/get))
+  (assert (= (get st :mode) :picker) (string "mode=" (string (get st :mode))))
+  (assert (> (get st :count) 0) (string "count=" (string (get st :count))))
+  true)')
+test "$BM18_OPEN" = "true"
+E '(do (overlay/entry/text-set "E2E18-BM") (overlay/completion/refresh) true)' >/dev/null
+BM18_ACT=$(E '(do
+  (assert (= (get (overlay/state/get) :count) 1))
+  (assert (= (get (overlay/state/get) :selected-title) "E2E18-BM"))
+  (assert (overlay/selection/activate))
+  (assert (not (overlay/state/open?)))
+  (assert (= ((doc/state/info (pane/buffer/get (pane/focus/current))) :page) 2)
+          (string "page=" (string ((doc/state/info (pane/buffer/get (pane/focus/current))) :page))))
+  true)')
+test "$BM18_ACT" = "true"
+echo "[PASS] 18g completion/open-bookmarks lists a seeded bookmark and activation jumps to its page"
+
+# 18h. dialogue/toggle enables then disables :dialogue-highlight-mode on the
+# active document buffer.
+reset_input_state
+DLG18=$(E "(do
+  (def fid (frame/window/current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (when (mode/active? bid :dialogue-highlight-mode)
+    (mode/disable bid :dialogue-highlight-mode))
+  (assert (not (mode/active? bid :dialogue-highlight-mode)))
+  (commands/run \"dialogue/toggle\")
+  (assert (mode/active? bid :dialogue-highlight-mode) \"first toggle did not enable\")
+  (commands/run \"dialogue/toggle\")
+  (assert (not (mode/active? bid :dialogue-highlight-mode)) \"second toggle did not disable\")
+  true)")
+test "$DLG18" = "true"
+echo "[PASS] 18h dialogue/toggle enables then disables :dialogue-highlight-mode"
+
+# 18i. doc/reload-active: disable fs/watch auto-reload so only the explicit
+# command can act, replace the temp copy with another valid document, run the
+# command and poll for the real 'Reloaded document' log event.
+reset_input_state
+cp "$FIXTURES/sample.pdf" "$TMP_ROOT/reload18.pdf"
+RELOAD18_SETUP=$(E "(do
+  (def fid (frame/window/current))
+  (def bid (verso/open-path \"$TMP_ROOT/reload18.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (set-opt :file/auto-reload false)
+  (log/clear)
+  true)")
+test "$RELOAD18_SETUP" = "true"
+cp "$FIXTURES/ocr_sample.pdf" "$TMP_ROOT/reload18.pdf"
+E '(commands/run "doc/reload-active")' >/dev/null
+RELOAD18=""
+for _ in $(seq 1 60); do
+    RELOAD18=$(E '(not (nil? (string/find "Reloaded document" (log/get-text))))' 2>/dev/null || echo "false")
+    if [[ "$RELOAD18" = "true" ]]; then break; fi
+    sleep 0.1
+done
+test "$RELOAD18" = "true"
+RELOAD18_STATE=$(E "(do
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (def inf (doc/state/info bid))
+  (assert (> (get inf :pages) 0))
+  (assert (not (nil? (string/find \"reload18.pdf\" (string (get inf :path))))))
+  true)")
+test "$RELOAD18_STATE" = "true"
+E '(set-opt :file/auto-reload true)' >/dev/null
+echo "[PASS] 18i doc/reload-active re-reads the modified file on disk and logs 'Reloaded document' with auto-reload disabled"
+
+# 18j. doc/scroll-half-down and doc/scroll-half-up move :y-offset down and
+# back up by the half-screen step (smooth scrolling disabled for determinism).
+reset_input_state
+SCROLL_HALF18=$(E "(do
+  (set-opt :ui/navigation/smooth-scroll false)
+  (def fid (frame/window/current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (doc/navigation/goto bid 1)
+  (doc/navigation/scroll bid 0 0 {:smooth false})
+  (def y0 ((doc/state/info bid) :y-offset))
+  (commands/run \"doc/scroll-half-down\")
+  (def y1 ((doc/state/info bid) :y-offset))
+  (assert (> y1 y0) (string \"half-down: \" (string y0) \" -> \" (string y1)))
+  (commands/run \"doc/scroll-half-up\")
+  (def y2 ((doc/state/info bid) :y-offset))
+  (assert (< y2 y1) (string \"half-up: \" (string y1) \" -> \" (string y2)))
+  true)")
+test "$SCROLL_HALF18" = "true"
+echo "[PASS] 18j doc/scroll-half-down/up change :y-offset in the expected directions"
+
+# 18k. pane/maximize collapses two splits back to a single pane while keeping
+# the focused pane's buffer.
+reset_input_state
+MAX18=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def bid (doc/lifecycle/open \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (pane/split-vertical)
+  (assert (= (length (frame/layout/panes fid)) 2))
+  (pane/split-horizontal)
+  (assert (= (length (frame/layout/panes fid)) 3))
+  (def keep (pane/buffer/get (frame/focus/pane fid)))
+  (commands/run \"pane/maximize\")
+  (assert (= (length (frame/layout/panes fid)) 1)
+          (string \"panes=\" (string (length (frame/layout/panes fid)))))
+  (assert (= (pane/buffer/get (frame/focus/pane fid)) keep))
+  true)")
+test "$MAX18" = "true"
+echo "[PASS] 18k pane/maximize collapses 3 panes to 1 and keeps the focused buffer"
+
+# 18l. popover/scroll-up and popover/scroll-down are real registered commands:
+# with a visible document popover both dispatch without error and leave it open.
+reset_input_state
+POP18=$(E "(do
+  (def fid (frame/window/current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (ui/popover/hide)
+  (assert (not (ui/popover/visible?)))
+  (ui/popover/show bid [40 70 200 90] {:text (string/repeat \"pop18-line\\n\" 30) :max-w 240})
+  (assert (ui/popover/visible?))
+  (each cmd [\"popover/scroll-down\" \"popover/scroll-up\" \"popover/scroll-down\"]
+    (def entry (get commands/registry cmd))
+    (assert entry (string \"missing \" cmd))
+    (assert (function? (entry :fn)) (string \"not callable: \" cmd))
+    (commands/run cmd)
+    (assert (ui/popover/visible?) (string cmd \" hid the popover\")))
+  (ui/popover/hide)
+  (assert (not (ui/popover/visible?)))
+  true)")
+test "$POP18" = "true"
+echo "[PASS] 18l popover/scroll-up/down dispatch cleanly against a visible document popover"
+
+# 18m. theme/select: open the picker, activate a different theme and assert
+# :theme/name changes; ESC with a previewed-but-unaccepted theme restores the
+# original theme via :on-close.
+reset_input_state
+E '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
+E '(theme/load :dark true)' >/dev/null
+THEME18_OPEN=$(E '(do
+  (commands/run "theme/select")
+  (assert (overlay/state/open?))
+  (def st (overlay/state/get))
+  (assert (= (get st :mode) :picker) (string "mode=" (string (get st :mode))))
+  (assert (>= (get st :count) 3) (string "count=" (string (get st :count))))
+  true)')
+test "$THEME18_OPEN" = "true"
+E '(do (overlay/entry/text-set "light") (overlay/completion/refresh) true)' >/dev/null
+THEME18_ACT=$(E '(do
+  (assert (= (get (overlay/state/get) :selected-title) "light"))
+  (assert (overlay/selection/activate))
+  (assert (not (overlay/state/open?)))
+  (assert (= (get-opt :theme/name) :light) (string "theme=" (string (get-opt :theme/name))))
+  true)')
+test "$THEME18_ACT" = "true"
+E '(theme/load :dark true)' >/dev/null
+E '(commands/run "theme/select")' >/dev/null
+THEME18_CANCEL=$(E '(do
+  (overlay/entry/text-set "sepia")
+  (overlay/completion/refresh)
+  (assert (= (get (overlay/state/get) :selected-title) "sepia"))
+  # The live preview is driven by real highlight keys, not by entry/text-set.
+  (assert (test/input/key (frame/window/current) "DOWN"))
+  (assert (= (get-opt :theme/name) :sepia) "highlight did not preview :sepia")
+  (assert (test/input/key (frame/window/current) "ESC"))
+  (assert (not (overlay/state/open?)))
+  (assert (= (get-opt :theme/name) :dark) "ESC did not restore the original theme")
+  true)')
+test "$THEME18_CANCEL" = "true"
+E '(theme/load :dark true)' >/dev/null
+echo "[PASS] 18m theme/select previews themes, activation changes :theme/name and ESC restores the original"
+
+# 18n. copy: with an active :mouse selection (the same native on-selection
+# hook used by the C-c section), the generic `copy` command copies exactly the
+# selected text.
+reset_input_state
+COPY18=$(E "(do
+  (def fid (frame/window/current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (selection/clear :mouse bid)
+  (hook/run :on-selection bid \"E2E18-SELECTED\" 1 nil)
+  (assert (selection/active? :mouse bid))
+  (input/clipboard/set \"SENTINEL-18-COPY\")
+  (commands/run \"copy\")
+  (assert (= (input/clipboard/get) \"E2E18-SELECTED\")
+          (string \"clipboard=\" (string (input/clipboard/get))))
+  (hook/run :on-selection-clear bid)
+  true)")
+test "$COPY18" = "true"
+echo "[PASS] 18n copy copies the active mouse selection into the clipboard"
+
+echo "[PASS] 18 all remaining S/N commands have behavioral assertions (comix query items documented S)"
+
 QUIT_RES2=$("$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)")
 DAEMON_PID=""
 wait_daemon_gone
