@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -990,6 +991,7 @@ void install_defcmd_mocks() {
         "(var test/fake-fid 1)\n"
         "(var test/fake-pid 1)\n"
         "(var test/overlay-select nil)\n"
+        "(var test/overlay-opts nil)\n"
         "(var test/portal-path nil)\n"
         // Capture the real cfuns before overwriting the env bindings.
         "(def mock-env (curenv))\n"
@@ -1006,9 +1008,12 @@ void install_defcmd_mocks() {
         "  (if test/mock-active test/fake-pid (test/real-focus-pane fid))) "
         "(defn test/mock-pane-buffer [pid] "
         "  (if test/mock-active test/bid (test/real-pane-buffer pid))) "
+        // Remember the opts so command tests can assert :mode / :items even
+        // though the headless mock cannot render an actual overlay.
         "(defn test/mock-overlay-open [opts] "
         "  (if test/mock-active "
-        "    (do (when-let [f (get opts :on-select)] (f test/overlay-select)) true) "
+        "    (do (set test/overlay-opts opts) "
+        "        (when-let [f (get opts :on-select)] (f test/overlay-select)) true) "
         "    (test/real-overlay-open opts))) "
         "(defn test/mock-portal-open [opts cb] "
         "  (if test/mock-active "
@@ -1022,6 +1027,40 @@ void install_defcmd_mocks() {
         "true",
         "<install-defcmd-mocks>", &out, &err));
     CHECK(janet_truthy(out));
+}
+
+// The seek commands move by a fixed +/-10 s, so the fixture's 1 s WAV cannot
+// show a cursor change. Generate a long silent PCM WAV instead; miniaudio runs
+// on the null backend in tests, so no audio device is involved.
+void write_silence_wav(const std::string &path, int seconds) {
+    constexpr uint32_t rate = 16000;
+    const uint32_t data_bytes = rate * static_cast<uint32_t>(seconds) * 2;
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    CHECK(ofs.is_open());
+    auto put16 = [&](uint16_t v) {
+        ofs.put(static_cast<char>(v & 0xff));
+        ofs.put(static_cast<char>((v >> 8) & 0xff));
+    };
+    auto put32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) ofs.put(static_cast<char>((v >> (8 * i)) & 0xff));
+    };
+    ofs.write("RIFF", 4);
+    put32(36 + data_bytes);
+    ofs.write("WAVE", 4);
+    ofs.write("fmt ", 4);
+    put32(16);
+    put16(1); // PCM
+    put16(1); // mono
+    put32(rate);
+    put32(rate * 2);
+    put16(2);
+    put16(16);
+    ofs.write("data", 4);
+    put32(data_bytes);
+    std::vector<char> silence(data_bytes, 0);
+    ofs.write(silence.data(), static_cast<std::streamsize>(silence.size()));
+    ofs.close();
+    CHECK(std::filesystem::file_size(path) == 44 + data_bytes);
 }
 
 // Permanent behavioral coverage for the five defcmds that previously appeared
@@ -1043,6 +1082,8 @@ void test_defcmd_behavior(const std::filesystem::path &tmp_dir) {
     const std::string cast_json = (tmp_dir / "recast_cast.json").string();
     const std::string hash_map = (tmp_dir / "tts_hash_map.json").string();
     const std::string recast_argv = (tmp_dir / "recast_argv.json").string();
+    const std::string subcmd_argv = (tmp_dir / "tts_subcmd_argv.jsonl").string();
+    const std::string long_wav = (tmp_dir / "tts_long_silence.wav").string();
     const std::string second_pdf = fixture_dir + "/ocr_sample.pdf";
 
     // Record the env vars before overriding so a mid-test CHECK throw restores
@@ -1052,11 +1093,13 @@ void test_defcmd_behavior(const std::filesystem::path &tmp_dir) {
     ScopedEnv cast_env("VERSO_TTS_CAST_JSON");
     ScopedEnv hash_map_env("VERSO_TTS_HASH_MAP");
     ScopedEnv recast_argv_env("VERSO_TTS_RECAST_ARGV");
+    ScopedEnv subcmd_argv_env("VERSO_TTS_ARGV_LOG");
     ::setenv("VERSO_FIXTURES_DIR", fixture_dir.c_str(), 1);
     ::setenv("VERSO_TTS_EXPORT_DIR", export_dir.c_str(), 1);
     ::setenv("VERSO_TTS_CAST_JSON", cast_json.c_str(), 1);
     ::setenv("VERSO_TTS_HASH_MAP", hash_map.c_str(), 1);
     ::setenv("VERSO_TTS_RECAST_ARGV", recast_argv.c_str(), 1);
+    ::setenv("VERSO_TTS_ARGV_LOG", subcmd_argv.c_str(), 1);
 
     // util/doc-hash is the product's identity hash (xxh3 of
     // resolved-path\0size\0mtime, the same function storage/doc-hash uses).
@@ -1121,6 +1164,20 @@ if "--manifest" in args:
     sys.exit(0)
 
 cmd = args[0] if args else ""
+
+# Append every CLI invocation so command tests can assert the exact argv the
+# defcmd constructed (not just a marker echoed by this mock).
+jsonl_log = os.environ.get("VERSO_TTS_ARGV_LOG", "")
+if jsonl_log:
+    with open(jsonl_log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(args) + "\n")
+
+# tts/run-baker-sub logs each raw stdout line as "[TTS] <line>". Emit a
+# distinctive plain-text marker for the log-only subcommands.
+if cmd in ("inspect", "status", "library", "doctor", "voices"):
+    sys.stdout.write("MOCK_SUBCMD_MARKER " + cmd + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
 
 if cmd == "clear":
     if db:
@@ -1405,10 +1462,223 @@ emit({"type": "done"})
         "  true)",
         "<yomitan-import-verify>", err);
 
+    // --- Smoke-only TTS commands: assert concrete effects -------------------
+    // Everything below reuses the mock baker / overlay / async pump above. The
+    // commands run through commands/run just like the five covered already.
+
+    // tts/toggle-bar :318 — both state flags flip, and flip back.
+    eval_ok(vm,
+        "(do "
+        "  (put tts/state :bar-visible true) "
+        "  (put tts/state :bar-user-hidden false) "
+        "  (commands/run \"tts/toggle-bar\") "
+        "  (assert (not (true? (tts/state :bar-visible)))) "
+        "  (assert (true? (tts/state :bar-user-hidden))) "
+        "  (commands/run \"tts/toggle-bar\") "
+        "  (assert (true? (tts/state :bar-visible))) "
+        "  (assert (not (true? (tts/state :bar-user-hidden)))) "
+        "  true)",
+        "<toggle-bar>", err);
+
+    // tts/speed-up / tts/speed-down :301-303 — state and audio speed change by
+    // the documented +/-0.25x step (clamped to 0.5..3.0).
+    eval_ok(vm,
+        "(do "
+        "  (put tts/state :speed 1.0) "
+        "  (put tts/state :user-speed nil) "
+        "  (commands/run \"tts/speed-up\") "
+        "  (assert (< (math/abs (- (tts/state :speed) 1.25)) 0.001)) "
+        "  (assert (< (math/abs (- (tts/state :user-speed) 1.25)) 0.001)) "
+        "  (assert (< (math/abs (- ((audio/playback/state) :speed) 1.25)) 0.001)) "
+        "  (commands/run \"tts/speed-down\") "
+        "  (assert (< (math/abs (- (tts/state :speed) 1.0)) 0.001)) "
+        "  (assert (< (math/abs (- (tts/state :user-speed) 1.0)) 0.001)) "
+        "  true)",
+        "<speed-up-down>", err);
+
+    // tts/seek-forward / tts/seek-back :296-297 — the fixed +/-10 s delta must
+    // move the real miniaudio cursor. The 1 s fixture cannot show this, so use
+    // a generated 30 s silent WAV (null backend, no live audio device).
+    write_silence_wav(long_wav, 30);
+    eval_ok(vm,
+        "(do "
+        "  (assert (audio/playback/load \"" + long_wav + "\")) "
+        "  (assert (>= (audio/playback/duration) 29000)) "
+        "  (audio/seek 0) "
+        "  (put tts/state :status :playing) "
+        "  (put tts/state :duration-ms (audio/playback/duration)) "
+        "  (put tts/state :buf-id nil) "
+        "  (put tts/state :words @[]) "
+        "  (put tts/state :last-seq 7) "
+        "  true)",
+        "<seek-setup>", err);
+    eval_ok(vm, "(do (commands/run \"tts/seek-forward\") true)", "<seek-forward>", err);
+    eval_ok(vm,
+        "(do "
+        "  (def p (audio/playback/position)) "
+        "  (assert (>= p 9800)) "
+        "  (assert (<= p 10200)) "
+        "  (assert (= (tts/state :last-seq) -1)) "
+        "  true)",
+        "<seek-forward-verify>", err);
+    eval_ok(vm, "(do (commands/run \"tts/seek-back\") true)", "<seek-back>", err);
+    eval_ok(vm,
+        "(do "
+        "  (def p (audio/playback/position)) "
+        "  (assert (>= p 0)) "
+        "  (assert (<= p 200)) "
+        "  true)",
+        "<seek-back-verify>", err);
+
+    // tts/prev-chapter :309 — seed two baked chapters for the current book and
+    // start from idx 2 with the cursor near 0, so the command takes the
+    // "previous baked chapter" branch (not the >3 s "restart" branch).
+    eval_ok(vm,
+        "(do "
+        "  (db/sql/exec \"DELETE FROM tts_chapters WHERE doc_hash=?1;\" @[test/dh]) "
+        "  (db/sql/exec \"INSERT INTO tts_chapters "
+        "     (doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine, updated_at) "
+        "     VALUES (?1, 1, 'Prev Chapter', 1, 1, ?2, 30000, 'pocket', 0);\" @[test/dh \"" + long_wav + "\"]) "
+        "  (db/sql/exec \"INSERT INTO tts_chapters "
+        "     (doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine, updated_at) "
+        "     VALUES (?1, 2, 'Current Chapter', 1, 1, ?2, 30000, 'pocket', 0);\" @[test/dh \"" + long_wav + "\"]) "
+        "  (audio/seek 0) "
+        "  (put tts/state :doc-hash test/dh) "
+        "  (put tts/state :buf-id test/bid) "
+        "  (put tts/state :chapter-idx 2) "
+        "  (put tts/state :status :playing) "
+        "  (put tts/state :bar-visible false) "
+        "  (put tts/state :bar-user-hidden false) "
+        "  true)",
+        "<prev-chapter-setup>", err);
+    eval_ok(vm, "(do (commands/run \"tts/prev-chapter\") true)", "<prev-chapter>", err);
+    eval_ok(vm,
+        "(do "
+        "  (assert (= (tts/state :chapter-idx) 1)) "
+        "  (assert (= (tts/state :chapter-title) \"Prev Chapter\")) "
+        "  (assert (= (tts/state :audio-path) \"" + long_wav + "\")) "
+        "  (assert (= (tts/state :doc-hash) test/dh)) "
+        "  true)",
+        "<prev-chapter-verify>", err);
+    eval_ok(vm, "(do (commands/run \"tts/stop\") true)", "<tts-stop>", err);
+
+    // tts/cast-editor :447 — a document with cast rows must open a picker whose
+    // items carry the cast entries. Keep :on-select inert (nil selection) so
+    // the timer-based secondary overlay cannot overwrite test/overlay-opts.
+    eval_ok(vm,
+        "(do "
+        "  (set test/overlay-select nil) "
+        "  (set test/overlay-opts nil) "
+        "  (commands/run \"tts/cast-editor\") "
+        "  (assert (= (get test/overlay-opts :mode) :picker)) "
+        "  (assert (> (length (get test/overlay-opts :items)) 0)) "
+        "  (assert (= (length (get test/overlay-opts :items)) (length (tts/load-cast test/dh)))) "
+        "  (each it (get test/overlay-opts :items) (assert (not (nil? (get it :cast))))) "
+        "  true)",
+        "<cast-editor>", err);
+
+    // tts/chapter-picker :460 — one picker item per baked chapter row.
+    eval_ok(vm,
+        "(do "
+        "  (set test/overlay-select nil) "
+        "  (set test/overlay-opts nil) "
+        "  (commands/run \"tts/chapter-picker\") "
+        "  (assert (= (get test/overlay-opts :mode) :picker)) "
+        "  (assert (= (length (get test/overlay-opts :items)) 2)) "
+        "  (assert (some |(= (get $ :id) \"1\") (get test/overlay-opts :items))) "
+        "  (assert (some |(= (get $ :id) \"2\") (get test/overlay-opts :items))) "
+        "  true)",
+        "<chapter-picker>", err);
+
+    // tts/voices :529 — picker with the full voice pool; selecting a voice
+    // must drive the baker's "voices --preview-voice" subcommand.
+    wait_baker_idle();
+    eval_ok(vm,
+        "(do "
+        "  (set test/overlay-select nil) "
+        "  (set test/overlay-opts nil) "
+        "  (commands/run \"tts/voices\") "
+        "  (assert (= (get test/overlay-opts :mode) :picker)) "
+        "  (assert (= (get test/overlay-opts :placeholder) \"Voice to preview\")) "
+        "  (assert (= (length (get test/overlay-opts :items)) "
+        "             (length (get (or (get-opt :tts/voice-pools) tts/voice-pools) :pocket)))) "
+        "  (log/clear) "
+        "  (spit \"" + subcmd_argv + "\" \"\") "
+        "  ((get test/overlay-opts :on-select) \"alba\") "
+        "  true)",
+        "<voices>", err);
+    pump_until([&]() {
+        Janet o = janet_wrap_nil();
+        std::string e;
+        bool ok = vm.eval_string(
+            "(some |(string/find \"MOCK_SUBCMD_MARKER voices\" $) log/entries)",
+            "<voices-marker>", &o, &e, false);
+        return ok && janet_truthy(o);
+    }, 15000);
+    eval_ok(vm,
+        "(do "
+        "  (def a (json/value/decode (slurp \"" + subcmd_argv + "\"))) "
+        "  (assert (= (a 0) \"voices\")) "
+        "  (assert (= (a 1) \"--preview-voice\")) "
+        "  (assert (= (a 2) \"alba\")) "
+        "  true)",
+        "<voices-argv-verify>", err);
+    wait_baker_idle();
+
+    // tts/inspect :520, tts/status :537, tts/library :540, tts/doctor :542 —
+    // log-only commands: assert the baker marker reaches *Logs* (log/entries)
+    // and that each command constructed the expected argv.
+    auto run_log_subcmd = [&](const std::string &cmd, const std::string &argv_assert, const char *tag) {
+        wait_baker_idle();
+        eval_ok(vm,
+            "(do (log/clear) "
+            "  (spit \"" + subcmd_argv + "\" \"\") "
+            "  (commands/run \"tts/" + cmd + "\") true)", tag, err);
+        pump_until([&]() {
+            Janet o = janet_wrap_nil();
+            std::string e;
+            bool ok = vm.eval_string(
+                "(some |(string/find \"MOCK_SUBCMD_MARKER " + cmd + "\" $) log/entries)",
+                "<subcmd-marker>", &o, &e, false);
+            return ok && janet_truthy(o);
+        }, 15000);
+        eval_ok(vm,
+            "(do (def a (json/value/decode (slurp \"" + subcmd_argv + "\"))) "
+            + argv_assert + " true)", (tag + std::string("-argv")).c_str(), err);
+        wait_baker_idle();
+    };
+    run_log_subcmd("inspect",
+        "(assert (= (a 0) \"inspect\")) "
+        "(assert (= (a 1) (get (doc/state/info test/bid) :path))) "
+        "(assert (= (a 2) \"--chapter\")) "
+        "(assert (number? (scan-number (a 3)))) "
+        "(assert (= (a 4) \"--limit\")) "
+        "(assert (= (a 5) \"40\")) ",
+        "<inspect>");
+    run_log_subcmd("status",
+        "(assert (= (a 0) \"status\")) "
+        "(assert (= (a 1) (get (doc/state/info test/bid) :path))) "
+        "(assert (= (a 2) \"--database\")) "
+        "(assert (= (a 3) \"" + db_path + "\")) ",
+        "<status>");
+    run_log_subcmd("library",
+        "(assert (= (a 0) \"library\")) "
+        "(assert (= (a 1) \"--database\")) "
+        "(assert (= (a 2) \"" + db_path + "\")) ",
+        "<library>");
+    run_log_subcmd("doctor",
+        "(assert (= (a 0) \"doctor\")) "
+        "(assert (some |(= $ \"--llm-endpoint\") a)) "
+        "(assert (some |(= $ \"--database\") a)) ",
+        "<doctor>");
+
     // Leave the VM in its original state for shutdown hooks.
     eval_ok(vm, "(do (set test/mock-active false) true)", "<defcmd-teardown>", err);
 
-    std::cout << "[PASS] defcmd behavior: tts/bake-book, tts/clear, tts/export, tts/recast, yomitan/import-file\n";
+    std::cout << "[PASS] defcmd behavior: tts/bake-book, tts/clear, tts/export, tts/recast, "
+                 "yomitan/import-file, tts/prev-chapter, tts/toggle-bar, tts/cast-editor, "
+                 "tts/chapter-picker, tts/inspect, tts/status, tts/library, tts/doctor, "
+                 "tts/voices, tts/seek-back/forward, tts/speed-up/down\n";
 }
 
 } // namespace

@@ -2834,6 +2834,350 @@ echo "[PASS] 16i config/reload applies set-opt values from the user init.janet"
 
 echo "[PASS] 16 all nine audited high-value commands have behavioral coverage"
 
+# 17. Permanent BEHAVIORAL coverage for the remaining smoke-only commands.
+# Each subsection resets the relevant input/visual state, drives the real
+# command surface (commands/run or the real key router) and asserts the exact
+# effect on daemon state. Async OCR results are bounded-polled, never slept on.
+echo "[INFO] 17. Behavioral assertions for completion / OCR / log / REPL commands"
+
+# 17a. completion/search-next and completion/search-prev must advance and wrap
+# the 1-based search counter AND move the document to the hit's page. Seed three
+# hits on pages 1/2/3 and assert an exact next/next/next(prev wrap) sequence.
+reset_input_state
+SEARCH_CYCLE=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (input/normal-mode)
+  (doc/navigation/goto bid 1)
+  (set-opt :search/wrap true)
+  (completion/clear-search-quiet bid)
+  (put completion/search-state bid
+    @{:query \"E2E17-SEARCH\" :idx 0
+      :hits @[@{:page 1 :bbox [10 10 80 24] :snippet \"e2e17-hit-1\"}
+              @{:page 2 :bbox [10 10 80 24] :snippet \"e2e17-hit-2\"}
+              @{:page 3 :bbox [10 10 80 24] :snippet \"e2e17-hit-3\"}]})
+  (each step @[@[\"completion/search-next\" 2 2]
+               @[\"completion/search-next\" 3 3]
+               @[\"completion/search-next\" 1 1]
+               @[\"completion/search-prev\" 3 3]
+               @[\"completion/search-prev\" 2 2]]
+    (def cmd (step 0))
+    (def want-cur (step 1))
+    (def want-page (step 2))
+    (commands/run cmd)
+    (def st (completion/search-status-for-buf bid))
+    (assert (= (get st :current) want-cur)
+            (string cmd \" current=\" (string (get st :current)) \" want=\" (string want-cur)))
+    (assert (= (get st :total) 3) (string cmd \" total=\" (string (get st :total))))
+    (assert (= (get st :query) \"E2E17-SEARCH\"))
+    (assert (= ((doc/state/info bid) :page) want-page)
+            (string cmd \" page=\" (string ((doc/state/info bid) :page))
+                    \" want=\" (string want-page))))
+  (completion/clear-search-quiet bid)
+  true)")
+test "$SEARCH_CYCLE" = "true"
+echo "[PASS] 17a completion/search-next and completion/search-prev advance/wrap :current and document page"
+
+# 17b. completion/open-toc-jump opens a :picker with multiple TOC items, and
+# activating a chapter actually navigates to that chapter's page.
+reset_input_state
+E '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
+TOC_JUMP=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) bid)
+  (input/normal-mode)
+  (doc/navigation/goto bid 1)
+  (def toc (doc/content/toc bid))
+  (assert (> (length toc) 1) \"sample.pdf TOC has fewer than 2 chapters\")
+  (def target-page (get (toc 1) :page))
+  (assert (> target-page 1))
+  (commands/run \"completion/open-toc-jump\")
+  (assert (overlay/state/open?))
+  (def s0 (overlay/state/get))
+  (assert (= (get s0 :mode) :picker) (string \"mode=\" (string (get s0 :mode))))
+  (assert (> (get s0 :count) 1) (string \"count=\" (string (get s0 :count))))
+  (overlay/selection/move 1)
+  (def s1 (overlay/state/get))
+  (assert (= (get s1 :selected-idx) 1))
+  (assert (not (nil? (string/find (string (get (toc 1) :title))
+                                  (string (get s1 :selected-title)))))
+          (string \"selected=\" (string (get s1 :selected-title))))
+  (overlay/selection/activate)
+  (assert (not (overlay/state/open?)))
+  (assert (= ((doc/state/info bid) :page) target-page)
+          (string \"page=\" (string ((doc/state/info bid) :page))
+                  \" want=\" (string target-page)))
+  true)")
+test "$TOC_JUMP" = "true"
+echo "[PASS] 17b completion/open-toc-jump opens a multi-item :picker and activation jumps to the chapter page"
+
+# 17c. completion/open-clipboard-ring: seed two ring entries via clipboard/copy,
+# open the picker, filter to the older entry, activate it and assert the
+# system clipboard now equals exactly that entry's text.
+reset_input_state
+E '(when (overlay/state/open?) (overlay/session/close))' >/dev/null
+RING_PICKER=$(E "(do
+  (input/clipboard/set \"SENTINEL-17-RING\")
+  (clipboard/copy \"E2E17-RING-ALPHA\" nil 1)
+  (clipboard/copy \"E2E17-RING-BETA\" nil 1)
+  (def ring (clipboard/ring/list))
+  (assert (>= (length ring) 2))
+  (def texts (map |(get \$ :text) ring))
+  (assert (some |(= \$ \"E2E17-RING-ALPHA\") texts))
+  (assert (some |(= \$ \"E2E17-RING-BETA\") texts))
+  (commands/run \"completion/open-clipboard-ring\")
+  (assert (overlay/state/open?))
+  (def s0 (overlay/state/get))
+  (assert (= (get s0 :mode) :picker) (string \"mode=\" (string (get s0 :mode))))
+  (assert (>= (get s0 :count) 2) (string \"count=\" (string (get s0 :count))))
+  (overlay/entry/text-set \"E2E17-RING-ALPHA\")
+  (overlay/completion/refresh)
+  (def s1 (overlay/state/get))
+  (assert (>= (get s1 :count) 1))
+  (assert (= (get s1 :selected-title) \"E2E17-RING-ALPHA\")
+          (string \"selected=\" (string (get s1 :selected-title))))
+  (overlay/selection/activate)
+  (assert (not (overlay/state/open?)))
+  (assert (= (input/clipboard/get) \"E2E17-RING-ALPHA\")
+          (string \"clipboard=\" (string (input/clipboard/get))))
+  true)")
+test "$RING_PICKER" = "true"
+echo "[PASS] 17c completion/open-clipboard-ring lists seeded ring entries and activation copies the selected entry"
+
+# 17d. OCR commands. The interactive drag branch of ocr/run-region cannot be
+# driven by IPC in a headless frame, but its defcmd accepts explicit page/bbox
+# args (runtime/plugins/ocr.janet:37), so that branch IS covered here with a
+# bbox spanning the whole 612x792 OCR fixture page. Every result is polled.
+reset_input_state
+E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def obid (verso/open-path \"$FIXTURES/ocr_sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) obid)
+  (input/normal-mode)
+  (doc/navigation/goto obid 1)
+  (input/clipboard/set \"SENTINEL-17-OCR-PAGE\")
+  true)" >/dev/null
+E '(commands/run "ocr/run-page")' >/dev/null
+wait_ipc_true '(let [t (input/clipboard/get)] (and (string? t) (not (nil? (string/find "VERSO" t)))))' 240 || {
+    echo "FAIL: ocr/run-page did not copy recognized text to the clipboard"
+    exit 1
+}
+OCR_PAGE=$(E '(do
+  (def t (input/clipboard/get))
+  (assert (not (nil? (string/find "VERSO" t))) (string "page OCR text=" (string t)))
+  (assert (not= t "SENTINEL-17-OCR-PAGE"))
+  (ui/popover/hide)
+  true)')
+test "$OCR_PAGE" = "true"
+
+FT_BEFORE=$(E '(try (get ((db/sql/query "SELECT count(*) AS cnt FROM ocr_pages_fts;") 0) :cnt) ([e] 0))')
+E '(commands/run "ocr/run-document")' >/dev/null
+FT_NOW="$FT_BEFORE"
+for _ in $(seq 1 150); do
+    FT_NOW=$(E '(try (get ((db/sql/query "SELECT count(*) AS cnt FROM ocr_pages_fts;") 0) :cnt) ([e] 0))' 2>/dev/null || echo 0)
+    if [[ "$FT_NOW" =~ ^[0-9]+$ ]] && (( FT_NOW > FT_BEFORE )); then break; fi
+    sleep 0.1
+done
+if [[ ! "$FT_NOW" =~ ^[0-9]+$ ]] || (( FT_NOW <= FT_BEFORE )); then
+    echo "FAIL: ocr/run-document did not add ocr_pages_fts rows ($FT_BEFORE -> $FT_NOW)"
+    exit 1
+fi
+OCR_DOCUMENT=$(E "(do
+  (def rows (db/sql/query \"SELECT doc_path, page, text FROM ocr_pages_fts WHERE doc_path = ?1;\" @[\"$FIXTURES/ocr_sample.pdf\"]))
+  (assert (> (length rows) 0) \"no FTS rows for the OCR fixture path\")
+  (assert (some |(not (nil? (string/find \"VERSO\" (get \$ :text)))) rows)
+          \"OCR fixture text missing from ocr_pages_fts\")
+  true)")
+test "$OCR_DOCUMENT" = "true"
+
+E '(input/clipboard/set "SENTINEL-17-OCR-REGION")' >/dev/null
+E '(commands/run "ocr/run-region" 1 @[0 0 612 792])' >/dev/null
+wait_ipc_true '(let [t (input/clipboard/get)] (and (string? t) (not (nil? (string/find "VERSO" t)))))' 240 || {
+    echo "FAIL: ocr/run-region (explicit page/bbox) did not copy recognized text"
+    exit 1
+}
+OCR_REGION=$(E '(do
+  (def t (input/clipboard/get))
+  (assert (not (nil? (string/find "VERSO" t))) (string "region OCR text=" (string t)))
+  (assert (not= t "SENTINEL-17-OCR-REGION"))
+  (ui/popover/hide)
+  true)')
+test "$OCR_REGION" = "true"
+echo "[PASS] 17d ocr/run-page copies text, ocr/run-document indexes ocr_pages_fts, ocr/run-region accepts explicit page/bbox"
+
+# 17e. log/close: in a single pane it switches the focused buffer away from
+# *Logs*; in a split it closes the log pane and restores the document pane.
+reset_input_state
+LOG_CLOSE_SINGLE=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def d (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (pane/buffer/set (frame/focus/pane fid) d)
+  (log/clear)
+  (log/append :info \"CLOSE17-MARK\")
+  (log/open)
+  (assert (= (buf/state/title (pane/buffer/get (pane/focus/current))) \"*Logs*\"))
+  (commands/run \"log/close\")
+  (def after (pane/buffer/get (pane/focus/current)))
+  (assert (number? after))
+  (assert (not= (buf/state/title after) \"*Logs*\")
+          (string \"still focused=\" (string (buf/state/title after))))
+  true)")
+test "$LOG_CLOSE_SINGLE" = "true"
+
+LOG_CLOSE_SPLIT=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def d (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (def fp (frame/focus/pane fid))
+  (pane/buffer/set fp d)
+  (pane/split-vertical)
+  (def ps (frame/layout/panes fid))
+  (assert (= (length ps) 2))
+  (pane/buffer/set (ps 0) d)
+  (pane/focus/id (ps 1))
+  (log/open)
+  (assert (= (buf/state/title (pane/buffer/get (pane/focus/current))) \"*Logs*\"))
+  (commands/run \"log/close\")
+  (assert (= (length (frame/layout/panes fid)) 1)
+          (string \"panes=\" (string (length (frame/layout/panes fid)))))
+  (assert (= (pane/buffer/get (pane/focus/current)) d) \"log pane close did not restore the document\")
+  true)")
+test "$LOG_CLOSE_SPLIT" = "true"
+echo "[PASS] 17e log/close switches away from *Logs* (single pane) and closes the log pane (split)"
+
+# 17f. log/point-copy: without CARET it copies ALL log text; with CARET it
+# copies exactly the current trimmed log line and leaves CARET mode.
+reset_visual_state
+POINT_ALL=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (log/clear)
+  (log/append :info \"POINT17-ONE\")
+  (log/append :info \"POINT17-TWO\")
+  (log/append :info \"POINT17-THREE\")
+  (log/open)
+  (def bid (log/buffer-id))
+  (assert (not (mode/active? bid :caret-mode)))
+  (def expected (log/get-text))
+  (input/clipboard/set \"SENTINEL-POINT-ALL\")
+  (commands/run \"log/point-copy\")
+  (def cp (input/clipboard/get))
+  (assert (= cp expected) (string \"clipboard=\" (string cp)))
+  (assert (string/find \"POINT17-ONE\" cp))
+  (assert (string/find \"POINT17-THREE\" cp))
+  true)")
+test "$POINT_ALL" = "true"
+
+reset_visual_state
+POINT_CARET=$(E "(do
+  (def fid (frame/window/current))
+  (log/clear)
+  (log/append :info \"POINT17-CARET-ONE\")
+  (log/append :info \"POINT17-CARET-TWO\")
+  (log/append :info \"POINT17-CARET-THREE\")
+  (log/open)
+  (def bid (log/buffer-id))
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (selection/move :log 1 bid)
+  (assert (= (selection/cursor :log bid) 1))
+  (def expected (string/trimr (get log/entries 1) \"\\n\"))
+  (input/clipboard/set \"SENTINEL-POINT-CARET\")
+  (commands/run \"log/point-copy\")
+  (def cp (input/clipboard/get))
+  (assert (= cp expected) (string \"clipboard=\" (string cp)))
+  (assert (string/find \"POINT17-CARET-TWO\" cp))
+  (assert (nil? (string/find \"POINT17-CARET-ONE\" cp)))
+  (assert (nil? (string/find \"POINT17-CARET-THREE\" cp)))
+  (assert (not (mode/active? bid :caret-mode)))
+  (assert (nil? (selection/state :log bid)))
+  true)")
+test "$POINT_CARET" = "true"
+echo "[PASS] 17f log/point-copy copies all log text outside CARET and only the current line inside CARET"
+
+# 17g. log/visual-copy: with a two-line :log selection it copies exactly those
+# two lines (not the unselected third) and exits/clears the visual selection.
+reset_visual_state
+LOG_VISUAL_CMD=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (log/clear)
+  (log/append :info \"VCOPY17-FIRST\")
+  (log/append :info \"VCOPY17-SECOND\")
+  (log/append :info \"VCOPY17-THIRD\")
+  (log/open)
+  (def bid (log/buffer-id))
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :visual-mode))
+  (selection/move :log 0 bid)
+  (assert (dispatch-key fid \"j\"))
+  (def rng (selection/range :log bid))
+  (assert (= (rng :start) 0))
+  (assert (= (rng :end) 1))
+  (input/clipboard/set \"SENTINEL-VCOPY17\")
+  (commands/run \"log/visual-copy\")
+  (def cp (input/clipboard/get))
+  (assert (string/find \"VCOPY17-FIRST\" cp))
+  (assert (string/find \"VCOPY17-SECOND\" cp))
+  (assert (nil? (string/find \"VCOPY17-THIRD\" cp))
+          (string \"visual-copy copied an unselected line: \" (string cp)))
+  (assert (not (mode/active? bid :visual-mode)))
+  (assert (not (mode/active? bid :caret-mode)))
+  (assert (nil? (selection/state :log bid)))
+  true)")
+test "$LOG_VISUAL_CMD" = "true"
+echo "[PASS] 17g log/visual-copy copies only the selected log lines and clears the selection"
+
+# 17h. repl/enter-visual and repl/visual-copy compat wrappers. The first
+# enter-visual stages CARET, the second promotes to :repl-visual-mode; after
+# moving the :repl cursor, visual-copy copies only the selected slice.
+reset_visual_state
+REPL_COMPAT=$(E '(do
+  (def fid (frame/window/current))
+  (defn repl-open? []
+    (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) "*REPL*"))
+          (frame/layout/panes fid)))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (when (repl-open?) (repl/toggle fid))
+  (repl/toggle fid)
+  (assert (test/repl/text fid "abcdefghij"))
+  (assert (test/input/key fid "ESC"))
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (= (buf/state/title bid) "*REPL*"))
+  (each c ["repl/enter-visual" "repl/visual-copy"]
+    (assert (get commands/registry c) (string "missing command " c)))
+  (input/clipboard/set "SENTINEL-REPL-COMPAT")
+  (commands/run "repl/enter-visual")
+  (assert (mode/active? bid :caret-mode))
+  (assert (not (mode/active? bid :repl-visual-mode)))
+  (commands/run "repl/enter-visual")
+  (assert (mode/active? bid :repl-visual-mode))
+  (assert (not (mode/active? bid :caret-mode)))
+  (assert (selection/active? :repl bid))
+  (selection/move :repl 7 bid)
+  (def rng (selection/range :repl bid))
+  (assert (= (rng :start) 7))
+  (assert (= (rng :end) 10))
+  (commands/run "repl/visual-copy")
+  (assert (= (input/clipboard/get) "hij")
+          (string "clipboard=" (string (input/clipboard/get))))
+  (assert (not (mode/active? bid :repl-visual-mode)))
+  (assert (nil? (selection/state :repl bid)))
+  (repl/toggle fid)
+  true)')
+test "$REPL_COMPAT" = "true"
+echo "[PASS] 17h repl/enter-visual stages CARET then :repl-visual-mode; repl/visual-copy copies the selected slice"
+
+echo "[PASS] 17 all twelve previously smoke-only commands have behavioral state assertions"
+
 QUIT_RES2=$("$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)")
 DAEMON_PID=""
 wait_daemon_gone
