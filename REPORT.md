@@ -136,6 +136,8 @@ The codebase could be reduced by roughly 9% with mostly mechanical, low-risk edi
 
 ## 4. Dead code (verified by repo-wide search)
 
+**Status (final):** all Tier-A deletions below were already landed in the consolidation commits. `tools/comix_scraper/` was KEPT per the user's explicit instruction (it is a maintained standalone tool, not dead code). `src/core/jobs.*` and `sys/job/spawn` were also KEPT per the user's instruction to keep the job system (the `async_job` helper uses `JobRegistry` for completion/fail tracking). `fuzzy/filter`, `crypto/hash/sha256-file`, `quickmarks`, dead config options and the unused cfuns are gone; the remaining references are only test comments asserting their absence. `img/texture/load` became live when the native canvas lens landed. The table below is retained as the historical audit record.
+
 | ID | Item | Location | Evidence |
 |---|---|---|---|
 | D1 | **Whole `tools/comix_scraper/`** (`comix.py` 415 + `keyderive.py` 191) | — | Zero references from `runtime/`, `src/`, build files, flake or README. `runtime/plugins/comix.janet:133-436` reimplements the key derivation independently. |
@@ -161,6 +163,8 @@ The codebase could be reduced by roughly 9% with mostly mechanical, low-risk edi
 ---
 
 ## 5. Redundancy and simplification
+
+**Status (final):** the duplication items below were largely resolved — HTTP was unified into `http_common.hpp`, the two tile caches were shared into `doc/tile_cache.hpp`, doc small helpers moved to `doc_backend.hpp`, UI `hook/run` and adjustment clamping were factored, Janet helper duplication (`pango-escape`, `expand-home`, `mkdir-p`, colour validation) was routed through `util/*`, and a ~11.8% behavior-preserving trim landed in `f9ba265`. Remaining: no standalone `theme/color` module, modeline providers still per-BufType, and the deferred search/list-widget unification. See §12 for the verified final state and the compaction verification note.
 
 | Area | Details | Est. LOC |
 |---|---|---:|
