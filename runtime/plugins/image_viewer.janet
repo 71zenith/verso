@@ -334,13 +334,16 @@
                                  p
                                  (if (= dir "/") (string "/" p) (string dir "/" p)))
                           st (try (os/stat full) ([_ _] nil))]
-                      (when st
-                        (cond
-                          (= (st :mode) :directory)
-                          (open/resolve full {:kind :image})
-                          (and (= (st :mode) :file) (image-viewer/local-ext? full))
-                          (do (completion/record-usage "image-file" full)
-                              (image-viewer/picker-open-image full)))))))}))
+                      (cond
+                        (nil? st)
+                        (ui/notification/send :warn (string "Path does not exist: " full))
+                        (= (st :mode) :directory)
+                        (open/resolve full {:kind :image})
+                        (and (= (st :mode) :file) (image-viewer/local-ext? full))
+                        (do (completion/record-usage "image-file" full)
+                            (image-viewer/picker-open-image full))
+                        :else
+                        (ui/notification/send :warn (string "Not an image: " full))))))}))
 
 (defcmd image/picker "Open image file/folder picker" [&opt start-dir]
   (image-viewer/picker-open (image-viewer/picker-start-dir start-dir)))

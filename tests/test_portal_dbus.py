@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """Isolated D-Bus portal simulation tests for verso (Tier 1 Desktop, Tier 2 dfiles/NixOS, Tier 3 in-app fallback)."""
 
+import base64
+import glob
+import json
 import os
+import re
 import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlparse
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 BIN = ROOT_DIR / "build" / "verso"
@@ -174,12 +182,27 @@ int main(int argc, char **argv) {
 """
 
 
+def pkg_config_gio(flag: str) -> list[str]:
+    """Resolve gio-2.0 flags; fall back to the Nix dev output outside `nix develop`."""
+    try:
+        return subprocess.check_output(
+            ["pkg-config", flag, "gio-2.0"], text=True, stderr=subprocess.DEVNULL
+        ).split()
+    except subprocess.CalledProcessError:
+        pcs = sorted(glob.glob("/nix/store/*/lib/pkgconfig/gio-2.0.pc"))
+        if not pcs:
+            raise
+        env = os.environ.copy()
+        env["PKG_CONFIG_PATH"] = str(Path(pcs[0]).parent)
+        return subprocess.check_output(["pkg-config", flag, "gio-2.0"], text=True, env=env).split()
+
+
 def compile_mock(tmp_dir: Path) -> Path:
     src = tmp_dir / "mock_portal.c"
     exe = tmp_dir / "mock_portal"
     src.write_text(MOCK_PORTAL_C)
-    cflags = subprocess.check_output(["pkg-config", "--cflags", "gio-2.0"], text=True).split()
-    libs = subprocess.check_output(["pkg-config", "--libs", "gio-2.0"], text=True).split()
+    cflags = pkg_config_gio("--cflags")
+    libs = pkg_config_gio("--libs")
     subprocess.check_call(["cc", "-O2", str(src), "-o", str(exe), *cflags, *libs])
     return exe
 
@@ -258,6 +281,182 @@ def wait_val(sock: Path, expr: str, pred, env: dict, timeout: float = 5.0) -> st
     raise AssertionError(f"Timed out polling `{expr}`, last={last!r}")
 
 
+def wait_for(pred, timeout: float = 10.0) -> bool:
+    """Poll a local (filesystem) condition, e.g. an async download finishing."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return bool(pred())
+
+
+def yomitan_counts(sock: Path, env: dict) -> tuple[int, int]:
+    """Read the same yomitan_dicts / yomitan_terms tables as the core tests."""
+    expr = (
+        "(let [r (first (db/sql/query "
+        '"SELECT (SELECT COUNT(*) FROM yomitan_dicts) AS dicts, (SELECT COUNT(*) FROM yomitan_terms) AS terms;"))] '
+        "[(get r :dicts) (get r :terms)])"
+    )
+    nums = [int(n) for n in re.findall(r"-?\d+", ctl(sock, expr, env))]
+    assert len(nums) == 2, f"Unexpected yomitan count result: {nums!r}"
+    return nums[0], nums[1]
+
+
+def test_yomitan_import_file(sock: Path, env: dict, tmp_dir: Path, mock_exe: Path) -> None:
+    """`yomitan/import-file` must fetch the chosen .zip via the Tier-1 portal and import it."""
+    zip_path = (FIXTURES / "yomitan_sample.zip").resolve()
+    assert zip_path.is_file(), f"Missing fixture {zip_path}"
+    ctl(sock, f'(do (set-opt :yomitan/dict-dir "{tmp_dir / "yomitan-dicts"}") true)', env)
+    before = yomitan_counts(sock, env)
+
+    # The very same mock used by Tier 1, now pointing at the Yomitan dictionary.
+    mock_proc = start_mock(mock_exe, "desktop", "org.freedesktop.portal.Desktop", zip_path.as_uri(), env)
+    try:
+        ctl(sock, '(commands/run "yomitan/import-file")', env)
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            if yomitan_counts(sock, env)[1] > before[1]:
+                break
+            time.sleep(0.1)
+    finally:
+        terminate_process(mock_proc)
+
+    after = yomitan_counts(sock, env)
+    assert after[0] > before[0] and after[1] > before[1], (
+        f"yomitan/import-file did not populate the DB: before={before} after={after}"
+    )
+    assert int(ctl(sock, '(length (yomitan/lookup "computer"))', env)) > 0, (
+        "Imported Yomitan dictionary is not searchable"
+    )
+    print(
+        f"[PASS] yomitan/import-file: Tier-1 portal returned {zip_path.name}; "
+        f"yomitan_dicts {before[0]}->{after[0]}, yomitan_terms {before[1]}->{after[1]}"
+    )
+
+
+class ComixMockHandler(BaseHTTPRequestHandler):
+    """Loopback stand-in for the signed comix.to API plus one page image."""
+
+    def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler API
+        url = urlparse(self.path)
+        if url.path.startswith("/api/v1/chapters/"):
+            cid = url.path.rsplit("/", 1)[-1]
+            body = json.dumps(
+                {
+                    "status": "ok",
+                    "result": {
+                        "id": cid,
+                        "number": "1",
+                        "pages": {"items": [{"url": self.server.page_url}]},
+                    },
+                }
+            ).encode()
+            self.reply(200, "application/json", body)
+        elif url.path == "/page/0001.png":
+            self.reply(200, "image/png", (FIXTURES / "sample.png").read_bytes())
+        else:
+            self.reply(404, "text/plain", b"not found")
+
+    def reply(self, status: int, content_type: str, body: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):  # quiet: async curl retries would spam stderr
+        pass
+
+
+def test_comix_commands(sock: Path, env: dict, tmp_dir: Path, cfg_home: Path, server) -> None:
+    """`comix/download-only` saves a CBZ without opening it; `comix/open-url` opens one.
+
+    The runtime copy used by the daemon has comix's site origin redirected to
+    `server`, so all real signing / API / batch / zip code paths still run.
+    """
+    api_base = f"http://127.0.0.1:{server.server_port}/api/v1"
+    assert api_base in ctl(sock, "comix/api-base", env), "comix API mock was not installed"
+
+    # Seed the site-derived key via its normal cache file so no live bundle
+    # fetch is needed; request signing / response handling is the real code.
+    key_dir = cfg_home / ".cache" / "verso" / "comix"
+    key_dir.mkdir(parents=True, exist_ok=True)
+    (key_dir / "key-cache.json").write_text(
+        json.dumps({"key": base64.b64encode(bytes(1088)).decode(), "kid": "mock-kid"})
+    )
+    download_dir = tmp_dir / "comix-downloads"
+    cache_dir = tmp_dir / "comix-cache"
+    download_dir.mkdir(exist_ok=True)
+    cache_dir.mkdir(exist_ok=True)
+    ctl(sock, f'(do (set-opt :comix/download-dir "{download_dir}") '
+               f'(set-opt :comix/cache-dir "{cache_dir}") '
+               "(set-opt :comix/parallelism 1) (set-opt :comix/retries 0) true)", env)
+
+    # --- comix/download-only: picker -> chapter id -> saved CBZ, no buffer ---
+    bids_before = ctl(sock, "(buf/lifecycle/list)", env)
+    ctl(sock, '(commands/run "comix/download-only")', env)
+    wait_val(sock, "(overlay/state/open?)", lambda s: s == "true", env, timeout=3.0)
+    ctl(sock, '(do (overlay/entry/text-set "12345") (overlay/selection/activate) true)', env)
+    saved_cbz = download_dir / "chapter_12345_1.cbz"
+    assert wait_for(lambda: saved_cbz.is_file() and saved_cbz.stat().st_size > 0, timeout=12.0), (
+        f"comix/download-only did not create {saved_cbz}"
+    )
+    with zipfile.ZipFile(saved_cbz) as archive:
+        assert "0001.png" in archive.namelist(), f"Unexpected CBZ contents: {archive.namelist()}"
+    assert ctl(sock, "(buf/lifecycle/list)", env) == bids_before, (
+        "comix/download-only opened a document buffer"
+    )
+    assert not list(cache_dir.glob("*.cbz")), "comix/download-only wrote to the cache/open path"
+    print(f"[PASS] comix/download-only: saved {saved_cbz.name} with no document buffer")
+
+    # --- comix/open-url: URL -> chapter id -> cached CBZ opened in a buffer ---
+    bids_before = ctl(sock, "(buf/lifecycle/list)", env)
+    ctl(sock, '(commands/run "comix/open-url")', env)
+    wait_val(sock, "(overlay/state/open?)", lambda s: s == "true", env, timeout=3.0)
+    ctl(sock, '(do (overlay/entry/text-set "https://comix.to/title/demo/67890-chapter") '
+               "(overlay/selection/activate) true)", env)
+    opened_cbz = cache_dir / "chapter_67890_1.cbz"
+    assert wait_for(lambda: opened_cbz.is_file() and opened_cbz.stat().st_size > 0, timeout=12.0), (
+        f"comix/open-url did not create {opened_cbz}"
+    )
+    bids_after = ctl(sock, "(buf/lifecycle/list)", env)
+    assert bids_after != bids_before, "comix/open-url did not open the downloaded CBZ"
+    # Buffer titles drop the extension; the CBZ basename is still distinctive.
+    assert "chapter_67890_1" in ctl(sock, "(string/join "
+                                        "(map |(string (buf/state/title $)) (buf/lifecycle/list)) \",\")", env), (
+        "No buffer titled for the chapter opened by comix/open-url"
+    )
+    print(f"[PASS] comix/open-url: opened {opened_cbz.name} in a document buffer")
+
+
+def make_comix_mock_runtime(tmp_dir: Path, port: int) -> Path:
+    """Copy the runtime with only comix's site URLs pointed at the loopback mock.
+
+    Janet `def` constants are baked into compiled closures, so re-defining them
+    from an IPC `-e` expression cannot redirect the already-loaded plugin.
+    """
+    runtime = tmp_dir / "runtime-comix-mock"
+    shutil.copytree(ROOT_DIR / "runtime", runtime)
+    src = runtime / "plugins" / "comix.janet"
+    text = src.read_text()
+    text, n_api = re.subn(
+        r'\(def comix/api-base "[^"]+"\)',
+        f'(def comix/api-base "http://127.0.0.1:{port}/api/v1")',
+        text,
+        count=1,
+    )
+    text, n_site = re.subn(
+        r'\(def comix/site-base "[^"]+"\)',
+        f'(def comix/site-base "http://127.0.0.1:{port}")',
+        text,
+        count=1,
+    )
+    assert n_api == 1 and n_site == 1, "comix.janet site constants not found (runtime layout changed)"
+    src.write_text(text)
+    return runtime
+
+
 def main():
     if not BIN.exists():
         raise FileNotFoundError(f"Missing binary {BIN}")
@@ -265,6 +464,8 @@ def main():
     dbus_proc = None
     daemon_proc = None
     mock_proc = None
+    comix_server = None
+    comix_thread = None
     try:
         dbus_sock = tmp_dir / "dbus.sock"
         dbus_addr = f"unix:path={dbus_sock}"
@@ -309,9 +510,17 @@ def main():
         env["XDG_CONFIG_HOME"] = str(cfg_home)
         env["XDG_CACHE_HOME"] = str(tmp_dir / "cache")
         env["XDG_DATA_HOME"] = str(tmp_dir / "data")
+        env["HOME"] = str(cfg_home)  # isolate plugin key caches (e.g. comix.to)
         env["VERSO_DB_PATH"] = str(tmp_dir / "portal.db")
-        env["VERSO_RUNTIME_DIR"] = str(ROOT_DIR / "runtime")
         env["VERSO_NO_AUTO_DOWNLOAD"] = "1"
+
+        # Loopback comix.to mock, live before the daemon loads the plugin.
+        comix_server = ThreadingHTTPServer(("127.0.0.1", 0), ComixMockHandler)
+        comix_server.page_url = f"http://127.0.0.1:{comix_server.server_port}/page/0001.png"
+        comix_server.daemon_threads = True
+        comix_thread = threading.Thread(target=comix_server.serve_forever, daemon=True)
+        comix_thread.start()
+        env["VERSO_RUNTIME_DIR"] = str(make_comix_mock_runtime(tmp_dir, comix_server.server_port))
 
         mock_exe = compile_mock(tmp_dir)
         verso_sock = tmp_dir / "verso.sock"
@@ -382,6 +591,11 @@ def main():
         ctl(verso_sock, "(overlay/session/close)", env)
         print("[PASS] Portal Tier 3: Zero portals available -> file/open-portal command falls back to internal file/open-browser picker")
 
+        # Audit-uncovered commands that naturally depend on the mocked portal / HTTP surface.
+        time.sleep(0.1)  # let Tier-2's dbus name go before re-using the Tier-1 mock
+        test_yomitan_import_file(verso_sock, env, tmp_dir, mock_exe)
+        test_comix_commands(verso_sock, env, tmp_dir, cfg_home, comix_server)
+
         ctl(verso_sock, "(ipc/daemon/quit)", env)
         daemon_proc.wait(timeout=5)
         daemon_proc = None
@@ -389,6 +603,11 @@ def main():
     finally:
         terminate_process(mock_proc, kill=True)
         terminate_process(daemon_proc, kill=True)
+        if comix_server is not None:
+            comix_server.shutdown()
+            comix_server.server_close()
+        if comix_thread is not None:
+            comix_thread.join(timeout=2)
         terminate_process(dbus_proc)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

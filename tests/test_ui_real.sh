@@ -429,6 +429,23 @@ key Escape
 assert_true '(not (mode/active? (buf/focus/current) :insert-mode))' "ESC left insert after completion"
 note "[PASS] REPL: insert/normal, text entry, 0/\$/w/b/h/l, j/k history, doc/ completion TAB/RET/ESC"
 
+# NEW: REPL VISUAL modeline badge, observed through the :filter-modeline
+# capture hook installed at startup. The two real v keys are delivered by the
+# shared tight focus-and-key handoff; the badge must appear in the captured
+# segment, not merely as a mode flag.
+REPL_BID=$(ev '(buf/focus/current)')
+ev '(hook/run :on-header-refresh)' >/dev/null
+assert_true '(nil? (string/find "VISUAL" (get ui-real-modeline :left)))' "REPL normal modeline has no VISUAL badge"
+keyseq "v, v (REPL VISUAL for modeline badge)"
+enter_visual "$REPL_BID" "REPL modeline" "(or (mode/active? $REPL_BID :visual-mode) (mode/active? $REPL_BID :repl-visual-mode))"
+assert_true '(not (nil? (string/find "VISUAL" (get ui-real-modeline :left))))' "captured REPL modeline contains VISUAL"
+note "MODELINE REPL visual: $(ev '(get ui-real-modeline :left)')"
+snap repl_06_visual_modeline
+keyseq "v (exit REPL VISUAL after modeline check)"
+visual_key_until "(and (not (mode/active? $REPL_BID :visual-mode))
+                        (not (mode/active? $REPL_BID :repl-visual-mode))
+                        (not (mode/active? $REPL_BID :caret-mode)))" "v exited REPL VISUAL" v "$REPL_BID"
+
 # ---------------------------------------------------------------------------
 # 4. Library, gallery and image viewer
 # ---------------------------------------------------------------------------
@@ -506,6 +523,9 @@ if [[ -d "$WALL_DIR" ]]; then
     wait_state '(= (buf/state/type (buf/focus/current)) :grid)' "gallery buffer focused"
     assert_true '(mode/active? (buf/focus/current) :gallery-mode)' "gallery-mode active"
     snap gallery_01_grid
+    # NEW: baseline before gallery VISUAL (the badge must be absent here).
+    ev '(hook/run :on-header-refresh)' >/dev/null
+    assert_true '(nil? (string/find "VISUAL" (get ui-real-modeline :left)))' "gallery normal modeline has no VISUAL badge"
 
     keyseq "g (gallery grid/list layout toggle)"
     assert_true '(= image-viewer/gallery-layout :grid)' "gallery starts in grid layout"
@@ -522,6 +542,9 @@ if [[ -d "$WALL_DIR" ]]; then
     keyseq "v, v (gallery CARET then VISUAL)"
     enter_visual "image-viewer/gallery-bid" "gallery"
     assert_true '(selection/active? :gallery image-viewer/gallery-bid)' "gallery selection domain active"
+    # NEW: gallery VISUAL badge, read back from the captured modeline segments.
+    assert_true '(not (nil? (string/find "VISUAL" (get ui-real-modeline :left))))' "captured gallery modeline contains VISUAL"
+    note "MODELINE gallery visual: $(ev '(get ui-real-modeline :left)')"
     snap gallery_03_visual
     keyseq "l (extend gallery VISUAL), y (yank paths)"
     key l
@@ -656,4 +679,5 @@ note "[PASS] Window placement/resize: geometry and screenshot dimensions verifie
 echo "[PASS] UI REAL-INPUT HARNESS COMPLETE"
 echo "SCREENSHOTS=$SHOT_COUNT DIR=$SHOT_DIR"
 echo "WPTYPE_KEYS=$KEY_COUNT"
+echo "REAL_WTYPE_COVERAGE=repl-VISUAL-modeline-badge,gallery-VISUAL-modeline-badge"
 exit 0

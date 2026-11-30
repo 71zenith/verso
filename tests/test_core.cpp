@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -970,6 +971,330 @@ void test_audio_proc_and_tts() {
     std::cout << "[PASS] miniaudio engine (load/seek/speed/state), proc/lines/spawn JSONL & TTS runtime\n";
 }
 
+// Janet resolves `def` globals (including registered cfuns) at compile time and
+// inlines their values. The five defcmds under test are compiled by vm.load_runtime(),
+// so the frame/portal/overlay primitives they call must be swapped out for mocks
+// BEFORE the runtime is loaded. The mocks stay inert until test/mock-active is set
+// by the behavioral test below, preserving every other test's original behavior.
+void install_defcmd_mocks() {
+    auto &vm = lr::JanetVm::instance();
+    Janet out = janet_wrap_nil();
+    std::string err;
+    // Each form must be top-level: def/var inside a (do ...) compile as locals,
+    // not globals, and would not be visible to the runtime modules below.
+    CHECK(vm.eval_string(
+        "(var test/mock-active false)\n"
+        "(var test/bid nil)\n"
+        "(var test/dh nil)\n"
+        "(var test/fake-fid 1)\n"
+        "(var test/fake-pid 1)\n"
+        "(var test/overlay-select nil)\n"
+        "(var test/portal-path nil)\n"
+        "(defn test/mock-frame-current [] (when test/mock-active test/fake-fid))\n"
+        "(defn test/mock-focus-pane [_fid] (when test/mock-active test/fake-pid))\n"
+        "(defn test/mock-pane-buffer [_pid] (when test/mock-active test/bid))\n"
+        "(defn test/mock-overlay-open [opts] "
+        "  (when test/mock-active "
+        "    (when-let [f (get opts :on-select)] (f test/overlay-select))) "
+        "  true)\n"
+        "(defn test/mock-portal-open [_opts cb] "
+        "  (when test/mock-active (cb @[test/portal-path])) "
+        "  true)\n"
+        "(def mock-env (curenv))\n"
+        "(put mock-env 'frame/window/current @{:value test/mock-frame-current})\n"
+        "(put mock-env 'frame/focus/pane @{:value test/mock-focus-pane})\n"
+        "(put mock-env 'pane/buffer/get @{:value test/mock-pane-buffer})\n"
+        "(put mock-env 'overlay/session/open @{:value test/mock-overlay-open})\n"
+        "(put mock-env 'portal/file/open @{:value test/mock-portal-open})\n"
+        "true",
+        "<install-defcmd-mocks>", &out, &err));
+    CHECK(janet_truthy(out));
+}
+
+// Permanent behavioral coverage for the five defcmds that previously appeared
+// only in the IPC e2e skip list: tts/bake-book, tts/clear, tts/export,
+// tts/recast and yomitan/import-file. Everything is driven through
+// (commands/run "<name>") with Janet-visible assertions on the real SQLite
+// tables / exported files, exactly as the requirement enumerates.
+void test_defcmd_behavior(const std::filesystem::path &tmp_dir) {
+    auto &vm = lr::JanetVm::instance();
+    std::string err;
+    Janet out = janet_wrap_nil();
+
+    const std::string fixture_dir = VERSO_FIXTURES_DIR;
+    const std::string pdf = fixture_dir + "/sample.pdf";
+    const std::string zip = fixture_dir + "/yomitan_sample.zip";
+    const std::string baker = (tmp_dir / "mock_baker.py").string();
+    const std::string audio_dir = (tmp_dir / "tts_audio").string();
+    const std::string export_dir = (tmp_dir / "tts_export").string();
+    const std::string cast_json = (tmp_dir / "recast_cast.json").string();
+
+    // Record the env vars before overriding so a mid-test CHECK throw restores
+    // the originals. The child Python baker inherits them.
+    ScopedEnv fixtures_env("VERSO_FIXTURES_DIR");
+    ScopedEnv export_env("VERSO_TTS_EXPORT_DIR");
+    ScopedEnv cast_env("VERSO_TTS_CAST_JSON");
+    ::setenv("VERSO_FIXTURES_DIR", fixture_dir.c_str(), 1);
+    ::setenv("VERSO_TTS_EXPORT_DIR", export_dir.c_str(), 1);
+    ::setenv("VERSO_TTS_CAST_JSON", cast_json.c_str(), 1);
+
+    // One mock baker covers manifest-mode baking plus the four CLI subcommands
+    // used by the defcmds (clear / export / recast). It is the same shape as the
+    // mock baker in test_ipc_e2e.sh, adapted for the headless unit-test VM.
+    {
+        std::ofstream ofs(baker);
+        CHECK(ofs.is_open());
+        ofs << R"PY(#!/usr/bin/env python3
+import json, os, shutil, sqlite3, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+fixtures = os.environ.get("VERSO_FIXTURES_DIR", "")
+db = None
+if "--database" in args:
+    db = args[args.index("--database") + 1]
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+if "--manifest" in args:
+    manifest = Path(args[args.index("--manifest") + 1])
+    out_dir = Path(args[args.index("--output-dir") + 1])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    m = json.loads(manifest.read_text(encoding="utf-8"))
+    ch = int(m["chapter_idx"])
+    audio = out_dir / ("ch_%d.wav" % ch)
+    shutil.copyfile(os.path.join(fixtures, "silent_1s.wav"), str(audio))
+    words = []
+    for i, w in enumerate(m["words"][:5]):
+        words.append({
+            "start_ms": i * 180,
+            "end_ms": (i + 1) * 180,
+            "page": w["page"],
+            "word_idx": w["idx"],
+            "speaker": "Alice" if i > 0 else "Narrator",
+            "bboxes": w["bboxes"],
+        })
+    aligned = {
+        "doc_hash": m["doc_hash"],
+        "chapter_idx": ch,
+        "audio_path": str(audio),
+        "duration_ms": 1000,
+        "engine": m["config"]["engine"],
+        "cast": [
+            {"speaker": "Narrator", "aliases": [], "voice_id": "alba", "speed": 1.0, "color_hex": "#5fafff", "locked": False},
+            {"speaker": "Alice", "aliases": ["Ali"], "voice_id": "fantine", "speed": 1.0, "color_hex": "#00afaf", "locked": False},
+        ],
+        "words": words,
+    }
+    ap = out_dir / ("ch_%d.aligned.json" % ch)
+    ap.write_text(json.dumps(aligned), encoding="utf-8")
+    emit({"type": "done", "audio_path": str(audio), "aligned_path": str(ap),
+          "duration_ms": 1000, "cast": aligned["cast"]})
+    sys.exit(0)
+
+cmd = args[0] if args else ""
+
+if cmd == "clear":
+    if db:
+        con = sqlite3.connect(db)
+        con.execute("DELETE FROM tts_chapters")
+        con.execute("DELETE FROM tts_words")
+        con.commit()
+        con.close()
+    emit({"type": "done", "cleared": True})
+    sys.exit(0)
+
+if cmd == "export":
+    dest = Path(args[2])
+    dest.mkdir(parents=True, exist_ok=True)
+    out = dest / "00 - Baked Chapter.flac"
+    shutil.copyfile(os.path.join(fixtures, "silent_1s.wav"), str(out))
+    emit({"type": "done", "file": str(out)})
+    sys.exit(0)
+
+if cmd == "recast":
+    voice = args[args.index("--voice") + 1] if "--voice" in args else ""
+    cast_rows = []
+    if db:
+        try:
+            con = sqlite3.connect(db)
+            cast_rows = [{"speaker": r[0], "voice_id": r[1]}
+                         for r in con.execute("SELECT speaker, voice_id FROM tts_cast")]
+            con.close()
+        except Exception:
+            pass
+    payload = {"voice": voice, "cast": cast_rows}
+    Path(os.environ["VERSO_TTS_CAST_JSON"]).write_text(json.dumps(payload), encoding="utf-8")
+    emit({"type": "done", "cast": payload})
+    sys.exit(0)
+
+emit({"type": "done"})
+)PY";
+    }
+    CHECK(::chmod(baker.c_str(), 0755) == 0);
+
+    const std::string db_path = lr::Database::instance().current_path().string();
+
+    // Activate the mocks and open a real document buffer that tts/current-chapter-idx,
+    // tts/doc-file-path and tts/chapter-ranges all read through cur-buf.
+    eval_ok(vm,
+        "(do "
+        "  (set test/mock-active true) "
+        "  (set test/bid (doc/lifecycle/open \"" + pdf + "\")) "
+        "  (set test/dh (storage/doc-hash test/bid)) "
+        "  (set-opt :tts/baker-cmd \"" + baker + "\") "
+        "  (set-opt :tts/audio-dir \"" + audio_dir + "\") "
+        "  (set-opt :tts/db-path \"" + db_path + "\") "
+        "  true)",
+        "<defcmd-setup>", err);
+
+    // tts/state :bake-proc-id is cleared by proc/lines/spawn's :on-done; waiting
+    // for it prevents a later command from being skipped as "already running".
+    auto wait_baker_idle = [&]() {
+        pump_until([&]() {
+            Janet o = janet_wrap_nil();
+            std::string e;
+            bool ok = vm.eval_string("(nil? (tts/state :bake-proc-id))", "<baker-idle>", &o, &e, false);
+            return ok && janet_truthy(o);
+        }, 15000);
+    };
+    auto chapters_for_hash = [&](int expected) {
+        pump_until([&]() {
+            Janet o = janet_wrap_nil();
+            std::string e;
+            bool ok = vm.eval_string(
+                "(= (length (db/sql/query \"SELECT chapter_idx FROM tts_chapters WHERE doc_hash=?1;\" @[test/dh])) "
+                + std::to_string(expected) + ")",
+                "<chapter-poll>", &o, &e, false);
+            return ok && janet_truthy(o);
+        }, 15000);
+    };
+
+    // 1. tts/bake-book: run via commands/run, poll, assert chapters > 0 and
+    //    that every baked chapter row carries a non-empty audio_path.
+    wait_baker_idle();
+    eval_ok(vm, "(commands/run \"tts/bake-book\")", "<bake-book>", err);
+    pump_until([&]() {
+        Janet o = janet_wrap_nil();
+        std::string e;
+        bool ok = vm.eval_string(
+            "(> (length (db/sql/query \"SELECT chapter_idx FROM tts_chapters WHERE doc_hash=?1;\" @[test/dh])) 0)",
+            "<bake-poll>", &o, &e, false);
+        return ok && janet_truthy(o);
+    }, 15000);
+    eval_ok(vm,
+        "(do "
+        "  (assert (> (((db/sql/query \"SELECT count(*) AS cnt FROM tts_chapters WHERE doc_hash=?1;\" @[test/dh]) 0) :cnt) 0)) "
+        "  (def rows (db/sql/query \"SELECT chapter_idx, audio_path FROM tts_chapters WHERE doc_hash=?1 ORDER BY chapter_idx;\" @[test/dh])) "
+        "  (assert (> (length rows) 0)) "
+        "  (each r rows (assert (not (empty? (or (r :audio_path) \"\"))))) "
+        "  true)",
+        "<bake-book-verify>", err);
+
+    // 3. tts/export: select the temp export dir through the mocked overlay,
+    //    then assert a non-empty exported file was produced by the baker.
+    wait_baker_idle();
+    eval_ok(vm,
+        "(do (set test/overlay-select \"" + export_dir + "\") "
+        "    (commands/run \"tts/export\") true)",
+        "<export>", err);
+    pump_until([&]() {
+        if (!std::filesystem::exists(export_dir)) return false;
+        std::error_code ec;
+        for (const auto &e : std::filesystem::directory_iterator(export_dir, ec)) {
+            if (e.is_regular_file() && e.file_size() > 0) return true;
+        }
+        return false;
+    }, 15000);
+    {
+        bool saw_file = false;
+        std::error_code ec;
+        for (const auto &e : std::filesystem::directory_iterator(export_dir, ec)) {
+            if (e.is_regular_file()) {
+                CHECK(e.file_size() > 0);
+                saw_file = true;
+            }
+        }
+        CHECK(saw_file);
+    }
+
+    // 2. tts/clear: after the bake above confirmed chapters > 0, select "yes"
+    //    through the mocked confirmation overlay and assert chapters == 0.
+    wait_baker_idle();
+    eval_ok(vm,
+        "(do (assert (> (length (db/sql/query \"SELECT chapter_idx FROM tts_chapters WHERE doc_hash=?1;\" @[test/dh])) 0)) "
+        "    (set test/overlay-select \"yes\") "
+        "    (commands/run \"tts/clear\") true)",
+        "<clear>", err);
+    chapters_for_hash(0);
+    eval_ok(vm,
+        "(do "
+        "  (assert (= (((db/sql/query \"SELECT count(*) AS cnt FROM tts_chapters WHERE doc_hash=?1;\" @[test/dh]) 0) :cnt) 0)) "
+        "  true)",
+        "<clear-verify>", err);
+
+    // 4. tts/recast: seed a distinctive voice in tts_cast, point the narrator
+    //    option at it, run the command, and assert the baker's cast.json contains
+    //    the seeded voice (both via --voice propagation and the DB read).
+    wait_baker_idle();
+    eval_ok(vm,
+        "(do "
+        "  (db/sql/exec \"INSERT OR REPLACE INTO tts_cast (doc_hash, speaker, aliases_json, voice_id, speed, color_hex, locked) "
+        "                 VALUES (?1, 'SeededSpeaker', '[]', 'seeded-voice-recast', 1.0, '#ff0000', 1);\" @[test/dh]) "
+        "  (set-opt :tts/narrator-voice \"seeded-voice-recast\") "
+        "  (commands/run \"tts/recast\") "
+        "  true)",
+        "<recast>", err);
+    pump_until([&]() { return std::filesystem::exists(cast_json); }, 15000);
+    eval_ok(vm,
+        "(do "
+        "  (def cast-txt (slurp \"" + cast_json + "\")) "
+        "  (def castj (json/value/decode cast-txt)) "
+        "  (assert (= (get castj :voice) \"seeded-voice-recast\")) "
+        "  (assert (not (nil? (string/find \"seeded-voice-recast\" cast-txt)))) "
+        "  (assert (some |(= (get $ :voice_id) \"seeded-voice-recast\") (get castj :cast))) "
+        "  (def seeded (db/sql/query \"SELECT voice_id FROM tts_cast WHERE doc_hash=?1 AND speaker='SeededSpeaker';\" @[test/dh])) "
+        "  (assert (= ((seeded 0) :voice_id) \"seeded-voice-recast\")) "
+        "  true)",
+        "<recast-verify>", err);
+
+    // 5. yomitan/import-file: clear the dictionary tables first so the count is
+    //    meaningful, mock the native portal picker with the fixture zip, run the
+    //    command, and assert yomitan_terms is repopulated (same table as the
+    //    existing streaming/Yomitan test).
+    eval_ok(vm,
+        "(do "
+        "  (db/sql/exec \"DELETE FROM yomitan_terms;\") "
+        "  (db/sql/exec \"DELETE FROM yomitan_meta;\") "
+        "  (db/sql/exec \"DELETE FROM yomitan_dicts;\") "
+        "  (yomitan/invalidate-cache) "
+        "  (set test/portal-path \"" + zip + "\") "
+        "  (commands/run \"yomitan/import-file\") "
+        "  true)",
+        "<yomitan-import>", err);
+    pump_until([&]() {
+        Janet o = janet_wrap_nil();
+        std::string e;
+        bool ok = vm.eval_string(
+            "(> (((db/sql/query \"SELECT count(*) AS cnt FROM yomitan_terms;\") 0) :cnt) 0)",
+            "<yomitan-poll>", &o, &e, false);
+        return ok && janet_truthy(o);
+    }, 15000);
+    eval_ok(vm,
+        "(do "
+        "  (assert (> (((db/sql/query \"SELECT count(*) AS cnt FROM yomitan_terms;\") 0) :cnt) 0)) "
+        "  (assert (> (length (yomitan/lookup \"食べて\")) 0)) "
+        "  true)",
+        "<yomitan-import-verify>", err);
+
+    // Leave the VM in its original state for shutdown hooks.
+    eval_ok(vm, "(do (set test/mock-active false) true)", "<defcmd-teardown>", err);
+
+    std::cout << "[PASS] defcmd behavior: tts/bake-book, tts/clear, tts/export, tts/recast, yomitan/import-file\n";
+}
+
 } // namespace
 
 int main() {
@@ -993,6 +1318,7 @@ int main() {
     int rc = 0;
     try {
         test_janet_vm_gc_and_pcall();
+        install_defcmd_mocks(); // must precede load_runtime so plugins compile against the mocks
         test_orderless_json_crypto();
         test_sqlite_wal_fts5(tmp_dir);
         test_mupdf_pdf_epub_and_render_region(tmp_dir);
@@ -1002,6 +1328,7 @@ int main() {
         test_streaming_http_and_yomitan_auto_download(tmp_dir);
         test_discord_rpc_mock(tmp_dir);
         test_audio_proc_and_tts();
+        test_defcmd_behavior(tmp_dir);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         rc = 1;

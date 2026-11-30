@@ -2113,6 +2113,624 @@ test "$LOG_VISUAL" = "true"
 echo "[PASS] 14f logs: v->CARET->:visual-mode, h/j/k/l move :log line index, y copies selected lines, ESC clears both"
 echo "[PASS] 14 VISUAL mode verified in all six buffer types"
 
+# 15. Permanent IPC regressions for the eight audited fixes that previously had
+# only ad-hoc smoke coverage. Every assertion is key-driven through the real
+# input router (dispatch-key / test/input/key) and reads back real daemon state.
+echo "[INFO] 15. Deterministic IPC regressions for audited selection/picker/clipboard fixes"
+
+# 15a (H1). REPL C-c in VISUAL copies ONLY the highlighted slice, exits VISUAL
+# and clears the :repl selection (generic copy dispatch, not the legacy path).
+reset_visual_state
+REPL_C_C=$(E '(do
+  (def fid (frame/window/current))
+  (defn repl-open? []
+    (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) "*REPL*"))
+          (frame/layout/panes fid)))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (when (repl-open?) (repl/toggle fid))
+  (repl/toggle fid)
+  (assert (test/repl/text fid "abcdefghij"))
+  (assert (test/input/key fid "ESC"))
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (= (buf/state/title bid) "*REPL*"))
+  (each m [:caret-mode :visual-mode :repl-visual-mode]
+    (when (mode/active? bid m) (mode/disable bid m)))
+  (each d [:repl :caret] (selection/clear d bid))
+  (assert (dispatch-key fid "v"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (not (mode/active? bid :repl-visual-mode)))
+  (assert (dispatch-key fid "v"))
+  (assert (mode/active? bid :repl-visual-mode))
+  (assert (selection/active? :repl bid))
+  (assert (dispatch-key fid "h"))
+  (assert (dispatch-key fid "h"))
+  (assert (dispatch-key fid "h"))
+  (def rng (selection/range :repl bid))
+  (assert (= (rng :start) 7) (string "REPL C-c range start=" (string (rng :start))))
+  (assert (= (rng :end) 10) (string "REPL C-c range end=" (string (rng :end))))
+  (input/clipboard/set "SENTINEL-REPL-C-C")
+  (assert (dispatch-key fid "C-c"))
+  (assert (= (input/clipboard/get) "hij")
+          (string "REPL C-c copied " (string (input/clipboard/get))))
+  (assert (not= (input/clipboard/get) "SENTINEL-REPL-C-C"))
+  (assert (not (mode/active? bid :repl-visual-mode)) "REPL C-c left :repl-visual-mode active")
+  (assert (not (mode/active? bid :caret-mode)))
+  (assert (nil? (selection/state :repl bid)) "REPL C-c left a :repl selection")
+  (repl/toggle fid)
+  true)')
+test "$REPL_C_C" = "true"
+echo "[PASS] 15a H1: REPL C-c in VISUAL copies selected chars (hij), exits :repl-visual-mode and clears :repl"
+
+# 15b (H2). Image-canvas VISUAL yanks the [0,1] path range, not just the point.
+IMG_CANVAS_DIR="$TMP_ROOT/image-canvas-range"
+mkdir -p "$IMG_CANVAS_DIR"
+cp "$FIXTURES/sample.png" "$IMG_CANVAS_DIR/01.png"
+cp "$FIXTURES/ocr_sample.png" "$IMG_CANVAS_DIR/02.jpg"
+cp "$FIXTURES/sample.png" "$IMG_CANVAS_DIR/03.png"
+reset_visual_state
+IMG_CANVAS_RANGE=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (commands/run \"image/close\")
+  (commands/run \"image/viewer-open\" \"$IMG_CANVAS_DIR\")
+  (assert (= (image-viewer/state :total) 3) \"canvas-range fixture did not scan 3 images\")
+  (commands/run \"image/toggle\")
+  (def iid (buf/focus/current))
+  (assert (= (buf/state/type iid) :canvas))
+  (assert (mode/active? iid :image-mode))
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? iid :caret-mode))
+  (assert (not (mode/active? iid :visual-mode)))
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? iid :visual-mode))
+  (assert (selection/active? :image iid))
+  (def r0 (selection/range :image iid))
+  (assert (= (r0 :start) 0))
+  (assert (= (r0 :end) 0))
+  (assert (dispatch-key fid \"l\"))
+  (def r1 (selection/range :image iid))
+  (assert (= (r1 :start) 0) (string \"canvas range start=\" (string (r1 :start))))
+  (assert (= (r1 :end) 1) (string \"canvas range end=\" (string (r1 :end))))
+  (assert (= (image-viewer/state :index) 1))
+  (input/clipboard/set \"SENTINEL-CANVAS-RANGE\")
+  (assert (dispatch-key fid \"y\"))
+  (def cp (input/clipboard/get))
+  (assert (not= cp \"SENTINEL-CANVAS-RANGE\"))
+  (def paths (image-viewer/state :paths))
+  (assert (>= (length paths) 3))
+  (def lines (string/split \"\\n\" cp))
+  (assert (>= (length lines) 2) (string \"canvas y copied \" (string (length lines)) \" path(s)\"))
+  (assert (= (lines 0) (paths 0)) \"canvas range yank missed the first path\")
+  (assert (= (lines 1) (paths 1)) \"canvas range yank missed the second path\")
+  (assert (not (mode/active? iid :visual-mode)))
+  (assert (nil? (selection/state :image iid)))
+  true)")
+test "$IMG_CANVAS_RANGE" = "true"
+echo "[PASS] 15b H2: image canvas VISUAL range [0,1] yanks 2 newline-joined viewer paths"
+
+# 15c (M1). w/b/0/$ move one item/line in BOTH CARET and VISUAL for the two
+# non-document list buffers (library and logs).
+reset_visual_state
+LIB_MOTIONS=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (set-opt :library/path \"$FIXTURES/calibre_mock\")
+  (library/open)
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (= (buf/state/title bid) \"*Library*\"))
+  (assert (> (length library/items) 1) \"library has fewer than 2 items\")
+  (when library/buf-id (list/selection/index library/buf-id 0))
+  (def n (length library/items))
+  # CARET stage: w advances one item, \$ jumps to last, 0 to first, b back one.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (= (selection/cursor :library bid) 0))
+  (assert (dispatch-key fid \"w\"))
+  (assert (= (selection/cursor :library bid) 1) \"library CARET w did not advance one item\")
+  (assert (dispatch-key fid \"\$\"))
+  (assert (= (selection/cursor :library bid) (dec n)) \"library CARET \$ did not jump to last\")
+  (assert (dispatch-key fid \"0\"))
+  (assert (= (selection/cursor :library bid) 0) \"library CARET 0 did not jump to first\")
+  (assert (dispatch-key fid \"w\"))
+  (assert (dispatch-key fid \"b\"))
+  (assert (= (selection/cursor :library bid) 0) \"library CARET b did not move back\")
+  # VISUAL stage: the same word/edge handlers remain active.
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :visual-mode))
+  (assert (dispatch-key fid \"w\"))
+  (assert (= (selection/cursor :library bid) 1) \"library VISUAL w did not advance one item\")
+  (assert (dispatch-key fid \"\$\"))
+  (assert (= (selection/cursor :library bid) (dec n)) \"library VISUAL \$ did not jump to last\")
+  (assert (dispatch-key fid \"0\"))
+  (assert (= (selection/cursor :library bid) 0) \"library VISUAL 0 did not jump to first\")
+  (assert (dispatch-key fid \"w\"))
+  (assert (dispatch-key fid \"b\"))
+  (assert (= (selection/cursor :library bid) 0) \"library VISUAL b did not move back\")
+  (assert (dispatch-key fid \"ESC\"))
+  (assert (not (mode/active? bid :visual-mode)))
+  true)")
+test "$LIB_MOTIONS" = "true"
+
+reset_visual_state
+LOG_MOTIONS=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (log/clear)
+  (log/append :info \"M1-LOG-FIRST\")
+  (log/append :info \"M1-LOG-SECOND\")
+  (log/append :info \"M1-LOG-THIRD\")
+  (log/open)
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (= (buf/state/title bid) \"*Logs*\"))
+  (assert (>= (length log/entries) 3))
+  (def n (length log/entries))
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (= (selection/cursor :log bid) 0))
+  (assert (dispatch-key fid \"w\"))
+  (assert (= (selection/cursor :log bid) 1) \"log CARET w did not advance one line\")
+  (assert (dispatch-key fid \"\$\"))
+  (assert (= (selection/cursor :log bid) (dec n)) \"log CARET \$ did not jump to last\")
+  (assert (dispatch-key fid \"0\"))
+  (assert (= (selection/cursor :log bid) 0) \"log CARET 0 did not jump to first\")
+  (assert (dispatch-key fid \"w\"))
+  (assert (dispatch-key fid \"b\"))
+  (assert (= (selection/cursor :log bid) 0) \"log CARET b did not move back\")
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :visual-mode))
+  (assert (dispatch-key fid \"w\"))
+  (assert (= (selection/cursor :log bid) 1) \"log VISUAL w did not advance one line\")
+  (assert (dispatch-key fid \"\$\"))
+  (assert (= (selection/cursor :log bid) (dec n)) \"log VISUAL \$ did not jump to last\")
+  (assert (dispatch-key fid \"0\"))
+  (assert (= (selection/cursor :log bid) 0) \"log VISUAL 0 did not jump to first\")
+  (assert (dispatch-key fid \"w\"))
+  (assert (dispatch-key fid \"b\"))
+  (assert (= (selection/cursor :log bid) 0) \"log VISUAL b did not move back\")
+  (assert (dispatch-key fid \"ESC\"))
+  (assert (not (mode/active? bid :visual-mode)))
+  true)")
+test "$LOG_MOTIONS" = "true"
+echo "[PASS] 15c M1: w/b/0/\$ move one item/line in library and logs VISUAL and CARET"
+
+# 15d (M2). VISUAL badge reaches the composed modeline left segment for both
+# REPL (:repl-visual-mode) and gallery (:visual-mode). Capture with a late
+# :filter-modeline hook so the image-viewer segment provider has already run.
+E '(upscope
+  (var e2e15-modeline @{})
+  (hook/add :filter-modeline :e2e15-capture
+            (fn [segs fid] (set e2e15-modeline segs) segs) {:priority 90})
+  true)' >/dev/null
+reset_visual_state
+REPL_BADGE=$(E '(do
+  (def fid (frame/window/current))
+  (defn repl-open? []
+    (some (fn [pid] (= (buf/state/title (pane/buffer/get pid)) "*REPL*"))
+          (frame/layout/panes fid)))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (when (repl-open?) (repl/toggle fid))
+  (repl/toggle fid)
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (each m [:caret-mode :visual-mode :repl-visual-mode]
+    (when (mode/active? bid m) (mode/disable bid m)))
+  (each d [:repl :caret] (selection/clear d bid))
+  (assert (dispatch-key fid "v"))
+  (assert (dispatch-key fid "v"))
+  (assert (mode/active? bid :repl-visual-mode))
+  (ui/refresh-chrome fid)
+  (def left (get e2e15-modeline :left))
+  (assert (string? left) "no captured REPL modeline left segment")
+  (assert (not (nil? (string/find "VISUAL" left)))
+          (string "REPL VISUAL badge missing from " (string left)))
+  (assert (dispatch-key fid "v"))
+  (assert (not (mode/active? bid :repl-visual-mode)))
+  (repl/toggle fid)
+  true)')
+test "$REPL_BADGE" = "true"
+
+reset_visual_state
+GALLERY_BADGE=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (commands/run \"image/close\")
+  (commands/run \"image/viewer-open\" \"$IMG_CANVAS_DIR\")
+  (def gid (buf/focus/current))
+  (assert (= (buf/state/type gid) :grid))
+  (assert (mode/active? gid :gallery-mode))
+  (assert (dispatch-key fid \"v\"))
+  (assert (dispatch-key fid \"v\"))
+  (assert (or (mode/active? gid :visual-mode) (mode/active? gid :gallery-visual-mode)))
+  (ui/refresh-chrome fid)
+  (def left (get e2e15-modeline :left))
+  (assert (string? left) \"no captured gallery modeline left segment\")
+  (assert (not (nil? (string/find \"VISUAL\" left)))
+          (string \"gallery VISUAL badge missing from \" (string left)))
+  (assert (dispatch-key fid \"v\"))
+  (assert (not (or (mode/active? gid :visual-mode) (mode/active? gid :gallery-visual-mode))))
+  true)")
+test "$GALLERY_BADGE" = "true"
+echo "[PASS] 15d M2: VISUAL badge appears in captured modeline left segment (REPL + gallery)"
+
+# 15e (M3). C-c in CARET copies the current log line and ends CARET mode.
+reset_visual_state
+CARET_C_C=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (log/clear)
+  (log/append :info \"M3-CARET-LINE\")
+  (log/open)
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (= (buf/state/title bid) \"*Logs*\"))
+  (assert (mode/active? bid :log-mode))
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (not (mode/active? bid :visual-mode)))
+  (assert (= (selection/cursor :log bid) 0))
+  (input/clipboard/set \"SENTINEL-LOG-C-C\")
+  (assert (dispatch-key fid \"C-c\"))
+  (assert (not (mode/active? bid :caret-mode)) \"log C-c left :caret-mode active\")
+  (assert (nil? (selection/state :log bid)) \"log C-c left a :log selection\")
+  (def cp (input/clipboard/get))
+  (assert (not= cp \"SENTINEL-LOG-C-C\"))
+  (assert (not (nil? (string/find \"M3-CARET-LINE\" cp)))
+          (string \"log C-c copied \" (string cp)))
+  true)")
+test "$CARET_C_C" = "true"
+echo "[PASS] 15e M3: C-c in log CARET copies the current line and ends :caret-mode"
+
+# 15f (M4). :on-buf-close cleanup drops canvas/grid viewer state and the
+# cached image buffer id, so a destroyed viewer reports :total 0 and nil bid.
+reset_visual_state
+BUF_CLOSE_CLEAN=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (commands/run \"image/close\")
+  (commands/run \"image/viewer-open\" \"$IMG_CANVAS_DIR\")
+  (commands/run \"image/toggle\")
+  (def iid (buf/focus/current))
+  (assert (= (buf/state/type iid) :canvas))
+  (def bid image-viewer/image-bid)
+  (assert (number? bid) \"no cached image buffer id\")
+  (assert (= bid iid))
+  (assert (> (image-viewer/state :total) 0))
+  (buf/lifecycle/destroy bid)
+  (assert (= (image-viewer/state :total) 0)
+          (string \"stale viewer total=\" (string (image-viewer/state :total))))
+  (assert (= (length (image-viewer/state :paths)) 0))
+  (assert (nil? image-viewer/image-bid) \"stale image-viewer/image-bid after destroy\")
+  (assert (not (find |(= \$ bid) (buf/lifecycle/list))) \"destroyed canvas buffer still alive\")
+  true)")
+test "$BUF_CLOSE_CLEAN" = "true"
+echo "[PASS] 15f M4: on-buf-close clears canvas viewer state (:total 0) and image-viewer/image-bid"
+
+# 15g (M8). Typed picker paths: the picker stays open while a nonexistent
+# absolute path is typed, activation warns in *Logs*, and a fresh picker still
+# opens afterwards. A typed directory in image/picker opens a :grid gallery.
+reset_visual_state
+MISSING_PATH="$TMP_ROOT/e2e15-no-such-book.pdf"
+E '(commands/run "file/picker")' >/dev/null
+wait_overlay_open || { echo "FAIL: file/picker did not open for the typed-path regression"; exit 1; }
+for ch in $(printf '%s' "$MISSING_PATH" | grep -o .); do
+    E "(test/input/key (frame/window/current) \"$ch\")" >/dev/null
+done
+PICKER_TYPED=$(E "(do
+  (assert (overlay/state/open?) \"picker closed while typing an invalid path\")
+  (assert (= (get (overlay/state/get) :mode) :picker))
+  (assert (= (get (overlay/state/get) :query) \"$MISSING_PATH\")
+          (string \"query=\" (string (get (overlay/state/get) :query))))
+  (log/clear)
+  true)")
+test "$PICKER_TYPED" = "true"
+PICKER_WARN=$(E "(do
+  (assert (test/input/key (frame/window/current) \"RET\"))
+  (assert (not (overlay/state/open?)) \"invalid path activation did not close the picker\")
+  (assert (= (get (overlay/state/get) :mode) :none))
+  (def txt (log/get-text))
+  (assert (not (nil? (string/find \"Path does not exist: $MISSING_PATH\" txt)))
+          (string \"missing picker warning in log: \" (string txt)))
+  true)")
+test "$PICKER_WARN" = "true"
+E '(commands/run "file/picker")' >/dev/null
+PICKER_REOPEN=$(E '(do
+  (assert (overlay/state/open?) "picker no longer opens after an invalid path")
+  (assert (= (get (overlay/state/get) :mode) :picker))
+  (assert (test/input/key (frame/window/current) "ESC"))
+  (assert (not (overlay/state/open?)))
+  true)')
+test "$PICKER_REOPEN" = "true"
+
+E '(commands/run "image/picker")' >/dev/null
+wait_overlay_open || { echo "FAIL: image/picker did not open for the typed-directory regression"; exit 1; }
+for ch in $(printf '%s' "$IMG_CANVAS_DIR" | grep -o .); do
+    E "(test/input/key (frame/window/current) \"$ch\")" >/dev/null
+done
+IMG_PICKER_TYPED=$(E "(do
+  (assert (overlay/state/open?))
+  (assert (= (get (overlay/state/get) :mode) :picker))
+  (assert (= (get (overlay/state/get) :query) \"$IMG_CANVAS_DIR\"))
+  (assert (test/input/key (frame/window/current) \"RET\"))
+  (assert (not (overlay/state/open?)))
+  true)")
+test "$IMG_PICKER_TYPED" = "true"
+wait_ipc_true '(and (= (buf/state/type (buf/focus/current)) :grid) (> (image-viewer/state :total) 0))' || {
+    echo "FAIL: image/picker typed directory did not open a populated gallery"
+    exit 1
+}
+IMG_PICKER_GALLERY=$(E "(do
+  (assert (= (buf/state/type (buf/focus/current)) :grid))
+  (assert (= (image-viewer/state :total) 3))
+  (assert (mode/active? (buf/focus/current) :gallery-mode))
+  true)")
+test "$IMG_PICKER_GALLERY" = "true"
+echo "[PASS] 15g M8: typed nonexistent picker path warns in *Logs*; typed image/picker directory opens the gallery"
+
+# 15h (M7). Non-document yanks (library CARET + log VISUAL) both record in the
+# persistent clipboard ring; ring length grows by exactly two and both texts
+# are present.
+reset_visual_state
+RING_BEFORE=$(E '(length (clipboard/ring/list))')
+LIB_RING_YANK=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (set-opt :library/path \"$FIXTURES/calibre_mock\")
+  (library/open)
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (> (length library/items) 1))
+  (when library/buf-id (list/selection/index library/buf-id 0))
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :caret-mode))
+  (assert (dispatch-key fid \"y\"))
+  (def cp (input/clipboard/get))
+  (assert (not (nil? (string/find \"calibre_mock\" cp))))
+  true)")
+test "$LIB_RING_YANK" = "true"
+reset_visual_state
+LOG_RING_YANK=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (log/clear)
+  (log/append :info \"M7-RING-FIRST\")
+  (log/append :info \"M7-RING-SECOND\")
+  (log/open)
+  (def bid (pane/buffer/get (pane/focus/current)))
+  (assert (dispatch-key fid \"v\"))
+  (assert (dispatch-key fid \"v\"))
+  (assert (mode/active? bid :visual-mode))
+  (assert (dispatch-key fid \"j\"))
+  (assert (dispatch-key fid \"y\"))
+  (def cp (input/clipboard/get))
+  (assert (not (nil? (string/find \"M7-RING-FIRST\" cp))))
+  (assert (not (nil? (string/find \"M7-RING-SECOND\" cp))))
+  true)")
+test "$LOG_RING_YANK" = "true"
+RING_AFTER=$(E "(do
+  (def entries (clipboard/ring/list))
+  (assert (= (length entries) (+ $RING_BEFORE 2))
+          (string \"ring length \" (string $RING_BEFORE) \" -> \" (string (length entries))))
+  (def texts (map |(get \$ :text) entries))
+  (assert (some |(not (nil? (string/find \"calibre_mock\" \$))) texts)
+          \"library caret yank missing from clipboard ring\")
+  (assert (some |(not (nil? (string/find \"M7-RING-FIRST\" \$))) texts)
+          \"log visual yank missing from clipboard ring\")
+  true)")
+test "$RING_AFTER" = "true"
+echo "[PASS] 15h M7: library CARET + log VISUAL yanks add exactly 2 clipboard-ring entries"
+
+echo "[PASS] 15 all eight audited IPC regressions verified"
+
+# 16. Permanent behavioral coverage for high-value commands from the coverage
+# audit that previously had only smoke-level or no assertions. Every subsection
+# resets the relevant state, drives the real command surface (commands/run or
+# the real key router) and reads back concrete daemon state.
+echo "[INFO] 16. Behavioral assertions for audited high-value commands"
+
+# 16a. pane/layout/undo + pane/layout/redo: splitting adds one pane, undo
+# restores the pre-split count and redo brings the split back.
+reset_input_state
+LAYOUT_UNDO_REDO=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def n0 (length (frame/layout/panes fid)))
+  (assert (= n0 1) (string \"expected 1 pane before split, got \" (string n0)))
+  (commands/run \"pane/split-vertical\")
+  (def n1 (length (frame/layout/panes fid)))
+  (assert (= n1 (+ n0 1)) (string \"split gave \" (string n1) \" panes\"))
+  (commands/run \"pane/layout/undo\")
+  (assert (= (length (frame/layout/panes fid)) n0) \"undo did not restore pane count\")
+  (commands/run \"pane/layout/redo\")
+  (assert (= (length (frame/layout/panes fid)) n1) \"redo did not restore split pane count\")
+  true)")
+test "$LAYOUT_UNDO_REDO" = "true"
+echo "[PASS] 16a pane/layout/undo and pane/layout/redo restore pane counts"
+
+# 16b. pane/swap-left/right/up/down: the focused pane's buffer must move to the
+# neighbouring pane, focus must follow it, and the inverse swap must restore
+# the original permutation. Vertical splits give [left,right]; horizontal
+# splits give [top,bottom].
+reset_input_state
+PANE_SWAPS=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def a (buf/lifecycle/create :text {:title \"*SWAP-A*\" :internal true}))
+  (def b (buf/lifecycle/create :text {:title \"*SWAP-B*\" :internal true}))
+  (assert (not= a b))
+  (pane/split-vertical)
+  (def ps (frame/layout/panes fid))
+  (assert (= (length ps) 2))
+  (pane/buffer/set (ps 0) a)
+  (pane/buffer/set (ps 1) b)
+  (pane/focus/id (ps 0))
+  (commands/run \"pane/swap-right\")
+  (assert (= (frame/focus/pane fid) (ps 1)) \"swap-right focus\")
+  (assert (= (pane/buffer/get (ps 0)) b) \"swap-right left pane buffer\")
+  (assert (= (pane/buffer/get (ps 1)) a) \"swap-right right pane buffer\")
+  (commands/run \"pane/swap-left\")
+  (assert (= (frame/focus/pane fid) (ps 0)) \"swap-left focus\")
+  (assert (= (pane/buffer/get (ps 0)) a) \"swap-left left pane buffer\")
+  (assert (= (pane/buffer/get (ps 1)) b) \"swap-left right pane buffer\")
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (pane/split-horizontal)
+  (def ph (frame/layout/panes fid))
+  (assert (= (length ph) 2))
+  (pane/buffer/set (ph 0) a)
+  (pane/buffer/set (ph 1) b)
+  (pane/focus/id (ph 0))
+  (commands/run \"pane/swap-down\")
+  (assert (= (frame/focus/pane fid) (ph 1)) \"swap-down focus\")
+  (assert (= (pane/buffer/get (ph 0)) b) \"swap-down top pane buffer\")
+  (assert (= (pane/buffer/get (ph 1)) a) \"swap-down bottom pane buffer\")
+  (commands/run \"pane/swap-up\")
+  (assert (= (frame/focus/pane fid) (ph 0)) \"swap-up focus\")
+  (assert (= (pane/buffer/get (ph 0)) a) \"swap-up top pane buffer\")
+  (assert (= (pane/buffer/get (ph 1)) b) \"swap-up bottom pane buffer\")
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  true)")
+test "$PANE_SWAPS" = "true"
+echo "[PASS] 16b pane/swap-left/right/up/down permute pane buffers and follow focus"
+
+# 16c. jump/back + jump/forward driven by the real C-o / C-i keys. Seed the
+# per-buffer jump list from page 2, move to page 3, then assert exact pages.
+reset_input_state
+JUMP_BACK_FORWARD=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (input/normal-mode)
+  (history/clear :jump)
+  (doc/navigation/goto bid 2)
+  (jump/record bid 2)
+  (doc/navigation/goto bid 3)
+  (assert (= ((doc/state/info bid) :page) 3))
+  (assert (dispatch-key fid \"C-o\"))
+  (assert (= ((doc/state/info bid) :page) 2) (string \"C-o page=\" (string ((doc/state/info bid) :page))))
+  (assert (dispatch-key fid \"C-i\"))
+  (assert (= ((doc/state/info bid) :page) 3) (string \"C-i page=\" (string ((doc/state/info bid) :page))))
+  true)")
+test "$JUMP_BACK_FORWARD" = "true"
+echo "[PASS] 16c jump/back and jump/forward via C-o/C-i move page 3 -> 2 -> 3"
+
+# 16d. doc/next-chapter + doc/prev-chapter via the real ] / [ keys. The TOC
+# page of chapter 2 is read from (doc/content/toc) instead of hardcoded.
+reset_input_state
+CHAPTER_JUMPS=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (input/normal-mode)
+  (history/clear :jump)
+  (doc/navigation/goto bid 1)
+  (def toc (doc/content/toc bid))
+  (assert (> (length toc) 1))
+  (def p2 (get (toc 1) :page))
+  (assert (> p2 1))
+  (assert (dispatch-key fid \"]\"))
+  (assert (= ((doc/state/info bid) :page) p2) (string \"] page=\" (string ((doc/state/info bid) :page))))
+  (assert (dispatch-key fid \"[\"))
+  (assert (= ((doc/state/info bid) :page) 1) (string \"[ page=\" (string ((doc/state/info bid) :page))))
+  true)")
+test "$CHAPTER_JUMPS" = "true"
+echo "[PASS] 16d doc/next-chapter and doc/prev-chapter via ]/[ hit TOC chapter 2 page"
+
+# 16e. doc/recolor-sepia toggles both the document recolor field and the
+# :sepia-mode GPU mode, then fully clears both on a second invocation.
+reset_input_state
+SEPIA_TOGGLE=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  # Earlier sections may have left a recolor on this document; start clean.
+  (doc/recolor/set bid :none)
+  (mode/disable bid :sepia-mode)
+  (mode/disable bid :dark-mode)
+  (assert (= ((doc/state/info bid) :recolor) :none))
+  (commands/run \"doc/recolor-sepia\")
+  (assert (= ((doc/state/info bid) :recolor) :sepia))
+  (assert (mode/active? bid :sepia-mode))
+  (assert (not (mode/active? bid :dark-mode)))
+  (commands/run \"doc/recolor-sepia\")
+  (assert (= ((doc/state/info bid) :recolor) :none))
+  (assert (not (mode/active? bid :sepia-mode)))
+  true)")
+test "$SEPIA_TOGGLE" = "true"
+echo "[PASS] 16e doc/recolor-sepia sets :sepia/:-sepia-mode and toggles back to :none"
+
+# 16f. doc/fit-height, doc/fit-content and doc/fit-best. (doc/state/info) does
+# not expose a fit-mode field, so assert the observable zoom behavior: each fit
+# command changes :zoom, best-fit picks the smaller of the width/height ratios
+# and content-fit zooms in past full-width fit on this PDF.
+reset_input_state
+FIT_MODES=$(E "(do
+  (def fid (frame/window/current))
+  (while (> (length (frame/layout/panes fid)) 1) (pane/close-current))
+  (def bid (verso/open-path \"$FIXTURES/sample.pdf\"))
+  (doc/navigation/goto bid 1)
+  (commands/run \"doc/zoom-reset\")
+  (assert (= ((doc/state/info bid) :zoom) 1))
+  (commands/run \"doc/fit-width\")
+  (def zw ((doc/state/info bid) :zoom))
+  (assert (> zw 1) (string \"fit-width zoom=\" (string zw)))
+  (commands/run \"doc/fit-height\")
+  (def zh ((doc/state/info bid) :zoom))
+  (assert (> zh 0))
+  (assert (< zh zw) (string \"fit-height=\" (string zh) \" fit-width=\" (string zw)))
+  (commands/run \"doc/fit-best\")
+  (def zb ((doc/state/info bid) :zoom))
+  (assert (< (math/abs (- zb (min zw zh))) 0.001)
+          (string \"best-fit=\" (string zb) \" min=\" (string (min zw zh))))
+  (commands/run \"doc/fit-content\")
+  (def zc ((doc/state/info bid) :zoom))
+  (assert (> zc zw) (string \"fit-content=\" (string zc) \" fit-width=\" (string zw)))
+  true)")
+test "$FIT_MODES" = "true"
+echo "[PASS] 16f doc/fit-height, doc/fit-content and doc/fit-best change zoom as expected"
+
+# 16g. help/bindings opens the active-binding picker (mode :picker, not the
+# :key-hints timer overlay) with well over 40 items.
+reset_input_state
+BINDINGS_HELP=$(E '(do
+  (when (overlay/state/open?) (overlay/session/close))
+  (commands/run "help/bindings")
+  (assert (overlay/state/open?))
+  (def st (overlay/state/get))
+  (assert (= (get st :mode) :picker) (string "mode=" (string (get st :mode))))
+  (assert (> (get st :count) 40) (string "count=" (string (get st :count))))
+  (overlay/session/close)
+  (assert (not (overlay/state/open?)))
+  true)')
+test "$BINDINGS_HELP" = "true"
+echo "[PASS] 16g help/bindings opens a :picker with >40 binding items"
+
+# 16h. ui/toggle-progress flips :ui/header/progress-mode from :book to
+# :chapter and back.
+reset_input_state
+PROGRESS_TOGGLE=$(E '(do
+  (set-opt :ui/header/progress-mode :book)
+  (assert (= (get-opt :ui/header/progress-mode) :book))
+  (commands/run "ui/toggle-progress")
+  (assert (= (get-opt :ui/header/progress-mode) :chapter) "toggle did not select :chapter")
+  (commands/run "ui/toggle-progress")
+  (assert (= (get-opt :ui/header/progress-mode) :book) "second toggle did not restore :book")
+  true)')
+test "$PROGRESS_TOGGLE" = "true"
+echo "[PASS] 16h ui/toggle-progress flips :book -> :chapter -> :book"
+
+# 16i. config/reload: change an option in memory, write that option into the
+# user init.janet, reload, and assert the file value wins.
+CONFIG_PRE=$(E '(do
+  (set-opt :ui/navigation/scroll-step 33)
+  (= (get-opt :ui/navigation/scroll-step) 33))')
+test "$CONFIG_PRE" = "true"
+printf '(set-opt :ui/navigation/scroll-step 77)\n' >> "$XDG_CONFIG_HOME/verso/init.janet"
+CONFIG_RELOAD=$(E '(do
+  (commands/run "config/reload")
+  (assert (= (get-opt :ui/navigation/scroll-step) 77)
+          (string "scroll-step=" (string (get-opt :ui/navigation/scroll-step))))
+  true)')
+test "$CONFIG_RELOAD" = "true"
+echo "[PASS] 16i config/reload applies set-opt values from the user init.janet"
+
+echo "[PASS] 16 all nine audited high-value commands have behavioral coverage"
+
 QUIT_RES2=$("$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)")
 DAEMON_PID=""
 wait_daemon_gone

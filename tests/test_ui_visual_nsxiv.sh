@@ -460,6 +460,33 @@ assert_true "(not (mode/active? $REPL_BID :visual-mode))" "y left no shared VISU
 assert_clip_changed "VN-REPL-SENTINEL" "REPL VISUAL yank"
 snap repl_04_after_yank
 
+# NEW (real-wtype): C-c in REPL VISUAL. The selected entry slice is read from
+# IPC immediately before the real ctrl+c; the key itself is injected by wtype
+# with the ctrl modifier (UI_ALLOW_CTRL_KEYS=1 -> `wtype -M ctrl -k c`).
+ev '(do (repl/entry/text-set "abcdefghij")
+        (editor/cursor/set 10 (buf/focus/current))
+        true)' >/dev/null
+wait_state '(= (editor/text (buf/focus/current)) "abcdefghij")' "REPL C-c setup text landed"
+clip_sentinel "VN-REPL-CC-SENTINEL"
+keyseq "v, v, h, ctrl+c (REPL VISUAL C-c yanks only the selected chars)"
+enter_visual "$REPL_BID" "REPL C-c" "$REPL_VIS_EXPR"
+key h
+assert_true '(let [bid (buf/focus/current) rng (selection/range :repl bid)]
+                (and rng (> (rng :end) (rng :start))))' "REPL C-c selection range is non-empty"
+REPL_CC_EXPECTED=$(ev '(let [bid (buf/focus/current)
+                            rng (selection/range :repl bid)
+                            txt (string (editor/text bid))]
+                         (string/slice txt (rng :start) (rng :end)))')
+[[ "$REPL_CC_EXPECTED" == '"j"' ]] || fail "REPL C-c expected selected char j (got $REPL_CC_EXPECTED)"
+key ctrl+c
+wait_state "(and (not (mode/active? $REPL_BID :repl-visual-mode))
+                 (not (mode/active? $REPL_BID :visual-mode))
+                 (not (mode/active? $REPL_BID :caret-mode)))" "C-c exited REPL VISUAL and CARET"
+clip=$(clip_get)
+[[ "$clip" == "$REPL_CC_EXPECTED" ]] || fail "REPL VISUAL C-c copied the wrong slice (expected $REPL_CC_EXPECTED; got $clip)"
+assert_clip_changed "VN-REPL-CC-SENTINEL" "REPL VISUAL C-c yank"
+snap repl_04b_visual_cc
+
 keyseq "v, v, v (REPL VISUAL re-entry, then v exits both)"
 enter_visual "$REPL_BID" "REPL re-entry" "$REPL_VIS_EXPR"
 visual_key_until "(and (not (mode/active? $REPL_BID :visual-mode))
@@ -527,6 +554,38 @@ assert_true "(let [cp (input/clipboard/get)
                (and (nil? (string/find \"\\n\" cp)) (some |(= $ cp) paths)))" \
     "CARET y copied exactly one current library item path"
 
+# NEW (real-wtype): w/$/0/b in library CARET, with the domain cursor asserted
+# via IPC between every key, then C-c as the CARET point-copy key.
+LIB_N=$(ev '(length library/items)')
+[[ "$LIB_N" -ge 3 ]] || fail "library motion test needs 3+ items (got $LIB_N)"
+clip_sentinel "VN-LIB-CARET-CC-SENTINEL"
+keyseq "v (library CARET for w / dollar / 0 / b and C-c)"
+enter_caret "$LIB_BID" "library word/edge CARET"
+lc0=$(ev "(selection/cursor :library $LIB_BID)")
+key w
+lc1=$(ev "(selection/cursor :library $LIB_BID)")
+[[ "$lc1" -gt "$lc0" ]] || fail "library CARET w did not advance ($lc0 -> $lc1)"
+key dollar
+lc2=$(ev "(selection/cursor :library $LIB_BID)")
+[[ "$lc2" -eq $((LIB_N - 1)) ]] || fail "library CARET \$ did not jump to last item ($lc2 vs $LIB_N)"
+key b
+lc3=$(ev "(selection/cursor :library $LIB_BID)")
+[[ "$lc3" -eq $((lc2 - 1)) ]] || fail "library CARET b did not step back ($lc2 -> $lc3)"
+key 0
+lc4=$(ev "(selection/cursor :library $LIB_BID)")
+[[ "$lc4" -eq 0 ]] || fail "library CARET 0 did not jump to first item ($lc4)"
+note "LIB CARET MOTIONS: $lc0 -> $lc1 -> $lc2 -> $lc3 -> $lc4"
+LIB_CC_PATH=$(unquote "$(ev "(get (library/items (selection/cursor :library $LIB_BID)) :path)")")
+[[ -n "$LIB_CC_PATH" && "$LIB_CC_PATH" != "nil" ]] || fail "cannot resolve library CARET item path"
+keyseq "ctrl+c (library CARET copies current item and exits)"
+key ctrl+c
+wait_state "(not (mode/active? $LIB_BID :caret-mode))" "C-c exited library CARET"
+assert_true "(not (mode/active? $LIB_BID :visual-mode))" "C-c did not enter library VISUAL"
+clip=$(clip_get)
+[[ "$clip" == "\"$LIB_CC_PATH\"" ]] || fail "library CARET C-c copied the wrong item (expected $LIB_CC_PATH; got $clip)"
+assert_clip_changed "VN-LIB-CARET-CC-SENTINEL" "library CARET C-c yank"
+snap lib_00b_caret_words_cc
+
 clip_sentinel "VN-LIB-SENTINEL"
 keyseq "v, v (library CARET then shared VISUAL)"
 enter_visual "$LIB_BID" "library"
@@ -554,6 +613,27 @@ clip=$(clip_get)
 assert_clip_changed "VN-LIB-SENTINEL" "library VISUAL yank"
 snap lib_03_after_yank
 
+# NEW (real-wtype): w/$/0/b in library VISUAL, cursor asserted between keys.
+keyseq "v, v (library VISUAL word/edge motions)"
+enter_visual "$LIB_BID" "library word/edge VISUAL"
+vc0=$(ev "(selection/cursor :library $LIB_BID)")
+key w
+vc1=$(ev "(selection/cursor :library $LIB_BID)")
+[[ "$vc1" -gt "$vc0" ]] || fail "library VISUAL w did not advance ($vc0 -> $vc1)"
+key dollar
+vc2=$(ev "(selection/cursor :library $LIB_BID)")
+[[ "$vc2" -eq $((LIB_N - 1)) ]] || fail "library VISUAL \$ did not jump to last item ($vc2 vs $LIB_N)"
+key b
+vc3=$(ev "(selection/cursor :library $LIB_BID)")
+[[ "$vc3" -eq $((vc2 - 1)) ]] || fail "library VISUAL b did not step back ($vc2 -> $vc3)"
+key 0
+vc4=$(ev "(selection/cursor :library $LIB_BID)")
+[[ "$vc4" -eq 0 ]] || fail "library VISUAL 0 did not jump to first item ($vc4)"
+note "LIB VISUAL MOTIONS: $vc0 -> $vc1 -> $vc2 -> $vc3 -> $vc4"
+snap lib_03b_visual_words
+esc_exits_visual "(not (mode/active? $LIB_BID :visual-mode))" "word/edge VISUAL exited"
+assert_true "(not (mode/active? $LIB_BID :caret-mode))" "word/edge VISUAL left no CARET"
+
 keyseq "v, v (library VISUAL re-entry)"
 enter_visual "$LIB_BID" "library re-entry"
 esc_exits_visual "(not (mode/active? $LIB_BID :visual-mode))" "ESC exited library VISUAL"
@@ -575,6 +655,41 @@ wait_state '(= (buf/state/title (buf/focus/current)) "*Logs*")' "*Logs* buffer f
 LOG_BID=$(ev '(log/buffer-id)')
 assert_true '(= (length log/entries) 6)' "six log lines seeded"
 snap log_00_normal
+
+# NEW (real-wtype): w/$/0/b in *Logs* CARET, cursor asserted between keys,
+# followed by C-c as the CARET point-copy key (copies the current log line).
+# *Logs* is a shared global buffer: never reuse the seed count. Read the line
+# count immediately before '$' and every cursor immediately before its key.
+clip_sentinel "VN-LOG-CARET-CC-SENTINEL"
+keyseq "v (*Logs* CARET for w / dollar / 0 / b and C-c)"
+enter_caret "$LOG_BID" "*Logs* word/edge CARET"
+mc0=$(ev "(selection/cursor :log $LOG_BID)")
+key w
+mc1=$(ev "(selection/cursor :log $LOG_BID)")
+[[ "$mc1" -eq $((mc0 + 1)) ]] || fail "log CARET w moved $mc0 -> $mc1 (expected +1)"
+LOG_N_CARET=$(ev '(length log/entries)')
+key dollar
+mc2=$(ev "(selection/cursor :log $LOG_BID)")
+[[ "$mc2" -eq $((LOG_N_CARET - 1)) ]] || fail "log CARET \$ did not jump to last line ($mc2 vs $LOG_N_CARET)"
+mc_before_b=$(ev "(selection/cursor :log $LOG_BID)")
+key b
+mc3=$(ev "(selection/cursor :log $LOG_BID)")
+[[ "$mc3" -eq $((mc_before_b - 1)) ]] || fail "log CARET b did not step back ($mc_before_b -> $mc3)"
+mc_before_0=$(ev "(selection/cursor :log $LOG_BID)")
+key 0
+mc4=$(ev "(selection/cursor :log $LOG_BID)")
+[[ "$mc4" -eq 0 ]] || fail "log CARET 0 did not jump to first line (from $mc_before_0 to $mc4)"
+note "LOG CARET MOTIONS: $mc0 -> $mc1 -> $mc2 -> $mc3 -> $mc4 (n=$LOG_N_CARET)"
+LOG_CC_EXPECTED=$(ev '(string/trimr (get log/entries (selection/cursor :log (log/buffer-id))) "\n")')
+[[ "$LOG_CC_EXPECTED" == *"VN log line 0"* ]] || fail "unexpected log CARET line: $LOG_CC_EXPECTED"
+keyseq "ctrl+c (*Logs* CARET copies current line and exits)"
+key ctrl+c
+wait_state "(not (mode/active? $LOG_BID :caret-mode))" "C-c exited *Logs* CARET"
+assert_true "(not (mode/active? $LOG_BID :visual-mode))" "C-c did not enter *Logs* VISUAL"
+clip=$(clip_get)
+[[ "$clip" == "$LOG_CC_EXPECTED" ]] || fail "*Logs* CARET C-c copied the wrong line (expected $LOG_CC_EXPECTED; got $clip)"
+assert_clip_changed "VN-LOG-CARET-CC-SENTINEL" "*Logs* CARET C-c yank"
+snap log_00b_caret_words_cc
 
 clip_sentinel "VN-LOG-SENTINEL"
 keyseq "v, v (*Logs* CARET then VISUAL)"
@@ -613,6 +728,33 @@ esc_exits_visual "(not (mode/active? $LOG_BID :visual-mode))" "ESC exited *Logs*
 assert_true "(not (mode/active? $LOG_BID :caret-mode))" "ESC cleared *Logs* CARET"
 assert_true "(not (selection/active? :log $LOG_BID))" "log selection cleared"
 snap log_04_after_esc
+
+# NEW (real-wtype): w/$/0/b in *Logs* VISUAL, cursor asserted via IPC between
+# each real key (independent of the earlier j/3l/h/k assertions). Re-read the
+# shared log length here: prior harness sections append their own log lines.
+clip_sentinel "VN-LOG-WORDS-SENTINEL"
+keyseq "v, v (*Logs* VISUAL word/edge motions)"
+enter_visual "$LOG_BID" "*Logs* word/edge VISUAL"
+wc0=$(ev "(selection/cursor :log $LOG_BID)")
+key w
+wc1=$(ev "(selection/cursor :log $LOG_BID)")
+[[ "$wc1" -eq $((wc0 + 1)) ]] || fail "log VISUAL w moved $wc0 -> $wc1 (expected +1)"
+LOG_N_VIS=$(ev '(length log/entries)')
+key dollar
+wc2=$(ev "(selection/cursor :log $LOG_BID)")
+[[ "$wc2" -eq $((LOG_N_VIS - 1)) ]] || fail "log VISUAL \$ did not jump to last line ($wc2 vs $LOG_N_VIS)"
+wc_before_b=$(ev "(selection/cursor :log $LOG_BID)")
+key b
+wc3=$(ev "(selection/cursor :log $LOG_BID)")
+[[ "$wc3" -eq $((wc_before_b - 1)) ]] || fail "log VISUAL b did not step back ($wc_before_b -> $wc3)"
+wc_before_0=$(ev "(selection/cursor :log $LOG_BID)")
+key 0
+wc4=$(ev "(selection/cursor :log $LOG_BID)")
+[[ "$wc4" -eq 0 ]] || fail "log VISUAL 0 did not jump to first line (from $wc_before_0 to $wc4)"
+note "LOG VISUAL MOTIONS: $wc0 -> $wc1 -> $wc2 -> $wc3 -> $wc4 (n=$LOG_N_VIS)"
+snap log_04b_visual_words
+esc_exits_visual "(not (mode/active? $LOG_BID :visual-mode))" "log word/edge VISUAL exited"
+assert_true "(not (mode/active? $LOG_BID :caret-mode))" "log word/edge VISUAL left no CARET"
 assert_alive "log visual section"
 
 # ---------------------------------------------------------------------------
@@ -822,6 +964,78 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 7. Deterministic 3-image directory: gallery -> canvas VISUAL range yank
+# ---------------------------------------------------------------------------
+
+IMG3_DIR="$TMP_ROOT/img3"
+mkdir -p "$IMG3_DIR"
+for n in 01 02 03; do cp "$FIXTURES/sample.png" "$IMG3_DIR/$n.png" || fail "cannot seed 3-image dir"; done
+ev "(do (set-opt :image/viewer/default-dir \"$IMG3_DIR\")
+        (commands/run \"image/viewer-open\" \"$IMG3_DIR\")
+        true)" >/dev/null
+wait_state '(= (image-viewer/state :total) 3)' "3-image temp gallery loaded"
+wait_state '(= (buf/state/type (buf/focus/current)) :grid)' "3-image gallery focused"
+assert_true '(mode/active? (buf/focus/current) :gallery-mode)' "3-image gallery-mode active"
+snap img3_00_gallery
+
+keyseq "RET (3-image gallery -> canvas)"
+key_until '(= (buf/state/type (buf/focus/current)) :canvas)' "RET opened the 3-image canvas" Return
+IMG3_BID=$(ev '(buf/focus/current)')
+assert_true "(mode/active? $IMG3_BID :image-mode)" "3-image canvas image-mode active"
+clip_sentinel "VN-IMG3-SENTINEL"
+keyseq "v, v, l, y (canvas VISUAL range yank of 2 paths)"
+enter_visual "$IMG3_BID" "3-image canvas"
+key l
+wait_state "(> (selection/cursor :image $IMG3_BID) (selection/anchor :image $IMG3_BID))" "image VISUAL range spans 2 images"
+key y
+wait_state "(not (mode/active? $IMG3_BID :visual-mode))" "y exited 3-image canvas VISUAL"
+assert_true '(let [cp (input/clipboard/get)
+                   lines (string/split "\n" cp)
+                   paths (image-viewer/state :paths)]
+                (var ok (and (>= (length lines) 2) (not (nil? (string/find "\n" cp)))))
+                (each ln lines
+                  (unless (some |(= $ ln) paths) (set ok false)))
+                ok)' "image VISUAL y copied 2+ newline-joined paths from the 3-image dir"
+assert_clip_changed "VN-IMG3-SENTINEL" "3-image canvas VISUAL range yank"
+snap img3_01_range_yank
+keyseq "q (canvas -> 3-image gallery)"
+key_until '(= (buf/state/type (buf/focus/current)) :grid)' "q returned to 3-image gallery" q
+snap img3_02_gallery_back
+
+# ---------------------------------------------------------------------------
+# 8. Picker with a typed nonexistent path (real text + RET) and ESC
+# ---------------------------------------------------------------------------
+
+ev '(do (commands/run "log/open") (log/clear) true)' >/dev/null
+ev "(do (commands/run \"image/picker\" \"$IMG3_DIR\") true)" >/dev/null
+wait_state '(= (get (overlay/state/get) :mode) :picker)' "image/picker opened"
+assert_true '(get (overlay/state/get) :open)' "image/picker overlay open before typing"
+snap pick_00_open
+BAD_PATH="$TMP_ROOT/no-such-verso-image-42.png"
+keyseq "wtype text nonexistent path, RET (picker invalid path)"
+type_text "$BAD_PATH"
+wait_state "(= (get (overlay/state/get) :query) \"$BAD_PATH\")" "picker typed path landed"
+key Return
+sleep 0.3
+# Invalid typed path must emit a warning in *Logs*. OverlayPanel closes a
+# picker on RET before invoking on-select (src/ui/overlay.cpp:550-552), so the
+# picker legitimately closes; the observable contract is the warning. A prior
+# version of image/picker silently ignored invalid paths; the product fix at
+# runtime/plugins/image_viewer.janet adds the [WARN] notification.
+PICK_WARN_COUNT=$(raw_ev '(length (filter |(string/find "Path does not exist" $) log/entries))')
+if [[ "$PICK_WARN_COUNT" =~ ^[0-9]+$ ]] && (( PICK_WARN_COUNT > 0 )); then
+    note "[PASS] picker invalid typed path logged a warning ($PICK_WARN_COUNT)"
+else
+    fail "picker invalid typed path did not warn: warn-count=$PICK_WARN_COUNT"
+fi
+snap pick_01_after_nonexistent
+keyseq "ESC (cancel picker)"
+key Escape
+wait_state '(not (get (overlay/state/get) :open))' "ESC closed the picker"
+snap pick_02_after_esc
+assert_alive "picker invalid-path section"
+
+# ---------------------------------------------------------------------------
 # summary
 # ---------------------------------------------------------------------------
 
@@ -832,6 +1046,7 @@ echo "WPTYPE_KEYS=$KEY_COUNT"
 echo "KEYSEQ_COUNT=${#KEYSEQ_LINES[@]}"
 printf '%s\n' "${KEYSEQ_LINES[@]}"
 echo "VISUAL_COVERAGE=document(shared :visual-mode),repl(legacy :repl-visual-mode),library,:gallery,:image,:logs"
+echo "REAL_WTYPE_COVERAGE=repl-VISUAL-C-c,library-CARET-C-c,library-CARET-w-\$-0-b,library-VISUAL-w-\$-0-b,log-CARET-C-c,log-CARET-w-\$-0-b,log-VISUAL-w-\$-0-b,3img-canvas-VISUAL-range-yank,picker-invalid-path"
 if [[ ${#BUGS[@]} -gt 0 ]]; then
     echo "PRODUCT_BUGS=${#BUGS[@]}"
     printf 'BUG: %s\n' "${BUGS[@]}" >&2
