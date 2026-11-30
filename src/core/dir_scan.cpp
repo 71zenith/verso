@@ -49,10 +49,7 @@ std::vector<DirEntryMeta> scan_directory(const std::string &path, std::string &e
         // the iterator's own error state.
         std::error_code entry_ec;
         m.is_dir = it->is_directory(entry_ec);
-        if (entry_ec) {
-            entry_ec.clear();
-            m.is_dir = false;
-        }
+        if (entry_ec) entry_ec.clear();
         if (!m.is_dir) {
             const uintmax_t sz = it->file_size(entry_ec);
             m.size = entry_ec ? 0 : static_cast<uint64_t>(sz);

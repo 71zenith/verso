@@ -7,8 +7,6 @@
 #include <zip.h>
 
 #include <algorithm>
-#include <cctype>
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -36,14 +34,11 @@ std::string read_zip_entry_limited(zip_file_t *zf,
                                    uint64_t *total,
                                    const char *read_error) {
     if (has_size && declared_size > kMaxEntryUncompressed) {
-        throw std::runtime_error(
-            "zip bomb: entry declares " + std::to_string(declared_size) +
-            " uncompressed bytes (limit 256 MB)");
+        throw std::runtime_error("zip bomb: entry declares " + std::to_string(declared_size) +
+                                 " uncompressed bytes (limit 256 MB)");
     }
     std::string data;
-    if (has_size && declared_size <= kMaxEntryUncompressed) {
-        data.reserve(static_cast<size_t>(declared_size));
-    }
+    if (has_size) data.reserve(static_cast<size_t>(declared_size));
     char buf[16384];
     while (true) {
         zip_int64_t n = zip_fread(zf, buf, sizeof(buf));

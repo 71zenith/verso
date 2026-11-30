@@ -158,8 +158,8 @@ inline void apply_common(CURL *curl, const std::string &url, long timeout_ms) {
 
 inline void apply_method_body(CURL *curl, const std::string &method, const std::string &body) {
     if (method == "GET" || method == "HEAD") return;
-    if (method == "POST") { curl_easy_setopt(curl, CURLOPT_POST, 1L); }
-    else { curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str()); }
+    if (method == "POST") curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    else curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str());
     if (!body.empty()) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
@@ -305,9 +305,7 @@ inline bool open_part_file(const std::string &output_path, uint64_t job, std::st
     return true;
 }
 
-inline void close_file(FILE *&file) {
-    if (file) { std::fclose(file); file = nullptr; }
-}
+inline void close_file(FILE *&file) { if (file) { std::fclose(file); file = nullptr; } }
 
 inline void cleanup_part(std::string &part_path) {
     if (part_path.empty()) return;

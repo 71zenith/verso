@@ -41,10 +41,8 @@ void replace_container_child(GtkWidget *parent_container, GtkWidget *old_child, 
 
 std::unique_ptr<PaneNode> PaneTree::create_leaf(FrameId frame_id, PaneId pane_id, BufId buf_id) {
     auto leaf = std::make_unique<PaneNode>();
-    leaf->is_leaf = true;
     leaf->frame_id = frame_id;
     leaf->pane_id = pane_id;
-    leaf->buf_id = 0;
 
     leaf->leaf_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_hexpand(leaf->leaf_box, TRUE);
@@ -468,10 +466,6 @@ void PaneTree::redraw_all() {
         self(self, n->second.get());
     };
     rec(rec, root_.get());
-}
-
-void PaneTree::redraw_pane(PaneId pane_id) {
-    if (PaneNode *pn = find_pane(pane_id)) redraw_view_widget(pn->view_widget);
 }
 
 PaneId PaneTree::find_neighbor(PaneId current_pane_id, const std::string &dir) {

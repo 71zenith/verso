@@ -177,7 +177,6 @@ private:
     GtkApplication *gtk_app_ = nullptr;
     GtkCssProvider *css_provider_ = nullptr;
     GtkCssProvider *css_vars_provider_ = nullptr;
-    bool daemon_running_ = false;
     bool held_ = false;
     bool quitting_ = false;
     bool capture_mode_ = true;

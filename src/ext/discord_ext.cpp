@@ -240,15 +240,11 @@ private:
 
     static bool write_packet_fd(int fd, uint32_t opcode, const char *payload, size_t len, std::string &err_out) {
         uint8_t hdr[8];
-        hdr[0] = static_cast<uint8_t>(opcode & 0xFF);
-        hdr[1] = static_cast<uint8_t>((opcode >> 8) & 0xFF);
-        hdr[2] = static_cast<uint8_t>((opcode >> 16) & 0xFF);
-        hdr[3] = static_cast<uint8_t>((opcode >> 24) & 0xFF);
+        hdr[0] = static_cast<uint8_t>(opcode & 0xFF); hdr[1] = static_cast<uint8_t>((opcode >> 8) & 0xFF);
+        hdr[2] = static_cast<uint8_t>((opcode >> 16) & 0xFF); hdr[3] = static_cast<uint8_t>((opcode >> 24) & 0xFF);
         uint32_t l32 = static_cast<uint32_t>(len);
-        hdr[4] = static_cast<uint8_t>(l32 & 0xFF);
-        hdr[5] = static_cast<uint8_t>((l32 >> 8) & 0xFF);
-        hdr[6] = static_cast<uint8_t>((l32 >> 16) & 0xFF);
-        hdr[7] = static_cast<uint8_t>((l32 >> 24) & 0xFF);
+        hdr[4] = static_cast<uint8_t>(l32 & 0xFF); hdr[5] = static_cast<uint8_t>((l32 >> 8) & 0xFF);
+        hdr[6] = static_cast<uint8_t>((l32 >> 16) & 0xFF); hdr[7] = static_cast<uint8_t>((l32 >> 24) & 0xFF);
         if (!write_all_fd(fd, hdr, sizeof(hdr), err_out)) return false;
         if (len > 0 && !write_all_fd(fd, payload, len, err_out)) return false;
         return true;
@@ -257,14 +253,10 @@ private:
     static bool read_packet_fd(int fd, uint32_t &out_op, std::string &out_body, std::string &err_out) {
         uint8_t hdr[8]{};
         if (!read_all_fd(fd, hdr, sizeof(hdr), err_out)) return false;
-        out_op = static_cast<uint32_t>(hdr[0]) |
-                 (static_cast<uint32_t>(hdr[1]) << 8) |
-                 (static_cast<uint32_t>(hdr[2]) << 16) |
-                 (static_cast<uint32_t>(hdr[3]) << 24);
-        uint32_t len = static_cast<uint32_t>(hdr[4]) |
-                       (static_cast<uint32_t>(hdr[5]) << 8) |
-                       (static_cast<uint32_t>(hdr[6]) << 16) |
-                       (static_cast<uint32_t>(hdr[7]) << 24);
+        out_op = static_cast<uint32_t>(hdr[0]) | (static_cast<uint32_t>(hdr[1]) << 8) |
+                 (static_cast<uint32_t>(hdr[2]) << 16) | (static_cast<uint32_t>(hdr[3]) << 24);
+        uint32_t len = static_cast<uint32_t>(hdr[4]) | (static_cast<uint32_t>(hdr[5]) << 8) |
+                       (static_cast<uint32_t>(hdr[6]) << 16) | (static_cast<uint32_t>(hdr[7]) << 24);
         if (len > 1024 * 1024) { err_out = "Discord IPC frame too large"; return false; }
         out_body.resize(len);
         if (len > 0 && !read_all_fd(fd, out_body.data(), len, err_out)) return false;

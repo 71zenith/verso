@@ -233,8 +233,7 @@
 
 (defn- schedule-debounced-reload [buf-id]
   (when-let [old (get storage/reload-timers buf-id)]
-    (sys/timer/cancel old)
-    (put storage/reload-timers buf-id nil))
+    (sys/timer/cancel old) (put storage/reload-timers buf-id nil))
   (when (true? (get-opt :file/auto-reload true))
     (def delay-ms (max 50 (or (get-opt :file/auto-reload-debounce-ms) 300)))
     (put storage/reload-timers buf-id

@@ -10,7 +10,6 @@
 #include <tesseract/baseapi.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>

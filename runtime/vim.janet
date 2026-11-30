@@ -147,8 +147,7 @@
   (fn [p] (and (string? p) (not (empty? p)) (not= :directory (get (or (os/stat p) {}) :mode)))))
 
 (defn verso/open-path "Open a path as a document through the shared `open/resolve` policy."
-  [path &opt target-pid]
-  (open/resolve path {:target-pid target-pid :kind :document}))
+  [path &opt target-pid] (open/resolve path {:target-pid target-pid :kind :document}))
 
 (setdyn :verso/open-path verso/open-path)
 (setdyn :verso/file-browser file/open-browser)
@@ -629,9 +628,7 @@
                 ok)
     :on-exit (fn [&opt _b] (exit-caret-visual bid))})
 
-# Registering the VISUAL handlers also registers the CARET handlers for the same
-# buffer: every call site that used to call register-doc-visual now hands the
-# shared two-stage service everything it needs to stage CARET -> VISUAL -> exit.
+# VISUAL registration also installs the CARET handlers for the same buffer.
 (defn- register-doc-visual [bid]
   (def visual (doc-visual-handlers))
   (selection/register-visual bid visual)
@@ -994,7 +991,4 @@
 
 (put modes/global-map "SPC" leader-map)
 
-# One derivation pass over the finished keymaps: mode maps, the global map and
-# the nested SPC leader tree all feed `commands/key-hints`. No hint strings are
-# restated here.
 (modes/derive-key-hints)

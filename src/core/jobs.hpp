@@ -16,11 +16,8 @@ enum class JobStatus {
 };
 
 struct JobEntry {
-    JobId id = 0;
-    std::string name;
     double progress = 0.0;
     JobStatus status = JobStatus::Running;
-    std::string error;
     JanetRoot on_progress;
     JanetRoot on_done;
     JanetRoot task_fn;

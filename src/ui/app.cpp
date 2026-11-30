@@ -59,7 +59,6 @@ void App::on_app_activate(GtkApplication *gtk_app, gpointer user_data) {
     g_application_hold(G_APPLICATION(gtk_app));
     self->held_ = true;
     self->quitting_ = false;
-    self->daemon_running_ = true;
 
     self->sigint_id_ = g_unix_signal_add(
         SIGINT,
@@ -187,7 +186,6 @@ int App::run_gtk_lifecycle(const std::filesystem::path &sock_path,
         g_object_unref(gtk_app_);
         gtk_app_ = nullptr;
     }
-    daemon_running_ = false;
     return exit_code_ != 0 ? exit_code_ : status;
 }
 
@@ -200,9 +198,7 @@ int App::run_daemon(const std::filesystem::path &sock_path,
 void App::quit() {
     if (quitting_) return;
     quitting_ = true;
-    if (JanetVm::instance().env()) {
-        call_hook_safe("on-daemon-quit", {});
-    }
+    if (JanetVm::instance().env()) call_hook_safe("on-daemon-quit", {});
     if (gtk_app_) {
         std::vector<FrameId> fids;
         fids.reserve(frames_.size());
@@ -230,9 +226,7 @@ void App::set_capture_mode(bool capture) {
 
 FrameId App::create_frame(const std::string &title, int width, int height, BufId buf_id) {
     if (!gtk_app_) return 0;
-    if (buf_id == 0 || !get_buffer(buf_id)) {
-        buf_id = create_buffer(BufType::Text, "scratch", true);
-    }
+    if (buf_id == 0 || !get_buffer(buf_id)) buf_id = create_buffer(BufType::Text, "scratch", true);
 
     FrameId fid = next_handle_id();
     PaneId pid = next_handle_id();
@@ -278,9 +272,7 @@ void App::on_frame_destroyed(FrameId fid) {
     std::vector<PaneId> pids;
     it->second->panes().collect_panes(pids);
     for (PaneId pid : pids) {
-        if (auto *pn = it->second->panes().find_pane(pid)) {
-            detach_pane_from_buffer(pid, pn->buf_id);
-        }
+        if (auto *pn = it->second->panes().find_pane(pid)) detach_pane_from_buffer(pid, pn->buf_id);
         pane_to_frame_.erase(pid);
     }
 
@@ -305,9 +297,7 @@ Frame *App::get_frame(FrameId fid) {
 Frame *App::current_frame() {
     if (current_frame_id_ != 0)
         if (Frame *f = get_frame(current_frame_id_); f && !f->is_closing()) return f;
-    for (const auto &[fid, frame] : frames_) {
-        if (frame && !frame->is_closing()) return frame.get();
-    }
+    for (const auto &[fid, frame] : frames_) if (frame && !frame->is_closing()) return frame.get();
     return nullptr;
 }
 
@@ -333,9 +323,7 @@ void App::sync_frame_panes(FrameId fid) {
     }
     std::vector<PaneId> pids;
     f->panes().collect_panes(pids);
-    for (PaneId pid : pids) {
-        pane_to_frame_[pid] = fid;
-    }
+    for (PaneId pid : pids) pane_to_frame_[pid] = fid;
 }
 
 PaneId App::split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id, double first_ratio) {
@@ -550,9 +538,7 @@ bool App::destroy_buffer(BufId bid) {
             }
         }
         // Reuse an existing buffer rather than creating an empty one.
-        if (replacement == 0 && !candidates.empty()) {
-            replacement = static_cast<BufId>(candidates.front());
-        }
+        if (replacement == 0 && !candidates.empty()) replacement = static_cast<BufId>(candidates.front());
         if (replacement != 0) {
             for (PaneId pid : affected_panes) {
                 Frame *f = nullptr;
@@ -643,7 +629,6 @@ void App::log_to_janet(const std::string &level, const std::string &msg) {
 }
 
 bool App::show_toast(const std::string &level, const std::string &msg, int timeout_ms) {
-    // Primitive only shows the toast; Janet decides logging/stderr routing.
     if (Frame *f = current_frame()) {
         f->push_toast(level, msg, timeout_ms);
         return true;

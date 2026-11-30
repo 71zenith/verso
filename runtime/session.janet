@@ -121,9 +121,7 @@
 
 (defn session/schedule-save []
   (unless session/restoring
-    (when session/save-timer
-      (sys/timer/cancel session/save-timer)
-      (set session/save-timer nil))
+    (when session/save-timer (sys/timer/cancel session/save-timer) (set session/save-timer nil))
     (def ms (max 250 (or (get-opt :session/save-debounce-ms) 1500)))
     (set session/save-timer
          (sys/timer/set ms (fn []

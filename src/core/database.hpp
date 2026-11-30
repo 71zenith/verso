@@ -14,7 +14,6 @@ public:
 
     bool open(const std::filesystem::path &path = {});
     void close();
-    bool is_open() const { return db_ != nullptr; }
 
     bool exec(const std::string &sql, Janet params, int64_t *changes_out, int64_t *last_id_out, std::string &err_out);
     bool query(const std::string &sql, Janet params, Janet *rows_out, std::string &err_out);

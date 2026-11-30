@@ -115,6 +115,10 @@ void clear_list_box(GtkWidget *list) {
   while (GtkWidget *child = gtk_widget_get_first_child(list)) gtk_list_box_remove(GTK_LIST_BOX(list), child);
 }
 
+GtkAdjustment *widget_vadjustment(GtkWidget *sw) {
+  return sw ? gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw)) : nullptr;
+}
+
 } // namespace
 
 bool parse_key_str(const std::string &key_str, guint &keyval_out, GdkModifierType &state_out) {
@@ -901,11 +905,7 @@ void Frame::scroll_repl_to_bottom() {
 }
 
 void Frame::scroll_repl_by(double dy) {
-  GtkWidget *sw = active_repl_scroll_widget();
-  if (!sw) return;
-  GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw));
-  if (!vadj) return;
-  scroll_adjustment_by(vadj, dy);
+  if (GtkAdjustment *vadj = widget_vadjustment(active_repl_scroll_widget())) scroll_adjustment_by(vadj, dy);
 }
 
 void Frame::insert_repl_buffer_impl(const char *data, size_t len, bool is_markup) {
@@ -970,17 +970,11 @@ void Frame::clear_repl_display() {
 }
 
 void Frame::scroll_completion_doc(double dy) {
-  if (!completion_doc_scroll_) return;
-  if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment( GTK_SCROLLED_WINDOW(completion_doc_scroll_))) {
-    scroll_adjustment_by(vadj, dy);
-  }
+  if (GtkAdjustment *vadj = widget_vadjustment(completion_doc_scroll_)) scroll_adjustment_by(vadj, dy);
 }
 
 double Frame::completion_doc_scroll_value() const {
-  if (!completion_doc_scroll_) return 0.0;
-  if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment( GTK_SCROLLED_WINDOW(completion_doc_scroll_))) {
-    return gtk_adjustment_get_value(vadj);
-  }
+  if (GtkAdjustment *vadj = widget_vadjustment(completion_doc_scroll_)) return gtk_adjustment_get_value(vadj);
   return 0.0;
 }
 
@@ -1174,11 +1168,7 @@ void Frame::update_completion_completions() {
   completion_visible_ = true;
   gtk_widget_set_visible(completion_popup_, TRUE);
   update_completion_doc_popup(0);
-  if (completion_scroll_) {
-    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment( GTK_SCROLLED_WINDOW(completion_scroll_))) {
-      scroll_adjustment_to_start(vadj);
-    }
-  }
+  if (GtkAdjustment *vadj = widget_vadjustment(completion_scroll_)) scroll_adjustment_to_start(vadj);
   gtk_widget_queue_allocate(root_overlay_);
 }
 
@@ -1189,20 +1179,18 @@ void Frame::move_completion_selection(int delta) {
   update_completion_doc_popup(completion_selected_);
   if (GtkListBoxRow *r = gtk_list_box_get_row_at_index( GTK_LIST_BOX(completion_list_), completion_selected_)) {
     gtk_list_box_select_row(GTK_LIST_BOX(completion_list_), r);
-    if (completion_scroll_) {
-      if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment( GTK_SCROLLED_WINDOW(completion_scroll_))) {
-        double page = gtk_adjustment_get_page_size(vadj);
-        double upper = gtk_adjustment_get_upper(vadj);
-        graphene_rect_t b{};
-        if (page > 1.0 && gtk_widget_compute_bounds(GTK_WIDGET(r), completion_list_, &b) && b.size.height > 0.0f) {
-          ensure_adjustment_visible(vadj, b.origin.y, b.size.height);
-        } else if (upper > page && n > 0) {
-          double val = gtk_adjustment_get_value(vadj);
-          double row_h = upper / static_cast<double>(n);
-          double ry = static_cast<double>(completion_selected_) * row_h;
-          if (ry < val) { set_adjustment_value_clamped(vadj, ry); } else if (ry + row_h > val + page) {
-            set_adjustment_value_clamped(vadj, ry + row_h - page);
-          }
+    if (GtkAdjustment *vadj = widget_vadjustment(completion_scroll_)) {
+      double page = gtk_adjustment_get_page_size(vadj);
+      double upper = gtk_adjustment_get_upper(vadj);
+      graphene_rect_t b{};
+      if (page > 1.0 && gtk_widget_compute_bounds(GTK_WIDGET(r), completion_list_, &b) && b.size.height > 0.0f) {
+        ensure_adjustment_visible(vadj, b.origin.y, b.size.height);
+      } else if (upper > page && n > 0) {
+        double val = gtk_adjustment_get_value(vadj);
+        double row_h = upper / static_cast<double>(n);
+        double ry = static_cast<double>(completion_selected_) * row_h;
+        if (ry < val) { set_adjustment_value_clamped(vadj, ry); } else if (ry + row_h > val + page) {
+          set_adjustment_value_clamped(vadj, ry + row_h - page);
         }
       }
     }
@@ -1263,11 +1251,7 @@ bool Frame::update_completion_doc_popup(int idx) {
     if (completion_doc_scroll_) gtk_widget_set_visible(completion_doc_scroll_, FALSE);
     gtk_widget_set_visible(completion_doc_body_, FALSE);
   }
-  if (completion_doc_scroll_) {
-    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment( GTK_SCROLLED_WINDOW(completion_doc_scroll_))) {
-      scroll_adjustment_to_start(vadj);
-    }
-  }
+  if (GtkAdjustment *vadj = widget_vadjustment(completion_doc_scroll_)) scroll_adjustment_to_start(vadj);
   gtk_widget_set_visible(completion_doc_popup_, TRUE);
   gtk_widget_queue_allocate(root_overlay_);
   return true;
@@ -1333,19 +1317,12 @@ std::string Frame::repl_transcript_text() const {
 }
 
 double Frame::repl_scroll_value() const {
-  GtkWidget *sw = active_repl_scroll_widget();
-  if (!sw) return 0.0;
-  if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw))) {
-    return gtk_adjustment_get_value(vadj);
-  }
+  if (GtkAdjustment *vadj = widget_vadjustment(active_repl_scroll_widget())) return gtk_adjustment_get_value(vadj);
   return 0.0;
 }
 
 double Frame::completion_scroll_value() const {
-  if (!completion_scroll_) return 0.0;
-  if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment( GTK_SCROLLED_WINDOW(completion_scroll_))) {
-    return gtk_adjustment_get_value(vadj);
-  }
+  if (GtkAdjustment *vadj = widget_vadjustment(completion_scroll_)) return gtk_adjustment_get_value(vadj);
   return 0.0;
 }
 

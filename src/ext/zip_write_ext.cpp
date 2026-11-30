@@ -68,7 +68,6 @@ static std::vector<ZipWriteEntry> parse_entries(Janet entries) {
             if (!janet_checktype(data, JANET_STRING) && !janet_checktype(data, JANET_BUFFER)) {
                 throw std::runtime_error("zip/archive/create: entry :data must be bytes");
             }
-            e.from_file = false;
             JanetByteView bv = janet_getbytes(&data, 0);
             e.data.assign((const char *)bv.bytes, (size_t)bv.len);
         }

@@ -126,6 +126,14 @@ bool read_zip_entry_bytes(zip_t *za, uint64_t index, std::vector<uint8_t> &out, 
     return !read_error && !out.empty();
 }
 
+// Close the loader (flushing any pending data) before its pixbuf is read; the
+// caller keeps ownership of the loader ref and unrefs it explicitly.
+void close_pixbuf_loader(GdkPixbufLoader *loader) {
+    GError *cerr = nullptr;
+    gdk_pixbuf_loader_close(loader, &cerr);
+    if (cerr) g_error_free(cerr);
+}
+
 bool probe_image_dimensions(zip_t *za, uint64_t index, int &out_w, int &out_h) {
     zip_file_t *zf = zip_fopen_index(za, index, 0);
     if (!zf) return false;
@@ -142,16 +150,12 @@ bool probe_image_dimensions(zip_t *za, uint64_t index, int &out_w, int &out_h) {
         GError *err = nullptr;
         if (!gdk_pixbuf_loader_write(loader, buf, static_cast<gsize>(n), &err)) { if (err) g_error_free(err); break; }
     }
-    GError *cerr = nullptr;
-    gdk_pixbuf_loader_close(loader, &cerr);
-    if (cerr) g_error_free(cerr);
+    close_pixbuf_loader(loader);
     g_object_unref(loader);
     zip_fclose(zf);
 
     if (ps.got_size && ps.width > 0 && ps.height > 0) {
-        out_w = ps.width;
-        out_h = ps.height;
-        return true;
+        out_w = ps.width; out_h = ps.height; return true;
     }
     return false;
 }
@@ -162,19 +166,13 @@ GdkPixbuf *decode_pixbuf_rgba(const std::vector<uint8_t> &raw) {
     GError *err = nullptr;
     if (!gdk_pixbuf_loader_write(loader, raw.data(), raw.size(), &err)) {
         if (err) g_error_free(err);
-        GError *cerr = nullptr;
-        gdk_pixbuf_loader_close(loader, &cerr);
-        if (cerr) g_error_free(cerr);
+        close_pixbuf_loader(loader);
         g_object_unref(loader);
         return nullptr;
     }
-    GError *cerr = nullptr;
-    gdk_pixbuf_loader_close(loader, &cerr);
-    if (cerr) g_error_free(cerr);
-
+    close_pixbuf_loader(loader);
     GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(loader);
-    GdkPixbuf *rgba = nullptr;
-    if (pb) { rgba = gdk_pixbuf_add_alpha(pb, FALSE, 0, 0, 0); }
+    GdkPixbuf *rgba = pb ? gdk_pixbuf_add_alpha(pb, FALSE, 0, 0, 0) : nullptr;
     g_object_unref(loader);
     return rgba;
 }

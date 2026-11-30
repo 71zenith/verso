@@ -26,9 +26,7 @@
 
 (defn- compound-key [group leaf] (keyword (string group "/" leaf)))
 (defn- hex-digit? [ch]
-  (or (and (>= ch 48) (<= ch 57))
-      (and (>= ch 97) (<= ch 102))
-      (and (>= ch 65) (<= ch 70))))
+  (or (and (>= ch 48) (<= ch 57)) (and (>= ch 97) (<= ch 102)) (and (>= ch 65) (<= ch 70))))
 
 (defn- valid-color?
   "Accept nil (unset), an empty string (use the default), or #RRGGBB/#RRGGBBAA."
@@ -37,10 +35,8 @@
     (if (not (string? v)) false
       (let [c (string/trim v)]
         (if (empty? c) true
-          (if (and (= (c 0) 35)
-                   (or (= (length c) 7) (= (length c) 9)))
-            (do
-              (var ok true)
+          (if (and (= (c 0) 35) (or (= (length c) 7) (= (length c) 9)))
+            (do (var ok true)
               (for i 1 (length c) (unless (hex-digit? (c i)) (set ok false)))
               ok)
             false))))))
@@ -77,18 +73,9 @@
   (var invalid false)
   (var out
        (case (or (spec :type) :any)
-         :bool (let [b (parse-bool v)]
-                 (if (= b :invalid)
-                   (do (set invalid true) fallback)
-                   b))
-         :int (let [n (parse-number v)]
-                (if (nil? n)
-                  (do (set invalid true) fallback)
-                  (math/round n)))
-         :number (let [n (parse-number v)]
-                   (if (nil? n)
-                     (do (set invalid true) fallback)
-                     n))
+         :bool (let [b (parse-bool v)] (if (= b :invalid) (do (set invalid true) fallback) b))
+         :int (let [n (parse-number v)] (if (nil? n) (do (set invalid true) fallback) (math/round n)))
+         :number (let [n (parse-number v)] (if (nil? n) (do (set invalid true) fallback) n))
          :string (if (nil? v) "" (string v))
          :keyword (if (nil? v) nil (keyword v))
          :color (if (valid-color? v) v (do (set invalid true) fallback))
@@ -97,9 +84,7 @@
   (when-let [hi (spec :max)] (when (number? out) (set out (min hi out))))
   (when-let [co (spec :coerce)] (set out (co out)))
   (when-let [vf (spec :validate)]
-    (unless (vf out)
-      (set invalid true)
-      (set out fallback)))
+    (unless (vf out) (set invalid true) (set out fallback)))
   (when invalid
     (ui/notification/send :warn
       (string "Invalid value for " (or (spec :key) "option") ": " (string v) " (using default)")))
@@ -112,7 +97,6 @@
   [group-name spec]
   (def g (keyword group-name))
   (def opts (or (spec :options) {}))
-  # An explicit group :css map wins; otherwise collect per-option :css names.
   (def group-css
     (or (spec :css)
         (do
@@ -129,11 +113,8 @@
   g)
 
 (defn- opt-value [k &opt fallback]
-  (if (has-key? config/values k)
-    (get config/values k)
-    (if-let [spec (get config/options k)]
-      (get spec :default)
-      fallback)))
+  (if (has-key? config/values k) (get config/values k)
+    (if-let [spec (get config/options k)] (get spec :default) fallback)))
 
 (defn- palette-leaf? [k] (= (get-in config/options [k :group]) :theme/palette))
 (defn get-opt "Read a compound leaf key, or pass a group keyword to get a snapshot table."
@@ -141,8 +122,7 @@
   (def k (if (keyword? name) name (keyword name)))
   (if-let [gspec (get config/groups k)]
     (let [snap @{}]
-      (each [leaf _] (pairs (gspec :options)) (put snap leaf (opt-value (compound-key k leaf))))
-      snap)
+      (each [leaf _] (pairs (gspec :options)) (put snap leaf (opt-value (compound-key k leaf)))) snap)
     (opt-value k fallback)))
 
 (defn set-opt
@@ -218,12 +198,8 @@
 (defn config/list-options []
   (def out @[])
   (eachp [k spec] config/options
-    (array/push out {:name k
-                     :group (spec :group)
-                     :leaf (spec :leaf)
-                     :value (opt-value k)
-                     :default (spec :default)
-                     :doc (spec :doc)}))
+    (array/push out {:name k :group (spec :group) :leaf (spec :leaf) :value (opt-value k)
+                     :default (spec :default) :doc (spec :doc)}))
   (sort out (fn [a b] (< (string (a :name)) (string (b :name)))))
   out)
 
@@ -245,12 +221,7 @@
   (if derived?
     :raw
     (let [spec (get config/options (compound-key g key))]
-      (or (spec :css-format)
-          (case (spec :type)
-            :color :color
-            :number :px
-            :int :px
-            :raw)))))
+      (or (spec :css-format) (case (spec :type) :color :color :number :px :int :px :raw)))))
 
 (defn- format-css-value [fmt v fallback]
   (case fmt
@@ -268,15 +239,11 @@
    :base08 "#5fd7d7" :base09 "#ffaf00" :base0A "#ff5f87" :base0B "#5fafff"
    :base0C "#cfcfcf" :base0D "#5faf5f" :base0E "#af87ff" :base0F "#b8b8b8"})
 
-(defn theme/register [name spec]
-  (def k (keyword name))
-  (put theme/registry k spec)
-  k)
+(defn theme/register [name spec] (def k (keyword name)) (put theme/registry k spec) k)
 
 (defmacro define-theme
   "Define a verso theme using Base16 palette slots and :recolor mode."
-  [name spec]
-  ~(upscope (theme/register ,(keyword name) ,spec)))
+  [name spec] ~(upscope (theme/register ,(keyword name) ,spec)))
 
 (defn theme/palette [&opt theme-kw]
   (def tname (theme/canonical-name (or theme-kw (get-opt :theme/name :dark))))
@@ -298,7 +265,6 @@
   (each g config/group-order
     (when-let [gspec (get config/groups g)]
       (when-let [css (gspec :css)]
-        # The palette group renders through the active theme plus user overrides.
         (def group-vals (if (= g :theme/palette) pal (get-opt g)))
         (def derived (if-let [df (gspec :derive)] (df group-vals) {}))
         (each [var ref] (pairs css)
@@ -312,7 +278,6 @@
             (put root-props var (format-css-value fmt raw fb)))))))
   (def names (sort (keys root-props)))
   (string ":root { " (string/join (map |(string $ ": " (get root-props $) ";") names) " ") " }\n"))
-
 
 (defn theme/apply-to-buffer [buf-id &opt theme-kw]
   (when (= (buf/state/type buf-id) :document)
@@ -471,8 +436,8 @@
 
 (def theme/palette-options @{})
 (eachp [k v] config/default-base16
-  (put theme/palette-options k
-       {:default v :type :color :doc (string "Base16 color slot " k) :on-change refresh-theme-soon}))
+  (put theme/palette-options k {:default v :type :color
+                                :doc (string "Base16 color slot " k) :on-change refresh-theme-soon}))
 
 (def theme/palette-css @{})
 (each k (keys config/default-base16) (put theme/palette-css (string "--" k) k))
@@ -519,8 +484,7 @@
 
 # 2. Typography (counter size is derived from the hint size)
 (defn- typography-derive [t]
-  (def hint (or (t :size-hint) 10.5))
-  @{ :counter (string (max 9 (min 13 (math/round (* hint 0.72)))) "px") })
+  (def hint (or (t :size-hint) 10.5)) @{ :counter (string (max 9 (min 13 (math/round (* hint 0.72)))) "px") })
 
 (config/defgroup :ui/typography
   {:doc "UI font stacks and text sizes."
@@ -887,9 +851,7 @@
   (def cfg-home (or (os/getenv "XDG_CONFIG_HOME") (string (or (os/getenv "HOME") "") "/.config")))
   (string cfg-home "/verso/init.janet"))
 
-# The generated template is derived from the live option registry, so it never
-# drifts from `config/list-options` or the registered groups. Every line is a
-# commented `set-opt` example using the option's declared default.
+# Derived from the live option registry so the template never drifts.
 (defn- janet-literal [v]
   (def buf @"")
   (with-dyns [:out buf] (pp v))
@@ -927,8 +889,7 @@
     (def slash-idx (last (or (string/find-all "/" path) @[])))
     (when slash-idx (util/mkdir-p (string/slice path 0 slash-idx)))
     (let [body (if (string/has-suffix? "\n" config/default-init-template)
-                 config/default-init-template
-                 (string config/default-init-template "\n"))]
+                 config/default-init-template (string config/default-init-template "\n"))]
       (spit path body))
     true))
 
@@ -972,12 +933,8 @@
    loading user init, so their per-leaf callbacks must not fire a second time."
   [k cb]
   (or (= k :theme/name)
-      (= cb refresh-theme-soon)
-      (= cb sync-view-opts)
-      (= cb overlay-width-change)
-      (= cb meta-style-change)
-      (= cb repl-height-change)
-      (= cb refresh-epub)
+      (= cb refresh-theme-soon) (= cb sync-view-opts) (= cb overlay-width-change)
+      (= cb meta-style-change) (= cb repl-height-change) (= cb refresh-epub)
       (= cb header-refresh)))
 
 (defn config/apply-init-opts
@@ -986,8 +943,7 @@
    config/reload to omit the options it applies once in a batch after loading."
   [&opt skip-batch]
   (each [k _] (pairs config/init-changed)
-    (when-let [spec (get config/options k)
-               cb (spec :on-change)]
+    (when-let [spec (get config/options k) cb (spec :on-change)]
       (unless (and skip-batch (batch-applied-opt? k cb))
         (try
           (cb (opt-value k))

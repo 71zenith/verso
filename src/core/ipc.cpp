@@ -416,9 +416,8 @@ int spawn_and_wait_daemon(const std::filesystem::path &sock_path,
                           int *out_connected_fd = nullptr) {
     std::string log_path;
     int log_fd = create_startup_log(log_path);
-    if (log_fd < 0) {
+    if (log_fd < 0)
         std::fprintf(stderr, "verso: warning: cannot create daemon startup log: %s\n", std::strerror(errno));
-    }
 
     pid_t pid = ::fork();
     if (pid < 0) {
@@ -508,9 +507,7 @@ bool send_quit_and_wait(const std::filesystem::path &sock_path) {
         int probe = connect_unix(sock_path);
         if (probe < 0) {
             if (errno == ENOENT || errno == ECONNREFUSED) return true;
-        } else {
-            ::close(probe);
-        }
+        } else ::close(probe);
     }
     return false;
 }

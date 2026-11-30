@@ -10,9 +10,7 @@
 #endif
 #include <unistd.h>
 
-#include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -90,12 +88,10 @@ std::string sanitize_dbus_sender(const char *unique_name) {
     return out;
 }
 
-PortalOpenSpec build_open_file_spec(const char *sender_unique_name, uint64_t seq, Janet opts) {
+PortalOpenSpec build_open_file_spec(uint64_t seq, Janet opts) {
     PortalOpenSpec s;
     s.token = "verso_" + std::to_string(static_cast<long long>(::getpid())) + "_" + std::to_string(seq);
-    std::string sender = sanitize_dbus_sender(sender_unique_name);
-    if (!sender.empty()) { s.request_path = "/org/freedesktop/portal/desktop/request/" + sender + "/" + s.token; }
-    else { s.request_path = "/org/freedesktop/portal/desktop/request/self/" + s.token; }
+    s.request_path = "/org/freedesktop/portal/desktop/request/self/" + s.token;
     if (auto t = jhelp::opt_string_field(opts, "title")) s.title = *t;
     if (auto d = jhelp::opt_string_field(opts, "dir")) s.dir = *d;
     if (auto m = jhelp::opt_bool_field(opts, "multiple")) s.multiple = *m;
@@ -206,9 +202,7 @@ void on_portal_response(GDBusConnection * /*conn*/, const gchar * /*sender_name*
 
 void push_unique_backend(std::vector<std::string> &out, std::unordered_set<std::string> &seen, const std::string &name) {
     if (name.empty() || name == "none" || name == "*") return;
-    std::string full = (name.find('.') != std::string::npos)
-                           ? name
-                           : ("org.freedesktop.impl.portal.desktop." + name);
+    std::string full = name.find('.') != std::string::npos ? name : "org.freedesktop.impl.portal.desktop." + name;
     // Never try our own impl backend (avoids a self-referential dialog loop).
     if (name == "verso" || full == "org.freedesktop.impl.portal.desktop.verso") return;
     if (seen.insert(full).second) { out.push_back(std::move(full)); }
@@ -453,7 +447,7 @@ extern "C" Janet cfun_portal_open_file(int32_t argc, Janet *argv) {
         uint64_t seq = g_portal_seq.fetch_add(1, std::memory_order_relaxed);
         auto req = std::make_shared<PortalFileReq>();
         req->cb_id = MainCallbackStore::instance().store(cb_val);
-        req->spec = build_open_file_spec(nullptr, seq, opts);
+        req->spec = build_open_file_spec(seq, opts);
         req->cancel = g_cancellable_new();
         GtkWindow *parent = nullptr;
         if (Frame *f = App::instance().current_frame()) { parent = f->gtk_window(); }

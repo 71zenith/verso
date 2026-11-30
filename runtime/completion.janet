@@ -323,9 +323,7 @@
   (when-let [bid (cur-buf)] (completion/clear-search-quiet bid)))
 
 (defn- cancel-search-timer []
-  (when completion/search-timer
-    (sys/timer/cancel completion/search-timer)
-    (set completion/search-timer nil)))
+  (when completion/search-timer (sys/timer/cancel completion/search-timer) (set completion/search-timer nil)))
 (defcmd completion/open-search "Live debounced chapter-grouped search with preview" []
   (prompt :done
     (def bid (cur-buf))
@@ -604,7 +602,6 @@
                           (open/resolve full {:target-pid pid :kind :document}))
                         :else
                         (ui/notification/send :warn (string "Not a file or directory: " full))))))}))
-
 
 (defcmd file/picker "Open in-app file picker (directories and documents)" [&opt start-dir]
   (file/open-browser-impl start-dir))

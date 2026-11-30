@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <limits>
@@ -27,8 +26,7 @@ template <class T, class Fn>
 
 template <class Fn>
 [[gnu::noinline]] void fz_void_safe(fz_context *ctx, Fn &&fn) {
-    fz_try(ctx) { fn(); } fz_catch(ctx) {
-    }
+    fz_try(ctx) { fn(); } fz_catch(ctx) {}
 }
 
 void fz_register_handlers_safe(fz_context *ctx) { fz_void_safe(ctx, [&] { fz_register_document_handlers(ctx); }); }
@@ -539,9 +537,7 @@ bool MuPdfDocState::load_metadata_and_pages_locked(std::string &err_out) {
     if (!acceptable_page_count(n_pages)) { err_out = "document has an invalid page count"; return false; }
     reflowable_ = (is_reflow != 0);
     page_count_ = std::max(0, n_pages);
-    if (title_buf[0] != '\0') { title_ = title_buf; } else {
-        title_ = std::filesystem::path(path_).filename().string();
-    }
+    title_ = title_buf[0] != '\0' ? std::string(title_buf) : std::filesystem::path(path_).filename().string();
 
     page_rects_.clear();
     page_rects_.resize(static_cast<size_t>(page_count_), RectF{0, 0, 595.0f, 842.0f});
@@ -632,8 +628,6 @@ RectF MuPdfDocState::page_content_bbox(int page_1b) const {
         bbox.y0 = std::max(fallback.y0, bbox.y0 - 8.0f);
         bbox.x1 = std::min(fallback.x1, bbox.x1 + 8.0f);
         bbox.y1 = std::min(fallback.y1, bbox.y1 + 8.0f);
-    } else {
-        bbox = fallback;
     }
     content_bbox_cache_[idx] = bbox;
     return bbox;
@@ -1004,9 +998,7 @@ void MuPdfDocState::search_async(const std::string &query, const SearchOptions &
                     if (!case_sensitive) flags |= std::regex::icase;
                     rx = std::regex(query, flags);
                     rx_valid = true;
-                } catch (const std::regex_error &) {
-                    rx_valid = false;
-                }
+                } catch (const std::regex_error &) {}
             }
 
             std::string needle = case_sensitive ? query : doc_ascii_lower(query);

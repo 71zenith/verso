@@ -116,6 +116,21 @@ double surface_scale(GtkWidget *w) {
 
 double snap_phys(double v, double scale) { return std::round(v * scale) / scale; }
 
+// Shared viewport fallback for fit/anchor math before the widget has been laid out.
+void viewport_size_with_fallback(GtkWidget *widget, int &vw, int &vh) {
+    vw = gtk_widget_get_width(widget);
+    vh = gtk_widget_get_height(widget);
+    if (vw >= 32 && vh >= 32) return;
+    if (GtkRoot *root = gtk_widget_get_root(widget)) {
+        int rw = gtk_widget_get_width(GTK_WIDGET(root));
+        int rh = gtk_widget_get_height(GTK_WIDGET(root));
+        if (vw < 32 && rw >= 32) vw = rw;
+        if (vh < 32 && rh >= 32) vh = std::max(200, rh - 72);
+    }
+    vw = vw >= 32 ? vw : 1280;
+    vh = vh >= 32 ? vh : 760;
+}
+
 void rebuild_layout_if_needed(DocViewImpl *impl, const BufferModel *buf) {
     if (!buf || !buf->doc) return;
     if (!std::isfinite(impl->zoom) || impl->zoom <= 0.0) impl->zoom = 1.0;
@@ -277,13 +292,17 @@ double default_frame_dt(GdkFrameClock *clock) {
     return 1.0 / 60.0;
 }
 
-void stop_scroll_motion(DocViewImpl *impl) {
-    if (!impl) return;
+void reset_motion_state(DocViewImpl *impl) {
     impl->animating = false;
     impl->coasting = false;
     impl->vel_x = 0.0;
     impl->vel_y = 0.0;
     impl->last_frame_time = 0;
+}
+
+void stop_scroll_motion(DocViewImpl *impl) {
+    if (!impl) return;
+    reset_motion_state(impl);
     impl->target_x = impl->scroll_x;
     impl->target_y = impl->scroll_y;
     if (impl->tick_id != 0 && impl->widget && GTK_IS_WIDGET(impl->widget)) {
@@ -295,24 +314,12 @@ void stop_scroll_motion(DocViewImpl *impl) {
 gboolean scroll_tick_cb(GtkWidget *widget, GdkFrameClock *clock, gpointer user_data) {
     auto *impl = static_cast<DocViewImpl *>(user_data);
     if (!impl || (!impl->animating && !impl->coasting)) {
-        if (impl) {
-            impl->animating = false;
-            impl->coasting = false;
-            impl->vel_x = 0.0;
-            impl->vel_y = 0.0;
-            impl->tick_id = 0;
-            impl->last_frame_time = 0;
-        }
+        if (impl) { reset_motion_state(impl); impl->tick_id = 0; }
         return G_SOURCE_REMOVE;
     }
     auto buf = get_buf(impl);
     if (!buf || !buf->doc) {
-        impl->animating = false;
-        impl->coasting = false;
-        impl->vel_x = 0.0;
-        impl->vel_y = 0.0;
-        impl->tick_id = 0;
-        impl->last_frame_time = 0;
+        reset_motion_state(impl); impl->tick_id = 0;
         return G_SOURCE_REMOVE;
     }
 
@@ -1447,18 +1454,8 @@ void lr_doc_view_fit(LispReadDocView *view, FitMode mode) {
     auto buf = get_buf(impl);
     if (!buf || !buf->doc || buf->doc->page_count() <= 0) return;
 
-    int raw_vw = gtk_widget_get_width(GTK_WIDGET(view));
-    int raw_vh = gtk_widget_get_height(GTK_WIDGET(view));
-    if (raw_vw < 32 || raw_vh < 32) {
-        if (GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(view))) {
-            int rw = gtk_widget_get_width(GTK_WIDGET(root));
-            int rh = gtk_widget_get_height(GTK_WIDGET(root));
-            if (raw_vw < 32 && rw >= 32) raw_vw = rw;
-            if (raw_vh < 32 && rh >= 32) raw_vh = std::max(200, rh - 72);
-        }
-    }
-    int vw = raw_vw >= 32 ? raw_vw : 1280;
-    int vh = raw_vh >= 32 ? raw_vh : 760;
+    int vw = 0, vh = 0;
+    viewport_size_with_fallback(GTK_WIDGET(view), vw, vh);
 
     apply_fit_for_size(impl, buf.get(), mode, vw, vh);
     gtk_widget_queue_draw(GTK_WIDGET(view));
@@ -1545,18 +1542,8 @@ bool lr_doc_view_caret_anchor(LispReadDocView *view, int *out_page, int *out_cha
     if (!buf || !buf->doc || buf->doc->page_count() <= 0) return false;
 
     rebuild_layout_if_needed(impl, buf.get());
-    int raw_vw = gtk_widget_get_width(GTK_WIDGET(view));
-    int raw_vh = gtk_widget_get_height(GTK_WIDGET(view));
-    if (raw_vw < 32 || raw_vh < 32) {
-        if (GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(view))) {
-            int rw = gtk_widget_get_width(GTK_WIDGET(root));
-            int rh = gtk_widget_get_height(GTK_WIDGET(root));
-            if (raw_vw < 32 && rw >= 32) raw_vw = rw;
-            if (raw_vh < 32 && rh >= 32) raw_vh = std::max(200, rh - 72);
-        }
-    }
-    int vw = raw_vw >= 32 ? raw_vw : 1280;
-    int vh = raw_vh >= 32 ? raw_vh : 760;
+    int vw = 0, vh = 0;
+    viewport_size_with_fallback(GTK_WIDGET(view), vw, vh);
 
     int target_page = impl->current_page;
     float fpx = 0.0f, fpy = 0.0f;

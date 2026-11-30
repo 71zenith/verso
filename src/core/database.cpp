@@ -59,9 +59,7 @@ void Database::close() {
 }
 
 bool Database::bind_params(sqlite3_stmt *stmt, Janet params, std::string &err_out) {
-    if (janet_checktype(params, JANET_NIL)) {
-        return true;
-    }
+    if (janet_checktype(params, JANET_NIL)) return true;
     const Janet *items = nullptr;
     int32_t len = 0;
     if (!janet_indexed_view(params, &items, &len)) {
@@ -149,8 +147,7 @@ bool Database::exec(const std::string &sql, Janet params, int64_t *changes_out, 
         return false;
     }
     int rc = SQLITE_DONE;
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-    }
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {}
     if (rc != SQLITE_DONE) {
         err_out = sqlite3_errmsg(db_);
         sqlite3_finalize(stmt);
@@ -207,9 +204,7 @@ bool Database::query(const std::string &sql, Janet params, Janet *rows_out, std:
                 const void *blob = sqlite3_column_blob(stmt, c);
                 int bytes = sqlite3_column_bytes(stmt, c);
                 JanetBuffer *b = janet_buffer(bytes);
-                if (blob && bytes > 0) {
-                    janet_buffer_push_bytes(b, static_cast<const uint8_t *>(blob), bytes);
-                }
+                if (blob && bytes > 0) janet_buffer_push_bytes(b, static_cast<const uint8_t *>(blob), bytes);
                 val = janet_wrap_buffer(b);
                 break;
             }

@@ -19,10 +19,6 @@ void JobRegistry::clear() {
 JobId JobRegistry::create_job(const std::string &name, Janet on_progress, Janet on_done, Janet task_fn) {
     JobId id = next_handle_id();
     JobEntry entry;
-    entry.id = id;
-    entry.name = name;
-    entry.progress = 0.0;
-    entry.status = JobStatus::Running;
     entry.on_progress.reset(on_progress);
     entry.on_done.reset(on_done);
     entry.task_fn.reset(task_fn);
@@ -82,7 +78,6 @@ void JobRegistry::fail(JobId id, const std::string &error_msg) {
     auto it = jobs_.find(id);
     if (it == jobs_.end()) return;
     it->second.status = JobStatus::Error;
-    it->second.error = error_msg;
     Janet err_val = jhelp::make_str(error_msg);
     JanetRoot err_root(err_val);
 
@@ -132,11 +127,8 @@ JobId JobRegistry::spawn_janet_job(const std::string &name, Janet task_fn, Janet
         Janet out = janet_wrap_nil();
         std::string err;
         if (fn->def->max_arity == 0) {
-            if (JanetVm::instance().pcall(fn, 0, nullptr, &out, &err)) {
-                reg.complete(id, out);
-            } else {
-                reg.fail(id, err);
-            }
+            if (JanetVm::instance().pcall(fn, 0, nullptr, &out, &err)) reg.complete(id, out);
+            else reg.fail(id, err);
         } else {
             std::string code =
                 "(fn [job-id prog-c done-c] "
@@ -158,9 +150,7 @@ JobId JobRegistry::spawn_janet_job(const std::string &name, Janet task_fn, Janet
                     const Janet *items = nullptr;
                     int32_t len = 0;
                     if (janet_indexed_view(pair, &items, &len) && len == 2) {
-                        if (!JanetVm::instance().pcall(fn, 2, items, &out, &err)) {
-                            reg.fail(id, err);
-                        }
+                        if (!JanetVm::instance().pcall(fn, 2, items, &out, &err)) reg.fail(id, err);
                         return;
                     }
                 }
