@@ -993,6 +993,7 @@ void install_defcmd_mocks() {
         "(var test/overlay-select nil)\n"
         "(var test/overlay-opts nil)\n"
         "(var test/portal-path nil)\n"
+        "(var test/popover-opts nil)\n"
         // Capture the real cfuns before overwriting the env bindings.
         "(def mock-env (curenv))\n"
         "(def test/real-frame-current (get (get mock-env 'frame/window/current) :value))\n"
@@ -1000,6 +1001,7 @@ void install_defcmd_mocks() {
         "(def test/real-pane-buffer (get (get mock-env 'pane/buffer/get) :value))\n"
         "(def test/real-overlay-open (get (get mock-env 'overlay/session/open) :value))\n"
         "(def test/real-portal-open (get (get mock-env 'portal/file/open) :value))\n"
+        "(def test/real-popover-show (get (get mock-env 'ui/popover/show) :value))\n"
         // While inactive, fall back to the captured real cfun instead of
         // returning nil: earlier tests must still see real frames/overlays.
         "(defn test/mock-frame-current [] "
@@ -1018,12 +1020,19 @@ void install_defcmd_mocks() {
         "(defn test/mock-portal-open [opts cb] "
         "  (if test/mock-active "
         "    (do (cb @[test/portal-path]) true) "
-        "    (test/real-portal-open opts cb)))\n"
+        "    (test/real-portal-open opts cb))) "
+        // Yomitan's render-yomitan-popover calls ui/popover/show; record the
+        // opts so lookup wrappers can be asserted without a live GTK frame.
+        "(defn test/mock-popover-show [buf-id bbox opts] "
+        "  (if test/mock-active "
+        "    (do (set test/popover-opts opts) true) "
+        "    (test/real-popover-show buf-id bbox opts)))\n"
         "(put mock-env 'frame/window/current @{:value test/mock-frame-current})\n"
         "(put mock-env 'frame/focus/pane @{:value test/mock-focus-pane})\n"
         "(put mock-env 'pane/buffer/get @{:value test/mock-pane-buffer})\n"
         "(put mock-env 'overlay/session/open @{:value test/mock-overlay-open})\n"
         "(put mock-env 'portal/file/open @{:value test/mock-portal-open})\n"
+        "(put mock-env 'ui/popover/show @{:value test/mock-popover-show})\n"
         "true",
         "<install-defcmd-mocks>", &out, &err));
     CHECK(janet_truthy(out));
@@ -1462,6 +1471,157 @@ emit({"type": "done"})
         "  true)",
         "<yomitan-import-verify>", err);
 
+    // --- Remaining Yomitan command wrappers --------------------------------
+    // These defcmds are thin wrappers over ensure-default-dicts, the overlay
+    // picker, the downloader and yomitan/lookup. Drive each through
+    // (commands/run ...) with a loopback ZIP server plus the headless overlay /
+    // portal / popover mocks already installed, and assert the real side
+    // effects (downloaded file, SQLite rows, overlay opts, popover text).
+
+    std::ifstream zifs(zip, std::ios::binary);
+    CHECK(zifs.is_open());
+    const std::string zip_bytes((std::istreambuf_iterator<char>(zifs)),
+                                std::istreambuf_iterator<char>());
+    CHECK(!zip_bytes.empty());
+
+    // yomitan/download-defaults :111 — force ensure-default-dicts with one
+    // mock spec; the loopback server stands in for the real dictionary host.
+    {
+        LoopbackHttpServer srv(zip_bytes, "application/zip", 1);
+        const std::string url =
+            "http://127.0.0.1:" + std::to_string(srv.port()) + "/defaults.zip";
+        const std::string dl_dir = (tmp_dir / "yomitan_defaults").string();
+        const std::string zpath = dl_dir + "/defaults_mock.zip";
+
+        eval_ok(vm,
+            "(do "
+            "  (db/sql/exec \"DELETE FROM yomitan_terms;\") "
+            "  (db/sql/exec \"DELETE FROM yomitan_meta;\") "
+            "  (db/sql/exec \"DELETE FROM yomitan_dicts;\") "
+            "  (db/sql/exec \"DELETE FROM yomitan_auto_state;\") "
+            "  (yomitan/invalidate-cache) "
+            "  (set-opt :yomitan/dict-dir \"" + dl_dir + "\") "
+            "  (set-opt :yomitan/default-dicts @[{:id \"cmd-defaults\" :name \"Cmd Defaults\" "
+            "      :filename \"defaults_mock.zip\" :url \"" + url + "\"}]) "
+            "  (commands/run \"yomitan/download-defaults\") "
+            "  true)",
+            "<download-defaults>", err);
+
+        pump_until([&]() {
+            std::error_code ec;
+            return std::filesystem::exists(zpath, ec) &&
+                   std::filesystem::file_size(zpath, ec) >= zip_bytes.size();
+        }, 15000);
+        pump_until([&]() {
+            Janet o = janet_wrap_nil();
+            std::string e;
+            bool ok = vm.eval_string(
+                "(and (> (((db/sql/query \"SELECT count(*) AS c FROM yomitan_terms;\") 0) :c) 0) "
+                "     (= (((db/sql/query \"SELECT count(*) AS c FROM yomitan_auto_state WHERE dict_id='cmd-defaults';\") 0) :c) 1))",
+                "<download-defaults-poll>", &o, &e, false);
+            return ok && janet_truthy(o);
+        }, 15000);
+        eval_ok(vm,
+            "(do "
+            "  (def rows (db/sql/query \"SELECT url, zip_path FROM yomitan_auto_state WHERE dict_id='cmd-defaults';\")) "
+            "  (assert (= (length rows) 1)) "
+            "  (assert (= ((rows 0) :url) \"" + url + "\")) "
+            "  (assert (= ((rows 0) :zip_path) \"" + zpath + "\")) "
+            "  (assert (> (((db/sql/query \"SELECT count(*) AS c FROM yomitan_terms;\") 0) :c) 0)) "
+            "  (assert (> (length (yomitan/lookup \"猫\")) 0)) "
+            "  true)",
+            "<download-defaults-verify>", err);
+    }
+
+    // yomitan/download-prompt :234 — the mock overlay feeds the loopback URL
+    // to the command's :on-select, which must download + import the ZIP.
+    {
+        LoopbackHttpServer srv(zip_bytes, "application/zip", 1);
+        const std::string url =
+            "http://127.0.0.1:" + std::to_string(srv.port()) + "/prompt.zip";
+        const std::string dl_dir = (tmp_dir / "yomitan_prompt").string();
+        const std::string zpath = dl_dir + "/downloaded-yomitan.zip";
+
+        eval_ok(vm,
+            "(do "
+            "  (db/sql/exec \"DELETE FROM yomitan_terms;\") "
+            "  (db/sql/exec \"DELETE FROM yomitan_meta;\") "
+            "  (db/sql/exec \"DELETE FROM yomitan_dicts;\") "
+            "  (yomitan/invalidate-cache) "
+            "  (set-opt :yomitan/dict-dir \"" + dl_dir + "\") "
+            "  (set test/overlay-select \"" + url + "\") "
+            "  (set test/overlay-opts nil) "
+            "  (commands/run \"yomitan/download-prompt\") "
+            "  (assert (= (get test/overlay-opts :mode) :picker)) "
+            "  (assert (= (get test/overlay-opts :preset) :wide)) "
+            "  (assert (= (get test/overlay-opts :placeholder) \"Yomitan ZIP URL\")) "
+            "  (assert (function? (get test/overlay-opts :on-select))) "
+            "  true)",
+            "<download-prompt>", err);
+
+        pump_until([&]() {
+            std::error_code ec;
+            return std::filesystem::exists(zpath, ec) &&
+                   std::filesystem::file_size(zpath, ec) >= zip_bytes.size();
+        }, 15000);
+        pump_until([&]() {
+            Janet o = janet_wrap_nil();
+            std::string e;
+            bool ok = vm.eval_string(
+                "(> (((db/sql/query \"SELECT count(*) AS c FROM yomitan_terms;\") 0) :c) 0)",
+                "<download-prompt-poll>", &o, &e, false);
+            return ok && janet_truthy(o);
+        }, 15000);
+        eval_ok(vm,
+            "(do "
+            "  (assert (> (length (yomitan/lookup \"猫\")) 0)) "
+            "  true)",
+            "<download-prompt-verify>", err);
+    }
+
+    // yomitan/lookup-prompt :238 — assert the compact picker opens and that
+    // selecting a query string drives yomitan/lookup (fresh cache key + popover
+    // text). "ねこ" is the reading of the fixture's 猫 term, so it matches via
+    // the Japanese reading index rather than a plain expression lookup.
+    eval_ok(vm,
+        "(do "
+        "  (yomitan/invalidate-cache) "
+        "  (set test/overlay-select \"ねこ\") "
+        "  (set test/overlay-opts nil) "
+        "  (set test/popover-opts nil) "
+        "  (commands/run \"yomitan/lookup-prompt\") "
+        "  (assert (= (get test/overlay-opts :mode) :picker)) "
+        "  (assert (= (get test/overlay-opts :preset) :compact)) "
+        "  (assert (= (get test/overlay-opts :placeholder) \"Lookup Word\")) "
+        "  (assert (function? (get test/overlay-opts :on-select))) "
+        "  (assert (some |(string/has-prefix? \"ねこ|\" $) (keys yomitan/lookup-cache))) "
+        "  (assert (string/find \"猫\" (get test/popover-opts :text))) "
+        "  (assert (string/find \"cat\" (get test/popover-opts :text))) "
+        "  true)",
+        "<lookup-prompt>", err);
+
+    // yomitan/lookup-at-point :834 — a hovered Japanese word on a real document
+    // buffer must trigger a lookup popover. Clear caret/mouse selections so the
+    // hover branch of point-word-and-bbox is the one exercised, and keep the
+    // overlay opts nil to prove it did not fall back to yomitan/lookup-prompt.
+    eval_ok(vm,
+        "(do "
+        "  (selection/clear :caret test/bid) "
+        "  (selection/clear :mouse test/bid) "
+        "  (set yomitan/last-hover @{:buf-id test/bid :word \"ねこ\" :bbox [10 10 60 24]}) "
+        "  (yomitan/invalidate-cache) "
+        "  (set test/overlay-select nil) "
+        "  (set test/overlay-opts nil) "
+        "  (set test/popover-opts nil) "
+        "  (commands/run \"yomitan/lookup-at-point\") "
+        "  (assert (nil? test/overlay-opts)) "
+        "  (assert (not (nil? (get test/popover-opts :text)))) "
+        "  (assert (string/find \"猫\" (get test/popover-opts :text))) "
+        "  (assert (string/find \"ねこ\" (get test/popover-opts :text))) "
+        "  (assert (some |(string/has-prefix? \"ねこ|\" $) (keys yomitan/lookup-cache))) "
+        "  true)",
+        "<lookup-at-point>", err);
+
     // --- Smoke-only TTS commands: assert concrete effects -------------------
     // Everything below reuses the mock baker / overlay / async pump above. The
     // commands run through commands/run just like the five covered already.
@@ -1676,9 +1836,11 @@ emit({"type": "done"})
     eval_ok(vm, "(do (set test/mock-active false) true)", "<defcmd-teardown>", err);
 
     std::cout << "[PASS] defcmd behavior: tts/bake-book, tts/clear, tts/export, tts/recast, "
-                 "yomitan/import-file, tts/prev-chapter, tts/toggle-bar, tts/cast-editor, "
-                 "tts/chapter-picker, tts/inspect, tts/status, tts/library, tts/doctor, "
-                 "tts/voices, tts/seek-back/forward, tts/speed-up/down\n";
+                 "yomitan/import-file, yomitan/download-defaults, yomitan/download-prompt, "
+                 "yomitan/lookup-prompt, yomitan/lookup-at-point, tts/prev-chapter, "
+                 "tts/toggle-bar, tts/cast-editor, tts/chapter-picker, tts/inspect, "
+                 "tts/status, tts/library, tts/doctor, tts/voices, tts/seek-back/forward, "
+                 "tts/speed-up/down\n";
 }
 
 } // namespace
