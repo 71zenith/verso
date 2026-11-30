@@ -110,22 +110,31 @@ send_key() {
 
 # One focus verification per key, then a settle delay. This is deliberately
 # slower than key_burst: staged modes (CARET -> VISUAL) need each key to be
-# fully processed before the next one.
+# fully processed before the next one. focus_and_key() (ui_harness_common.sh)
+# focuses by app_id, verifies niri's focused-window id, then injects the wtype
+# key in the same command chain with no intervening IPC.
 key() {
-    local tok
+    local tok fid
     for tok in "$@"; do
-        focus_app
-        # Inject immediately after focus verification; an intervening sleep or
-        # IPC round-trip lets a competing window steal focus again.
-        send_key "$tok"
+        if ! focus_and_key "$tok"; then
+            fid=$(focused_id)
+            fail "real key '$tok': no verified focus handoff after 12 attempts \
+(focused-id=$fid modes=$(raw_ev '(mode/list (buf/focus/current))'))"
+        fi
         sleep 0.3
     done
 }
 
-# One focus verification for the whole burst, minimal delay between keys.
+# One focus verification (via the tight handoff) for the whole burst, minimal
+# delay between the remaining keys.
 key_burst() {
     local tok
-    focus_app
+    if ! focus_and_key "$1"; then
+        local fid=$(focused_id)
+        fail "key burst '$*': no verified focus handoff after 12 attempts \
+(focused-id=$fid modes=$(raw_ev '(mode/list (buf/focus/current))'))"
+    fi
+    shift
     for tok in "$@"; do
         send_key "$tok"
         sleep 0.09
@@ -133,23 +142,49 @@ key_burst() {
 }
 
 # Send a real key (or short sequence) until an IPC predicate holds. Competing
-# harnesses can briefly steal focus, so a single dropped key must not fail a
+# windows can briefly steal focus, so a single dropped key must not fail a
 # rigorous state assertion; the assertion itself is never weakened.
 key_until() {
-    local expr="$1" label="$2" attempt
+    local expr="$1" label="$2" attempt out="" fid
     shift 2
-    for attempt in 1 2 3 4 5 6 7 8; do
+    for attempt in $(seq 1 12); do
         key "$@"
-        [[ "$(raw_ev "$expr")" == "true" ]] && return 0
-        note "retrying real key sequence for $label (attempt $attempt)"
+        out=$(raw_ev "$expr")
+        [[ "$out" == "true" ]] && return 0
+        note "retrying real key sequence for $label (attempt $attempt/12; modes=$(raw_ev '(mode/list (buf/focus/current))'))"
     done
-    fail "real key sequence '$*' never landed after 8 focus-verified attempts: $label [$expr] (compositor focus contention suspected)"
+    fid=$(focused_id)
+    fail "real key sequence '$*' never landed after 12 focus-verified attempts: \
+$label [$expr] (last: $out; focused-id=$fid; modes=$(raw_ev '(mode/list (buf/focus/current))'))"
+}
+
+# Focus/verify/type tight handoff for wtype text (same contract as
+# focus_and_key, but the payload is text rather than a named key).
+focus_and_type() {
+    local text="$1" wid got attempt
+    wid=$(window_id "$DAEMON_PID") || return 1
+    [[ -n "$wid" ]] || return 1
+    for attempt in $(seq 1 12); do
+        niri msg action focus-window --id "$wid" >/dev/null 2>&1 || { sleep 0.05; continue; }
+        got=$(focused_id)
+        if [[ "$got" == "$wid" ]]; then
+            "$WT" -d 40 -- "$text" || return 1
+            KEY_COUNT=$((KEY_COUNT + 1))
+            sleep 0.12
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
 }
 
 type_text() {
-    focus_app
-    "$WT" -d 40 -- "$1" || fail "wtype text failed: $1"
-    KEY_COUNT=$((KEY_COUNT + 1))
+    local fid
+    if ! focus_and_type "$1"; then
+        fid=$(focused_id)
+        fail "wtype text '$1': no verified focus handoff after 12 attempts \
+(focused-id=$fid modes=$(raw_ev '(mode/list (buf/focus/current))'))"
+    fi
     sleep 0.2
 }
 

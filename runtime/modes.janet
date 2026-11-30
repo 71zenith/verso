@@ -53,6 +53,12 @@
       (hook/run :on-mode-change buf-id mode-kw false)
       true)))
 
+# selection.janet is imported above, before these mode/* functions exist, so it
+# cannot import them back. Register them explicitly at load time (before any
+# key event) so the shared CARET->VISUAL transition works from every call path,
+# including the C++ call_global fiber where (curenv) cannot see the root env.
+(selection/set-mode-fns mode/enable mode/disable mode/active?)
+
 (defn mode/toggle [buf-id mode-kw]
   (if (mode/active? buf-id mode-kw)
     (do (mode/disable buf-id mode-kw) false)

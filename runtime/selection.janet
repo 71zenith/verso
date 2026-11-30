@@ -149,13 +149,34 @@
     (def f (if (or (table? entry) (struct? entry)) (get entry :value) entry))
     (when (or (function? f) (cfunction? f)) f)))
 
+# modes.janet imports selection *before* defining mode/enable, mode/disable and
+# mode/active?, so this file cannot import them back (circular import). Instead
+# modes.janet registers them explicitly at load time, before any key event can
+# arrive. That is the reliable path for the C++ Frame::on_key_pressed ->
+# JanetVm::call_global("input/handle", ...) fiber, where (curenv) does not reach
+# the root environment. The (curenv) lookup below is kept only as a fallback for
+# callers that evaluate in the root env (e.g. IPC `--client -e` dispatch).
+(var caret/mode-fns @{})
+
+(defn selection/set-mode-fns
+  "Register the mode/* functions used by the shared CARET selection service.
+   ENABLE, DISABLE and ACTIVE? are the mode/enable, mode/disable and
+   mode/active? functions from modes.janet. Call at load time, before key
+   events. Returns the registered table."
+  [enable disable active?]
+  (set caret/mode-fns @{:enable enable :disable disable :active? active?})
+  caret/mode-fns)
+
+(defn- caret/mode-fn [key name]
+  (or (get caret/mode-fns key) (caret/root-fn name)))
+
 (defn- caret/mode-active? [bid kw]
-  (if-let [f (caret/root-fn 'mode/active?)] (f bid kw) false))
+  (if-let [f (caret/mode-fn :active? 'mode/active?)] (f bid kw) false))
 (defn- caret/mode-enable [bid kw]
-  (when-let [f (caret/root-fn 'mode/enable)] (f bid kw))
+  (when-let [f (caret/mode-fn :enable 'mode/enable)] (f bid kw))
   true)
 (defn- caret/mode-disable [bid kw]
-  (when-let [f (caret/root-fn 'mode/disable)] (f bid kw))
+  (when-let [f (caret/mode-fn :disable 'mode/disable)] (f bid kw))
   true)
 (defn- caret/notify [msg]
   (when-let [f (caret/root-fn 'ui/notification/send)]

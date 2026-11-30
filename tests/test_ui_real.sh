@@ -74,11 +74,17 @@ settle_focus() {
         wid="$APP_WID"
     fi
     for attempt in $(seq 1 120); do
-        # Do not fight a competing real-input harness: pause until its window
-        # disappears, then focus ours. Titles are irrelevant here; only the
-        # daemon pid distinguishes "our" window.
+        # Do not fight a competing real-input harness: pause briefly until its
+        # window disappears, then focus ours. Titles are irrelevant here; only
+        # the daemon pid distinguishes "our" window. A stale window from an
+        # earlier debug daemon must not block us forever: after a short grace
+        # period rely on the immediate focus verification below (and on
+        # focus_and_key for staged-mode keys) instead of waiting it out.
         other=$(niri_other_verso_count "$DAEMON_PID")
-        [[ "${other:-0}" -eq 0 ]] || { sleep 0.25; continue; }
+        if [[ "${other:-0}" -ne 0 ]] && (( attempt <= 8 )); then
+            sleep 0.25
+            continue
+        fi
         # Do not fight another in-flight wtype burst: wait for it to finish.
         for _ in $(seq 1 40); do
             pgrep -x wtype >/dev/null 2>&1 || break
