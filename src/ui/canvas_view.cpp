@@ -109,7 +109,9 @@ static void lr_canvas_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
             float miny = std::min(op.y, op.y2) - op.width;
             float maxx = std::max(op.x, op.x2) + op.width;
             float maxy = std::max(op.y, op.y2) + op.width;
-            graphene_rect_t bounds = GRAPHENE_RECT_INIT(minx, miny, std::max(1.0f, maxx - minx), std::max(1.0f, maxy - miny));
+            graphene_rect_t bounds = GRAPHENE_RECT_INIT(minx, miny,
+                                                         std::max(1.0f, maxx - minx),
+                                                         std::max(1.0f, maxy - miny));
             cairo_t *cr = gtk_snapshot_append_cairo(snapshot, &bounds);
             cairo_set_source_rgba(cr, rgba.red, rgba.green, rgba.blue, rgba.alpha);
             cairo_set_line_width(cr, op.width);
@@ -122,15 +124,14 @@ static void lr_canvas_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
         case lr::CanvasDrawOp::Kind::Text: {
             PangoLayout *layout = gtk_widget_create_pango_layout(widget, "");
             PangoFontDescription *fd = pango_font_description_new();
-            pango_font_description_set_family(fd, op.font.empty() ? "Google Sans, IBM Plex Sans, sans-serif" : op.font.c_str());
+            pango_font_description_set_family(fd, op.font.empty() ? "Google Sans, IBM Plex Sans, sans-serif"
+                                              : op.font.c_str());
             pango_font_description_set_absolute_size(fd, op.font_size * PANGO_SCALE);
             if (op.bold) pango_font_description_set_weight(fd, PANGO_WEIGHT_MEDIUM);
             pango_layout_set_font_description(layout, fd);
             pango_font_description_free(fd);
 
-            if (op.markup) {
-                pango_layout_set_markup(layout, op.text.c_str(), -1);
-            } else {
+            if (op.markup) { pango_layout_set_markup(layout, op.text.c_str(), -1); } else {
                 pango_layout_set_text(layout, op.text.c_str(), -1);
             }
 
@@ -228,13 +229,8 @@ static void lr_canvas_view_size_allocate(GtkWidget *widget, int width, int heigh
         if (changed && width > 10 && height > 10) {
             lr::BufId bid = buf->id;
             lr::WorkerPool::post_main([bid, width, height]() {
-                Janet argv[4] = {
-                    janet_ckeywordv("on-canvas-resize"),
-                    lr::jhelp::make_id(bid),
-                    janet_wrap_number(width),
-                    janet_wrap_number(height),
-                };
-                lr::JanetVm::instance().call_global("hook/run", 4, argv);
+                lr::call_vm_global("hook/run", nullptr, janet_ckeywordv("on-canvas-resize"), lr::jhelp::make_id(bid),
+                                   janet_wrap_number(width), janet_wrap_number(height));
             });
         }
     }
@@ -289,15 +285,11 @@ GtkWidget *lr_canvas_view_new(BufId buf_id, PaneId pane_id) {
 }
 
 void lr_canvas_view_invalidate(LispReadCanvasView *view) {
-    if (view && GTK_IS_WIDGET(view)) {
-        gtk_widget_queue_draw(GTK_WIDGET(view));
-    }
+    if (view && GTK_IS_WIDGET(view)) { gtk_widget_queue_draw(GTK_WIDGET(view)); }
 }
 
 void lr_canvas_view_invalidate_all() {
-    for (auto *view : g_live_canvas_views) {
-        if (GTK_IS_WIDGET(view)) gtk_widget_queue_draw(GTK_WIDGET(view));
-    }
+    for (auto *view : g_live_canvas_views) { if (GTK_IS_WIDGET(view)) gtk_widget_queue_draw(GTK_WIDGET(view)); }
 }
 
 CanvasPointerState lr_canvas_view_pointer(const LispReadCanvasView *view) {

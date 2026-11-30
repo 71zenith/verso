@@ -21,15 +21,10 @@ void on_pane_click(GtkGestureClick * /*g*/, int /*n*/, double /*x*/, double /*y*
 
 void redraw_view_widget(GtkWidget *widget) {
     if (!widget) return;
-    if (LR_IS_DOC_VIEW(widget)) {
-        lr_doc_view_invalidate(LR_DOC_VIEW(widget));
-    } else if (LR_IS_CANVAS_VIEW(widget)) {
-        lr_canvas_view_invalidate(LR_CANVAS_VIEW(widget));
-    } else if (LR_IS_LIST_VIEW(widget)) {
-        gtk_widget_queue_resize(widget);
-    } else {
-        gtk_widget_queue_draw(widget);
-    }
+    if (LR_IS_DOC_VIEW(widget)) lr_doc_view_invalidate(LR_DOC_VIEW(widget));
+    else if (LR_IS_CANVAS_VIEW(widget)) lr_canvas_view_invalidate(LR_CANVAS_VIEW(widget));
+    else if (LR_IS_LIST_VIEW(widget)) gtk_widget_queue_resize(widget);
+    else gtk_widget_queue_draw(widget);
 }
 
 void replace_container_child(GtkWidget *parent_container, GtkWidget *old_child, GtkWidget *new_child, bool is_first_child) {
@@ -37,11 +32,8 @@ void replace_container_child(GtkWidget *parent_container, GtkWidget *old_child, 
         if (old_child) gtk_box_remove(GTK_BOX(parent_container), old_child);
         if (new_child) gtk_box_append(GTK_BOX(parent_container), new_child);
     } else if (GTK_IS_PANED(parent_container)) {
-        if (is_first_child) {
-            gtk_paned_set_start_child(GTK_PANED(parent_container), new_child);
-        } else {
-            gtk_paned_set_end_child(GTK_PANED(parent_container), new_child);
-        }
+        if (is_first_child) gtk_paned_set_start_child(GTK_PANED(parent_container), new_child);
+        else gtk_paned_set_end_child(GTK_PANED(parent_container), new_child);
     }
 }
 
@@ -69,12 +61,9 @@ std::unique_ptr<PaneNode> PaneTree::create_leaf(FrameId frame_id, PaneId pane_id
 
 void PaneTree::attach_view_to_leaf(PaneNode *leaf, BufId buf_id) {
     if (!leaf || !leaf->leaf_box) return;
-    if (leaf->buf_id != 0) {
-        App::instance().detach_pane_from_buffer(leaf->pane_id, leaf->buf_id);
-    }
-    while (GtkWidget *child = gtk_widget_get_first_child(leaf->leaf_box)) {
+    if (leaf->buf_id != 0) App::instance().detach_pane_from_buffer(leaf->pane_id, leaf->buf_id);
+    while (GtkWidget *child = gtk_widget_get_first_child(leaf->leaf_box))
         gtk_box_remove(GTK_BOX(leaf->leaf_box), child);
-    }
     leaf->view_widget = nullptr;
     leaf->buf_id = buf_id;
 
@@ -125,9 +114,7 @@ void PaneTree::attach_view_to_leaf(PaneNode *leaf, BufId buf_id) {
         break;
     }
 
-    if (leaf->view_widget) {
-        gtk_box_append(GTK_BOX(leaf->leaf_box), leaf->view_widget);
-    }
+    if (leaf->view_widget) gtk_box_append(GTK_BOX(leaf->leaf_box), leaf->view_widget);
 }
 
 void PaneTree::init_root(GtkWidget *workspace_box, FrameId frame_id, PaneId pane_id, BufId buf_id) {
@@ -139,9 +126,7 @@ void PaneTree::init_root(GtkWidget *workspace_box, FrameId frame_id, PaneId pane
 
 PaneNode *PaneTree::find_pane_recursive(PaneNode *node, PaneId pane_id) {
     if (!node) return nullptr;
-    if (node->is_leaf) {
-        return node->pane_id == pane_id ? node : nullptr;
-    }
+    if (node->is_leaf) return node->pane_id == pane_id ? node : nullptr;
     if (auto *p = find_pane_recursive(node->first.get(), pane_id)) return p;
     return find_pane_recursive(node->second.get(), pane_id);
 }
@@ -152,9 +137,7 @@ PaneNode *PaneTree::find_pane(PaneId pane_id) {
 
 const PaneNode *PaneTree::find_pane_recursive(const PaneNode *node, PaneId pane_id) const {
     if (!node) return nullptr;
-    if (node->is_leaf) {
-        return node->pane_id == pane_id ? node : nullptr;
-    }
+    if (node->is_leaf) return node->pane_id == pane_id ? node : nullptr;
     if (auto *p = find_pane_recursive(node->first.get(), pane_id)) return p;
     return find_pane_recursive(node->second.get(), pane_id);
 }
@@ -165,18 +148,15 @@ const PaneNode *PaneTree::find_pane(PaneId pane_id) const {
 
 PaneId PaneTree::first_pane_id() const {
     const PaneNode *cur = root_.get();
-    while (cur && !cur->is_leaf) {
-        cur = cur->first.get();
-    }
+    while (cur && !cur->is_leaf) cur = cur->first.get();
     return cur ? cur->pane_id : 0;
 }
 
 void PaneTree::collect_panes(std::vector<PaneId> &out) const {
     auto dfs = [&](auto &self, const PaneNode *n) -> void {
         if (!n) return;
-        if (n->is_leaf) {
-            out.push_back(n->pane_id);
-        } else {
+        if (n->is_leaf) out.push_back(n->pane_id);
+        else {
             self(self, n->first.get());
             self(self, n->second.get());
         }
@@ -203,9 +183,7 @@ std::unique_ptr<LayoutSnap> PaneTree::capture_snap(const PaneNode *node) const {
 void PaneTree::push_undo() {
     if (!root_) return;
     undo_stack_.push_back(capture_snap(root_.get()));
-    if (undo_stack_.size() > 32) {
-        undo_stack_.erase(undo_stack_.begin());
-    }
+    if (undo_stack_.size() > 32) undo_stack_.erase(undo_stack_.begin());
     redo_stack_.clear();
 }
 
@@ -242,18 +220,12 @@ void PaneTree::apply_snap(const LayoutSnap *snap, PaneId &out_focus) {
     if (!snap || !workspace_box_) return;
     std::vector<PaneId> old_panes;
     collect_panes(old_panes);
-    for (PaneId pid : old_panes) {
-        if (PaneNode *pn = find_pane(pid)) {
-            App::instance().detach_pane_from_buffer(pid, pn->buf_id);
-        }
-    }
-    while (GtkWidget *child = gtk_widget_get_first_child(workspace_box_)) {
+    for (PaneId pid : old_panes)
+        if (PaneNode *pn = find_pane(pid)) App::instance().detach_pane_from_buffer(pid, pn->buf_id);
+    while (GtkWidget *child = gtk_widget_get_first_child(workspace_box_))
         gtk_box_remove(GTK_BOX(workspace_box_), child);
-    }
     root_ = rebuild_from_snap(snap, frame_id_);
-    if (root_) {
-        gtk_box_append(GTK_BOX(workspace_box_), root_->root_widget());
-    }
+    if (root_) gtk_box_append(GTK_BOX(workspace_box_), root_->root_widget());
     out_focus = first_pane_id();
 }
 
@@ -384,9 +356,7 @@ bool PaneTree::close_recursive(std::unique_ptr<PaneNode> &node_ref,
 }
 
 bool PaneTree::close_pane(PaneId target_pane_id, PaneId &fallback_focus) {
-    if (!root_ || root_->is_leaf) {
-        return false;
-    }
+    if (!root_ || root_->is_leaf) return false;
     push_undo();
     bool ok = close_recursive(root_, workspace_box_, true, target_pane_id, fallback_focus);
     if (!ok && !undo_stack_.empty()) undo_stack_.pop_back();
@@ -403,14 +373,10 @@ bool PaneTree::close_others(PaneId keep_pane_id) {
 
     std::vector<PaneId> all;
     collect_panes(all);
-    for (PaneId pid : all) {
-        if (PaneNode *pn = find_pane(pid)) {
-            App::instance().detach_pane_from_buffer(pid, pn->buf_id);
-        }
-    }
-    while (GtkWidget *child = gtk_widget_get_first_child(workspace_box_)) {
+    for (PaneId pid : all)
+        if (PaneNode *pn = find_pane(pid)) App::instance().detach_pane_from_buffer(pid, pn->buf_id);
+    while (GtkWidget *child = gtk_widget_get_first_child(workspace_box_))
         gtk_box_remove(GTK_BOX(workspace_box_), child);
-    }
     root_ = create_leaf(frame_id_, keep_pane_id, keep_buf);
     gtk_box_append(GTK_BOX(workspace_box_), root_->root_widget());
     return true;
@@ -444,9 +410,7 @@ struct SplitAncestor {
 
 bool collect_ancestors(PaneNode *node, PaneId target, std::vector<SplitAncestor> &out) {
     if (!node) return false;
-    if (node->is_leaf) {
-        return node->pane_id == target;
-    }
+    if (node->is_leaf) return node->pane_id == target;
     if (collect_ancestors(node->first.get(), target, out)) {
         out.push_back({node, true});
         return true;
@@ -462,9 +426,7 @@ bool collect_ancestors(PaneNode *node, PaneId target, std::vector<SplitAncestor>
 
 bool PaneTree::resize_pane(PaneId pane_id, const std::string &dir, int delta_px) {
     std::vector<SplitAncestor> chain;
-    if (!collect_ancestors(root_.get(), pane_id, chain) || chain.empty()) {
-        return false;
-    }
+    if (!collect_ancestors(root_.get(), pane_id, chain) || chain.empty()) return false;
     bool horiz = (dir == "wider" || dir == "narrower" || dir == "left" || dir == "right");
     bool vert = (dir == "taller" || dir == "shorter" || dir == "up" || dir == "down");
     if (!horiz && !vert) return false;
@@ -479,15 +441,10 @@ bool PaneTree::resize_pane(PaneId pane_id, const std::string &dir, int delta_px)
         int cur_pos = gtk_paned_get_position(GTK_PANED(sp->paned));
         int step = std::max(16, delta_px);
         int signed_delta = 0;
-        if (dir == "left" || dir == "up") {
-            signed_delta = -step;
-        } else if (dir == "right" || dir == "down") {
-            signed_delta = step;
-        } else if (dir == "wider" || dir == "taller") {
-            signed_delta = anc.in_first ? step : -step;
-        } else {
-            signed_delta = anc.in_first ? -step : step;
-        }
+        if (dir == "left" || dir == "up") signed_delta = -step;
+        else if (dir == "right" || dir == "down") signed_delta = step;
+        else if (dir == "wider" || dir == "taller") signed_delta = anc.in_first ? step : -step;
+        else signed_delta = anc.in_first ? -step : step;
 
         int max_pos = std::max(80, total - 80);
         int next_pos = std::clamp(cur_pos + signed_delta, 80, max_pos);
@@ -514,19 +471,13 @@ void PaneTree::redraw_all() {
 }
 
 void PaneTree::redraw_pane(PaneId pane_id) {
-    if (PaneNode *pn = find_pane(pane_id)) {
-        redraw_view_widget(pn->view_widget);
-    }
+    if (PaneNode *pn = find_pane(pane_id)) redraw_view_widget(pn->view_widget);
 }
 
 PaneId PaneTree::find_neighbor(PaneId current_pane_id, const std::string &dir) {
     if (!root_ || root_->is_leaf || !workspace_box_) return 0;
 
-    struct PaneRect {
-        PaneId id;
-        double cx;
-        double cy;
-    };
+    struct PaneRect { PaneId id; double cx; double cy; };
     std::vector<PaneRect> rects;
 
     std::vector<PaneId> all;
@@ -617,9 +568,7 @@ bool PaneTree::swap_panes(PaneId a, PaneId b) {
 }
 
 void PaneTree::set_pane_buffer(PaneId target_pane_id, BufId new_buf_id) {
-    if (PaneNode *leaf = find_pane(target_pane_id)) {
-        attach_view_to_leaf(leaf, new_buf_id);
-    }
+    if (PaneNode *leaf = find_pane(target_pane_id)) attach_view_to_leaf(leaf, new_buf_id);
 }
 
 void PaneTree::update_focus_recursive(PaneNode *node, PaneId focused_pane_id) {

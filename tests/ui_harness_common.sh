@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# Shared real-input UI harness infrastructure for test_ui_real.sh and
+# test_ui_visual_nsxiv.sh. Source this file after setting ROOT_DIR and any
+# caller-specific knobs below; it owns the temp tree, daemon startup, wtype
+# token injection, focus helpers, snap/assert helpers and the EXIT trap.
+#
+# Caller knobs (set before sourcing):
+#   UI_TMP_TEMPLATE         mktemp template for the per-run temp directory
+#   UI_KEEP_TAG             prefix of the failure-artifact directory
+#   UI_WAIT_STATE_TRIES     wait_state poll attempts (default 120)
+#   UI_SNAP_ATTEMPTS        screenshot attempts (default 8)
+#   UI_SNAP_RETRY_DELAY     delay between screenshot attempts (default 0.2)
+#   UI_SNAP_RETRY_IS_FATAL  1 -> a failed screenshot eval is fatal immediately
+#   UI_ALLOW_CTRL_KEYS      1 -> ctrl+KEY tokens use `wtype -M ctrl`
+#   UI_TRACK_KEYSEQ         1 -> keyseq() also appends to KEYSEQ_LINES
+#   UI_IMPORT_OK_MSG        note when `import -window root` works
+#   UI_IMPORT_FAIL_MSG      note when it does not
+#   UI_DAEMON_RETRY_MSG     daemon-relaunch note (@ATTEMPT@ is expanded)
+#   UI_WINDOW_WAIT_TRIES    window-discovery poll attempts (default 120)
+
+BIN="$ROOT_DIR/build/verso"
+FIXTURES="$ROOT_DIR/build/test_fixtures"
+WT="/nix/store/zv6mn1i94bpv08ba5038j28rmyk01isy-wtype-0.5/bin/wtype"
+IMPORT_BIN="/run/current-system/sw/bin/import"
+
+TMP_ROOT="$(mktemp -d "${UI_TMP_TEMPLATE:-/tmp/verso-ui-XXXXXX}")"
+SOCK="$TMP_ROOT/verso.sock"
+DB="$TMP_ROOT/verso.db"
+SHOT_DIR="$TMP_ROOT/shots"
+export XDG_CONFIG_HOME="$TMP_ROOT/cfg"
+export XDG_CACHE_HOME="$TMP_ROOT/cache"
+export XDG_DATA_HOME="$TMP_ROOT/data"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$SHOT_DIR"
+
+export VERSO_DB_PATH="$DB"
+export VERSO_RUNTIME_DIR="$ROOT_DIR/runtime"
+export VERSO_TEST_MODE=1
+export VERSO_NO_AUTO_DOWNLOAD=1
+export VERSO_AUDIO_NULL=1
+export USER="${USER:-reader}"
+
+DAEMON_PID=""
+ORIG_FOCUS_ID=$(niri msg --json focused-window 2>/dev/null | python3 -c '
+import json, sys
+try: print(json.load(sys.stdin).get("id", ""))
+except Exception: print("")' 2>/dev/null)
+FAILED=0
+SHOT_COUNT=0
+KEY_COUNT=0
+ROOT_IMPORT_OK=0
+
+fail() {
+    echo "FAIL: $*" >&2
+    FAILED=1
+    exit 1
+}
+
+note() { echo "[INFO] $*"; }
+
+keyseq() {
+    echo "[KEYSEQ] $*"
+    if [[ "${UI_TRACK_KEYSEQ:-0}" == "1" ]]; then
+        KEYSEQ_LINES+=("$*")
+    fi
+}
+
+skip() { echo "[SKIP] $*"; }
+
+cleanup() {
+    set +e
+    if [[ -n "$SOCK" ]]; then
+        "$BIN" --client --socket "$SOCK" -e '(ipc/daemon/quit)' >/dev/null 2>&1
+    fi
+    sleep 0.2
+    if [[ -n "$DAEMON_PID" ]]; then
+        kill -TERM "$DAEMON_PID" 2>/dev/null
+        for _ in $(seq 1 40); do kill -0 "$DAEMON_PID" 2>/dev/null || break; sleep 0.05; done
+        kill -9 "$DAEMON_PID" 2>/dev/null
+        wait "$DAEMON_PID" 2>/dev/null
+    fi
+    pkill -9 -f -- "--daemon-child --socket $SOCK" 2>/dev/null
+    if command -v niri >/dev/null 2>&1 && [[ -n "$ORIG_FOCUS_ID" ]]; then
+        niri msg action focus-window --id "$ORIG_FOCUS_ID" >/dev/null 2>&1
+    fi
+    # Keep evidence on failure, but still remove the working temp directory.
+    if [[ "$FAILED" -eq 1 ]]; then
+        KEEP="/tmp/opencode/${UI_KEEP_TAG:-verso-ui}-FAIL-$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$KEEP/shots" 2>/dev/null
+        cp -a "$SHOT_DIR"/. "$KEEP/shots/" 2>/dev/null
+        cp "$TMP_ROOT/daemon.out" "$TMP_ROOT/daemon.err" "$KEEP/" 2>/dev/null
+        echo "FAIL ARTIFACTS: $KEEP" >&2
+    fi
+    rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT
+
+ev() {
+    local out rc
+    out=$("$BIN" --client --socket "$SOCK" -e "$1" 2>&1)
+    rc=$?
+    if [[ $rc -ne 0 ]] || grep -qE '^(ERROR:|verso:)' <<<"$out"; then
+        fail "IPC eval failed: $1 => $out"
+    fi
+    printf '%s' "$out"
+}
+
+# Raw eval for polling: transient errors are not fatal while waiting.
+raw_ev() { "$BIN" --client --socket "$SOCK" -e "$1" 2>/dev/null; }
+
+assert_true() {
+    local out
+    out=$(ev "$1")
+    [[ "$out" == "true" ]] || fail "assertion failed: ${2:-$1} (got: $out)"
+}
+
+wait_state() {
+    local expr="$1" label="${2:-$1}" out=""
+    for _ in $(seq 1 "${UI_WAIT_STATE_TRIES:-120}"); do
+        out=$(raw_ev "$expr") || true
+        [[ "$out" == "true" ]] && return 0
+        sleep 0.05
+    done
+    fail "wait_state timed out: $label [expr: $expr] (last: $out)"
+}
+
+assert_alive() {
+    local where="${1:-checkpoint}"
+    kill -0 "$DAEMON_PID" 2>/dev/null || fail "daemon died at $where"
+    [[ "$(raw_ev true)" == "true" ]] || fail "daemon not answering IPC at $where"
+}
+
+# Read the compositor's focused window id, with a fallback to the is_focused
+# bit when focused-window transiently returns no JSON under rapid queries.
+focused_id() {
+    local id
+    id=$(niri msg --json focused-window 2>/dev/null | python3 -c '
+import json, sys
+try: print(json.load(sys.stdin).get("id", ""))
+except Exception: print("")' 2>/dev/null)
+    if [[ -n "$id" ]]; then
+        printf '%s' "$id"
+        return
+    fi
+    niri msg --json windows 2>/dev/null | python3 -c '
+import json, sys
+try:
+    print(next((str(w["id"]) for w in json.load(sys.stdin) if w.get("is_focused")), ""))
+except Exception:
+    print("")' 2>/dev/null
+}
+
+# Number of other verso windows alive on the compositor (focus contention).
+niri_other_verso_count() {
+    niri msg --json windows 2>/dev/null | python3 -c '
+import json, sys
+try:
+    ws = json.load(sys.stdin)
+except Exception:
+    print(0); sys.exit(0)
+pid = int(sys.argv[1]) if len(sys.argv) > 1 and str(sys.argv[1]).isdigit() else -1
+print(sum(1 for w in ws if w.get("app_id") == "org.verso.Daemon" and w.get("pid") != pid))
+' "${1:-$DAEMON_PID}" 2>/dev/null
+}
+
+# Inject one wtype token. Uppercase letters and shift+ go through text mode
+# because wtype -k/-M does not change the letter keysym. ctrl+ is enabled only
+# by the harness that uses it (the nsxiv harness); the other harness never
+# sends a ctrl+ token.
+inject_key_token() {
+    local tok="$1" k
+    if [[ "$tok" == ctrl+* && "${UI_ALLOW_CTRL_KEYS:-0}" == "1" ]]; then
+        "$WT" -M ctrl -k "${tok#ctrl+}"
+    elif [[ "$tok" == shift+* ]]; then
+        k="${tok#shift+}"
+        "$WT" -- "$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]')"
+    elif [[ "$tok" =~ ^[A-Z]$ ]]; then
+        "$WT" -- "$tok"
+    else
+        "$WT" -k "$tok"
+    fi
+}
+
+snap() {
+    local name="$1"
+    local path="$SHOT_DIR/$name.png"
+    local ok dims w h std
+    for _ in $(seq 1 "${UI_SNAP_ATTEMPTS:-8}"); do
+        if [[ "${UI_SNAP_RETRY_IS_FATAL:-0}" == "1" ]]; then
+            ok=$(ev "(test/frame/screenshot (frame/window/current) \"$path\")") || fail "screenshot failed for $name: $ok"
+        else
+            ok=$(ev "(test/frame/screenshot (frame/window/current) \"$path\")") || true
+        fi
+        [[ "$ok" == "true" ]] && break
+        sleep "${UI_SNAP_RETRY_DELAY:-0.2}"
+    done
+    [[ "$ok" == "true" ]] || fail "screenshot failed for $name: $ok"
+    [[ -s "$path" ]] || fail "empty screenshot file for $name"
+    dims=$(identify -format '%wx%h' "$path" 2>/dev/null) || fail "identify failed for $name"
+    w=${dims%x*}; h=${dims#*x}
+    (( w > 0 && h > 0 )) || fail "bad screenshot dimensions for $name: $dims"
+    std=$(magick "$path" -format '%[fx:standard_deviation]' info: 2>/dev/null || echo 0)
+    awk -v s="$std" 'BEGIN { exit !(s + 0 > 0.0005) }' || fail "blank screenshot for $name (stddev=$std)"
+    SHOT_COUNT=$((SHOT_COUNT + 1))
+    if [[ "$ROOT_IMPORT_OK" -eq 1 ]]; then
+        timeout 3 env DISPLAY=:0 "$IMPORT_BIN" -window root "$SHOT_DIR/root-$name.png" >/dev/null 2>&1 || true
+    fi
+    note "SHOT $name ${w}x${h} stddev=$std"
+}
+
+# Pixel-level proof that an input changed the rendered frame.
+assert_diff() {
+    local a="$1" b="$2" min="$3" label="$4" out n
+    out=$(magick compare -metric AE "$SHOT_DIR/$a.png" "$SHOT_DIR/$b.png" null: 2>&1) || true
+    n=${out%% *}
+    awk -v n="$n" -v m="$min" 'BEGIN { exit !(n + 0 >= m + 0) }' \
+        || fail "$label: only $n pixels differ (expected >= $min)"
+    note "DIFF $label: $n pixels"
+}
+
+probe_root_import() {
+    # `import -window root` needs an X11 root with the Wayland client composited;
+    # on xwayland-satellite it cannot see native GTK windows. Probe once; the
+    # precise per-frame screenshot always comes from test/frame/screenshot.
+    if timeout 3 env DISPLAY=:0 "$IMPORT_BIN" -window root "$SHOT_DIR/import-probe.png" >/dev/null 2>&1 \
+       && [[ -s "$SHOT_DIR/import-probe.png" ]]; then
+        ROOT_IMPORT_OK=1
+        note "${UI_IMPORT_OK_MSG:-import -window root available (secondary captures enabled)}"
+    else
+        note "${UI_IMPORT_FAIL_MSG:-import -window root unavailable; using test/frame/screenshot for pixel-accurate captures}"
+    fi
+}
+
+start_ui_daemon() {
+    local ready=0 attempt
+    for attempt in $(seq 1 60); do
+        setsid "$BIN" --daemon-child --socket "$SOCK" >"$TMP_ROOT/daemon.out" 2>"$TMP_ROOT/daemon.err" < /dev/null &
+        DAEMON_PID=$!
+        for _ in $(seq 1 100); do
+            if ! kill -0 "$DAEMON_PID" 2>/dev/null; then break; fi
+            if [[ "$(raw_ev true)" == "true" ]]; then ready=1; break; fi
+            sleep 0.05
+        done
+        [[ "$ready" -eq 1 ]] && break
+        if grep -qE 'Text file busy|Permission denied|janet error|parse error|compile error|unknown symbol' "$TMP_ROOT/daemon.err" 2>/dev/null; then
+            local retry_msg="${UI_DAEMON_RETRY_MSG:-daemon startup transient; retrying launch (@ATTEMPT@)}"
+            note "${retry_msg//@ATTEMPT@/$attempt}"
+            DAEMON_PID=""
+            sleep 1
+            continue
+        fi
+        break
+    done
+    if [[ "$ready" -ne 1 ]]; then
+        echo "--- daemon.err ---" >&2; tail -40 "$TMP_ROOT/daemon.err" >&2
+        fail "daemon did not become ready"
+    fi
+    DAEMON_PID=$(pgrep -f -- "--daemon-child --socket $SOCK" | head -1)
+    [[ -n "$DAEMON_PID" ]] || fail "cannot locate --daemon-child process"
+}
+
+wait_for_app_window() {
+    for _ in $(seq 1 "${UI_WINDOW_WAIT_TRIES:-120}"); do
+        [[ -n "$(window_id)" ]] && break
+        sleep 0.05
+    done
+}

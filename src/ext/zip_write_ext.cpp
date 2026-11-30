@@ -30,7 +30,6 @@ static std::vector<ZipWriteEntry> parse_entries(Janet entries) {
     if (!janet_indexed_view(entries, &items, &count)) {
         throw std::runtime_error("zip/archive/create: entries must be an array or tuple");
     }
-
     std::vector<ZipWriteEntry> out;
     out.reserve((size_t)count);
     for (int32_t i = 0; i < count; ++i) {
@@ -38,9 +37,7 @@ static std::vector<ZipWriteEntry> parse_entries(Janet entries) {
             throw std::runtime_error("zip/archive/create: each entry must be a table or struct");
         }
         auto name = jhelp::opt_string_field(items[i], "name");
-        if (!name || name->empty()) {
-            throw std::runtime_error("zip/archive/create: entry :name is required");
-        }
+        if (!name || name->empty()) { throw std::runtime_error("zip/archive/create: entry :name is required"); }
         // Reject zip-slip names, but allow ".." inside a filename segment.
         bool unsafe = name->front() == '/' || name->find('\\') != std::string::npos;
         size_t seg_start = 0;
@@ -53,9 +50,7 @@ static std::vector<ZipWriteEntry> parse_entries(Janet entries) {
             if (slash == std::string::npos) break;
             seg_start = slash + 1;
         }
-        if (unsafe) {
-            throw std::runtime_error("zip/archive/create: unsafe entry name " + *name);
-        }
+        if (unsafe) { throw std::runtime_error("zip/archive/create: unsafe entry name " + *name); }
         ZipWriteEntry e;
         e.name = *name;
         auto path = jhelp::opt_string_field(items[i], "path");
@@ -86,39 +81,30 @@ static void write_zip(const std::string &path, const std::vector<ZipWriteEntry> 
     std::error_code ec;
     auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-
     int err = 0;
     zip_t *za = zip_open(path.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &err);
     if (!za) throw std::runtime_error("zip/archive/create: cannot open " + path + " (libzip error " + std::to_string(err) + ")");
-
     // On any failure path discard the archive so no truncated file is left.
     auto closer = [](zip_t *z) { zip_discard(z); };
     std::unique_ptr<zip_t, decltype(closer)> owner(za, closer);
-
     for (const auto &e : entries) {
         zip_source_t *src = nullptr;
         if (e.from_file) {
             src = zip_source_file(za, e.source_path.c_str(), 0, 0);
-            if (!src) {
-                throw std::runtime_error("zip/archive/create: cannot read source file " + e.source_path);
-            }
+            if (!src) { throw std::runtime_error("zip/archive/create: cannot read source file " + e.source_path); }
         } else {
             src = zip_source_buffer(za, e.data.data(), e.data.size(), 0);
-            if (!src) {
-                throw std::runtime_error("zip/archive/create: cannot create source for entry " + e.name);
-            }
+            if (!src) { throw std::runtime_error("zip/archive/create: cannot create source for entry " + e.name); }
         }
         zip_int64_t idx = zip_file_add(za, e.name.c_str(), src, ZIP_FL_OVERWRITE);
         if (idx < 0) {
-            zip_source_free(src);
-            throw std::runtime_error("zip/archive/create: cannot add entry " + e.name);
+            zip_source_free(src); throw std::runtime_error("zip/archive/create: cannot add entry " + e.name);
         }
     }
     // zip_close writes the archive; release the guard first so it cannot discard it.
     (void)owner.release();
     if (zip_close(za) != 0) {
-        zip_discard(za);
-        throw std::runtime_error("zip/archive/create: failed to finalize " + path);
+        zip_discard(za); throw std::runtime_error("zip/archive/create: failed to finalize " + path);
     }
 }
 
@@ -128,21 +114,14 @@ extern "C" Janet cfun_zip_create(int32_t argc, Janet *argv) {
     Janet cb_val = (argc >= 3 && !janet_checktype(argv[2], JANET_NIL))
                        ? janet_wrap_function(janet_getfunction(argv, 2))
                        : janet_wrap_nil();
-
     return jhelp::safe_cfun([&]() -> Janet {
         std::string path = path_c ? path_c : "";
         if (path.empty()) throw std::runtime_error("zip/archive/create: :path is required");
         auto entries = parse_entries(argv[1]);
-
-        if (janet_checktype(cb_val, JANET_NIL)) {
-            write_zip(path, entries);
-            return janet_wrap_true();
-        }
-
+        if (janet_checktype(cb_val, JANET_NIL)) { write_zip(path, entries); return janet_wrap_true(); }
         asyncjob::Options<bool> opts;
         opts.emit = asyncjob::Emit::BoolOrNilAndError;
         opts.use_job = false;
-
         asyncjob::async_job<bool>(
             "zip/archive/create", cb_val,
             [path, entries = std::move(entries)](const asyncjob::Ctx &, std::string &) {

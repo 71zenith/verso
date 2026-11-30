@@ -18,14 +18,11 @@
 (import schema :prefix "")
 
 (def history/sep "\x1f")
-
 (def history/domains
-  {:repl true :overlay true :completion true :recent true
-   :jump true :search true :clipboard true})
+  {:repl true :overlay true :completion true :recent true :jump true :search true :clipboard true})
 
 (def history/cursor-states @{})
 (var history/clock 0)
-
 (defn- safe-exec [sql &opt params]
   (try
     (if params (db/sql/exec sql params) (db/sql/exec sql))
@@ -48,18 +45,13 @@
   # a leading separator and leak that separator through `history/value`.
   (if (or (nil? subkey) (= "" (string subkey))) nil subkey))
 
-(defn- state-key [domain subkey]
-  (string (string domain) history/sep (string (or (norm-subkey subkey) ""))))
-
+(defn- state-key [domain subkey] (string (string domain) history/sep (string (or (norm-subkey subkey) ""))))
 (defn- scoped-key [subkey value]
   (if-let [sk (norm-subkey subkey)]
     (string (string sk) history/sep (string value))
     (string value)))
 
-(defn- scoped-prefix [subkey]
-  (when-let [sk (norm-subkey subkey)]
-    (string (string sk) history/sep)))
-
+(defn- scoped-prefix [subkey] (when-let [sk (norm-subkey subkey)] (string (string sk) history/sep)))
 (defn history/push
   "Record VALUE in DOMAIN. Optional PAYLOAD is JSON encoded; optional SUBKEY
    namespaces the item (e.g. a buffer id or a completion scope). Re-recording
@@ -100,23 +92,17 @@
   (def filtered
     (if-let [prefix (scoped-prefix subkey)]
       (let [out @[]]
-        (each r rows
-          (when (string/has-prefix? prefix (get r :item_key ""))
-            (array/push out r)))
+        (each r rows (when (string/has-prefix? prefix (get r :item_key "")) (array/push out r)))
         out)
       rows))
   (if limit (array/slice filtered 0 (max 0 limit)) filtered))
 
-(defn history/recent
-  "The newest LIMIT rows, still in chronological order."
-  [domain limit &opt subkey]
+(defn history/recent "The newest LIMIT rows, still in chronological order." [domain limit &opt subkey]
   (def rows (history/list domain nil subkey))
   (def start (max 0 (- (length rows) (max 0 limit))))
   (array/slice rows start))
 
-(defn history/payload
-  "Decode a row's JSON payload (nil when absent or malformed)."
-  [row]
+(defn history/payload "Decode a row's JSON payload (nil when absent or malformed)." [row]
   (def raw (get row :payload))
   (cond
     (table? raw) raw
@@ -144,15 +130,12 @@
         (put history/cursor-states k s)
         s)))
 
-(defn history/cursor
-  "Return {:index :draft :total} for DOMAIN (optionally scoped by SUBKEY)."
+(defn history/cursor "Return {:index :draft :total} for DOMAIN (optionally scoped by SUBKEY)."
   [domain &opt subkey]
   (def total (length (history/list domain nil subkey)))
   (def st (cursor-state domain subkey))
   (def idx (get st :index total))
-  @{ :index (max 0 (min total idx))
-     :draft (get st :draft)
-     :total total })
+  @{ :index (max 0 (min total idx)) :draft (get st :draft) :total total })
 
 (defn history/set-cursor [domain index &opt subkey]
   (put (cursor-state domain subkey) :index index)
@@ -162,18 +145,14 @@
   (put (cursor-state domain subkey) :draft draft)
   draft)
 
-(defn history/draft [domain &opt subkey]
-  (get (cursor-state domain subkey) :draft))
-
-(defn history/entry
-  "Row under the current cursor, or nil when the cursor sits on the draft."
+(defn history/draft [domain &opt subkey] (get (cursor-state domain subkey) :draft))
+(defn history/entry "Row under the current cursor, or nil when the cursor sits on the draft."
   [domain &opt subkey]
   (def items (history/list domain nil subkey))
   (def idx (get (cursor-state domain subkey) :index (length items)))
   (if (and (>= idx 0) (< idx (length items))) (items idx) nil))
 
-(defn history/prev
-  "Move the cursor one entry back and return its value (nil at the start)."
+(defn history/prev "Move the cursor one entry back and return its value (nil at the start)."
   [domain &opt subkey]
   (def items (history/list domain nil subkey))
   (def st (cursor-state domain subkey))
@@ -222,8 +201,7 @@
       (history/payload row))
     nil))
 
-(defn history/truncate
-  "Drop every entry after INDEX and place the cursor at INDEX."
+(defn history/truncate "Drop every entry after INDEX and place the cursor at INDEX."
   [domain index &opt subkey]
   (def items (history/list domain nil subkey))
   (for i (inc index) (length items)
@@ -232,8 +210,7 @@
   (history/set-cursor domain (max 0 (min index (length items))) subkey)
   nil)
 
-(defn history/clear
-  "Clear a whole domain, or just one SUBKEY namespace, and reset its cursor."
+(defn history/clear "Clear a whole domain, or just one SUBKEY namespace, and reset its cursor."
   [domain &opt subkey]
   (if (nil? (norm-subkey subkey))
     (safe-exec "DELETE FROM history_events WHERE domain = ?1;" @[(string domain)])
@@ -244,8 +221,7 @@
   true)
 
 (defn- domain-empty? [domain]
-  (empty? (safe-query "SELECT item_key FROM history_events WHERE domain = ?1 LIMIT 1;"
-                      @[(string domain)])))
+  (empty? (safe-query "SELECT item_key FROM history_events WHERE domain = ?1 LIMIT 1;" @[(string domain)])))
 
 (defn- migrate-legacy! []
   # Legacy repl_history -> :repl
@@ -323,5 +299,4 @@
       "CREATE INDEX IF NOT EXISTS idx_history_events_domain_last_used
      ON history_events(domain, last_used);"]
     migrate-legacy!)
-  ([err _]
-    (eprintf "history: schema registration failed (history_events unavailable): %v\n" err)))
+  ([err _] (eprintf "history: schema registration failed (history_events unavailable): %v\n" err)))

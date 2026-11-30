@@ -13,8 +13,7 @@
 (defn- cur-buf [] (when-let [pid (cur-pid)] (pane/buffer/get pid)))
 (def tts/default-quote-pairs
 @[["\"" "\""] ["\u201c" "\u201d"] ["\u300c" "\u300d"] ["\u300e" "\u300f"] ["\u00ab" "\u00bb"] ["\u2039" "\u203a"]])
-(def tts/voice-pools
-@{:pocket @["alba" "fantine" "cosette" "eponine" "azelma" "marius" "javert" "jean"]
+(def tts/voice-pools @{:pocket @["alba" "fantine" "cosette" "eponine" "azelma" "marius" "javert" "jean"]
 :kitten @["Bella" "Luna" "Rosie" "Kiki" "Jasper" "Bruno" "Hugo" "Leo"]})
 (def tts/speed-cycle @[1.0 1.25 1.5 1.75 2.0 0.75])
 (def tts/state @{:status :stopped :buf-id nil :doc-hash nil :chapter-idx nil :chapter-title ""
@@ -56,11 +55,9 @@
        speaker     TEXT NOT NULL,
        bboxes_json TEXT NOT NULL,
        PRIMARY KEY (doc_hash, chapter_idx, seq)
-     );"
-  "CREATE INDEX IF NOT EXISTS idx_tts_words_time ON tts_words(doc_hash, chapter_idx, start_ms);"
+     );" "CREATE INDEX IF NOT EXISTS idx_tts_words_time ON tts_words(doc_hash, chapter_idx, start_ms);"
   "CREATE INDEX IF NOT EXISTS idx_tts_words_page ON tts_words(doc_hash, page, word_idx);"])
-(defn- trim-trailing-slash [p] (var res p)
-(while (and (> (length res) 1) (string/has-suffix? "/" res))
+(defn- trim-trailing-slash [p] (var res p) (while (and (> (length res) 1) (string/has-suffix? "/" res))
 (set res (string/slice res 0 (- (length res) 1)))) res)
 (defn tts/audio-dir [] (def configured (util/expand-home (get-opt :tts/audio-dir "")))
 (if (not (empty? configured)) (trim-trailing-slash configured)
@@ -95,8 +92,7 @@
 (break)) (when (<= (ch :start-page) page) (set best ch))) best)
 (defn tts/load-cast [doc-hash] (def rows (db/sql/query
 "SELECT speaker, aliases_json, voice_id, speed, color_hex, locked
-       FROM tts_cast WHERE doc_hash = ?1 ORDER BY speaker ASC;"
-@[doc-hash])) (map (fn [r] (def aliases
+       FROM tts_cast WHERE doc_hash = ?1 ORDER BY speaker ASC;" @[doc-hash])) (map (fn [r] (def aliases
 (try (json/value/decode (or (get r :aliases_json) "[]")) ([_ _] @[])))
 @{:speaker (or (get r :speaker) "Narrator") :aliases (if (indexed? aliases) aliases @[])
 :voice_id (or (get r :voice_id) (or (get-opt :tts/narrator-voice) "alba"))
@@ -161,8 +157,7 @@ start-page end-page audio-path dur-ms engine now]) (db/sql/exec
 (if (<= (w :start_ms) pos-ms) (do (set cand w) (set lo (+ mid 1))) (set hi (- mid 1))))
 (when (and cand (<= pos-ms (cand :end_ms))) cand))))
 (defn- draw-word-highlight [bid w] (def spk (or (w :speaker) "Narrator"))
-(def dflt-col ((theme/palette :dark) :base0B))
-(def scol (or (get (tts/state :cast-colors) spk) dflt-col))
+(def dflt-col ((theme/palette :dark) :base0B)) (def scol (or (get (tts/state :cast-colors) spk) dflt-col))
 (def fill-col (hex-with-alpha scol "38")) (def page (w :page)) (def ops @[]) (each b (w :bboxes)
 (when (and (indexed? b) (>= (length b) 4)) (array/push ops [:rect page (b 0) (b 1)
 (max 2.0 (- (b 2) (b 0))) (max 4.0 (- (b 3) (b 1))) fill-col]))) (put tts/state :speaker spk)
@@ -181,8 +176,7 @@ start-page end-page audio-path dur-ms engine now]) (db/sql/exec
 (put tts/state :last-seq next-seq) (if active (do
 (when (and bid (util/buf-alive? bid) (= (buf/state/type bid) :document))
 (draw-word-highlight bid active) (ensure-word-in-viewport bid active)) (set bar-dirty? true)
-(ui/refresh-chrome))
-(when (and bid (util/buf-alive? bid) (= (buf/state/type bid) :document))
+(ui/refresh-chrome)) (when (and bid (util/buf-alive? bid) (= (buf/state/type bid) :document))
 (put tts/state :last-ops @[]) (overlay/layer/draw bid :tts @[])))) (def now (os/clock))
 (when (or bar-dirty? (>= (- now (tts/state :last-bar-sync)) 0.20))
 (put tts/state :last-bar-sync now) (sync-audio-bar-frames)))
@@ -217,12 +211,10 @@ cy (* 0.5 (+ (target-bbox 1) (target-bbox 3)))] (var matched-idx nil)
 @[dh target-page matched-idx])] (when (> (length rows) 0) ((rows 0) :start_ms)))
 (let [rows (db/sql/query "SELECT start_ms, bboxes_json FROM tts_words
                         WHERE doc_hash = ?1 AND chapter_idx = ?2 AND page = ?3
-                        ORDER BY word_idx ASC;"
-@[dh cidx target-page]) hit (find (fn [r]
+                        ORDER BY word_idx ASC;" @[dh cidx target-page]) hit (find (fn [r]
 (def bs (try (json/value/decode (or (get r :bboxes_json) "[]")) ([_ _] @[]))) (some (fn [b]
 (and (indexed? b) (>= (length b) 4) (>= cx (- (b 0) 3)) (<= cx (+ (b 2) 3))
-(>= cy (- (b 1) 3)) (<= cy (+ (b 3) 3)))) bs)) rows)] (when hit (hit :start_ms)))) fallback-ms))
-fallback-ms))
+(>= cy (- (b 1) 3)) (<= cy (+ (b 3) 3)))) bs)) rows)] (when hit (hit :start_ms)))) fallback-ms)) fallback-ms))
 (defcmd tts/stop "Stop TTS playback and hide mini audio player bar" [] (cancel-tick-timer)
 (audio/playback/stop) (when-let [bid (tts/state :buf-id)]
 (when (and (util/buf-alive? bid) (= (buf/state/type bid) :document))
@@ -343,13 +335,11 @@ ch-row (find-chapter-in-db-for-page dh page)] (if (nil? ch-row)
 :config @{:engine (string (or (get-opt :tts/engine) :pocket)) :model (or (get-opt :tts/model) "")
 :attribution_mode (string (or (get-opt :tts/attribution-mode) :llm))
 :llm_endpoint (or (get-opt :tts/llm-endpoint) "http://127.0.0.1:52625/v1")
-:llm_model (or (get-opt :tts/llm-model) "")
-:narrator_voice (or (get-opt :tts/narrator-voice) "alba")
+:llm_model (or (get-opt :tts/llm-model) "") :narrator_voice (or (get-opt :tts/narrator-voice) "alba")
 :pause_dialogue_ms (math/round (or (get-opt :tts/pause-dialogue-ms) 180))
 :pause_paragraph_ms (math/round (or (get-opt :tts/pause-paragraph-ms) 350))
 :quote_pairs (or (get-opt :dialogue/quote-pairs) tts/default-quote-pairs)
-:reuse_spans (true? (get-opt :tts/reuse-spans false))
-:use_span_cache (true? (get-opt :tts/span-cache true))
+:reuse_spans (true? (get-opt :tts/reuse-spans false)) :use_span_cache (true? (get-opt :tts/span-cache true))
 :dry_run (true? (get-opt :tts/dry-run false))}}) (spit manifest-path (json/value/encode manifest))
 (def cmd-argv (tts/parse-cmd (or (get-opt :tts/baker-cmd) "verso-bake")))
 (def argv (array/concat @[] cmd-argv @["--manifest" manifest-path "--output-dir" out-dir]))
@@ -403,12 +393,10 @@ baked-set @{}] (each r baked-rows (put baked-set (math/round (r :chapter_idx)) t
 (ui/notification/send :info "All chapters are already baked" {:timeout-ms 1800}) (do
 (var run-idx nil) (set run-idx (fn [i] (if (>= i (length pending))
 (ui/notification/send :info (string "Baked " (length pending) " chapters") {:timeout-ms 2200})
-(bake-single-chapter bid dh (pending i) (fn [ok _err] (when ok (run-idx (+ i 1))))))))
-(run-idx 0))))))))
+(bake-single-chapter bid dh (pending i) (fn [ok _err] (when ok (run-idx (+ i 1)))))))) (run-idx 0))))))))
 (defn- format-ms-short [ms] (def sec (max 0 (math/round (/ ms 1000))))
 (string/format "%02d:%02d" (math/floor (/ sec 60)) (mod sec 60)))
-(defn- open-voice-assign-overlay [dh speaker cur-voice]
-(def eng (keyword (or (get-opt :tts/engine) :pocket)))
+(defn- open-voice-assign-overlay [dh speaker cur-voice] (def eng (keyword (or (get-opt :tts/engine) :pocket)))
 (def pools (or (get-opt :tts/voice-pools) tts/voice-pools))
 (def pool (or (get pools eng) (get pools :pocket) @[])) (def items (map (fn [v] @{:id v :title v
 :sub (if (= v cur-voice) "current voice" "")}) pool)) (overlay/session/open {:mode :picker
@@ -447,8 +435,7 @@ baked-set @{}] (each r baked-rows (put baked-set (math/round (r :chapter_idx)) t
 (db/sql/exec "UPDATE tts_cast SET color_hex = ?, locked = 1 WHERE doc_hash = ? AND speaker = ?" @[col dh speaker])
 (ui/notification/send :info (string speaker " color: " col) {:timeout-ms 1600}))
 (ui/notification/send :warn "Expected #RRGGBB" {:timeout-ms 1200})))) (= act "rename")
-(tts/cast-prompt (string "Rename " speaker " to") (fn [v] (try (do
-(db/sql/exec "BEGIN TRANSACTION;") (try (do
+(tts/cast-prompt (string "Rename " speaker " to") (fn [v] (try (do (db/sql/exec "BEGIN TRANSACTION;") (try (do
 (db/sql/exec "UPDATE tts_cast SET speaker = ? WHERE doc_hash = ? AND speaker = ?" @[v dh speaker])
 (db/sql/exec "UPDATE tts_words SET speaker = ? WHERE doc_hash = ? AND speaker = ?" @[v dh speaker])
 (db/sql/exec "COMMIT;")) ([err fib] (try (db/sql/exec "ROLLBACK;") ([_ _] nil))
@@ -475,8 +462,7 @@ baked-set @{}] (each r baked-rows (put baked-set (math/round (r :chapter_idx)) t
 (ui/notification/send :info "Open a document first" {:timeout-ms 1400})
 (let [dh (storage/doc-hash bid) rows (db/sql/query
 "SELECT doc_hash, chapter_idx, title, start_page, end_page, audio_path, duration_ms, engine
-                    FROM tts_chapters WHERE doc_hash = ?1 ORDER BY chapter_idx ASC;"
-@[dh])] (if (empty? rows)
+                    FROM tts_chapters WHERE doc_hash = ?1 ORDER BY chapter_idx ASC;" @[dh])] (if (empty? rows)
 (ui/notification/send :info "No baked chapters found for this book" {:timeout-ms 2000})
 (let [items (map (fn [r] (def cidx (math/round (r :chapter_idx))) @{:id (string cidx)
 :title (or (get r :title) (string "Chapter " (+ cidx 1)))
@@ -486,8 +472,7 @@ baked-set @{}] (each r baked-rows (put baked-set (math/round (r :chapter_idx)) t
 :on-change (fn [q] (def r (completion/rank-items "tts-chapter" q items))
 (overlay/items/set r (string (length r) " / " (length items)))) :on-select (fn [sel]
 (when-let [ch-row (get sel :row)] (completion/record-usage "tts-chapter" (sel :id))
-(when (number? (ch-row :start_page))
-(doc/navigation/goto bid (math/round (ch-row :start_page)) 0.0))
+(when (number? (ch-row :start_page)) (doc/navigation/goto bid (math/round (ch-row :start_page)) 0.0))
 (tts/start-chapter-fn bid dh ch-row 0 true)))})))))))
 (defn- tts/doc-file-path [] (when-let [bid (cur-buf)] (get (or (doc/state/info bid) @{}) :path)))
 (defn- tts/baker-base-argv [] (tts/parse-cmd (or (get-opt :tts/baker-cmd) "verso-bake")))
@@ -500,15 +485,13 @@ baked-set @{}] (each r baked-rows (put baked-set (math/round (r :chapter_idx)) t
 (tts/push-opt argv "--model" :tts/model) (tts/push-opt argv "--voice" :tts/narrator-voice "alba")
 (tts/push-opt argv "--attribution" :tts/attribution-mode "llm")
 (tts/push-opt argv "--llm-endpoint" :tts/llm-endpoint "http://127.0.0.1:52625/v1")
-(tts/push-opt argv "--llm-model" :tts/llm-model)
-(tts/push-opt argv "--decision-model" :tts/decision-model)
+(tts/push-opt argv "--llm-model" :tts/llm-model) (tts/push-opt argv "--decision-model" :tts/decision-model)
 (when-let [ep (string/trim (or (get-opt :tts/decision-endpoint) ""))]
 (unless (empty? ep) (array/push argv "--decision-endpoint" ep)))
 (array/concat argv (tts/baker-db-flags)) argv)
 (defn- tts/current-chapter-idx [] (when-let [bid (cur-buf)]
 (def page (or (get (or (doc/state/info bid) @{}) :page) 1))
-(def chap (tts/find-chapter-for-page (tts/chapter-ranges bid) page))
-(if chap (math/round (chap :idx)) 0)))
+(def chap (tts/find-chapter-for-page (tts/chapter-ranges bid) page)) (if chap (math/round (chap :idx)) 0)))
 (defn- tts/run-baker-sub [status-label args &opt on-done] (if (some |(empty? (string $)) args) (do
 (ui/notification/send :error "TTS baker: empty argument; check the baker command and options" {:timeout-ms 2500})
 nil) (if (tts/state :bake-proc-id)
@@ -543,8 +526,7 @@ nil) (if (tts/state :bake-proc-id)
 (def dest (util/expand-home (string/trim (if (string? q) q "")))) (unless (empty? dest)
 (def argv @["export" path dest "--chapters" (string (or (tts/current-chapter-idx) 0))])
 (array/concat argv (tts/baker-db-flags)) (tts/run-baker-sub "Exporting chapter..." argv)))})))
-(defcmd tts/voices "Preview a TTS voice" []
-(def pools (or (get-opt :tts/voice-pools) tts/voice-pools))
+(defcmd tts/voices "Preview a TTS voice" [] (def pools (or (get-opt :tts/voice-pools) tts/voice-pools))
 (def pool (or (get pools (keyword (or (get-opt :tts/engine) :pocket))) (get pools :pocket) @[]))
 (def items (map |@{:id $ :title $} pool)) (overlay/session/open {:mode :picker :preset :default
 :placeholder "Voice to preview" :items (completion/rank-items "tts-voice" "" items)
@@ -572,8 +554,7 @@ nil) (if (tts/state :bake-proc-id)
 (= act :prev-chapter) (tts/prev-chapter) (= act :cycle-speed) (tts/cycle-speed) (= act :seek-ms)
 (when (and (number? val) (not= (tts/state :status) :stopped)) (audio/seek val)
 (put tts/state :last-seq -1) (tts/sync-highlight true))))
-(defn- attach-frame-audio-bar [fid] (ui/audio-bar/on-action fid handle-bar-action)
-(sync-audio-bar-frames))
+(defn- attach-frame-audio-bar [fid] (ui/audio-bar/on-action fid handle-bar-action) (sync-audio-bar-frames))
 (hook/add :on-frame-new :tts-audio-bar-bind (fn [fid] (attach-frame-audio-bar fid)) {:priority 40})
 (each fid (frame/window/list) (attach-frame-audio-bar fid))
 (hook/add :on-zen-toggle :tts-zen-bar (fn [fid entering?] (if entering? (do
@@ -581,8 +562,7 @@ nil) (if (tts/state :bake-proc-id)
 (ui/audio-bar/set fid {:visible false})) (let [was-vis (get (tts/state :zen-saved-bar) fid)]
 (put (tts/state :zen-saved-bar) fid nil) (when (and was-vis (not= (tts/state :status) :stopped)
 (not (true? (tts/state :bar-user-hidden)))) (sync-audio-bar-frames))))) {:priority 60})
-(ui/register-modeline-segment-provider
-(fn [segs _fid] (def st (tts/state :status))
+(ui/register-modeline-segment-provider (fn [segs _fid] (def st (tts/state :status))
 (if (or (= st :playing) (= st :paused)) (let [pal (theme/palette) sp (or (tts/state :speed) 1.0)
 sp-str (if (< (math/abs (- (* sp 10) (math/round (* sp 10)))) 0.05) (string/format "%.1fx" sp)
 (string/format "%.2fx" sp)) spk (or (tts/state :speaker) "") raw-seg (if (empty? spk)

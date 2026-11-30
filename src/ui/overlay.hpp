@@ -78,6 +78,7 @@ public:
 
 private:
     std::string current_eval_token(int *out_start_byte = nullptr, int *out_cursor_byte = nullptr) const;
+    void set_text_silent(const std::string &text, int cursor = -1);
     void rebuild_rows();
     void refresh_from_source(const std::string &query);
     void update_counter();

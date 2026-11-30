@@ -13,9 +13,7 @@
 
 (def ui/sidebar-state @{})
 (def ui/zen-state @{})
-
-(defn ui/find-active-chapter
-  "Return {:idx :title :start :end} for `page` within `toc`, or nil if empty."
+(defn ui/find-active-chapter "Return {:idx :title :start :end} for `page` within `toc`, or nil if empty."
   [toc page pages]
   (if (empty? toc)
     nil
@@ -34,10 +32,7 @@
         (when (> (e :page) cs)
           (set ce (- (e :page) 1))
           (break)))
-      @{:idx active-idx
-        :title (active-entry :title)
-        :start cs
-        :end (max cs ce)})))
+      @{:idx active-idx :title (active-entry :title) :start cs :end (max cs ce)})))
 
 # ---------- modeline providers ----------
 # Each BufType branch is a provider returning {:left :center :right :markup}.
@@ -46,13 +41,10 @@
 
 (def ui/modeline-providers @{})
 (def ui/modeline-segment-providers @[])
-
 (defn ui/register-modeline-provider [buf-type provider]
   (put ui/modeline-providers (keyword buf-type) provider))
 
-(defn ui/register-modeline-segment-provider [provider]
-  (array/push ui/modeline-segment-providers provider))
-
+(defn ui/register-modeline-segment-provider [provider] (array/push ui/modeline-segment-providers provider))
 (defn- ui/clear-sidebar [ctx]
   (def fid (ctx :frame))
   (when (get ui/sidebar-state fid false)
@@ -120,19 +112,15 @@
           (array/push right-spans (string "<span foreground=\"" (util/valid-css-color (pal :base04) (get config/default-base16 :base04 "#9a9a9a")) "\">" (util/pango-escape eta) "</span>")))
         (array/push right-spans (string "<span foreground=\"" (util/valid-css-color (pal :base04) (get config/default-base16 :base04 "#9a9a9a")) "\">" (util/pango-escape zoom-part) "</span>"))
         (array/push right-spans (string "<span foreground=\"" (util/valid-css-color (pal :base05) (get config/default-base16 :base05 "#9a9a9a")) "\">" (util/pango-escape page-part) "</span>"))
-
         (if (function? hfmt)
           (let [res (hfmt {:frame-id fid :buf-id bid :title title :chapter chap-title :page p :pages pages})]
             (if (or (table? res) (struct? res))
               (ui/headerline/set fid (or (res :left) title) (or (res :right) chap-title))
               (ui/headerline/set fid (string res) "")))
           (ui/headerline/set fid title chap-title))
-
         (ui/progress/set fid (min 1.0 (max 0.0 prog)))
         (ui/progress/ticks-set fid ticks)
-        (when (get ui/sidebar-state fid false)
-          (ui/sidebar/set fid :toc toc (if chap (chap :idx) -1)))
-
+        (when (get ui/sidebar-state fid false) (ui/sidebar/set fid :toc toc (if chap (chap :idx) -1)))
         (def major-mk (string "<span foreground=\"" (util/valid-css-color (pal :base04) (get config/default-base16 :base04 "#9a9a9a")) "\" weight=\"bold\">" (util/pango-escape major) "</span>"))
         @{:left (string major-mk sep vim-mk minor-mk)
           :center ""
@@ -195,10 +183,7 @@
   (ui/progress/set fid 0.0)
   (ui/progress/ticks-set fid @[])
   (ui/clear-sidebar ctx)
-  @{:left (string major-mk sep vim-mk minor-mk)
-    :center ""
-    :right right-mk
-    :markup true})
+  @{:left (string major-mk sep vim-mk minor-mk) :center "" :right right-mk :markup true})
 
 (ui/register-modeline-provider :document ui/document-modeline)
 (each pkey [:repl :logs :library :welcome :analytics :canvas :text]
@@ -211,17 +196,14 @@
     (def pid (frame/focus/pane fid))
     (def bid (when pid (pane/buffer/get pid)))
     (when (nil? bid) (return :done nil))
-
     (def pal (theme/palette))
     (def btype (buf/state/type bid))
     (def btitle (or (buf/state/title bid) "verso"))
     (def modes-list (mode/list bid))
-
     # Sync bar theme colors, tick visibility & sidebar width
     (ui/progress/colors-set fid (pal :base02) (pal :base0B) (pal :base07))
     (ui/progress/ticks-toggle fid (true? (get-opt :ui/header/progress-ticks true)))
     (ui/sidebar/width-set fid (max 180 (or (get-opt :ui/chrome/sidebar-width) 260)))
-
     (def is-reader (= btype :document))
     (def is-repl (= btype :repl))
     (def is-logs (or (= btitle "*Logs*") (= btitle "*Log*")))
@@ -234,17 +216,14 @@
         (do
           (ui/topbar/toggle fid false)
           (ui/modeline/toggle fid false))))
-
     # Determine Vim state & active minor modes cleanly
     (var vim-state "NORMAL")
     (cond
       (mode/active? bid :visual-mode) (set vim-state "VISUAL")
       (mode/active? bid :caret-mode) (set vim-state "CARET")
       (mode/active? bid :hint-mode) (set vim-state "HINT"))
-
     (def minor-badges @[])
-    (when (get ui/zen-state fid)
-      (array/push minor-badges "ZEN"))
+    (when (get ui/zen-state fid) (array/push minor-badges "ZEN"))
     (def recolor-kw (get (or (doc/state/info bid) @{}) :recolor))
     (when (or (= recolor-kw :dark) (= recolor-kw :sepia))
       (array/push minor-badges (if (= recolor-kw :dark) "DARK" "SEPIA")))
@@ -257,7 +236,6 @@
         (when-let [spec (get modes/registry m)
                    lbl (spec :modeline)]
           (array/push minor-badges lbl))))
-
     (def sep (string "<span foreground=\"" (util/valid-css-color (pal :base03) (get config/default-base16 :base03 "#9a9a9a")) "\"> · </span>"))
     (def state-col
       (cond
@@ -270,7 +248,6 @@
       (if (empty? minor-badges)
         ""
         (string sep "<span foreground=\"" (util/valid-css-color (pal :base04) (get config/default-base16 :base04 "#9a9a9a")) "\">" (util/pango-escape (string/join minor-badges " ")) "</span>")))
-
     # One composition pipeline: base provider -> segment providers (e.g. TTS)
     # -> :modeline-format -> :filter-modeline hooks.
     (def hfmt (get-opt :ui/header/line-format :default))
@@ -289,13 +266,11 @@
                   @{:left "" :center "" :right "" :markup true}))
     (each seg-provider ui/modeline-segment-providers
       (when-let [custom (seg-provider segs fid)]
-        (when (or (table? custom) (struct? custom))
-          (set segs (merge segs custom)))))
+        (when (or (table? custom) (struct? custom)) (set segs (merge segs custom)))))
     (def mfmt (get-opt :ui/header/modeline-format :default))
     (when (function? mfmt)
       (when-let [custom (mfmt segs fid bid)]
-        (when (or (table? custom) (struct? custom))
-          (set segs (merge segs custom)))))
+        (when (or (table? custom) (struct? custom)) (set segs (merge segs custom)))))
     (set segs (hook/run-filter :filter-modeline segs fid))
     (ui/modeline/set fid
                      (or (segs :left) "")
@@ -350,8 +325,7 @@
         (ui/modeline/toggle fid false)
         (put ui/sidebar-state fid false)
         (ui/sidebar/set fid :none nil)
-        (when (true? (get-opt :ui/navigation/zen-fullscreen true))
-          (frame/fullscreen/set fid true))
+        (when (true? (get-opt :ui/navigation/zen-fullscreen true)) (frame/fullscreen/set fid true))
         (hook/run :on-zen-toggle fid true)
         (ui/refresh-chrome fid)
         (ui/notification/send :info "Zen mode ON" {:timeout-ms 1000})))))
@@ -360,20 +334,16 @@
   (fn [k _v]
     (cond
       (or (= k :ui/header/show-headerline) (= k :ui/header/show-modeline))
-      (each fid (frame/window/list)
-        (ui/refresh-chrome fid))
-
+      (each fid (frame/window/list) (ui/refresh-chrome fid))
       (or (= k :ui/header/progress-ticks) (= k :ui/chrome/sidebar-width) (= k :ui/header/progress-mode))
       (ui/refresh-chrome)))
   {:priority 70})
 
 (hook/add :on-page-turn :ui-chrome (fn [_buf-id _page] (ui/refresh-chrome)) {:priority 90})
-
 (hook/add :on-buf-switch :ui-chrome
   (fn [buf-id]
     (when-let [fid (frame/window/current)]
-      (when-let [t (buf/state/title buf-id)]
-        (frame/title/set fid t))
+      (when-let [t (buf/state/title buf-id)] (frame/title/set fid t))
       (ui/refresh-chrome fid))
     # A definition popup belongs to the document that produced it; leaving that
     # buffer must not leave a stale card floating over the next one.

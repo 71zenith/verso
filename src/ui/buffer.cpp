@@ -100,22 +100,14 @@ std::vector<CanvasDrawOp> parse_canvas_ops(Janet arr_or_tuple) {
                     if (auto sz = jhelp::opt_number_field(op_items[4], "size")) {
                         op.font_size = static_cast<float>(*sz);
                     }
-                    if (auto f = jhelp::opt_string_field(op_items[4], "font")) {
-                        op.font = *f;
-                    }
-                    if (auto b = jhelp::opt_bool_field(op_items[4], "bold")) {
-                        op.bold = *b;
-                    }
-                    if (auto mk = jhelp::opt_bool_field(op_items[4], "markup")) {
-                        op.markup = *mk;
-                    }
+                    if (auto f = jhelp::opt_string_field(op_items[4], "font")) { op.font = *f; }
+                    if (auto b = jhelp::opt_bool_field(op_items[4], "bold")) { op.bold = *b; }
+                    if (auto mk = jhelp::opt_bool_field(op_items[4], "markup")) { op.markup = *mk; }
                     if (auto al = jhelp::opt_string_field(op_items[4], "align")) {
                         if (*al == "center") op.align = 1;
                         else if (*al == "right") op.align = 2;
                     }
-                } else {
-                    op.color = parse_color(op_items[4], op.color);
-                }
+                } else { op.color = parse_color(op_items[4], op.color); }
             }
         } else if (kind == "image") {
             op.kind = CanvasDrawOp::Kind::Image;
@@ -216,9 +208,7 @@ std::vector<PageLayerOp> parse_page_layer_ops(Janet arr_or_tuple) {
             op.border_color = op_len >= 9 ? parse_color(op_items[8], {1.0f, 0.6863f, 0.0f, 1.0f})
                                           : RgbaColor{1.0f, 0.6863f, 0.0f, 1.0f};
             op.has_bg = true;
-        } else {
-            continue;
-        }
+        } else { continue; }
         ops.push_back(std::move(op));
     }
     return ops;

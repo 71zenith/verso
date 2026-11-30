@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT_DIR/build/verso"
 FIXTURES="$ROOT_DIR/build/test_fixtures"
+JANET_FIXTURES="$ROOT_DIR/tests/fixtures"
 
 TMP_ROOT="$(mktemp -d /tmp/verso-e2e-XXXXXX)"
 SOCK="$TMP_ROOT/verso.sock"
@@ -146,17 +147,9 @@ WELCOME_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do
   (def wcs (frame/chrome/state fid))
   (assert (not (wcs :topbar)))
   (assert (not (wcs :modeline)))
-  (assert (= (get-opt :theme/name) :dark))
-  (def css (config/build-theme-css :dark))
-  # Inter is the licensed lead font; Google Sans is only a fallback in the stack.
-  (def inter-at (string/find \"\\\"Inter\\\"\" css))
-  (def google-at (string/find \"\\\"Google Sans\\\"\" css))
-  (assert (and inter-at google-at (< inter-at google-at)))
-  (assert (string/find \"Helix Mono\" css))
-  (assert (string/find \"--font-mono\" css))
+$(cat "$JANET_FIXTURES/v04_theme_css.janet")
+  # e2e-only CSS assertions (the shared ones live in the fixture above).
   (assert (string/find \"--base00: #121212\" css))
-  (assert (string/find \"--base07: #00afaf\" css))
-  (assert (nil? (string/find \".lr-\" css)))
   (assert (string/find \"--shadow-panel\" css))
   (assert (string/find \"--fs-text\" css))
   true)")
@@ -1020,33 +1013,13 @@ echo "[PASS] repl/popup splits into a REPL pane; repl/toggle is in-place and res
 # 11b-3. Command-surface trim: no stale aliases, Janet-owned key policy.
 CMD_SURFACE=$("$BIN" --client --socket "$SOCK" -e "(do
   (assert (>= (length (keys commands/registry)) 120))
-  (each removed [\"repl/toggle-window\" \"repl/toggle-pane\" \"repl/open-window\" \"repl/toggle-mode\"
-                  \"doc/copy-selection\" \"vim/copy-visual\" \"theme/load\" \"theme/rotate\" \"theme/toggle\"
-                  \"file/open-browser\" \"log/search-prompt\" \"log/search-next\" \"log/search-prev\" \"log/clear-search\"]
-    (assert (nil? (get commands/registry removed)) (string \"Stale command registered: \" removed)))
-  (each present [\"repl/toggle\" \"repl/popup\" \"copy\" \"theme/select\" \"file/open-portal\"
-                  \"completion/open-unified-switcher\" \"completion/open-buffers\" \"completion/open-recents\"
-                  \"completion/open-bookmarks\" \"log/open\" \"log/copy-all\"]
-    (assert (get commands/registry present) (string \"Missing command: \" present)))
-  (each helper [theme/load file/open-browser
-                log/search-prompt log/search-next log/search-prev log/clear-search]
-    (assert (function? helper)))
+$(cat "$JANET_FIXTURES/v04_command_surface.janet")
   # Unified input pipeline: :repl-key and :overlay-key hooks are gone; C++
   # calls (input/handle ctx) and overlay keys go through input/overlay-handler.
-  (assert (> (length (hook/list :on-cancel)) 0))
   (assert (or (function? input/handle) (cfunction? input/handle)))
   (assert (or (function? input/overlay-handler) (cfunction? input/overlay-handler)))
   (assert (get-in modes/registry [:insert-mode]))
   (assert (get-in modes/registry [:repl-mode]))
-  (assert (nil? (get config/options :auto-resize-on-window)))
-  (assert (nil? (get-in leader-map [\"t\" \"T\"])))
-  (assert (= (get-in leader-map [\"t\" \"c\"]) \"theme/select\"))
-  (assert (= (get-in leader-map [\"t\" \"r\"]) \"repl/toggle\"))
-  (assert (= (get-in leader-map [\"r\" \"b\"]) \"repl/popup\"))
-  (assert (nil? (get-in leader-map [\"f\" \"o\"])))
-  (assert (= (get-in leader-map [\"f\" \"f\"]) \"file/open-portal\"))
-  (each stale ['doom-leader-map 'corfu-state 'marginalia-style 'which-key-map 'mx-state 'yank]
-    (assert (nil? (get (curenv) stale)) (string \"Stale jargon binding: \" (string stale))))
   true)")
 test "$CMD_SURFACE" = "true"
 echo "[PASS] command surface: stale aliases absent, Janet key hooks present, jargon-free bindings"

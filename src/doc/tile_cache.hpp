@@ -9,7 +9,6 @@
 #include <unordered_set>
 
 namespace lr {
-
 // Main-thread-only LRU of decoded tiles shared by MuPDF and CBZ backends.
 // An epoch is bumped on clear() so results from jobs dispatched before a
 // reload/CSS change can be discarded in their main-thread completion callback.
@@ -132,5 +131,4 @@ private:
     uint64_t epoch_ = 0;
     size_t bytes_used_ = 0;
 };
-
 } // namespace lr

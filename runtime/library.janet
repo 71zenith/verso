@@ -15,7 +15,6 @@
 (var library/buf-id nil)
 (var library/layout :grid)
 (var library/items @[])
-
 (defn library/stats []
   (def series @{})
   (each it library/items
@@ -24,10 +23,8 @@
   @{:books (length library/items) :series (length series)})
 (def library/calibre-cache @{})
 (def library/pending-covers @{})
-
 (defn- cache-covers-dir []
-  (def base (or (os/getenv "XDG_CACHE_HOME")
-                (string (or (os/getenv "HOME") "") "/.cache")))
+  (def base (or (os/getenv "XDG_CACHE_HOME") (string (or (os/getenv "HOME") "") "/.cache")))
   (string base "/verso/covers"))
 
 (defn- format-book-item [row]
@@ -50,7 +47,6 @@
   (def meta-parts @[ext])
   (when (not (empty? pct-str)) (array/push meta-parts pct-str))
   (when (not (empty? eta)) (array/push meta-parts eta))
-
   (def cov-dir (cache-covers-dir))
   (def cov-cache (if doc-hash (string cov-dir "/" doc-hash ".png") ""))
   (var thumb (or (get row :thumb_path) (get row :thumb-path) ""))
@@ -66,12 +62,9 @@
           (fn [ok _out]
             (put library/pending-covers path nil)
             (when (and ok library/buf-id)
-              (each it library/items
-                (when (= (it :path) path)
-                  (put it :thumb-path cov-cache)))
+              (each it library/items (when (= (it :path) path) (put it :thumb-path cov-cache)))
               (when (= library/buf-id (when-let [fid (frame/window/current) pid (frame/focus/pane fid)] (pane/buffer/get pid)))
                 (list/items/set library/buf-id library/items))))))))
-
   (def series (string/trim (or (get row :series) "")))
   (def sidx (or (get row :series-index) (get row :series_index)))
   @{:id path
@@ -106,10 +99,7 @@
        LEFT JOIN book_stats bs ON bs.doc_hash = d.hash
        WHERE lb.path IS NULL
        ORDER BY sort_ts DESC;"))
-  (each r rows
-    (when-let [p (r :path)]
-      (put by-path p (merge r @{}))))
-
+  (each r rows (when-let [p (r :path)] (put by-path p (merge r @{}))))
   # 2. Merge Calibre catalog (already fetched async)
   (eachp [p cb] library/calibre-cache
     (if-let [existing (get by-path p)]
@@ -118,17 +108,14 @@
           (put existing :author (cb :author)))
         (when (and (not (empty? (or (cb :thumb-path) ""))) (empty? (or (existing :thumb_path) "")))
           (put existing :thumb_path (cb :thumb-path)))
-        (when (not (empty? (or (cb :title) "")))
-          (put existing :title (cb :title)))
+        (when (not (empty? (or (cb :title) ""))) (put existing :title (cb :title)))
         (when (and (not (empty? (or (cb :series) ""))) (empty? (or (existing :series) "")))
           (put existing :series (cb :series)))
         (when (and (number? (get cb :series-index)) (nil? (get existing :series-index)))
           (put existing :series-index (cb :series-index))))
       (put by-path p cb)))
-
   (def out @[])
-  (eachp [_ r] by-path
-    (array/push out (format-book-item r)))
+  (eachp [_ r] by-path (array/push out (format-book-item r)))
   (sort out
         (fn [a b]
           (def sa (or (a :section) "Standalone"))
@@ -145,8 +132,7 @@
                 (< (string/ascii-lower (or (a :title) ""))
                    (string/ascii-lower (or (b :title) ""))))))))
   (set library/items out)
-  (when library/buf-id
-    (list/items/set library/buf-id library/items))
+  (when library/buf-id (list/items/set library/buf-id library/items))
   out)
 
 (defcmd library/refresh "Refresh *Library* catalog and merge Calibre metadata" []
@@ -159,9 +145,7 @@
           (ui/notification/send :warn (string "Calibre: " err) {:timeout-ms 2000})
           (do
             (table/clear library/calibre-cache)
-            (each b books
-              (when (b :path)
-                (put library/calibre-cache (b :path) b)))
+            (each b books (when (b :path) (put library/calibre-cache (b :path) b)))
             (library/rebuild-items)))))))
 
 (defn- library/layout-kind [layout]
@@ -183,8 +167,7 @@
   (overlay/session/open
     {:mode :picker
      :preset :wide
-     :items (fn [q]
-              (completion/rank-items "library" q library/items 150))
+     :items (fn [q] (completion/rank-items "library" q library/items 150))
      :on-select (fn [item]
                   (when (and (or (table? item) (struct? item)) (item :path))
                     (completion/record-usage "library" (item :path))
@@ -192,8 +175,7 @@
 
 (defcmd library/clear-filter "Reset *Library* list and jump to top item" []
   (library/rebuild-items)
-  (when library/buf-id
-    (list/selection/index library/buf-id 0)))
+  (when library/buf-id (list/selection/index library/buf-id 0)))
 
 # ---- Library VISUAL selection ---------------------------------------------
 # Uses the shared :visual-mode keymap/selection service. :library is the
@@ -216,11 +198,8 @@
 
 (defn- library/visual-copy-fn [] (commands/run "library/visual-copy"))
 (defn- library/visual-exit-fn [] (commands/run "library/visual-exit"))
-
 (def library/visual-handlers
-  @{:move library/visual-move
-    :copy library/visual-copy-fn
-    :exit library/visual-exit-fn})
+  @{:move library/visual-move :copy library/visual-copy-fn :exit library/visual-exit-fn})
 
 (defcmd library/visual-enter "Enter VISUAL selection in *Library*" []
   (when-let [bid (if (and library/buf-id (util/buf-alive? library/buf-id))
@@ -251,9 +230,7 @@
         (def a (max 0 (min (rng :start) (dec n))))
         (def b (max a (min (rng :end) (dec n))))
         (def paths @[])
-        (for i a (inc b)
-          (when-let [p (get (library/items i) :path)]
-            (array/push paths p)))
+        (for i a (inc b) (when-let [p (get (library/items i) :path)] (array/push paths p)))
         (unless (empty? paths)
           (clipboard/set (string/join paths "\n"))
           (ui/notification/send :info
@@ -327,8 +304,7 @@
 
 (open/register :library (fn [_p _o] (library/open-impl)))
 
-(defcmd library/open "Open *Library* book browser" []
-  (open/resolve nil {:kind :library}))
+(defcmd library/open "Open *Library* book browser" [] (open/resolve nil {:kind :library}))
 
 # C++ destroy_buffer fallback when no non-internal buffer remains open
 (defn buf/on-last-closed [&opt _closing-bid]

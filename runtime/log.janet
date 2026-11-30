@@ -15,7 +15,6 @@
 # Rebuild the text buffer in batches instead of on every append once full.
 (def log/trim-batch 200)
 (def log/search-state @{:query "" :idx 0 :count 0 :matches @[]})
-
 (defn log/stats []
   (var info 0)
   (var errors 0)
@@ -48,23 +47,15 @@
     "CMD"     (pal :base0E)
     (pal :base05)))
 
-(defn- ensure-log-mode [bid]
-  (when bid
-    (unless (mode/active? bid :log-mode)
-      (mode/enable bid :log-mode))))
-
+(defn- ensure-log-mode [bid] (when bid (unless (mode/active? bid :log-mode) (mode/enable bid :log-mode))))
 (defn log/buffer-id []
   (unless (util/buf-alive? log/buf-id)
-    (def bid (buf/lifecycle/create :text {:title "*Logs*"
-                                :internal true
-                                :content ""}))
+    (def bid (buf/lifecycle/create :text {:title "*Logs*" :internal true :content ""}))
     (set log/buf-id bid)
     (ensure-log-mode bid))
   log/buf-id)
 
-(defn log/append
-  "Append a colorized, level-tagged, timestamped entry to *Logs*."
-  [level msg]
+(defn log/append "Append a colorized, level-tagged, timestamped entry to *Logs*." [level msg]
   (def bid (log/buffer-id))
   (def pal (theme/palette))
   (def ts (format-timestamp))
@@ -139,8 +130,7 @@
      :preset :wide
      :on-change (fn [q] (log/apply-search q 0))
      :on-select (fn [_item] (overlay/session/close))
-     :on-cancel (fn []
-                  (log/apply-search "" 0))}))
+     :on-cancel (fn [] (log/apply-search "" 0))}))
 
 (defn log/search-next [&opt count]
   (def q (get log/search-state :query ""))
@@ -154,9 +144,7 @@
     (def step (max 1 (or count 1)))
     (log/apply-search q (- (get log/search-state :idx 0) step))))
 
-(defn log/clear-search []
-  (log/apply-search "" 0))
-
+(defn log/clear-search [] (log/apply-search "" 0))
 (defcmd log/copy-all "Copy *Logs* contents to system clipboard" []
   (def txt (log/get-text))
   (clipboard/set txt)
@@ -171,7 +159,6 @@
         (when pid
           (pane/buffer/set pid alt)
           (hook/run :on-buf-switch alt))))))
-
 (defn- log/scroll-page [frac]
   (when-let [bid (log/buffer-id)]
     (def vp (or (text/view/size bid) @{:width 800 :height 600}))
@@ -190,11 +177,8 @@
 
 (defn- log/visual-copy-fn [] (commands/run "log/visual-copy"))
 (defn- log/visual-exit-fn [] (commands/run "log/visual-exit"))
-
 (def log/visual-handlers
-  @{:move log/visual-move
-    :copy log/visual-copy-fn
-    :exit log/visual-exit-fn})
+  @{:move log/visual-move :copy log/visual-copy-fn :exit log/visual-exit-fn})
 
 (defcmd log/visual-enter "Enter VISUAL line selection in *Logs*" []
   (when-let [bid (log/buffer-id)]
@@ -222,8 +206,7 @@
         (def a (max 0 (min (rng :start) (dec n))))
         (def b (max a (min (rng :end) (dec n))))
         (def lines @[])
-        (for i a (inc b)
-          (array/push lines (string/trimr (log/entries i) "\n")))
+        (for i a (inc b) (array/push lines (string/trimr (log/entries i) "\n")))
         (def txt (string/join lines "\n"))
         (unless (empty? txt)
           (clipboard/set txt)
@@ -252,8 +235,7 @@
              "K" (fn [cnt _] (log/scroll-page (* -0.85 (max 1 (or cnt 1)))))
              "C-b" (fn [cnt _] (log/scroll-page (* -0.85 (max 1 (or cnt 1)))))
              "PGUP" (fn [cnt _] (log/scroll-page (* -0.85 (max 1 (or cnt 1)))))
-             "g" @{"g" (fn [_cnt _] (text/scroll/to (log/buffer-id) :top))
-                   :_label "+goto"}
+             "g" @{"g" (fn [_cnt _] (text/scroll/to (log/buffer-id) :top)) :_label "+goto"}
              "HOME" (fn [_cnt _] (text/scroll/to (log/buffer-id) :top))
              "G" (fn [_cnt _] (text/scroll/to (log/buffer-id) :bottom))
              "END" (fn [_cnt _] (text/scroll/to (log/buffer-id) :bottom))

@@ -70,16 +70,11 @@ struct YomitanImportStats {
 
 std::string read_opened_zip_index(zip_t *za, zip_uint64_t index, uint64_t *total = nullptr) {
     zip_stat_t st{};
-    if (zip_stat_index(za, index, 0, &st) != 0) {
-        throw std::runtime_error("zip_stat_index failed");
-    }
+    if (zip_stat_index(za, index, 0, &st) != 0) { throw std::runtime_error("zip_stat_index failed"); }
     zip_file_t *zf = zip_fopen_index(za, index, 0);
-    if (!zf) {
-        throw std::runtime_error(std::string("zip_fopen_index failed: ") + zip_strerror(za));
-    }
+    if (!zf) { throw std::runtime_error(std::string("zip_fopen_index failed: ") + zip_strerror(za)); }
     ZipFileGuard zfg{zf};
-    return read_zip_entry_limited(zf, (st.valid & ZIP_STAT_SIZE) != 0, st.size,
-                                  total, "zip_fread failed");
+    return read_zip_entry_limited(zf, (st.valid & ZIP_STAT_SIZE) != 0, st.size, total, "zip_fread failed");
 }
 
 std::string trim_ascii(const char *s, size_t len) {
@@ -101,17 +96,12 @@ void flatten_glossary_val(yyjson_val *v, std::vector<std::string> &out, int dept
     if (yyjson_is_arr(v)) {
         size_t idx = 0, max = 0;
         yyjson_val *item = nullptr;
-        yyjson_arr_foreach(v, idx, max, item) {
-            flatten_glossary_val(item, out, depth + 1);
-        }
+        yyjson_arr_foreach(v, idx, max, item) { flatten_glossary_val(item, out, depth + 1); }
         return;
     }
     if (yyjson_is_obj(v)) {
-        if (yyjson_val *c = yyjson_obj_get(v, "content")) {
-            flatten_glossary_val(c, out, depth + 1);
-        } else if (yyjson_val *t = yyjson_obj_get(v, "text")) {
-            flatten_glossary_val(t, out, depth + 1);
-        }
+        if (yyjson_val *c = yyjson_obj_get(v, "content")) { flatten_glossary_val(c, out, depth + 1); }
+        else if (yyjson_val *t = yyjson_obj_get(v, "text")) { flatten_glossary_val(t, out, depth + 1); }
     }
 }
 
@@ -122,7 +112,6 @@ std::string extract_glossary_str(yyjson_val *v) {
     constexpr size_t kEllipsisLen = 3;
     std::string joined;
     joined.reserve(kCap);
-
     // Always compute the remaining budget from a value known to be <= kCap,
     // so a 4096-byte field can never underflow and let an arbitrarily large
     // part be appended. The ellipsis is included in the 4 KiB budget too.
@@ -130,21 +119,15 @@ std::string extract_glossary_str(yyjson_val *v) {
         const size_t room = joined.size() < kCap ? kCap - joined.size() : 0;
         joined.append(s, std::min(n, room));
     };
-
     for (size_t i = 0; i < parts.size(); ++i) {
         const bool add_sep = (i > 0 && !joined.empty());
         const size_t sep_len = add_sep ? 2 : 0;
         const size_t used = joined.size() + sep_len;
-        if (used > kCap || kCap - used <= kEllipsisLen) {
-            append_capped("...", kEllipsisLen);
-            break;
-        }
+        if (used > kCap || kCap - used <= kEllipsisLen) { append_capped("...", kEllipsisLen); break; }
         const size_t budget = kCap - used - kEllipsisLen;
         if (parts[i].size() > budget) {
             if (add_sep) joined += "; ";
-            append_capped(parts[i].data(), budget);
-            append_capped("...", kEllipsisLen);
-            break;
+            append_capped(parts[i].data(), budget); append_capped("...", kEllipsisLen); break;
         }
         if (add_sep) joined += "; ";
         joined += parts[i];
@@ -167,19 +150,15 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
     int zerr = 0;
     zip_t *za = zip_open(zip_path.c_str(), ZIP_RDONLY, &zerr);
     if (!za) {
-        zip_error_t ze;
-        zip_error_init_with_code(&ze, zerr);
-        std::string msg = zip_error_strerror(&ze);
-        zip_error_fini(&ze);
+        zip_error_t ze; zip_error_init_with_code(&ze, zerr);
+        std::string msg = zip_error_strerror(&ze); zip_error_fini(&ze);
         throw std::runtime_error("Cannot open Yomitan zip '" + zip_path + "': " + msg);
     }
-
     struct ZipGuard {
         zip_t *z;
         ~ZipGuard() { if (z) zip_close(z); }
     } zguard{za};
     uint64_t total_decompressed = 0; // shared zip-bomb budget for all entries in this archive
-
     zip_int64_t n_entries = zip_get_num_entries(za, 0);
     zip_int64_t idx_entry = -1;
     std::vector<std::pair<zip_uint64_t, std::string>> banks;
@@ -189,23 +168,15 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
         std::string full = cname;
         auto slash = full.find_last_of('/');
         std::string base = (slash == std::string::npos) ? full : full.substr(slash + 1);
-        if (base == "index.json") {
-            idx_entry = i;
-        } else if (base.rfind("term_bank_", 0) == 0 || base.rfind("term_meta_bank_", 0) == 0) {
+        if (base == "index.json") { idx_entry = i; }
+        else if (base.rfind("term_bank_", 0) == 0 || base.rfind("term_meta_bank_", 0) == 0) {
             banks.emplace_back(static_cast<zip_uint64_t>(i), std::move(base));
         }
     }
-
-    if (idx_entry < 0) {
-        throw std::runtime_error("Invalid Yomitan archive (missing index.json): " + zip_path);
-    }
-
+    if (idx_entry < 0) { throw std::runtime_error("Invalid Yomitan archive (missing index.json): " + zip_path); }
     std::string idx_json = read_opened_zip_index(za, static_cast<zip_uint64_t>(idx_entry), &total_decompressed);
     yyjson_doc *idx_doc = yyjson_read(idx_json.data(), idx_json.size(), 0);
-    if (!idx_doc) {
-        throw std::runtime_error("Failed to parse Yomitan index.json in: " + zip_path);
-    }
-
+    if (!idx_doc) { throw std::runtime_error("Failed to parse Yomitan index.json in: " + zip_path); }
     std::string title = zip_path;
     std::string rev;
     int fmt = 3;
@@ -217,14 +188,12 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
         }
     }
     yyjson_doc_free(idx_doc);
-
     sqlite3 *db = nullptr;
     if (sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
         std::string msg = db ? sqlite3_errmsg(db) : "sqlite3_open_v2 failed";
         if (db) sqlite3_close(db);
         throw std::runtime_error("Yomitan SQLite open failed: " + msg);
     }
-
     struct DbGuard {
         sqlite3 *d = nullptr;
         sqlite3_stmt *s_term = nullptr;
@@ -237,7 +206,6 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
             if (d) sqlite3_close(d);
         }
     } dbguard{db};
-
     auto exec_sql = [&](const char *sql) {
         char *em = nullptr;
         int rc = sqlite3_exec(db, sql, nullptr, nullptr, &em);
@@ -247,7 +215,6 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
             throw std::runtime_error("Yomitan SQLite error: " + err);
         }
     };
-
     exec_sql("PRAGMA busy_timeout=15000;");
     exec_sql("PRAGMA journal_mode=WAL;");
     exec_sql("PRAGMA synchronous=NORMAL;");
@@ -282,19 +249,15 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
         "mode TEXT NOT NULL, "
         "data TEXT NOT NULL);");
     exec_sql("CREATE INDEX IF NOT EXISTS idx_ym_expr ON yomitan_meta(expression);");
-
     exec_sql("BEGIN IMMEDIATE TRANSACTION;");
     dbguard.in_tx = true;
-
     sqlite3_stmt *s_dict = nullptr;
     if (sqlite3_prepare_v2(
             db,
             "INSERT INTO yomitan_dicts(title, revision, format, imported_at) "
             "VALUES(?1, ?2, ?3, ?4) "
             "ON CONFLICT(title) DO UPDATE SET revision=excluded.revision, format=excluded.format, imported_at=excluded.imported_at;",
-            -1,
-            &s_dict,
-            nullptr) != SQLITE_OK) {
+            -1, &s_dict, nullptr) != SQLITE_OK) {
         throw std::runtime_error(sqlite3_errmsg(db));
     }
     sqlite3_bind_text(s_dict, 1, title.c_str(), static_cast<int>(title.size()), SQLITE_TRANSIENT);
@@ -302,67 +265,47 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
     sqlite3_bind_int(s_dict, 3, fmt);
     sqlite3_bind_int64(s_dict, 4, static_cast<sqlite3_int64>(std::time(nullptr)));
     if (sqlite3_step(s_dict) != SQLITE_DONE) {
-        std::string err = sqlite3_errmsg(db);
-        sqlite3_finalize(s_dict);
-        throw std::runtime_error(err);
+        std::string err = sqlite3_errmsg(db); sqlite3_finalize(s_dict); throw std::runtime_error(err);
     }
     sqlite3_finalize(s_dict);
-
     int64_t dict_id = 0;
     sqlite3_stmt *s_sel = nullptr;
     if (sqlite3_prepare_v2(db, "SELECT id FROM yomitan_dicts WHERE title = ?1;", -1, &s_sel, nullptr) != SQLITE_OK) {
         throw std::runtime_error(sqlite3_errmsg(db));
     }
     sqlite3_bind_text(s_sel, 1, title.c_str(), static_cast<int>(title.size()), SQLITE_TRANSIENT);
-    if (sqlite3_step(s_sel) == SQLITE_ROW) {
-        dict_id = sqlite3_column_int64(s_sel, 0);
-    }
+    if (sqlite3_step(s_sel) == SQLITE_ROW) { dict_id = sqlite3_column_int64(s_sel, 0); }
     sqlite3_finalize(s_sel);
-    if (dict_id <= 0) {
-        throw std::runtime_error("Failed to resolve yomitan_dicts row id");
-    }
-
+    if (dict_id <= 0) { throw std::runtime_error("Failed to resolve yomitan_dicts row id"); }
     for (const char *del_sql : {"DELETE FROM yomitan_terms WHERE dict_id = ?1;", "DELETE FROM yomitan_meta WHERE dict_id = ?1;"}) {
         sqlite3_stmt *s_del = nullptr;
         if (sqlite3_prepare_v2(db, del_sql, -1, &s_del, nullptr) != SQLITE_OK) {
             throw std::runtime_error(sqlite3_errmsg(db));
         }
         sqlite3_bind_int64(s_del, 1, dict_id);
-        sqlite3_step(s_del);
-        sqlite3_finalize(s_del);
+        sqlite3_step(s_del); sqlite3_finalize(s_del);
     }
-
     if (sqlite3_prepare_v2(
             db,
             "INSERT INTO yomitan_terms(dict_id, expression, reading, tags, rules, score, glossary) "
             "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);",
-            -1,
-            &dbguard.s_term,
-            nullptr) != SQLITE_OK) {
+            -1, &dbguard.s_term, nullptr) != SQLITE_OK) {
         throw std::runtime_error(sqlite3_errmsg(db));
     }
     if (sqlite3_prepare_v2(
             db,
             "INSERT INTO yomitan_meta(dict_id, expression, mode, data) VALUES(?1, ?2, ?3, ?4);",
-            -1,
-            &dbguard.s_meta,
-            nullptr) != SQLITE_OK) {
+            -1, &dbguard.s_meta, nullptr) != SQLITE_OK) {
         throw std::runtime_error(sqlite3_errmsg(db));
     }
-
     YomitanImportStats stats;
     stats.title = title;
-
     for (const auto &[zidx, base] : banks) {
         std::string json_raw = read_opened_zip_index(za, zidx, &total_decompressed);
         yyjson_doc *doc = yyjson_read(json_raw.data(), json_raw.size(), 0);
         if (!doc) continue;
         yyjson_val *root = yyjson_doc_get_root(doc);
-        if (!root || !yyjson_is_arr(root)) {
-            yyjson_doc_free(doc);
-            continue;
-        }
-
+        if (!root || !yyjson_is_arr(root)) { yyjson_doc_free(doc); continue; }
         if (base.rfind("term_bank_", 0) == 0) {
             size_t r_idx = 0, r_max = 0;
             yyjson_val *row = nullptr;
@@ -376,7 +319,6 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
                 yyjson_val *sv = yyjson_arr_get(row, 4);
                 int64_t score = (sv && yyjson_is_num(sv)) ? static_cast<int64_t>(yyjson_get_sint(sv)) : 0;
                 std::string glossary = extract_glossary_str(yyjson_arr_get(row, 5));
-
                 sqlite3_reset(dbguard.s_term);
                 sqlite3_clear_bindings(dbguard.s_term);
                 sqlite3_bind_int64(dbguard.s_term, 1, dict_id);
@@ -387,8 +329,7 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
                 sqlite3_bind_int64(dbguard.s_term, 6, score);
                 sqlite3_bind_text(dbguard.s_term, 7, glossary.c_str(), static_cast<int>(glossary.size()), SQLITE_TRANSIENT);
                 if (sqlite3_step(dbguard.s_term) != SQLITE_DONE) {
-                    yyjson_doc_free(doc);
-                    throw std::runtime_error(sqlite3_errmsg(db));
+                    yyjson_doc_free(doc); throw std::runtime_error(sqlite3_errmsg(db));
                 }
                 ++stats.terms;
             }
@@ -405,7 +346,6 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
                 char *json_c = payload_v ? yyjson_val_write(payload_v, 0, &json_len) : nullptr;
                 std::string payload = json_c ? std::string(json_c, json_len) : "null";
                 if (json_c) std::free(json_c);
-
                 sqlite3_reset(dbguard.s_meta);
                 sqlite3_clear_bindings(dbguard.s_meta);
                 sqlite3_bind_int64(dbguard.s_meta, 1, dict_id);
@@ -413,15 +353,13 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
                 sqlite3_bind_text(dbguard.s_meta, 3, mode.c_str(), static_cast<int>(mode.size()), SQLITE_TRANSIENT);
                 sqlite3_bind_text(dbguard.s_meta, 4, payload.c_str(), static_cast<int>(payload.size()), SQLITE_TRANSIENT);
                 if (sqlite3_step(dbguard.s_meta) != SQLITE_DONE) {
-                    yyjson_doc_free(doc);
-                    throw std::runtime_error(sqlite3_errmsg(db));
+                    yyjson_doc_free(doc); throw std::runtime_error(sqlite3_errmsg(db));
                 }
                 ++stats.meta;
             }
         }
         yyjson_doc_free(doc);
     }
-
     exec_sql("COMMIT;");
     dbguard.in_tx = false;
     return stats;
@@ -433,7 +371,6 @@ extern "C" Janet cfun_yomitan_import_zip_async(int32_t argc, Janet *argv) {
     Janet cb_val = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL))
                        ? janet_wrap_function(janet_getfunction(argv, 1))
                        : janet_wrap_nil();
-
     return jhelp::safe_cfun([&]() -> Janet {
         std::string zip_path = path_c ? path_c : "";
         std::string db_path = Database::instance().current_path().string();
@@ -449,7 +386,6 @@ extern "C" Janet cfun_yomitan_import_zip_async(int32_t argc, Janet *argv) {
                 janet_table_put(res, janet_ckeywordv("meta"), janet_wrap_number(static_cast<double>(stats.meta)));
                 return janet_wrap_table(res);
             });
-
         return jhelp::make_id(jid);
     });
 }

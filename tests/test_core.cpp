@@ -75,6 +75,35 @@ void eval_ok(lr::JanetVm &vm, const std::string &code, const char *tag, std::str
     CHECK(janet_truthy(out));
 }
 
+// Janet assertion fixtures shared with the IPC e2e suite. The file contents
+// are spliced into a (do ...) form at the exact position of the original
+// assertions, so evaluation order and every assertion are preserved.
+std::string janet_fixture(const char *name) {
+    auto path = std::filesystem::path(VERSO_SOURCE_RUNTIME_DIR).parent_path() / "tests" / "fixtures" / name;
+    std::ifstream ifs(path);
+    CHECK(ifs.is_open());
+    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+// Wait for a callback-set var, then assert the value it produced.
+auto wait_then_eval = [](lr::JanetVm &vm, std::string &err, const std::string &var,
+                         const std::string &verify, const char *verify_tag,
+                         int timeout_ms = 6000) {
+    wait_for_var(vm, var, err, timeout_ms);
+    eval_ok(vm, verify, verify_tag, err);
+};
+
+// Every async Janet callback test follows the same shape: set up a var, fire
+// the async call, pump until the callback sets the var, then assert its value.
+auto async_janet_check = [](lr::JanetVm &vm, std::string &err,
+                            const std::string &setup, const char *setup_tag,
+                            const std::string &var,
+                            const std::string &verify, const char *verify_tag,
+                            int timeout_ms = 6000) {
+    eval_ok(vm, setup, setup_tag, err);
+    wait_then_eval(vm, err, var, verify, verify_tag, timeout_ms);
+};
+
 // One loopback HTTP mock shared by the async and streaming tests. The serving
 // thread polls with an atomic stop flag so an early test failure cannot leave a
 // joinable thread blocked in accept() during stack unwinding.
@@ -483,18 +512,16 @@ void test_async_http_and_fs_watch(const std::filesystem::path &tmp_dir) {
     auto &vm = lr::JanetVm::instance();
     Janet out = janet_wrap_nil();
     std::string err;
-    CHECK(vm.eval_string(
+    async_janet_check(vm, err,
         "(var http-res nil)\n"
         "(http/request/send {:method :get :url \"http://127.0.0.1:" +
             std::to_string(http_srv.port()) + "/test\" :on-done (fn [r] (set http-res r))})\n"
         "true",
-        "<http-setup>", &out, &err));
-    wait_for_var(vm, "http-res", err);
-    eval_ok(vm,
+        "<http-setup>", "http-res",
         "(do (assert (= (http-res :status) 200)) "
         "    (assert (= ((json/value/decode (http-res :body)) :hello) \"world\")) "
         "    true)",
-        "<http-verify>", err);
+        "<http-verify>");
 
     // fs/watch/set
     auto watched = tmp_dir / "watched.txt";
@@ -515,8 +542,10 @@ void test_async_http_and_fs_watch(const std::filesystem::path &tmp_dir) {
         ofs << "v2 changed\n";
     }
 
-    wait_for_var(vm, "watch-ev", err);
-    CHECK(vm.eval_string("(fs/watch/cancel wid)", "<watch-cleanup>", &out, &err));
+    // Cancel is an IPC side effect; its return value was never asserted, so
+    // wrap it in (do ... true) to keep the original CHECK(eval_string) shape.
+    wait_then_eval(vm, err, "watch-ev", "(do (fs/watch/cancel wid) true)",
+                   "<watch-cleanup>");
 
     std::cout << "[PASS] async http/request/send, fs/watch/set\n";
 }
@@ -558,16 +587,7 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "             \":epub/font-path\" \":comic/disable-recolor\" \":search/wrap\" \":session/auto-restore\" \":yomitan/dict-dir\"] "
         "    (assert (string/find sec itxt))) "
         "  # 2. Verify Base16 :dark default, Sans+Mono+0px CSS & internal theme helpers\n"
-        "  (assert (= (get-opt :theme/name) :dark)) "
-        "  (def css (config/build-theme-css :dark)) "
-        "  # Inter leads the licensed sans stack; Google Sans remains only as a fallback.\n"
-        "  (def inter-at (string/find \"\\\"Inter\\\"\" css)) "
-        "  (def google-at (string/find \"\\\"Google Sans\\\"\" css)) "
-        "  (assert (and inter-at google-at (< inter-at google-at))) "
-        "  (assert (string/find \"Helix Mono\" css)) "
-        "  (assert (string/find \"--base07: #00afaf\" css)) "
-        "  (assert (string/find \"--font-mono\" css)) "
-        "  (assert (nil? (string/find \".lr-\" css))) "
+        + janet_fixture("v04_theme_css.janet") +
         "  # theme/toggle/rotate were unbound commands and are now gone entirely.\n"
         "  (assert (nil? (get commands/registry \"theme/toggle\"))) "
         "  (assert (nil? (get commands/registry \"theme/rotate\"))) "
@@ -684,39 +704,16 @@ void test_verso_janet_runtime(const std::filesystem::path &tmp_dir) {
         "  (assert (nil? (get (get-in modes/registry [:log-mode :keymap]) \"c\"))) "
         "  (assert (= (get-opt :repl/welcome-message) \"REPL ready.\")) "
         "  # 15. v0.4 command-surface trim, key policy & jargon-free names\n"
-        "  (each removed [\"repl/toggle-window\" \"repl/toggle-pane\" \"repl/open-window\" \"repl/toggle-mode\" "
-        "                  \"doc/copy-selection\" \"vim/copy-visual\" \"theme/load\" \"theme/rotate\" \"theme/toggle\" "
-        "                  \"file/open-browser\" \"log/search-prompt\" \"log/search-next\" \"log/search-prev\" \"log/clear-search\"] "
-        "    (assert (nil? (get commands/registry removed)) (string \"Stale command registered: \" removed))) "
-        "  (each present [\"repl/toggle\" \"repl/popup\" \"copy\" \"theme/select\" \"file/open-portal\" "
-        "                  \"completion/open-unified-switcher\" \"completion/open-buffers\" \"completion/open-recents\" "
-        "                  \"completion/open-bookmarks\" \"log/open\" \"log/copy-all\"] "
-        "    (assert (get commands/registry present) (string \"Missing command: \" present))) "
-        "  # Converted helpers remain callable but are no longer interactive commands.\n"
-        "  (each helper [theme/load file/open-browser "
-        "                log/search-prompt log/search-next log/search-prev log/clear-search] "
-        "    (assert (function? helper))) "
+        + janet_fixture("v04_command_surface.janet") +
         "  # Key policy lives in Janet hooks; C++ only normalizes keys.\n"
         "  (assert (function? input/handle)) "
         "  (assert (function? input/overlay-handler)) "
-        "  (assert (> (length (hook/list :on-cancel)) 0)) "
         "  (assert (get modes/registry :insert-mode)) "
-        "  (assert (nil? (get config/options :auto-resize-on-window))) "
-        "  # SPC leader reflects the trimmed command surface.\n"
-        "  (assert (nil? (get-in leader-map [\"t\" \"T\"]))) "
-        "  (assert (= (get-in leader-map [\"t\" \"c\"]) \"theme/select\")) "
-        "  (assert (= (get-in leader-map [\"t\" \"r\"]) \"repl/toggle\")) "
-        "  (assert (= (get-in leader-map [\"r\" \"b\"]) \"repl/popup\")) "
-        "  (assert (nil? (get-in leader-map [\"f\" \"o\"]))) "
-        "  (assert (= (get-in leader-map [\"f\" \"f\"]) \"file/open-portal\")) "
         "  (assert (function? (get-in modes/registry [:log-mode :keymap \"/\"]))) "
         "  (assert (function? (get-in modes/registry [:log-mode :keymap \"n\"]))) "
         "  (assert (function? (get-in modes/registry [:log-mode :keymap \"N\"]))) "
         "  (assert (function? (get-in modes/registry [:log-mode :keymap \"ESC\"]))) "
         "  (assert (function? (get-in modes/registry [:log-mode :keymap \"C-g\"]))) "
-        "  # Emacs-era jargon is gone from public bindings.\n"
-        "  (each stale ['doom-leader-map 'corfu-state 'marginalia-style 'which-key-map 'mx-state 'yank] "
-        "    (assert (nil? (get (curenv) stale)) (string \"Stale jargon binding: \" (string stale)))) "
         "  (assert (table? leader-map)) "
         "  (assert (function? command-prompt)) "
         "  true)",
@@ -753,21 +750,18 @@ void test_streaming_http_and_yomitan_auto_download(const std::filesystem::path &
     ScopedEnv no_auto_download("VERSO_NO_AUTO_DOWNLOAD");
 
     auto &vm = lr::JanetVm::instance();
-    Janet out = janet_wrap_nil();
     std::string err;
     std::string stream_dest = (tmp_dir / "streamed_dict.zip").string();
     std::string url_direct = "http://127.0.0.1:" + std::to_string(http_srv.port()) + "/stream.zip";
     std::string url_auto = "http://127.0.0.1:" + std::to_string(http_srv.port()) + "/auto_yomitan.zip";
 
     // 1. Test http/request/send :output-path + yomitan/dict/import
-    CHECK(vm.eval_string(
+    async_janet_check(vm, err,
         "(var stream-res nil)\n"
         "(http/request/send {:method :get :url \"" + url_direct + "\" :output-path \"" + stream_dest + "\" "
         "  :on-done (fn [r] (yomitan/dict/import (r :path) (fn [imp ierr] (set stream-res [r imp ierr]))))})\n"
         "true",
-        "<stream-http>", &out, &err));
-    wait_for_var(vm, "stream-res", err, 8000);
-    CHECK(vm.eval_string(
+        "<stream-http>", "stream-res",
         "(do "
         "  (def [r imp ierr] stream-res) "
         "  (assert (nil? ierr)) "
@@ -777,21 +771,18 @@ void test_streaming_http_and_yomitan_auto_download(const std::filesystem::path &
         "  (assert (= (imp :terms) 5)) "
         "  (assert (= (imp :meta) 1)) "
         "  true)",
-        "<stream-verify>", &out, &err));
-    CHECK(janet_truthy(out));
+        "<stream-verify>", 8000);
     CHECK(std::filesystem::exists(stream_dest));
 
     // 2. Test yomitan/ensure-default-dicts forced download + second-run skip
     std::string yom_dir = (tmp_dir / "data" / "verso" / "yomitan").string();
-    CHECK(vm.eval_string(
+    async_janet_check(vm, err,
         "(var auto-res nil)\n"
         "(set-opt :yomitan/dict-dir \"" + yom_dir + "\")\n"
         "(set-opt :yomitan/default-dicts @[{:id \"mock-auto\" :name \"Mock Dict\" :filename \"mock_auto.zip\" :url \"" + url_auto + "\"}])\n"
         "(yomitan/ensure-default-dicts true (fn [res] (set auto-res res)))\n"
         "true",
-        "<auto-dl>", &out, &err));
-    wait_for_var(vm, "auto-res", err, 8000);
-    CHECK(vm.eval_string(
+        "<auto-dl>", "auto-res",
         "(do "
         "  (assert (= (length auto-res) 1)) "
         "  (assert (= ((auto-res 0) :terms) 5)) "
@@ -802,8 +793,7 @@ void test_streaming_http_and_yomitan_auto_download(const std::filesystem::path &
         "  (def second (yomitan/ensure-default-dicts false)) "
         "  (assert (= (length second) 0)) "
         "  true)",
-        "<auto-verify>", &out, &err));
-    CHECK(janet_truthy(out));
+        "<auto-verify>", 8000);
 
     std::cout << "[PASS] streaming http :output-path, off-thread yomitan/dict/import, and ensure-default-dicts\n";
 }
@@ -862,39 +852,31 @@ void test_discord_rpc_mock(const std::filesystem::path &tmp_dir) {
     }));
 
     auto &vm = lr::JanetVm::instance();
-    Janet out = janet_wrap_nil();
     std::string err;
 
-    CHECK(vm.eval_string(
+    async_janet_check(vm, err,
         "(var drpc-conn nil)\n"
         "(discord/session/connect \"123456789\" \"" + sock_path + "\" (fn [ok e] (set drpc-conn [ok e])))\n"
         "true",
-        "<drpc-conn>", &out, &err));
-    wait_for_var(vm, "drpc-conn", err, 5000);
-    CHECK(vm.eval_string(
+        "<drpc-conn>", "drpc-conn",
         "(do (assert (drpc-conn 0)) (assert ((discord/session/status) :connected)) true)",
-        "<drpc-conn-chk>", &out, &err));
-    CHECK(janet_truthy(out));
+        "<drpc-conn-chk>", 5000);
 
-    CHECK(vm.eval_string(
+    async_janet_check(vm, err,
         "(var drpc-act nil)\n"
         "(discord/activity/set {:details \"Reading SICP\" :state \"Chapter 1 · Page 4 / 10\" :large-image \"verso\"} (fn [ok e] (set drpc-act [ok e])))\n"
         "true",
-        "<drpc-act>", &out, &err));
-    wait_for_var(vm, "drpc-act", err, 5000);
-    CHECK(vm.eval_string("(assert (drpc-act 0)) true", "<drpc-act-chk>", &out, &err));
-    CHECK(janet_truthy(out));
+        "<drpc-act>", "drpc-act",
+        "(assert (drpc-act 0)) true",
+        "<drpc-act-chk>", 5000);
 
-    CHECK(vm.eval_string(
+    async_janet_check(vm, err,
         "(var drpc-clr nil)\n"
         "(discord/activity/clear (fn [ok e] (set drpc-clr [ok e])))\n"
         "true",
-        "<drpc-clr>", &out, &err));
-    wait_for_var(vm, "drpc-clr", err, 5000);
-    CHECK(vm.eval_string(
+        "<drpc-clr>", "drpc-clr",
         "(do (assert (drpc-clr 0)) (discord/session/disconnect) (assert (not ((discord/session/status) :connected))) true)",
-        "<drpc-clr-chk>", &out, &err));
-    CHECK(janet_truthy(out));
+        "<drpc-clr-chk>", 5000);
 
     srv_thr.join();
     ::unlink(sock_path.c_str());
@@ -943,7 +925,7 @@ void test_audio_proc_and_tts() {
     CHECK(janet_truthy(out));
 
     // 2. Test proc/lines/spawn JSONL streaming + exit code
-    CHECK(vm.eval_string(
+    async_janet_check(vm, err,
         "(var proc-lines @[])\n"
         "(var proc-done nil)\n"
         "(def pid (proc/lines/spawn [\"/bin/sh\" \"-c\" \"printf '{\\\"type\\\":\\\"progress\\\",\\\"fraction\\\":0.5}\\n{\\\"type\\\":\\\"done\\\"}\\n'\"]\n"
@@ -951,22 +933,14 @@ void test_audio_proc_and_tts() {
         "   :on-done (fn [rc se] (set proc-done [rc se]))}))\n"
         "(assert (number? pid))\n"
         "true",
-        "<proc-spawn>", &out, &err));
-    CHECK(janet_truthy(out));
-    pump_until([&]() {
-        Janet v = janet_wrap_nil();
-        vm.eval_string("proc-done", "<proc-wait>", &v, &err);
-        return !janet_checktype(v, JANET_NIL);
-    }, 5000);
-    CHECK(vm.eval_string(
+        "<proc-spawn>", "proc-done",
         "(do\n"
         "  (assert (= (proc-done 0) 0))\n"
         "  (assert (= (length proc-lines) 2))\n"
         "  (assert (= ((json/value/decode (proc-lines 0)) :fraction) 0.5))\n"
         "  (assert (= ((json/value/decode (proc-lines 1)) :type) \"done\"))\n"
         "  true)",
-        "<proc-verify>", &out, &err));
-    CHECK(janet_truthy(out));
+        "<proc-verify>", 5000);
 
     // 3. Test TTS schema, options, word binary search & SPC a short labels
     CHECK(vm.eval_string(

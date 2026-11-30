@@ -10,7 +10,6 @@
 (def storage/doc-hashes @{})
 (def storage/file-watches @{})
 (def storage/reload-timers @{})
-
 (defn- safe-exec [sql &opt params]
   (try
     (if params
@@ -18,8 +17,7 @@
       (db/sql/exec sql))
     ([_ _] nil)))
 
-(defn storage/register-schema
-  "Register DOMAIN's schema with the shared `schema_migrations` ledger."
+(defn storage/register-schema "Register DOMAIN's schema with the shared `schema_migrations` ledger."
   [domain ddl &opt migration-fn]
   (schema/register domain ddl migration-fn))
 
@@ -140,8 +138,7 @@
          ON CONFLICT(doc_hash) DO UPDATE SET
            page=excluded.page, y_offset=excluded.y_offset, zoom=excluded.zoom,
            scroll_mode=excluded.scroll_mode, recolor=excluded.recolor, updated_at=excluded.updated_at;"
-        @[h (info :page) (info :y-offset) (info :zoom)
-          "continuous" (string (info :recolor)) now])
+        @[h (info :page) (info :y-offset) (info :zoom) "continuous" (string (info :recolor)) now])
       (history/push :recent h
                     {:hash h
                      :path (info :path)
@@ -164,8 +161,7 @@
                   info (doc/state/info buf-id)]
               (when (or (nil? info) (not= (info :kind) :comic) (not (get-opt :comic/disable-recolor true)))
                 (doc/recolor/set buf-id k))))
-          (when-let [p (r :page)]
-            (doc/navigation/goto buf-id p))
+          (when-let [p (r :page)] (doc/navigation/goto buf-id p))
           true)
         false))
     false))
@@ -254,7 +250,6 @@
              (storage/reload-buffer buf-id))))))
 
 (def storage/pending-page-saves @{})
-
 (defn- cancel-pending-page-save [buf-id]
   (when-let [tid (get storage/pending-page-saves buf-id)]
     (try (sys/timer/cancel tid) ([_ _] nil))
@@ -288,8 +283,7 @@
          (sys/timer/set 300
            (fn []
              (put storage/pending-page-saves buf-id nil)
-             (when (doc/state/info buf-id)
-               (storage/save-session buf-id))))))
+             (when (doc/state/info buf-id) (storage/save-session buf-id))))))
   {:priority 80})
 
 (hook/add :on-doc-close :storage-close

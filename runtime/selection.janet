@@ -6,37 +6,27 @@
 # created, moved, queried and cleared through the API below.
 
 (def selection/domains @{})
-
-(defn selection/table
-  "Return (creating if needed) the per-buffer state table for DOMAIN."
-  [domain]
+(defn selection/table "Return (creating if needed) the per-buffer state table for DOMAIN." [domain]
   (def k (keyword domain))
-  (or (get selection/domains k)
-      (do (put selection/domains k @{}) (get selection/domains k))))
+  (or (get selection/domains k) (do (put selection/domains k @{}) (get selection/domains k))))
 
 # Legacy names are the real backing stores, not copies.
 (def caret/state (selection/table :caret))
 (def selection/mouse-state (selection/table :mouse))
-
-(defn selection/state [domain &opt buf-id]
-  (get (selection/table domain) (or buf-id :global)))
-
-(defn selection/start
-  "Begin (or restart) a selection at POSITION, merging optional EXTRA fields."
+(defn selection/state [domain &opt buf-id] (get (selection/table domain) (or buf-id :global)))
+(defn selection/start "Begin (or restart) a selection at POSITION, merging optional EXTRA fields."
   [domain position &opt buf-id extra]
   (def st (merge @{:anchor position :cursor position} (or extra {})))
   (put (selection/table domain) (or buf-id :global) st)
   st)
 
-(defn selection/move
-  "Move the cursor to POSITION, starting a selection there if none is active."
+(defn selection/move "Move the cursor to POSITION, starting a selection there if none is active."
   [domain position &opt buf-id]
   (if-let [st (selection/state domain buf-id)]
     (do (put st :cursor position) st)
     (selection/start domain position buf-id)))
 
-(defn selection/range
-  "Return normalized `:start`/`:end` plus the raw `:anchor`/`:cursor`."
+(defn selection/range "Return normalized `:start`/`:end` plus the raw `:anchor`/`:cursor`."
   [domain &opt buf-id]
   (when-let [st (selection/state domain buf-id)]
     @{:anchor (st :anchor)
@@ -44,15 +34,10 @@
       :start (min (st :anchor) (st :cursor))
       :end (max (st :anchor) (st :cursor))}))
 
-(defn selection/anchor [domain &opt buf-id]
-  (get (selection/state domain buf-id) :anchor))
-
-(defn selection/cursor [domain &opt buf-id]
-  (get (selection/state domain buf-id) :cursor))
-
+(defn selection/anchor [domain &opt buf-id] (get (selection/state domain buf-id) :anchor))
+(defn selection/cursor [domain &opt buf-id] (get (selection/state domain buf-id) :cursor))
 (defn selection/active? [domain &opt buf-id]
-  (not (or (nil? (selection/state domain buf-id))
-           (false? (selection/state domain buf-id)))))
+  (not (or (nil? (selection/state domain buf-id)) (false? (selection/state domain buf-id)))))
 
 (defn selection/clear [domain &opt buf-id]
   (put (selection/table domain) (or buf-id :global) nil)
@@ -68,7 +53,6 @@
 # above -- handlers must never keep a second anchor/cursor of their own.
 
 (def selection/visual-handlers @{})
-
 (defn selection/register-visual
   "Bind BUF-ID's visual handlers. Expected keys: :move (cnt dx dy),
    :word (cnt dir), :edge (end?), :copy, :exit."
@@ -80,39 +64,27 @@
   (put selection/visual-handlers buf-id nil)
   true)
 
-(defn- visual/bid []
-  (or (get (or (dyn :input/ctx) {}) :buf)
-      (buf/focus/current)))
-
-(defn- visual/handlers [&opt bid]
-  (get selection/visual-handlers (or bid (visual/bid))))
-
-(defn selection/visual-handler? [bid]
-  (not (nil? (get selection/visual-handlers bid))))
-
+(defn- visual/bid [] (or (get (or (dyn :input/ctx) {}) :buf) (buf/focus/current)))
+(defn- visual/handlers [&opt bid] (get selection/visual-handlers (or bid (visual/bid))))
+(defn selection/visual-handler? [bid] (not (nil? (get selection/visual-handlers bid))))
 (defn visual/move [cnt dx dy]
-  (when-let [h (visual/handlers)]
-    (when-let [f (h :move)] (f (max 1 (or cnt 1)) dx dy)))
+  (when-let [h (visual/handlers)] (when-let [f (h :move)] (f (max 1 (or cnt 1)) dx dy)))
   true)
 
 (defn visual/word [cnt dir]
-  (when-let [h (visual/handlers)]
-    (when-let [f (h :word)] (f (max 1 (or cnt 1)) dir)))
+  (when-let [h (visual/handlers)] (when-let [f (h :word)] (f (max 1 (or cnt 1)) dir)))
   true)
 
 (defn visual/edge [end?]
-  (when-let [h (visual/handlers)]
-    (when-let [f (h :edge)] (f end?)))
+  (when-let [h (visual/handlers)] (when-let [f (h :edge)] (f end?)))
   true)
 
 (defn visual/copy []
-  (when-let [h (visual/handlers)]
-    (when-let [f (h :copy)] (f)))
+  (when-let [h (visual/handlers)] (when-let [f (h :copy)] (f)))
   true)
 
 (defn visual/exit []
-  (when-let [h (visual/handlers)]
-    (when-let [f (h :exit)] (f)))
+  (when-let [h (visual/handlers)] (when-let [f (h :exit)] (f)))
   true)
 
 # The generic keymap. Normal-mode keymaps bind "v" to their mode's enter

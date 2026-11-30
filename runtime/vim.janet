@@ -34,10 +34,7 @@
 # tables owned by runtime/selection.janet (kept under their legacy names).
 (setdyn :verso/caret-state caret/state)
 (setdyn :verso/selection-state selection/mouse-state)
-
-(defn clipboard/record
-  "Compatibility wrapper: copy via the shared `clipboard/*` API."
-  [buf-id text &opt page]
+(defn clipboard/record "Compatibility wrapper: copy via the shared `clipboard/*` API." [buf-id text &opt page]
   (def p (or page (when-let [info (doc/state/info buf-id)] (info :page)) 1))
   (clipboard/copy text buf-id p))
 
@@ -47,14 +44,12 @@
     (if (and text (not (empty? text)))
       (let [a (or (get range :start) 0)
             e (or (get range :end) a)]
-        (selection/start :mouse a buf-id
-                         {:page page :text text :range range :cursor e}))
+        (selection/start :mouse a buf-id {:page page :text text :range range :cursor e}))
       (selection/clear :mouse buf-id)))
   {:priority 30})
 
 (hook/add :on-selection-clear :vim-mouse-selection-clear
-  (fn [buf-id]
-    (selection/clear :mouse buf-id))
+  (fn [buf-id] (selection/clear :mouse buf-id))
   {:priority 30})
 
 # ---------- Jump List (C-o / C-i) ----------
@@ -63,10 +58,7 @@
 # domain. Behaviour (including the 64 entry cap) matches the old vectors.
 (defn- jump/back-key [bid] (string "back:" bid))
 (defn- jump/fwd-key [bid] (string "fwd:" bid))
-
-(defn- jump/position [info]
-  @{:page (info :page) :y (or (info :y-offset) 0.0)})
-
+(defn- jump/position [info] @{:page (info :page) :y (or (info :y-offset) 0.0)})
 (defn jump/record [buf-id &opt explicit-page]
   (when-let [info (doc/state/info buf-id)]
     (unless (info :needs-password)
@@ -75,10 +67,8 @@
       (def items (history/list :jump nil bkey))
       (when (or (empty? items)
                 (not= (get (or (history/payload (last items)) {}) :page) p))
-        (history/push :jump (string p)
-                      {:page p :y (or (info :y-offset) 0.0)} bkey)
-        (while (> (length (history/list :jump nil bkey)) 64)
-          (history/drop-oldest :jump bkey))
+        (history/push :jump (string p) {:page p :y (or (info :y-offset) 0.0)} bkey)
+        (while (> (length (history/list :jump nil bkey)) 64) (history/drop-oldest :jump bkey))
         (history/clear :jump (jump/fwd-key buf-id))))))
 
 (hook/add :on-jump-record :vim-jump-record
@@ -89,22 +79,19 @@
   (when-let [bid (cur-buf)
              info (doc/state/info bid)]
     (when-let [dest (history/pop :jump (jump/back-key bid))]
-      (history/push :jump (string (get dest :page 1))
-                    (jump/position info) (jump/fwd-key bid))
+      (history/push :jump (string (get dest :page 1)) (jump/position info) (jump/fwd-key bid))
       (doc/navigation/goto bid (get dest :page) (or (get dest :y) 0.0)))))
 
 (defcmd jump/forward "Jump forward in document jump list (C-i)" []
   (when-let [bid (cur-buf)
              info (doc/state/info bid)]
     (when-let [dest (history/pop :jump (jump/fwd-key bid))]
-      (history/push :jump (string (get dest :page 1))
-                    (jump/position info) (jump/back-key bid))
+      (history/push :jump (string (get dest :page 1)) (jump/position info) (jump/back-key bid))
       (doc/navigation/goto bid (get dest :page) (or (get dest :y) 0.0)))))
 
 # ---------- Document Open & Password Unlock Flow ----------
 
 (var prompt-locked-pdf nil)
-
 (defn- attach-doc-buffer [bid &opt target-pid]
   (def title (or (buf/state/title bid) "verso"))
   (if-let [fid (frame/window/current)
@@ -114,8 +101,7 @@
       (frame/title/set fid title)
       (ui/refresh-chrome fid)
       (frame/window/focus fid))
-    (let [fid (frame/window/new {:title title :buf bid})]
-      (ui/refresh-chrome fid)))
+    (let [fid (frame/window/new {:title title :buf bid})] (ui/refresh-chrome fid)))
   bid)
 
 (set prompt-locked-pdf
@@ -142,31 +128,25 @@
                    (unless unlocked
                      (when-let [_alive (find |(= $ bid) (buf/lifecycle/list))
                                 info (doc/state/info bid)]
-                       (when (info :needs-password)
-                         (buf/lifecycle/destroy bid)))))})))
+                       (when (info :needs-password) (buf/lifecycle/destroy bid)))))})))
 
-(defn verso/document-open
-  "Open PATH as a document (deduplication + locked PDF password prompt)."
+(defn verso/document-open "Open PATH as a document (deduplication + locked PDF password prompt)."
   [path &opt target-pid]
   (def res (doc/lifecycle/open path))
   (cond
     (number? res)
     (attach-doc-buffer res target-pid)
-
     (and (or (table? res) (struct? res)) (= (res :status) :needs-password))
     (let [bid (res :buf)]
       (prompt-locked-pdf bid target-pid)
       res)
-
     true res))
 
 (open/register :document
   (fn [p o] (verso/document-open p (o :target-pid)))
-  (fn [p] (and (string? p) (not (empty? p))
-               (not= :directory (get (or (os/stat p) {}) :mode)))))
+  (fn [p] (and (string? p) (not (empty? p)) (not= :directory (get (or (os/stat p) {}) :mode)))))
 
-(defn verso/open-path
-  "Open a path as a document through the shared `open/resolve` policy."
+(defn verso/open-path "Open a path as a document through the shared `open/resolve` policy."
   [path &opt target-pid]
   (open/resolve path {:target-pid target-pid :kind :document}))
 
@@ -202,15 +182,12 @@
     (def toc (doc/content/toc bid))
     (def p (info :page))
     (var prev nil)
-    (each e toc
-      (when (< (e :page) p)
-        (set prev e)))
+    (each e toc (when (< (e :page) p) (set prev e)))
     (when prev
       (jump/record bid p)
       (doc/navigation/goto bid (prev :page)))))
 
 (defn- smooth? [] (true? (get-opt :ui/navigation/smooth-scroll true)))
-
 (defcmd doc/scroll-down "Scroll down" []
   (when-let [bid (cur-buf)]
     (def step (max 16 (or (get-opt :ui/navigation/scroll-step) 96)))
@@ -285,9 +262,7 @@
 (defcmd doc/fit-content "Trim horizontal margins & fit text column" []
   (when-let [bid (cur-buf)] (doc/view/fit bid :fit-content) (ui/refresh-chrome)))
 
-(defn- toggle-recolor
-  "Toggle one GPU recolor mode (`:dark` or `:sepia`) on the active document."
-  [recolor-kw]
+(defn- toggle-recolor "Toggle one GPU recolor mode (`:dark` or `:sepia`) on the active document." [recolor-kw]
   (when-let [bid (cur-buf)
              _is-doc (= (buf/state/type bid) :document)]
     (def info (doc/state/info bid))
@@ -314,7 +289,6 @@
 (def- c-pane-undo pane/layout/undo)
 (def- c-pane-redo pane/layout/redo)
 (def- c-pane-resize pane/layout/resize)
-
 (defcmd pane/split-horizontal "Split active pane top/bottom" []
   (when-let [pid (cur-pid)]
     (pane/layout/split pid :horizontal)
@@ -340,12 +314,10 @@
 (defcmd pane/focus-down "Focus pane below" [] (pane/focus/dir :down) (ui/refresh-chrome))
 (defcmd pane/focus-up "Focus pane above" [] (pane/focus/dir :up) (ui/refresh-chrome))
 (defcmd pane/focus-right "Focus pane to the right" [] (pane/focus/dir :right) (ui/refresh-chrome))
-
 (defcmd pane/swap-left "Swap active pane left" [] (pane/swap/dir :left) (ui/refresh-chrome))
 (defcmd pane/swap-down "Swap active pane down" [] (pane/swap/dir :down) (ui/refresh-chrome))
 (defcmd pane/swap-up "Swap active pane up" [] (pane/swap/dir :up) (ui/refresh-chrome))
 (defcmd pane/swap-right "Swap active pane right" [] (pane/swap/dir :right) (ui/refresh-chrome))
-
 (defcmd pane/layout/undo "Undo window split layout change" [&opt fid]
   (def ok (if fid (c-pane-undo fid) (c-pane-undo)))
   (if ok (ui/refresh-chrome) (ui/notification/send :info "No layout undo state"))
@@ -357,24 +329,16 @@
   ok)
 
 (defcmd pane/resize-wider "Widen active split pane" []
-  (when-let [pid (cur-pid)]
-    (when (c-pane-resize pid :wider 40)
-      (ui/refresh-chrome))))
+  (when-let [pid (cur-pid)] (when (c-pane-resize pid :wider 40) (ui/refresh-chrome))))
 
 (defcmd pane/resize-narrower "Narrow active split pane" []
-  (when-let [pid (cur-pid)]
-    (when (c-pane-resize pid :narrower 40)
-      (ui/refresh-chrome))))
+  (when-let [pid (cur-pid)] (when (c-pane-resize pid :narrower 40) (ui/refresh-chrome))))
 
 (defcmd pane/resize-taller "Increase height of active split pane" []
-  (when-let [pid (cur-pid)]
-    (when (c-pane-resize pid :taller 40)
-      (ui/refresh-chrome))))
+  (when-let [pid (cur-pid)] (when (c-pane-resize pid :taller 40) (ui/refresh-chrome))))
 
 (defcmd pane/resize-shorter "Decrease height of active split pane" []
-  (when-let [pid (cur-pid)]
-    (when (c-pane-resize pid :shorter 40)
-      (ui/refresh-chrome))))
+  (when-let [pid (cur-pid)] (when (c-pane-resize pid :shorter 40) (ui/refresh-chrome))))
 
 (defcmd frame/new-window "Open a new OS window frame" []
   (def wb (welcome/ensure-buffer))
@@ -423,10 +387,7 @@
     (fn [paths]
       (cond
         (and (indexed? paths) (> (length paths) 0))
-        (let [pid (cur-pid)]
-          (each p paths
-            (open/resolve p {:target-pid pid :kind :document})))
-
+        (let [pid (cur-pid)] (each p paths (open/resolve p {:target-pid pid :kind :document})))
         (= paths :fallback)
         (file/open-browser)))))
 
@@ -476,8 +437,7 @@
           h (max 10.0 (- y1 y0))
           w (max 2.0 (- x1 x0))]
       (overlay/layer/draw bid :caret
-        @[[:rect (st :page) x0 y0 w h (string col "34")]
-          [:rect (st :page) x0 y0 2.0 h col]]))
+        @[[:rect (st :page) x0 y0 w h (string col "34")] [:rect (st :page) x0 y0 2.0 h col]]))
     (overlay/layer/draw bid :caret @[])))
 
 (defn- draw-visual-selection [bid]
@@ -499,8 +459,7 @@
     (def nxt (max 0 (min (- (st :total) 1) (+ (st :cursor) delta))))
     (selection/move :caret nxt bid)
     (draw-caret bid)
-    (when (mode/active? bid :visual-mode)
-      (draw-visual-selection bid))))
+    (when (mode/active? bid :visual-mode) (draw-visual-selection bid))))
 
 (defn- move-caret-by-line [bid dir]
   (when-let [st (selection/state :caret bid)]
@@ -519,8 +478,7 @@
               (min p-end (+ pstart col)))))))
     (selection/move :caret (max 0 (min (- (st :total) 1) target-idx)) bid)
     (draw-caret bid)
-    (when (mode/active? bid :visual-mode)
-      (draw-visual-selection bid))))
+    (when (mode/active? bid :visual-mode) (draw-visual-selection bid))))
 
 (defn- move-caret-by-word [bid dir]
   (when-let [st (selection/state :caret bid)]
@@ -537,12 +495,10 @@
         (let [ws (- (or (get cur-info :word-start) (st :cursor)) 1)]
           (if (<= ws 0)
             0
-            (let [wi (doc/stext/char bid (st :page) ws)]
-              (or (get wi :word-start) ws))))))
+            (let [wi (doc/stext/char bid (st :page) ws)] (or (get wi :word-start) ws))))))
     (selection/move :caret (max 0 (min (- (st :total) 1) nxt)) bid)
     (draw-caret bid)
-    (when (mode/active? bid :visual-mode)
-      (draw-visual-selection bid))))
+    (when (mode/active? bid :visual-mode) (draw-visual-selection bid))))
 
 (defn- move-caret-line-edge [bid to-end?]
   (when-let [st (selection/state :caret bid)]
@@ -553,8 +509,7 @@
                       (max 0 (or (get info :line-start) 0)))
                     bid)
     (draw-caret bid)
-    (when (mode/active? bid :visual-mode)
-      (draw-visual-selection bid))))
+    (when (mode/active? bid :visual-mode) (draw-visual-selection bid))))
 
 (defn- exit-caret-visual [bid]
   (selection/clear :caret bid)
@@ -586,10 +541,8 @@
             (set start-idx (hit :char-idx))))))
     (when (nil? start-idx)
       (when-let [anc (doc/state/caret-anchor bid)]
-        (when (number? (get anc :page))
-          (set page (anc :page)))
-        (when (number? (get anc :char-idx))
-          (set start-idx (anc :char-idx)))))
+        (when (number? (get anc :page)) (set page (anc :page)))
+        (when (number? (get anc :char-idx)) (set start-idx (anc :char-idx)))))
     (def r0 (doc/stext/range bid page 0 1))
     (def total (or (get r0 :total) 0))
     (when (<= total 0)
@@ -616,11 +569,8 @@
       (if (empty? txt)
         (ui/notification/send :info "Empty selection" {:timeout-ms 1200})
         (clipboard/record bid txt pg)))
-
     (selection/state :mouse bid)
-    (let [ms (selection/state :mouse bid)]
-      (clipboard/record bid (ms :text) (ms :page)))
-
+    (let [ms (selection/state :mouse bid)] (clipboard/record bid (ms :text) (ms :page)))
     true
     (ui/notification/send :info "No active selection to copy" {:timeout-ms 1200})))
 
@@ -636,18 +586,10 @@
       (for _ 0 cnt (move-caret-by-char b dx))
       (for _ 0 cnt (move-caret-by-line b dy)))))
 
-(defn- visual-doc-word [cnt dir]
-  (when-let [b (cur-buf)]
-    (for _ 0 cnt (move-caret-by-word b dir))))
-
-(defn- visual-doc-edge [end?]
-  (when-let [b (cur-buf)] (move-caret-line-edge b end?)))
-
-(defn- visual-doc-copy []
-  (when-let [b (cur-buf)] (copy-active-or-visual b)))
-
+(defn- visual-doc-word [cnt dir] (when-let [b (cur-buf)] (for _ 0 cnt (move-caret-by-word b dir))))
+(defn- visual-doc-edge [end?] (when-let [b (cur-buf)] (move-caret-line-edge b end?)))
+(defn- visual-doc-copy [] (when-let [b (cur-buf)] (copy-active-or-visual b)))
 (defn- visual-doc-exit [] (commands/run "vim/exit-modes"))
-
 (defn- register-doc-visual [bid]
   (selection/register-visual bid
                              @{:move visual-doc-move
@@ -661,10 +603,8 @@
     (cond
       (not= (buf/state/type bid) :document)
       (ui/notification/send :warn "Caret/Visual mode requires a document buffer" {:timeout-ms 1200})
-
       (mode/active? bid :visual-mode)
       (exit-caret-visual bid)
-
       (mode/active? bid :caret-mode)
       (do
         (register-doc-visual bid)
@@ -672,12 +612,10 @@
           (put st :anchor (st :cursor))
           (mode/enable bid :visual-mode)
           (draw-visual-selection bid)))
-
       true
       (do
         (register-doc-visual bid)
-        (when (init-caret bid)
-          (mode/enable bid :caret-mode))))))
+        (when (init-caret bid) (mode/enable bid :caret-mode))))))
 
 (defcmd copy "Copy active selection or VISUAL range to clipboard" []
   (when-let [bid (cur-buf)]
@@ -696,8 +634,7 @@
     (completion/clear-search-quiet bid)
     (mode/disable bid :hint-mode)
     (mode/disable bid :magnifier-mode)
-    (when (mode/active? bid :insert-mode)
-      (when (= :passthrough (input/mode)) (input/mode :capture)))
+    (when (mode/active? bid :insert-mode) (when (= :passthrough (input/mode)) (input/mode :capture)))
     (mode/disable bid :insert-mode)
     (mode/disable bid :repl-visual-mode)
     (selection/clear :repl bid)
@@ -721,35 +658,30 @@
 
 (defmode :caret-mode
   {:keymap (merge caret-nav-keymap
-                  @{"v" "vim/toggle-caret"
-                    "ESC" "vim/exit-modes" "C-g" "vim/exit-modes"})
+                  @{"v" "vim/toggle-caret" "ESC" "vim/exit-modes" "C-g" "vim/exit-modes"})
    :modeline "CARET"})
 
 (defmode :visual-mode
   # Shared generic keymap: documents get their motions through the :document
   # handlers registered in register-doc-visual, every other buffer through its
   # own handlers. The badge stays "VISUAL" in all of them.
-  {:keymap selection/visual-keymap
-   :modeline "VISUAL"})
+  {:keymap selection/visual-keymap :modeline "VISUAL"})
 
 # ---------- Hint-Jump Mode (link labels) ----------
 
 (def- hint-alphabet "asdfghjklqwertyuiopzxcvbnm")
-
 (defn- generate-hint-labels [total]
   (def n (length hint-alphabet))
   (def max-cap (* n n))
   (def cnt (min total max-cap))
   (def labels @[])
   (if (<= cnt n)
-    (for i 0 cnt
-      (array/push labels (string/slice hint-alphabet i (+ i 1))))
+    (for i 0 cnt (array/push labels (string/slice hint-alphabet i (+ i 1))))
     (for i 0 cnt
       (def a (div i n))
       (def b (mod i n))
       (array/push labels
-        (string (string/slice hint-alphabet a (+ a 1))
-                (string/slice hint-alphabet b (+ b 1))))))
+        (string (string/slice hint-alphabet a (+ a 1)) (string/slice hint-alphabet b (+ b 1))))))
   labels)
 
 (defn- render-hint-layer [bid st]
@@ -774,12 +706,9 @@
     (def info (when (and bid (= (buf/state/type bid) :document)) (doc/state/info bid)))
     (when (or (nil? bid) (nil? info)) (return :done nil))
     (def vpages
-      (let [vp (doc/page/visible bid)]
-        (if (and (indexed? vp) (> (length vp) 0)) vp @[(info :page)])))
+      (let [vp (doc/page/visible bid)] (if (and (indexed? vp) (> (length vp) 0)) vp @[(info :page)])))
     (def found @[])
-    (each pg vpages
-      (each l (doc/content/links bid pg)
-        (array/push found @{:page pg :link l})))
+    (each pg vpages (each l (doc/content/links bid pg) (array/push found @{:page pg :link l})))
     (when (empty? found)
       (ui/notification/send :info "No links on visible pages" {:timeout-ms 1200})
       (return :done nil))
@@ -803,14 +732,12 @@
       (put hint/state bid nil)
       (overlay/layer/draw bid :hints @[])
       (mode/disable bid :hint-mode))
-
     (= key-str "BS")
     (when-let [st (get hint/state bid)]
       (def pfx (st :prefix))
       (when (> (length pfx) 0)
         (put st :prefix (string/slice pfx 0 (- (length pfx) 1)))
         (render-hint-layer bid st)))
-
     true
     (when-let [st (get hint/state bid)]
       (def typed (string (st :prefix) key-str))
@@ -837,8 +764,7 @@
 
 (defmode :hint-mode
   {:keymap @{:any (fn [_cnt key-str]
-                    (when-let [bid (cur-buf)]
-                      (hint-handle-key bid key-str)))}
+                    (when-let [bid (cur-buf)] (hint-handle-key bid key-str)))}
    :modeline "HINT"})
 
 # ---------- Unified Yomitan At-Point & Smart K ----------
@@ -860,7 +786,6 @@
         (set pg (st :page))
         (set word (get res :text))
         (set bbox (get ch :char-bbox)))
-
       (and (mode/active? bid :caret-mode) (selection/state :caret bid))
       (let [st (selection/state :caret bid)
             ch (doc/stext/char bid (st :page) (st :cursor))
@@ -868,9 +793,7 @@
             we (get ch :word-end)]
         (set pg (st :page))
         (set bbox (get ch :char-bbox))
-        (when (and ws we (> we ws))
-          (set word (get (doc/stext/range bid (st :page) ws we) :text))))
-
+        (when (and ws we (> we ws)) (set word (get (doc/stext/range bid (st :page) ws we) :text))))
       (selection/state :mouse bid)
       (let [ms (selection/state :mouse bid)
             rng (get ms :range)
@@ -880,7 +803,6 @@
         (set bbox (or (when ch (get ch :char-bbox))
                       (when (and yomitan/last-hover (= (yomitan/last-hover :buf-id) bid))
                         (yomitan/last-hover :bbox)))))
-
       (and yomitan/last-hover (= (yomitan/last-hover :buf-id) bid))
       (do
         (set word (yomitan/last-hover :word))
@@ -944,21 +866,11 @@
     "y" "copy" "/" "completion/open-search" "n" "completion/search-next"
     "N" "completion/search-prev" "ESC" "vim/exit-modes"})
 
-(defmode :pdf-mode
-  {:keymap (merge @{} doc-common-keymap)
-   :modeline "PDF"})
-
-(defmode :epub-mode
-  {:keymap (merge @{} doc-common-keymap)
-   :modeline "EPUB"})
-
-(defmode :comic-mode
-  {:keymap (merge @{} doc-common-keymap)
-   :modeline "COMIC"})
-
+(defmode :pdf-mode {:keymap (merge @{} doc-common-keymap) :modeline "PDF"})
+(defmode :epub-mode {:keymap (merge @{} doc-common-keymap) :modeline "EPUB"})
+(defmode :comic-mode {:keymap (merge @{} doc-common-keymap) :modeline "COMIC"})
 (defmode :dark-mode {:keymap @{} :modeline "DARK"})
 (defmode :sepia-mode {:keymap @{} :modeline "SEPIA"})
-
 (hook/add :on-doc-open :attach-major-mode
   (fn [buf-id _path]
     (when-let [info (doc/state/info buf-id)]
@@ -967,12 +879,10 @@
         (cond
           (= (info :kind) :comic)
           (mode/enable buf-id :comic-mode)
-
           (or (= (info :kind) :epub) (info :reflowable))
           (do
             (mode/enable buf-id :epub-mode)
             (config/apply-epub-layout buf-id))
-
           true
           (mode/enable buf-id :pdf-mode)))))
   {:priority 15})
@@ -994,12 +904,8 @@
 (bind-global "M-LEFT" "pane/resize-narrower")
 (bind-global "M-UP" "pane/resize-taller")
 (bind-global "M-DOWN" "pane/resize-shorter")
-(defcmd popover/scroll-down "Scroll definition popup down" []
-  (ui/popover/scroll 72))
-
-(defcmd popover/scroll-up "Scroll definition popup up" []
-  (ui/popover/scroll -72))
-
+(defcmd popover/scroll-down "Scroll definition popup down" [] (ui/popover/scroll 72))
+(defcmd popover/scroll-up "Scroll definition popup up" [] (ui/popover/scroll -72))
 (bind-global "C-n" "popover/scroll-down")
 (bind-global "C-p" "popover/scroll-up")
 (bind-global "C-w"

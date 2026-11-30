@@ -72,6 +72,9 @@ int main(int argc, char **argv) {
     bool client_only = false;
     std::filesystem::path sock_path = lr::default_socket_path();
     lr::AppLaunchOpts opts;
+    // -e and positional files are client-side only: they go out in the IPC payload.
+    std::string eval_expr;
+    std::vector<std::string> files;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -98,7 +101,7 @@ int main(int argc, char **argv) {
         } else if (arg == "--socket" && i + 1 < argc) {
             sock_path = argv[++i];
         } else if ((arg == "-e" || arg == "--eval") && i + 1 < argc) {
-            opts.eval_expr = argv[++i];
+            eval_expr = argv[++i];
         } else if (arg == "--version") {
             std::printf("verso %s\n", VERSO_VERSION);
             return 0;
@@ -106,7 +109,7 @@ int main(int argc, char **argv) {
             print_usage();
             return 0;
         } else {
-            opts.files.push_back(arg);
+            files.push_back(arg);
         }
     }
 
@@ -134,7 +137,7 @@ int main(int argc, char **argv) {
         int rc = daemon_start ? lr::IpcClient::start_daemon_bg(sock_path, self_exe, daemon_args)
                               : lr::IpcClient::restart_daemon(sock_path, self_exe, daemon_args);
         if (rc != 0) return rc;
-        if (daemon_start || (opts.eval_expr.empty() && opts.files.empty())) {
+        if (daemon_start || (eval_expr.empty() && files.empty())) {
             if (restart_mode) std::printf("verso: server restarted\n");
             return 0;
         }
@@ -143,6 +146,6 @@ int main(int argc, char **argv) {
         return lr::App::instance().run_daemon(sock_path, rt_dir, opts);
     }
 
-    return lr::IpcClient::run_client(sock_path, self_exe, client_only, opts.eval_expr, opts.files,
+    return lr::IpcClient::run_client(sock_path, self_exe, client_only, eval_expr, files,
                                      daemon_args);
 }

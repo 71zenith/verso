@@ -17,15 +17,10 @@
 
 # Thin idempotent wrapper: the schema is registered at import time above.
 (defn session/init-schema [] true)
-
 (defn session/collect-snapshot []
   (def frames-out @[])
-  (each fid (frame/window/list)
-    (when-let [f (frame/layout/serialize fid)]
-      (array/push frames-out f)))
-  @{:version 1
-    :current-frame (frame/window/current)
-    :frames frames-out})
+  (each fid (frame/window/list) (when-let [f (frame/layout/serialize fid)] (array/push frames-out f)))
+  @{:version 1 :current-frame (frame/window/current) :frames frames-out})
 
 (defcmd session/save "Save current Frame/Pane workspace layout & documents to SQLite" [&opt silent]
   (session/init-schema)
@@ -37,16 +32,14 @@
        VALUES(?1, ?2, ?3)
        ON CONFLICT(name) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at;"
       @["default" payload (os/time)])
-    (unless silent
-      (ui/notification/send :info "Workspace session saved" {:timeout-ms 1500})))
+    (unless silent (ui/notification/send :info "Workspace session saved" {:timeout-ms 1500})))
   true)
 
 (defn- apply-leaf-state [pid node doc-cache]
   (def btype (get node :buf-type "text"))
   (def path (get node :path))
   (cond
-    (and (= btype "document") (string? path) (not (empty? path))
-         (= :file ((or (os/stat path) {}) :mode)))
+    (and (= btype "document") (string? path) (not (empty? path)) (= :file ((or (os/stat path) {}) :mode)))
     (try
       (let [res (or (get doc-cache path) (doc/lifecycle/open path))]
         (when (number? res)
@@ -54,12 +47,9 @@
           (pane/buffer/set pid res)
           (when-let [z (get node :zoom)] (doc/zoom/set res z))
           (when-let [rc (get node :recolor)]
-            (let [k (keyword rc)]
-              (when (not= k :none) (doc/recolor/set res k))))
-          (when-let [p (get node :page)]
-            (doc/navigation/goto res p))))
+            (let [k (keyword rc)] (when (not= k :none) (doc/recolor/set res k))))
+          (when-let [p (get node :page)] (doc/navigation/goto res p))))
       ([_ _] nil))
-
     true
     (let [title (or (get node :title) "scratch")]
       (when-let [match-bid (find |(= (buf/state/title $) title) (buf/lifecycle/list))]

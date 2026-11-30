@@ -16,7 +16,6 @@
 (var modes/describe-prefix-keys @[])
 (var modes/key-hints-delay-ms 280)
 (var modes/reset-input nil)
-
 (defn modes/register [name spec]
   (put modes/registry name
        {:name name
@@ -30,14 +29,9 @@
   [name spec]
   ~(modes/register ,name ,spec))
 
-(defn mode/list [buf-id]
-  (or (get modes/buffer-modes buf-id) @[]))
-
-(defn mode/active? [buf-id mode-kw]
-  (not (nil? (find |(= $ mode-kw) (mode/list buf-id)))))
-
-(defn mode/enable
-  "Enable `mode-kw` on `buf-id`, prepending it so the newest mode takes precedence."
+(defn mode/list [buf-id] (or (get modes/buffer-modes buf-id) @[]))
+(defn mode/active? [buf-id mode-kw] (not (nil? (find |(= $ mode-kw) (mode/list buf-id)))))
+(defn mode/enable "Enable `mode-kw` on `buf-id`, prepending it so the newest mode takes precedence."
   [buf-id mode-kw]
   (def list (or (get modes/buffer-modes buf-id) @[]))
   (put modes/buffer-modes buf-id list)
@@ -73,8 +67,7 @@
       (def sub @{})
       (put cur k sub)
       (set cur sub))
-    (when (table? nxt)
-      (set cur nxt)))
+    (when (table? nxt) (set cur nxt)))
   (put cur (last keys) action))
 
 (defn bind-global [key-spec action]
@@ -110,8 +103,7 @@
    SPC leader map): no hint string is maintained in a second place. Idempotent;
    call once after all modes and bindings have been registered."
   []
-  (eachp [_ spec] modes/registry
-    (walk-hints (spec :keymap) ""))
+  (eachp [_ spec] modes/registry (walk-hints (spec :keymap) ""))
   (walk-hints modes/global-map "")
   true)
 
@@ -126,17 +118,13 @@
 
 (defn- input-ctx [] (or (dyn :input/ctx) {}))
 (defn- input-bid [] (get (input-ctx) :buf))
-
 (defn- editor-move [delta]
   (when-let [bid (input-bid)]
     (def st (or (editor/cursor bid) @{:pos 0 :len 0}))
     (def len (get st :len 0))
     (editor/cursor/set (max 0 (min len (+ (get st :pos 0) delta))) bid)))
 
-(defn- editor-delete [delta]
-  (when-let [bid (input-bid)]
-    (editor/delete delta bid)))
-
+(defn- editor-delete [delta] (when-let [bid (input-bid)] (editor/delete delta bid)))
 (defn- editor-kill-to-end []
   (when-let [bid (input-bid)]
     (def st (or (editor/cursor bid) @{:pos 0 :len 0}))
@@ -146,10 +134,6 @@
   (when-let [bid (input-bid)]
     (def st (or (editor/cursor bid) @{:pos 0 :len 0}))
     (editor/delete (- 0 (get st :pos 0)) bid)))
-
-(defn- sync-repl-selection [bid]
-  (when bid
-    (selection/move :repl (get (or (editor/cursor bid) @{:pos 0}) :pos 0) bid)))
 
 (defcmd input/normal-mode "Leave insert mode and return to normal key dispatch" [&opt bid]
   # When called from IPC/eval there is no :input/ctx, so fall back to the
@@ -236,8 +220,7 @@
   # Same keymap as every VISUAL buffer. repl/enter-visual registers the :repl
   # handlers that give h/j/k/l (and arrows), y and ESC/C-g/v their REPL meaning.
   # The legacy keyword stays so existing REPL transitions/E2E checks hold.
-  {:keymap selection/visual-keymap
-   :modeline "VISUAL"})
+  {:keymap selection/visual-keymap :modeline "VISUAL"})
 
 (def modes/short-labels
   @{"command-prompt" "commands"
@@ -331,7 +314,6 @@
     (or (table? val) (struct? val))
     (let [lbl (string (or (get val :_label) "+prefix"))]
       (if (> (length lbl) 16) (string/slice lbl 0 16) lbl))
-
     (or (string? val) (symbol? val) (keyword? val))
     (let [s (string val)]
       (or (get modes/short-labels s)
@@ -345,7 +327,6 @@
             (if (> (length clean) 16)
               (string/slice clean 0 16)
               clean))))
-
     (function? val) "fn"
     true (let [s (string val)] (if (> (length s) 16) (string/slice s 0 16) s))))
 
@@ -383,8 +364,7 @@
                                :meta (string "[" src "] " (describe-action v))})))))))
   (when bid
     (each mode-kw (mode/list bid)
-      (when-let [spec (get modes/registry mode-kw)]
-        (walk (spec :keymap) "" (string mode-kw)))))
+      (when-let [spec (get modes/registry mode-kw)] (walk (spec :keymap) "" (string mode-kw)))))
   (walk modes/global-map "" "global")
   (sort out (fn [a b] (< (a :title) (b :title))))
   out)

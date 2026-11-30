@@ -12,46 +12,34 @@
 #include <filesystem>
 
 namespace lr {
+namespace {
+// Default async stubs preserve the worker-then-main delivery of real backends.
+void doc_default_async(WorkerPool &pool, std::function<void()> deliver) {
+    pool.post_background([deliver = std::move(deliver)]() mutable {
+        WorkerPool::post_main(std::move(deliver));
+    });
+}
+} // namespace
 
-void IDocBackend::search_async(const std::string & /*query*/,
-                               const SearchOptions & /*opts*/,
-                               WorkerPool &pool,
+void IDocBackend::search_async(const std::string & /*query*/, const SearchOptions & /*opts*/, WorkerPool &pool,
                                std::function<void(std::vector<SearchHit>)> cb) {
-    pool.post_background([cb = std::move(cb)]() mutable {
-        WorkerPool::post_main([cb = std::move(cb)]() {
-            if (cb) cb({});
-        });
-    });
+    doc_default_async(pool, [cb = std::move(cb)]() { if (cb) cb({}); });
 }
 
-void IDocBackend::set_epub_css_async(const std::string & /*css*/,
-                                     float /*layout_w*/,
-                                     float /*layout_h*/,
-                                     float /*layout_em*/,
-                                     bool /*use_document_css*/,
-                                     WorkerPool &pool,
+void IDocBackend::set_epub_css_async(const std::string & /*css*/, float /*layout_w*/, float /*layout_h*/,
+                                     float /*layout_em*/, bool /*use_document_css*/, WorkerPool &pool,
                                      std::function<void(bool ok, std::string err)> cb) {
-    pool.post_background([cb = std::move(cb)]() mutable {
-        WorkerPool::post_main([cb = std::move(cb)]() {
-            if (cb) cb(true, "");
-        });
-    });
+    doc_default_async(pool, [cb = std::move(cb)]() { if (cb) cb(true, ""); });
 }
 
-void IDocBackend::render_region_async(int /*page_1b*/,
-                                      RectF /*bbox*/,
-                                      float /*scale*/,
-                                      WorkerPool &pool,
+void IDocBackend::render_region_async(int /*page_1b*/, RectF /*bbox*/, float /*scale*/, WorkerPool &pool,
                                       std::function<void(GBytes *bytes, int w, int h, std::string err)> cb) {
-    pool.post_background([cb = std::move(cb)]() mutable {
-        WorkerPool::post_main([cb = std::move(cb)]() {
-            if (cb) cb(nullptr, 0, 0, "region render unavailable");
-        });
+    doc_default_async(pool, [cb = std::move(cb)]() {
+        if (cb) cb(nullptr, 0, 0, "region render unavailable");
     });
 }
 
 namespace {
-
 bool is_cbz_path(const std::string &path) {
     return doc_ascii_lower(std::filesystem::path(path).extension().string()) == ".cbz";
 }
@@ -115,10 +103,7 @@ void on_probe_size_prepared(GdkPixbufLoader * /*loader*/, gint width, gint heigh
 
 bool read_zip_entry_bytes(zip_t *za, uint64_t index, std::vector<uint8_t> &out, std::string *err_out = nullptr) {
     zip_file_t *zf = zip_fopen_index(za, index, 0);
-    if (!zf) {
-        if (err_out) *err_out = "cannot open CBZ image entry";
-        return false;
-    }
+    if (!zf) { if (err_out) *err_out = "cannot open CBZ image entry"; return false; }
     out.clear();
     uint8_t buf[65536];
     zip_int64_t n = 0;
@@ -134,15 +119,9 @@ bool read_zip_entry_bytes(zip_t *za, uint64_t index, std::vector<uint8_t> &out, 
     // libzip signals read/CRC errors via negative returns and zip_error, not ferror.
     const char *detail = zip_file_strerror(zf);
     zip_error_t *ferr = zip_file_get_error(zf);
-    if (n < 0 || zip_error_code_zip(ferr) != ZIP_ER_OK ||
-        zip_error_code_system(ferr) != 0) {
-        read_error = true;
-    }
+    if (n < 0 || zip_error_code_zip(ferr) != ZIP_ER_OK || zip_error_code_system(ferr) != 0) { read_error = true; }
     std::string failure = (detail && *detail) ? detail : "CBZ image read failed";
-    if (zip_fclose(zf) != 0) {
-        read_error = true;
-        failure = "failed closing CBZ image entry";
-    }
+    if (zip_fclose(zf) != 0) { read_error = true; failure = "failed closing CBZ image entry"; }
     if (read_error && err_out && err_out->empty()) *err_out = failure;
     return !read_error && !out.empty();
 }
@@ -161,10 +140,7 @@ bool probe_image_dimensions(zip_t *za, uint64_t index, int &out_w, int &out_h) {
     while (!ps.got_size && read_total < 512 * 1024 && (n = zip_fread(zf, buf, sizeof(buf))) > 0) {
         read_total += static_cast<size_t>(n);
         GError *err = nullptr;
-        if (!gdk_pixbuf_loader_write(loader, buf, static_cast<gsize>(n), &err)) {
-            if (err) g_error_free(err);
-            break;
-        }
+        if (!gdk_pixbuf_loader_write(loader, buf, static_cast<gsize>(n), &err)) { if (err) g_error_free(err); break; }
     }
     GError *cerr = nullptr;
     gdk_pixbuf_loader_close(loader, &cerr);
@@ -198,17 +174,14 @@ GdkPixbuf *decode_pixbuf_rgba(const std::vector<uint8_t> &raw) {
 
     GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(loader);
     GdkPixbuf *rgba = nullptr;
-    if (pb) {
-        rgba = gdk_pixbuf_add_alpha(pb, FALSE, 0, 0, 0);
-    }
+    if (pb) { rgba = gdk_pixbuf_add_alpha(pb, FALSE, 0, 0, 0); }
     g_object_unref(loader);
     return rgba;
 }
 
 // Scale only the source rectangle that maps to this tile; scaling the whole
 // page for every tile would allocate a full-page pixbuf per tile.
-GdkPixbuf *scale_tile_subrect(GdkPixbuf *pb, int full_w, int full_h,
-                              int px0, int py0, int out_w, int out_h) {
+GdkPixbuf *scale_tile_subrect(GdkPixbuf *pb, int full_w, int full_h, int px0, int py0, int out_w, int out_h) {
     if (!pb || full_w <= 0 || full_h <= 0 || out_w <= 0 || out_h <= 0) return nullptr;
     const int bw = gdk_pixbuf_get_width(pb);
     const int bh = gdk_pixbuf_get_height(pb);
@@ -263,28 +236,19 @@ bool load_cbz_pages(const std::string &path, std::vector<CbzPageEntry> &pages_ou
 
     for (auto &pe : collected) {
         int pw = 800, ph = 1200;
-        if (probe_image_dimensions(za, pe.zip_index, pw, ph)) {
-            pe.width = pw;
-            pe.height = ph;
-        }
+        if (probe_image_dimensions(za, pe.zip_index, pw, ph)) { pe.width = pw; pe.height = ph; }
     }
 
     zip_close(za);
-    if (collected.empty()) {
-        err_out = "CBZ archive contains no supported images (.jpg/.png/.webp)";
-        return false;
-    }
+    if (collected.empty()) { err_out = "CBZ archive contains no supported images (.jpg/.png/.webp)"; return false; }
     pages_out = std::move(collected);
     return true;
 }
-
 } // namespace
 
 std::shared_ptr<CbzBackend> CbzBackend::open(const std::string &path, std::string &err_out) {
     std::vector<CbzPageEntry> pages;
-    if (!load_cbz_pages(path, pages, err_out)) {
-        return nullptr;
-    }
+    if (!load_cbz_pages(path, pages, err_out)) { return nullptr; }
     auto cbz = std::shared_ptr<CbzBackend>(new CbzBackend());
     cbz->path_ = path;
     cbz->title_ = std::filesystem::path(path).stem().string();
@@ -292,9 +256,7 @@ std::shared_ptr<CbzBackend> CbzBackend::open(const std::string &path, std::strin
     return cbz;
 }
 
-CbzBackend::~CbzBackend() {
-    clear_tiles();
-}
+CbzBackend::~CbzBackend() { clear_tiles(); }
 
 std::string CbzBackend::title() const {
     // title_ is set once in open() before the backend is shared.
@@ -319,11 +281,7 @@ RectF CbzBackend::page_rect(int page_1b) const {
     return {0.0f, 0.0f, static_cast<float>(p.width), static_cast<float>(p.height)};
 }
 
-bool CbzBackend::render_page_rgba_sync(int page_1b,
-                                       float dpi,
-                                       std::vector<uint8_t> &rgba_out,
-                                       int &w_out,
-                                       int &h_out,
+bool CbzBackend::render_page_rgba_sync(int page_1b, float dpi, std::vector<uint8_t> &rgba_out, int &w_out, int &h_out,
                                        RectF &page_rect_out) const {
     CbzPageEntry pe;
     std::string src_path;
@@ -341,10 +299,7 @@ bool CbzBackend::render_page_rgba_sync(int page_1b,
     std::string read_err;
     bool got = read_zip_entry_bytes(za, pe.zip_index, raw, &read_err);
     zip_close(za);
-    if (!got) {
-        if (!read_err.empty()) g_warning("CBZ page read failed: %s", read_err.c_str());
-        return false;
-    }
+    if (!got) { if (!read_err.empty()) g_warning("CBZ page read failed: %s", read_err.c_str()); return false; }
 
     GdkPixbuf *rgba = decode_pixbuf_rgba(raw);
     if (!rgba) return false;
@@ -368,8 +323,7 @@ bool CbzBackend::render_page_rgba_sync(int page_1b,
     const guint8 *pix = gdk_pixbuf_get_pixels(scaled);
     rgba_out.resize(static_cast<size_t>(w_out) * static_cast<size_t>(h_out) * 4);
     for (int r = 0; r < h_out; ++r) {
-        std::memcpy(rgba_out.data() + static_cast<size_t>(r) * w_out * 4,
-                    pix + static_cast<size_t>(r) * stride,
+        std::memcpy(rgba_out.data() + static_cast<size_t>(r) * w_out * 4, pix + static_cast<size_t>(r) * stride,
                     static_cast<size_t>(w_out) * 4);
     }
     g_object_unref(scaled);
@@ -378,9 +332,7 @@ bool CbzBackend::render_page_rgba_sync(int page_1b,
 
 bool CbzBackend::reload(std::string &err_out) {
     std::vector<CbzPageEntry> next_pages;
-    if (!load_cbz_pages(path_, next_pages, err_out)) {
-        return false;
-    }
+    if (!load_cbz_pages(path_, next_pages, err_out)) { return false; }
     commit_doc_reload(*this, [&] {
         std::lock_guard lk(mu_);
         pages_ = std::move(next_pages);
@@ -393,23 +345,17 @@ void CbzBackend::reload_async(WorkerPool &pool, std::function<void(bool ok, std:
     auto self = shared_from_this();
     std::string p = path_;
     auto next_pages = std::make_shared<std::vector<CbzPageEntry>>();
-    doc_reload_async(self, pool,
-                     [p, next_pages](std::string &err) {
+    doc_reload_async(self, pool, [p, next_pages](std::string &err) {
                          return load_cbz_pages(p, *next_pages, err);
-                     },
-                     [self, next_pages] {
+                     }, [self, next_pages] {
                          std::lock_guard lk(self->mu_);
                          self->pages_ = std::move(*next_pages);
                          ++self->layout_gen_;
-                     },
-                     std::move(cb));
+                     }, std::move(cb));
 }
 
-void CbzBackend::extract_cover_async(const std::string &src_path,
-                                     const std::string &out_png_path,
-                                     int target_h,
-                                     WorkerPool &pool,
-                                     std::function<void(bool ok, std::string out_path)> cb) {
+void CbzBackend::extract_cover_async(const std::string &src_path, const std::string &out_png_path, int target_h,
+                                     WorkerPool &pool, std::function<void(bool ok, std::string out_path)> cb) {
     doc_extract_cover_async(out_png_path, pool, [src_path, out_png_path, target_h]() -> bool {
         bool ok = false;
         int zerr = 0;
@@ -418,9 +364,7 @@ void CbzBackend::extract_cover_async(const std::string &src_path,
             zip_int64_t n = zip_get_num_entries(za, 0);
             for (zip_int64_t i = 0; i < n; ++i) {
                 const char *nm = zip_get_name(za, static_cast<zip_uint64_t>(i), 0);
-                if (nm && is_supported_comic_image(nm)) {
-                    imgs.emplace_back(nm, static_cast<uint64_t>(i));
-                }
+                if (nm && is_supported_comic_image(nm)) { imgs.emplace_back(nm, static_cast<uint64_t>(i)); }
             }
             std::sort(imgs.begin(), imgs.end(), [](const auto &a, const auto &b) {
                 return natural_compare(a.first, b.first) < 0;
@@ -443,9 +387,7 @@ void CbzBackend::extract_cover_async(const std::string &src_path,
                         g_object_unref(pb);
                     }
                 }
-                if (!ok && !read_err.empty()) {
-                    g_warning("CBZ cover read failed: %s", read_err.c_str());
-                }
+                if (!ok && !read_err.empty()) { g_warning("CBZ cover read failed: %s", read_err.c_str()); }
             }
             zip_close(za);
         }
@@ -458,11 +400,7 @@ void CbzBackend::clear_tiles() {
     tiles_.clear();
 }
 
-GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
-                                            int scale_bucket,
-                                            int tile_x,
-                                            int tile_y,
-                                            WorkerPool &pool,
+GdkTexture *CbzBackend::get_or_request_tile(int page_1b, int scale_bucket, int tile_x, int tile_y, WorkerPool &pool,
                                             std::function<void()> on_ready) {
     uint64_t gen = 0;
     CbzPageEntry pe{};
@@ -511,8 +449,7 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
                             auto *buf = static_cast<unsigned char *>(g_malloc(total));
                             for (int row = 0; row < out_h; ++row) {
                                 std::memcpy(buf + static_cast<size_t>(row) * row_bytes,
-                                            src_pix + static_cast<size_t>(row) * stride,
-                                            row_bytes);
+                                            src_pix + static_cast<size_t>(row) * stride, row_bytes);
                             }
                             gbytes = g_bytes_new_take(buf, total);
                             g_object_unref(scaled);
@@ -521,16 +458,12 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
                     g_object_unref(pb);
                 }
             }
-            if (!read_err.empty()) {
-                g_warning("CBZ tile read failed: %s", read_err.c_str());
-            }
+            if (!read_err.empty()) { g_warning("CBZ tile read failed: %s", read_err.c_str()); }
             zip_close(za);
         }
 
-        WorkerPool::post_main([self, key, gbytes, out_w, out_h, epoch,
-                               on_ready = std::move(on_ready)]() mutable {
-            self->tiles_.complete_request(key, gbytes, out_w, out_h, epoch,
-                                          self->layout_gen(), std::move(on_ready));
+        WorkerPool::post_main([self, key, gbytes, out_w, out_h, epoch, on_ready = std::move(on_ready)]() mutable {
+            self->tiles_.complete_request(key, gbytes, out_w, out_h, epoch, self->layout_gen(), std::move(on_ready));
         });
     });
 
@@ -538,16 +471,12 @@ GdkTexture *CbzBackend::get_or_request_tile(int page_1b,
 }
 
 std::shared_ptr<IDocBackend> open_document_backend(const std::string &path, std::string &err_out) {
-    if (is_cbz_path(path)) {
-        return CbzBackend::open(path, err_out);
-    }
+    if (is_cbz_path(path)) { return CbzBackend::open(path, err_out); }
     return MuPdfDocState::open(path, err_out);
 }
 
-void doc_reload_async(std::shared_ptr<IDocBackend> self,
-                      WorkerPool &pool,
-                      std::function<bool(std::string &err)> prepare,
-                      std::function<void()> install,
+void doc_reload_async(std::shared_ptr<IDocBackend> self, WorkerPool &pool,
+                      std::function<bool(std::string &err)> prepare, std::function<void()> install,
                       std::function<void(bool ok, std::string err)> cb) {
     // Claim a ticket at dispatch time; a later reload claims a higher one.
     const uint64_t seq = self->claim_reload_seq();
@@ -570,9 +499,7 @@ void doc_reload_async(std::shared_ptr<IDocBackend> self,
     });
 }
 
-void doc_extract_cover_async(const std::string &out_png_path,
-                             WorkerPool &pool,
-                             std::function<bool()> extract,
+void doc_extract_cover_async(const std::string &out_png_path, WorkerPool &pool, std::function<bool()> extract,
                              std::function<void(bool ok, std::string out_path)> cb) {
     pool.post_background([out_png_path, extract = std::move(extract), cb = std::move(cb)]() mutable {
         bool ok = false;
@@ -591,16 +518,12 @@ void doc_extract_cover_async(const std::string &out_png_path,
     });
 }
 
-void extract_document_cover_async(const std::string &src_path,
-                                  const std::string &out_png_path,
-                                  int target_h,
-                                  WorkerPool &pool,
-                                  std::function<void(bool ok, std::string out_path)> cb) {
+void extract_document_cover_async(const std::string &src_path, const std::string &out_png_path, int target_h,
+                                  WorkerPool &pool, std::function<void(bool ok, std::string out_path)> cb) {
     if (is_cbz_path(src_path)) {
         CbzBackend::extract_cover_async(src_path, out_png_path, target_h, pool, std::move(cb));
         return;
     }
     MuPdfDocState::extract_cover_async(src_path, out_png_path, target_h, pool, std::move(cb));
 }
-
 } // namespace lr

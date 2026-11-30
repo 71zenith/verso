@@ -19,17 +19,12 @@
 (def config/init-changed @{})
 (var config/default-theme :dark)
 (var config/loading-init false)
-
-(defn theme/canonical-name
-  "Normalize a theme name to a keyword (defaults to :dark)."
-  [name]
+(defn theme/canonical-name "Normalize a theme name to a keyword (defaults to :dark)." [name]
   (keyword (or name :dark)))
 
 # ---------- Option group engine ----------
 
-(defn- compound-key [group leaf]
-  (keyword (string group "/" leaf)))
-
+(defn- compound-key [group leaf] (keyword (string group "/" leaf)))
 (defn- hex-digit? [ch]
   (or (and (>= ch 48) (<= ch 57))
       (and (>= ch 97) (<= ch 102))
@@ -46,14 +41,11 @@
                    (or (= (length c) 7) (= (length c) 9)))
             (do
               (var ok true)
-              (for i 1 (length c)
-                (unless (hex-digit? (c i)) (set ok false)))
+              (for i 1 (length c) (unless (hex-digit? (c i)) (set ok false)))
               ok)
             false))))))
 
-(defn- parse-bool
-  "Interpret common boolean spellings; :invalid means V is not a boolean-ish value."
-  [v]
+(defn- parse-bool "Interpret common boolean spellings; :invalid means V is not a boolean-ish value." [v]
   (cond
     (boolean? v) v
     (= v 0) false
@@ -71,13 +63,10 @@
       :invalid)
     :invalid))
 
-(defn- parse-number
-  "Accept a number or a numeric string; nil means V is not numeric."
-  [v]
+(defn- parse-number "Accept a number or a numeric string; nil means V is not numeric." [v]
   (cond
     (number? v) v
-    (string? v) (let [s (string/trim v)]
-                  (if (empty? s) nil (scan-number s)))
+    (string? v) (let [s (string/trim v)] (if (empty? s) nil (scan-number s)))
     nil))
 
 (defn- coerce-opt
@@ -104,20 +93,16 @@
          :keyword (if (nil? v) nil (keyword v))
          :color (if (valid-color? v) v (do (set invalid true) fallback))
          v))
-  (when-let [lo (spec :min)]
-    (when (number? out) (set out (max lo out))))
-  (when-let [hi (spec :max)]
-    (when (number? out) (set out (min hi out))))
-  (when-let [co (spec :coerce)]
-    (set out (co out)))
+  (when-let [lo (spec :min)] (when (number? out) (set out (max lo out))))
+  (when-let [hi (spec :max)] (when (number? out) (set out (min hi out))))
+  (when-let [co (spec :coerce)] (set out (co out)))
   (when-let [vf (spec :validate)]
     (unless (vf out)
       (set invalid true)
       (set out fallback)))
   (when invalid
     (ui/notification/send :warn
-      (string "Invalid value for " (or (spec :key) "option") ": " (string v)
-              " (using default)")))
+      (string "Invalid value for " (or (spec :key) "option") ": " (string v) " (using default)")))
   out)
 
 (defn config/defgroup
@@ -132,24 +117,15 @@
     (or (spec :css)
         (do
           (def m @{})
-          (each [leaf ospec] (pairs opts)
-            (when-let [var (ospec :css)]
-              (put m var leaf)))
+          (each [leaf ospec] (pairs opts) (when-let [var (ospec :css)] (put m var leaf)))
           m)))
   (put config/groups g
-       {:name g
-        :doc (or (spec :doc) "")
-        :options opts
-        :derive (spec :derive)
-        :css group-css})
+       {:name g :doc (or (spec :doc) "") :options opts :derive (spec :derive) :css group-css})
   (array/push config/group-order g)
   (each [leaf ospec] (pairs opts)
     (def k (compound-key g leaf))
-    (put config/options k
-         (merge {:doc "" :type :any} ospec
-                {:key k :group g :leaf leaf}))
-    (unless (has-key? config/values k)
-      (put config/values k (get ospec :default))))
+    (put config/options k (merge {:doc "" :type :any} ospec {:key k :group g :leaf leaf}))
+    (unless (has-key? config/values k) (put config/values k (get ospec :default))))
   g)
 
 (defn- opt-value [k &opt fallback]
@@ -159,17 +135,13 @@
       (get spec :default)
       fallback)))
 
-(defn- palette-leaf? [k]
-  (= (get-in config/options [k :group]) :theme/palette))
-
-(defn get-opt
-  "Read a compound leaf key, or pass a group keyword to get a snapshot table."
+(defn- palette-leaf? [k] (= (get-in config/options [k :group]) :theme/palette))
+(defn get-opt "Read a compound leaf key, or pass a group keyword to get a snapshot table."
   [name &opt fallback]
   (def k (if (keyword? name) name (keyword name)))
   (if-let [gspec (get config/groups k)]
     (let [snap @{}]
-      (each [leaf _] (pairs (gspec :options))
-        (put snap leaf (opt-value (compound-key k leaf))))
+      (each [leaf _] (pairs (gspec :options)) (put snap leaf (opt-value (compound-key k leaf))))
       snap)
     (opt-value k fallback)))
 
@@ -180,11 +152,9 @@
   (def k (if (keyword? name) name (keyword name)))
   (if-let [gspec (get config/groups k)]
     (do
-      (unless (table? val)
-        (error (string "set-opt group " k " expects a table of leaves")))
+      (unless (table? val) (error (string "set-opt group " k " expects a table of leaves")))
       (each [leaf v] (pairs val)
-        (when (has-key? (gspec :options) leaf)
-          (set-opt (compound-key k leaf) v)))
+        (when (has-key? (gspec :options) leaf) (set-opt (compound-key k leaf) v)))
       (get-opt k))
     (do
       (when-let [spec (get config/options k)]
@@ -194,17 +164,12 @@
         (when (not= old eff)
           # Remember what user init touched so callbacks can be fired exactly
           # once after it finishes loading (see config/apply-init-opts).
-          (when config/loading-init
-            (put config/init-changed k true))
-          (when (= k :theme/name)
-            (when config/loading-init
-              (set config/default-theme eff)))
+          (when config/loading-init (put config/init-changed k true))
+          (when (= k :theme/name) (when config/loading-init (set config/default-theme eff)))
           (when (palette-leaf? k)
-            (put config/user-color-overrides (spec :leaf)
-                 (if (string? eff) eff nil))
+            (put config/user-color-overrides (spec :leaf) (if (string? eff) eff nil))
             (unless config/loading-init
-              (set config/default-theme
-                   (theme/canonical-name (get-opt :theme/name :dark)))))
+              (set config/default-theme (theme/canonical-name (get-opt :theme/name :dark)))))
           (when-let [cb (spec :on-change)]
             (unless config/loading-init
               (try
@@ -212,13 +177,10 @@
                 ([err _fib]
                  (ui/notification/send :error
                    (string "Option " k " handler error: " err))))))
-          (unless config/loading-init
-            (hook/run :on-opt-change k eff)))
+          (unless config/loading-init (hook/run :on-opt-change k eff)))
         eff))))
 
-(defn config/group-options
-  "Introspect the specs of GROUP (leaf key → option spec)."
-  [group]
+(defn config/group-options "Introspect the specs of GROUP (leaf key → option spec)." [group]
   (when-let [gspec (get config/groups (keyword group))]
     (def out @{})
     (each [leaf spec] (pairs (gspec :options))
@@ -235,26 +197,21 @@
   (when-let [gspec (get config/groups g)]
     (def palette? (= g :theme/palette))
     (when palette?
-      (each [leaf _] (pairs (gspec :options))
-        (put config/user-color-overrides leaf nil))
+      (each [leaf _] (pairs (gspec :options)) (put config/user-color-overrides leaf nil))
       (set config/default-theme :dark))
     (each [leaf spec] (pairs (gspec :options))
       (def k (compound-key g leaf))
-      (def eff (coerce-opt (merge spec {:key k})
-                           (get spec :default) (get spec :default)))
+      (def eff (coerce-opt (merge spec {:key k}) (get spec :default) (get spec :default)))
       (def old (opt-value k))
       (when (not= old eff)
         (put config/values k eff)
-        (when config/loading-init
-          (put config/init-changed k true))
-        (when (and config/loading-init (= k :theme/name))
-          (set config/default-theme eff))
+        (when config/loading-init (put config/init-changed k true))
+        (when (and config/loading-init (= k :theme/name)) (set config/default-theme eff))
         (when-let [cb (spec :on-change)]
           (try
             (cb eff)
             ([err _fib]
-             (ui/notification/send :error
-               (string "Option " k " handler error: " err)))))
+             (ui/notification/send :error (string "Option " k " handler error: " err)))))
         (hook/run :on-opt-change k eff)))
     true))
 
@@ -271,13 +228,11 @@
   out)
 
 (defn- numeric-opt [k fallback-value lo hi]
-  (let [v (opt-value k fallback-value)]
-    (if (number? v) (max lo (min hi v)) fallback-value)))
+  (let [v (opt-value k fallback-value)] (if (number? v) (max lo (min hi v)) fallback-value)))
 
 # ---------- CSS generation from group specs ----------
 
 (defn- px [val] (string (math/round val) "px"))
-
 (defn- css-font-stack [val default-stack generic]
   (def raw (string/trim (string (or val ""))))
   (cond
@@ -321,8 +276,7 @@
 (defmacro define-theme
   "Define a verso theme using Base16 palette slots and :recolor mode."
   [name spec]
-  ~(upscope
-     (theme/register ,(keyword name) ,spec)))
+  ~(upscope (theme/register ,(keyword name) ,spec)))
 
 (defn theme/palette [&opt theme-kw]
   (def tname (theme/canonical-name (or theme-kw (get-opt :theme/name :dark))))
@@ -337,8 +291,7 @@
   (put pal :recolor (or (get base :recolor) :none))
   pal)
 
-(defn config/build-theme-css
-  "Emit :root custom properties by walking every registered group's :css map."
+(defn config/build-theme-css "Emit :root custom properties by walking every registered group's :css map."
   [&opt theme-kw]
   (def pal (theme/palette theme-kw))
   (def root-props @{})
@@ -358,9 +311,7 @@
             (def fb (get config/default-base16 key))
             (put root-props var (format-css-value fmt raw fb)))))))
   (def names (sort (keys root-props)))
-  (string ":root { "
-          (string/join (map |(string $ ": " (get root-props $) ";") names) " ")
-          " }\n"))
+  (string ":root { " (string/join (map |(string $ ": " (get root-props $) ";") names) " ") " }\n"))
 
 
 (defn theme/apply-to-buffer [buf-id &opt theme-kw]
@@ -391,8 +342,7 @@
       (put config/values :theme/name k)
       # A theme chosen from the user init file is the configured default: colour
       # overrides must then target this theme, not whichever one shipped as default.
-      (when config/loading-init
-        (set config/default-theme k))
+      (when config/loading-init (set config/default-theme k))
       (def css (config/build-theme-css k))
       (ui/css/load css)
       (def pal (theme/palette k))
@@ -401,11 +351,9 @@
         (ui/sidebar/width-set fid (max 180 (or (get-opt :ui/chrome/sidebar-width) 260))))
       (overlay/width/set (numeric-opt :ui/chrome/overlay-width 620 480 4096))
       (overlay/meta/style-set (keyword (or (get-opt :ui/chrome/meta-style) :compact)))
-      (each bid (buf/lifecycle/list)
-        (theme/apply-to-buffer bid k))
+      (each bid (buf/lifecycle/list) (theme/apply-to-buffer bid k))
       (hook/run :on-theme-change k)
-      (unless quiet
-        (ui/notification/send :info (string "Theme: " (string k)) {:timeout-ms 1500}))
+      (unless quiet (ui/notification/send :info (string "Theme: " (string k)) {:timeout-ms 1500}))
       k)
     (do
       (ui/notification/send :warn (string "Unknown theme: " k))
@@ -433,8 +381,7 @@
     (string/format
       "body { font-family: %s !important; font-size: %spx !important; line-height: %s !important; margin: %s %s !important; text-align: %s !important; }\n"
       effective-fam (string fsize) (string lh) my mx talign))
-  (when (not (empty? (string/trim extra)))
-    (buffer/push buf extra "\n"))
+  (when (not (empty? (string/trim extra))) (buffer/push buf extra "\n"))
   (string buf))
 
 (defn config/apply-epub-layout [&opt target-bid cb]
@@ -448,8 +395,7 @@
       @[target-bid]
       (filter (fn [bid]
                 (and (= (buf/state/type bid) :document)
-                     (let [info (doc/state/info bid)]
-                       (and info (info :reflowable)))))
+                     (let [info (doc/state/info bid)] (and info (info :reflowable)))))
               (buf/lifecycle/list))))
   (each bid targets
     (when-let [info (doc/state/info bid)]
@@ -465,9 +411,7 @@
 
 # ---------- Built-in Themes ----------
 
-(define-theme :dark
-  (merge config/default-base16 {:recolor :dark}))
-
+(define-theme :dark (merge config/default-base16 {:recolor :dark}))
 (define-theme :light
   {:base00 "#F4F4F4" :base01 "#EAEAEA" :base02 "#D4D4D4" :base03 "#B0B0B0"
    :base04 "#4F4F4F" :base05 "#181818" :base06 "#000000" :base07 "#007A7A"
@@ -485,7 +429,6 @@
 # ---------- On-change helpers ----------
 
 (defn- refresh-theme-soon [_] (theme/load (get-opt :theme/name :dark) true))
-
 (defn- sync-view-opts [_]
   (doc/view/opts-set {:zoom-min (get-opt :ui/navigation/zoom-min 0.25)
                       :zoom-max (get-opt :ui/navigation/zoom-max 5.0)
@@ -496,7 +439,6 @@
 (defn- header-refresh [_] (hook/run :on-header-refresh))
 (defn- meta-style-change [v] (overlay/meta/style-set (keyword v)))
 (defn- overlay-width-change [v] (overlay/width/set (max 480 v)))
-
 (defn- selection-color-change [v]
   (def raw (string/trim (string (or v ""))))
   (doc/selection/color-set (if (empty? raw) "#e0b85c47" raw)))
@@ -505,16 +447,11 @@
 (defn- ocr-min-drag-change [v] (doc/ocr/opts-set {:min-drag (max 1 (math/round v))}))
 (defn- ocr-fill-change [v] (doc/ocr/opts-set {:fill-color v}))
 (defn- ocr-border-change [v] (doc/ocr/opts-set {:border-color v}))
-
 (defn- repl-height-change [v]
-  (when (number? v)
-    (each fid (frame/window/list)
-      (repl/display/height-set fid (math/round v)))))
+  (when (number? v) (each fid (frame/window/list) (repl/display/height-set fid (math/round v)))))
 
 (defn- hints-delay-change [v] (set modes/key-hints-delay-ms (or v 280)))
-
-(defn- discord-change [k]
-  (fn [v] (hook/run :on-discord-opt-change k v)))
+(defn- discord-change [k] (fn [v] (hook/run :on-discord-opt-change k v)))
 
 # ---------- Registered option groups ----------
 
@@ -535,13 +472,10 @@
 (def theme/palette-options @{})
 (eachp [k v] config/default-base16
   (put theme/palette-options k
-       {:default v :type :color
-        :doc (string "Base16 color slot " k)
-        :on-change refresh-theme-soon}))
+       {:default v :type :color :doc (string "Base16 color slot " k) :on-change refresh-theme-soon}))
 
 (def theme/palette-css @{})
-(each k (keys config/default-base16)
-  (put theme/palette-css (string "--" k) k))
+(each k (keys config/default-base16) (put theme/palette-css (string "--" k) k))
 (each [k v] (pairs
               {"--audio-bg" [:audio-bg :color]
                "--audio-chip-bg" [:audio-chip-bg :color]
@@ -663,8 +597,7 @@
     :progress-ticks {:default true :type :bool
                      :doc "Show chapter boundary tick marks on progress bar"
                      :on-change header-refresh}
-    :line-format {:default :default :type :any
-                  :doc "Headerline layout preset (:default or custom fn)"}
+    :line-format {:default :default :type :any :doc "Headerline layout preset (:default or custom fn)"}
     :modeline-format {:default :default :type :any
                       :doc "Modeline layout preset (:default or custom fn)"}}})
 
@@ -690,8 +623,7 @@
    :options
    {:smooth-scroll {:default true :type :bool
                     :doc "Enable smooth animated scrolling" :on-change sync-view-opts}
-    :scroll-step {:default 96 :type :int :min 16 :max 1024
-                  :doc "Pixels scrolled per j/k/arrow keypress"}
+    :scroll-step {:default 96 :type :int :min 16 :max 1024 :doc "Pixels scrolled per j/k/arrow keypress"}
     :move-screen-ratio {:default 0.5 :type :number :min 0.1 :max 1.0
                         :doc "Fraction of viewport scrolled by C-d/C-u"}
     :default-fit-mode {:default :best-fit :type :keyword
@@ -745,8 +677,7 @@
 (config/defgroup :library
   {:doc "Calibre library integration."
    :options
-   {:path {:default "~/docs/books/kindle" :type :string
-           :doc "Directory containing Calibre metadata.db"}}})
+   {:path {:default "~/docs/books/kindle" :type :string :doc "Directory containing Calibre metadata.db"}}})
 
 (config/defgroup :yomitan
   {:doc "Yomitan dictionary import and lookup."
@@ -848,15 +779,13 @@
                 :doc "Cache directory for baked TTS audio/manifests (empty uses $XDG_CACHE_HOME/verso/tts)"}
     :db-path {:default "" :type :string
               :doc "Path to the SQLite DB used by the TTS baker (empty uses the default)"}
-    :engine {:default :pocket :type :keyword
-             :doc "TTS synthesis engine (:pocket or :kitten)"}
+    :engine {:default :pocket :type :keyword :doc "TTS synthesis engine (:pocket or :kitten)"}
     :model {:default "" :type :string :doc "Optional TTS engine model override"}
     :attribution-mode {:default :llm :type :keyword
                        :doc "Speaker attribution mode (:llm, :heuristic, or :narrator-only)"}
     :llm-endpoint {:default "http://127.0.0.1:52625/v1" :type :string
                    :doc "OpenAI-compatible FastFlowLM endpoint for speaker attribution"}
-    :llm-model {:default "" :type :string
-                :doc "FastFlowLM model ID override (blank auto-detects)"}
+    :llm-model {:default "" :type :string :doc "FastFlowLM model ID override (blank auto-detects)"}
     :decision-model {:default "" :type :string
                      :doc "Optional FLM decision model for second-pass attribution (e.g. d3:mini)"}
     :decision-endpoint {:default "" :type :string
@@ -870,16 +799,11 @@
                          :doc "Pause duration between paragraphs (ms)"}
     :reuse-spans {:default false :type :bool
                   :doc "Reuse saved FLM attribution spans instead of re-attributing"}
-    :span-cache {:default true :type :bool
-                 :doc "Cache synthesized per-sentence span audio"}
-    :dry-run {:default false :type :bool
-              :doc "Segment and attribute only; do not synthesize audio"}
-    :force {:default false :type :bool
-            :doc "Include chapters that are already baked"}
-    :keep-attribution {:default false :type :bool
-                       :doc "On rebake, keep saved speaker attribution"}
-    :fresh-audio {:default false :type :bool
-                  :doc "On rebake, ignore cached span audio"}
+    :span-cache {:default true :type :bool :doc "Cache synthesized per-sentence span audio"}
+    :dry-run {:default false :type :bool :doc "Segment and attribute only; do not synthesize audio"}
+    :force {:default false :type :bool :doc "Include chapters that are already baked"}
+    :keep-attribution {:default false :type :bool :doc "On rebake, keep saved speaker attribution"}
+    :fresh-audio {:default false :type :bool :doc "On rebake, ignore cached span audio"}
     :voice-pools {:default
                   @{:pocket @["alba" "fantine" "cosette" "eponine" "azelma" "marius" "javert" "jean"]
                     :kitten @["Eleanor" "Martha" "Serena" "Iris" "Grace" "Edith" "Otis" "Vincent" "Max" "Danny"]}
@@ -897,8 +821,7 @@
                   :doc "Fallback EPUB reflow height (px)" :on-change refresh-epub}
     :font-size {:default 16 :type :number :min 8 :max 72
                 :doc "EPUB base font size (px)" :on-change refresh-epub}
-    :font-family {:default "serif" :type :string
-                  :doc "EPUB CSS font-family" :on-change refresh-epub}
+    :font-family {:default "serif" :type :string :doc "EPUB CSS font-family" :on-change refresh-epub}
     :font-path {:default "" :type :string
                 :doc "Path to custom .ttf/.otf font for EPUB @font-face" :on-change refresh-epub}
     :line-height {:default 1.5 :type :number :min 0.8 :max 4.0
@@ -919,22 +842,17 @@
    :options
    {:disable-recolor {:default true :type :bool
                       :doc "Skip dark/sepia GPU recolor for CBZ comic pages"}
-    :default-fit-mode {:default :best-fit :type :keyword
-                       :doc "Default fit mode for CBZ comics"}}})
+    :default-fit-mode {:default :best-fit :type :keyword :doc "Default fit mode for CBZ comics"}}})
 
 (config/defgroup :search
   {:doc "Live search and completion behaviour."
    :options
    {:case-mode {:default :smart :type :keyword
                 :doc "Search case matching (:smart, :insensitive, :sensitive)"}
-    :regex {:default false :type :bool
-            :doc "Use ECMAScript regex syntax in search queries"}
-    :wrap {:default true :type :bool
-           :doc "Wrap next/prev search navigation around document ends"}
-    :debounce-ms {:default 200 :type :int :min 0 :max 10000
-                  :doc "Debounced live search delay (ms)"}
-    :highlight-all {:default true :type :bool
-                    :doc "Render all search matches on page"}}})
+    :regex {:default false :type :bool :doc "Use ECMAScript regex syntax in search queries"}
+    :wrap {:default true :type :bool :doc "Wrap next/prev search navigation around document ends"}
+    :debounce-ms {:default 200 :type :int :min 0 :max 10000 :doc "Debounced live search delay (ms)"}
+    :highlight-all {:default true :type :bool :doc "Render all search matches on page"}}})
 
 (config/defgroup :comix
   {:doc "comix.to reader plugin."
@@ -959,16 +877,14 @@
                   :doc "Default directory/file opened by image/open when no path is given"}
     :zoom-step {:default 1.25 :type :number :min 1.01 :max 4.0
                 :doc "Multiplicative zoom step for image/zoom-in and image/zoom-out"}
-    :pan-step {:default 80 :type :int :min 1 :max 1024
-               :doc "Pixels pans move per image/pan-* command"}
+    :pan-step {:default 80 :type :int :min 1 :max 1024 :doc "Pixels pans move per image/pan-* command"}
     :cache-limit {:default 24 :type :int :min 1 :max 512
                   :doc "Maximum number of cached image textures before LRU eviction"}}})
 
 # ---------- First-launch ~/.config/verso/init.janet template ----------
 
 (defn config/user-init-path []
-  (def cfg-home (or (os/getenv "XDG_CONFIG_HOME")
-                    (string (or (os/getenv "HOME") "") "/.config")))
+  (def cfg-home (or (os/getenv "XDG_CONFIG_HOME") (string (or (os/getenv "HOME") "") "/.config")))
   (string cfg-home "/verso/init.janet"))
 
 # The generated template is derived from the live option registry, so it never
@@ -1005,13 +921,11 @@
   (string ;out))
 
 (def config/default-init-template (generate-init-template))
-
 (defn config/ensure-default-init [&opt target-path]
   (def path (or target-path (config/user-init-path)))
   (when (nil? (os/stat path))
     (def slash-idx (last (or (string/find-all "/" path) @[])))
-    (when slash-idx
-      (util/mkdir-p (string/slice path 0 slash-idx)))
+    (when slash-idx (util/mkdir-p (string/slice path 0 slash-idx)))
     (let [body (if (string/has-suffix? "\n" config/default-init-template)
                  config/default-init-template
                  (string config/default-init-template "\n"))]
@@ -1039,8 +953,7 @@
   (table/clear config/user-color-overrides)
   (table/clear config/init-changed)
   (table/clear config/values)
-  (each [k spec] (pairs config/options)
-    (put config/values k (spec :default)))
+  (each [k spec] (pairs config/options) (put config/values k (spec :default)))
   (set config/default-theme :dark)
   (set config/loading-init true)
   (defer (set config/loading-init false)
@@ -1078,8 +991,7 @@
       (unless (and skip-batch (batch-applied-opt? k cb))
         (try
           (cb (opt-value k))
-          ([err _fib]
-           (ui/notification/send :error (string "Option " k " handler error: " err)))))))
+          ([err _fib] (ui/notification/send :error (string "Option " k " handler error: " err)))))))
   (table/clear config/init-changed))
 
 (defcmd config/reload "Reload user ~/.config/verso/init.janet" []
@@ -1098,6 +1010,5 @@
         (config/apply-epub-layout)
         (hook/run :on-header-refresh)
         (ui/notification/send :info "Reloaded init.janet"))
-      ([err _fib]
-       (ui/notification/send :error (string "init.janet error: " err))))
+      ([err _fib] (ui/notification/send :error (string "init.janet error: " err))))
     (ui/notification/send :info (string "No config file at " p))))

@@ -4,16 +4,13 @@
 (import log :prefix "")
 (import util :prefix "")
 (import clipboard :prefix "")
-(defn- cur-buf [] (when-let [fid (frame/window/current) pid (frame/focus/pane fid)]
-(pane/buffer/get pid)))
+(defn- cur-buf [] (when-let [fid (frame/window/current) pid (frame/focus/pane fid)] (pane/buffer/get pid)))
 (defn- ocr/context-current? [bid page]
   # Results may only be applied to the buffer + page captured at dispatch.
   # A page turn, buffer switch or close during OCR must not copy text into a
   # different context; failures are silent (no UI side effects at all).
-  (and (= (cur-buf) bid)
-       (try (and (= (buf/state/type bid) :document)
-                 (when-let [info (doc/state/info bid)] (= (info :page) page)))
-            ([_ _] false))))
+  (and (= (cur-buf) bid) (try (and (= (buf/state/type bid) :document)
+                 (when-let [info (doc/state/info bid)] (= (info :page) page))) ([_ _] false))))
 (defn- show-ocr-popover [bid bbox page hdr-label txt] (def pal (theme/palette))
 (def body (if (empty? txt) "(No text recognized)" txt)) (def markup
 (string "<span foreground=\"" (pal :base06) "\"><b>" (util/pango-escape hdr-label) "</b></span>  "
@@ -22,8 +19,7 @@
 {:page page :markup true :text markup :max-w 620}))
 (defn- execute-region-ocr [bid p r] (def lang (or (get-opt :ocr/language) "eng"))
 (ui/notification/send :info (string/format "Running OCR region on page %d (%s)..." p lang) {:timeout-ms 1200})
-(ocr/region/run bid p r lang (fn [res] (when (ocr/context-current? bid p)
-(if-let [err (res :error)]
+(ocr/region/run bid p r lang (fn [res] (when (ocr/context-current? bid p) (if-let [err (res :error)]
 (ui/notification/send :error (string "OCR region failed: " err))
 (let [txt (string/trim (or (res :text) ""))] (when (not (empty? txt)) (clipboard/set txt))
 (log/append :info (string/format "OCR region p.%d: %d chars" p (length txt)))
@@ -33,8 +29,7 @@
 _is-doc (= (buf/state/type bid) :document) info (doc/state/info bid)] (def page (info :page))
 (def lang (or (get-opt :ocr/language) "eng"))
 (ui/notification/send :info (string/format "Running OCR on page %d (%s)..." page lang) {:timeout-ms 1500})
-(ocr/page/run bid page lang (fn [res] (when (ocr/context-current? bid page)
-(if-let [err (res :error)]
+(ocr/page/run bid page lang (fn [res] (when (ocr/context-current? bid page) (if-let [err (res :error)]
 (ui/notification/send :error (string "OCR failed: " err))
 (let [txt (string/trim (or (res :text) ""))] (when (not (empty? txt)) (clipboard/set txt))
 (ui/notification/send :info (string/format "OCR page %d: %d chars copied" page (length txt)))

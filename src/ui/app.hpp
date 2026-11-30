@@ -36,8 +36,6 @@ struct WatchEntry {
 
 struct AppLaunchOpts {
     std::filesystem::path init_file;
-    std::string eval_expr;
-    std::vector<std::string> files;
 };
 
 class App {

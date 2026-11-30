@@ -11,119 +11,37 @@
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="$ROOT_DIR/build/verso"
-FIXTURES="$ROOT_DIR/build/test_fixtures"
-WT="/nix/store/zv6mn1i94bpv08ba5038j28rmyk01isy-wtype-0.5/bin/wtype"
-IMPORT_BIN="/run/current-system/sw/bin/import"
-
 # Unique namespace: never touch another agent's daemon/socket/temp tree.
-TMP_ROOT="$(mktemp -d /tmp/verso-ui-vn-XXXXXX)"
-SOCK="$TMP_ROOT/verso.sock"
-DB="$TMP_ROOT/verso.db"
-SHOT_DIR="$TMP_ROOT/shots"
-export XDG_CONFIG_HOME="$TMP_ROOT/cfg"
-export XDG_CACHE_HOME="$TMP_ROOT/cache"
-export XDG_DATA_HOME="$TMP_ROOT/data"
-mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$SHOT_DIR"
+UI_TMP_TEMPLATE=/tmp/verso-ui-vn-XXXXXX
+UI_KEEP_TAG=verso-ui-vn
+UI_WAIT_STATE_TRIES=140
+UI_SNAP_ATTEMPTS=6
+UI_SNAP_RETRY_DELAY=0.15
+UI_SNAP_RETRY_IS_FATAL=1
+UI_ALLOW_CTRL_KEYS=1
+UI_TRACK_KEYSEQ=1
+UI_IMPORT_OK_MSG='import -window root available (secondary captures enabled)'
+UI_IMPORT_FAIL_MSG='import -window root unavailable; using test/frame/screenshot for pixel-accurate captures'
+UI_DAEMON_RETRY_MSG='daemon startup transient; retrying launch (@ATTEMPT@)'
+UI_WINDOW_WAIT_TRIES=140
+# shellcheck source=tests/ui_harness_common.sh
+. "$ROOT_DIR/tests/ui_harness_common.sh"
 
-export VERSO_DB_PATH="$DB"
-export VERSO_RUNTIME_DIR="$ROOT_DIR/runtime"
-export VERSO_TEST_MODE=1
-export VERSO_NO_AUTO_DOWNLOAD=1
-export VERSO_AUDIO_NULL=1
-export USER="${USER:-reader}"
-
-DAEMON_PID=""
-ORIG_FOCUS_ID=""
-FAILED=0
-SHOT_COUNT=0
-KEY_COUNT=0
-ROOT_IMPORT_OK=0
 declare -a KEYSEQ_LINES=()
 declare -a BUGS=()
 
-fail() {
-    echo "FAIL: $*" >&2
-    FAILED=1
-    exit 1
-}
-
-note() { echo "[INFO] $*"; }
 bug() {
     local msg="$1"
     BUGS+=("$msg")
     echo "[PRODUCT BUG] $msg" >&2
 }
-keyseq() {
-    echo "[KEYSEQ] $*"
-    KEYSEQ_LINES+=("$*")
-}
-skip() { echo "[SKIP] $*"; }
-
-cleanup() {
-    set +e
-    if [[ -n "$SOCK" ]]; then
-        "$BIN" --client --socket "$SOCK" -e '(ipc/daemon/quit)' >/dev/null 2>&1
-    fi
-    sleep 0.2
-    if [[ -n "$DAEMON_PID" ]]; then
-        kill -TERM "$DAEMON_PID" 2>/dev/null
-        for _ in $(seq 1 40); do kill -0 "$DAEMON_PID" 2>/dev/null || break; sleep 0.05; done
-        kill -9 "$DAEMON_PID" 2>/dev/null
-        wait "$DAEMON_PID" 2>/dev/null
-    fi
-    pkill -9 -f -- "--daemon-child --socket $SOCK" 2>/dev/null
-    if command -v niri >/dev/null 2>&1 && [[ -n "$ORIG_FOCUS_ID" ]]; then
-        niri msg action focus-window --id "$ORIG_FOCUS_ID" >/dev/null 2>&1
-    fi
-    if [[ "$FAILED" -eq 1 ]]; then
-        KEEP="/tmp/opencode/verso-ui-vn-FAIL-$(date +%Y%m%d-%H%M%S)"
-        mkdir -p "$KEEP/shots" 2>/dev/null
-        cp -a "$SHOT_DIR"/. "$KEEP/shots/" 2>/dev/null
-        cp "$TMP_ROOT/daemon.out" "$TMP_ROOT/daemon.err" "$KEEP/" 2>/dev/null
-        echo "FAIL ARTIFACTS: $KEEP" >&2
-    fi
-    rm -rf "$TMP_ROOT"
-}
-trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
 
-ev() {
-    local out rc
-    out=$("$BIN" --client --socket "$SOCK" -e "$1" 2>&1)
-    rc=$?
-    if [[ $rc -ne 0 ]] || grep -qE '^(ERROR:|verso:)' <<<"$out"; then
-        fail "IPC eval failed: $1 => $out"
-    fi
-    printf '%s' "$out"
-}
-
-raw_ev() { "$BIN" --client --socket "$SOCK" -e "$1" 2>/dev/null; }
-
-assert_true() {
-    local out
-    out=$(ev "$1")
-    [[ "$out" == "true" ]] || fail "assertion failed: ${2:-$1} (got: $out)"
-}
-
-wait_state() {
-    local expr="$1" label="${2:-$1}" out=""
-    for _ in $(seq 1 140); do
-        out=$(raw_ev "$expr") || true
-        [[ "$out" == "true" ]] && return 0
-        sleep 0.05
-    done
-    fail "wait_state timed out: $label [expr: $expr] (last: $out)"
-}
-
-assert_alive() {
-    local where="${1:-checkpoint}"
-    kill -0 "$DAEMON_PID" 2>/dev/null || fail "daemon died at $where"
-    [[ "$(raw_ev true)" == "true" ]] || fail "daemon not answering IPC at $where"
-}
+# ev/raw_ev/assert_true/wait_state/assert_alive/focused_id/snap/assert_diff,
+# the daemon startup and the cleanup trap live in ui_harness_common.sh.
 
 window_id() {
     local pid_arg="${1:-$DAEMON_PID}"
@@ -185,17 +103,8 @@ except Exception: print("")' 2>/dev/null)
 # Send one wtype key. Uppercase letters use text mode (wtype -k V emits 'v');
 # ctrl+X uses an explicit ctrl modifier; everything else is a named keysym.
 send_key() {
-    local tok="$1" k
-    if [[ "$tok" == ctrl+* ]]; then
-        "$WT" -M ctrl -k "${tok#ctrl+}" || fail "wtype failed for $tok"
-    elif [[ "$tok" == shift+* ]]; then
-        k="${tok#shift+}"
-        "$WT" -- "$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]')" || fail "wtype failed for $tok"
-    elif [[ "$tok" =~ ^[A-Z]$ ]]; then
-        "$WT" -- "$tok" || fail "wtype failed for $tok"
-    else
-        "$WT" -k "$tok" || fail "wtype failed for $tok"
-    fi
+    local tok="$1"
+    inject_key_token "$tok" || fail "wtype failed for $tok"
     KEY_COUNT=$((KEY_COUNT + 1))
 }
 
@@ -242,39 +151,6 @@ type_text() {
     "$WT" -d 40 -- "$1" || fail "wtype text failed: $1"
     KEY_COUNT=$((KEY_COUNT + 1))
     sleep 0.2
-}
-
-snap() {
-    local name="$1"
-    local path="$SHOT_DIR/$name.png"
-    local ok dims w h std
-    local attempt
-    for attempt in 1 2 3 4 5 6; do
-        ok=$(ev "(test/frame/screenshot (frame/window/current) \"$path\")") || fail
-        [[ "$ok" == "true" ]] && break
-        sleep 0.15
-    done
-    [[ "$ok" == "true" ]] || fail "screenshot failed for $name: $ok"
-    [[ -s "$path" ]] || fail "empty screenshot file for $name"
-    dims=$(identify -format '%wx%h' "$path" 2>/dev/null) || fail "identify failed for $name"
-    w=${dims%x*}; h=${dims#*x}
-    (( w > 0 && h > 0 )) || fail "bad screenshot dimensions for $name: $dims"
-    std=$(magick "$path" -format '%[fx:standard_deviation]' info: 2>/dev/null || echo 0)
-    awk -v s="$std" 'BEGIN { exit !(s + 0 > 0.0005) }' || fail "blank screenshot for $name (stddev=$std)"
-    SHOT_COUNT=$((SHOT_COUNT + 1))
-    if [[ "$ROOT_IMPORT_OK" -eq 1 ]]; then
-        timeout 3 env DISPLAY=:0 "$IMPORT_BIN" -window root "$SHOT_DIR/root-$name.png" >/dev/null 2>&1 || true
-    fi
-    note "SHOT $name ${w}x${h} stddev=$std"
-}
-
-assert_diff() {
-    local a="$1" b="$2" min="$3" label="$4" out n
-    out=$(magick compare -metric AE "$SHOT_DIR/$a.png" "$SHOT_DIR/$b.png" null: 2>&1) || true
-    n=${out%% *}
-    awk -v n="$n" -v m="$min" 'BEGIN { exit !(n + 0 >= m + 0) }' \
-        || fail "$label: only $n pixels differ (expected >= $min)"
-    note "DIFF $label: $n pixels"
 }
 
 # Make a stress iteration independent of the previous one: the staging toggle
@@ -374,64 +250,19 @@ done
 BIN="$LOCAL_BIN"
 note "Using private binary snapshot: $BIN"
 
-ORIG_FOCUS_ID=$(niri msg --json focused-window 2>/dev/null | python3 -c '
-import json, sys
-try: print(json.load(sys.stdin).get("id", ""))
-except Exception: print("")' 2>/dev/null)
-
-if timeout 3 env DISPLAY=:0 "$IMPORT_BIN" -window root "$SHOT_DIR/import-probe.png" >/dev/null 2>&1 \
-   && [[ -s "$SHOT_DIR/import-probe.png" ]]; then
-    ROOT_IMPORT_OK=1
-    note "import -window root available (secondary captures enabled)"
-else
-    note "import -window root unavailable; using test/frame/screenshot for pixel-accurate captures"
-fi
-
-ready=0
-for attempt in $(seq 1 60); do
-    setsid "$BIN" --daemon-child --socket "$SOCK" >"$TMP_ROOT/daemon.out" 2>"$TMP_ROOT/daemon.err" < /dev/null &
-    DAEMON_PID=$!
-    for _ in $(seq 1 100); do
-        if ! kill -0 "$DAEMON_PID" 2>/dev/null; then break; fi
-        if [[ "$(raw_ev true)" == "true" ]]; then ready=1; break; fi
-        sleep 0.05
-    done
-    [[ "$ready" -eq 1 ]] && break
-    if grep -qE 'Text file busy|Permission denied|janet error|parse error|compile error|unknown symbol' "$TMP_ROOT/daemon.err" 2>/dev/null; then
-        note "daemon startup transient; retrying launch ($attempt)"
-        DAEMON_PID=""
-        sleep 1
-        continue
-    fi
-    break
-done
-if [[ "$ready" -ne 1 ]]; then
-    echo "--- daemon.err ---" >&2; tail -40 "$TMP_ROOT/daemon.err" >&2
-    fail "daemon did not become ready"
-fi
-DAEMON_PID=$(pgrep -f -- "--daemon-child --socket $SOCK" | head -1)
-[[ -n "$DAEMON_PID" ]] || fail "cannot locate --daemon-child process"
+probe_root_import
+start_ui_daemon
 
 # When run right after another UI harness, its window can linger briefly and
 # keep the compositor focus. Wait (bounded) for other verso windows to clear.
 for _ in $(seq 1 600); do
-    other=$(niri msg --json windows 2>/dev/null | python3 -c '
-import json, sys
-try:
-    ws = json.load(sys.stdin)
-except Exception:
-    print(0); sys.exit(0)
-print(sum(1 for w in ws if w.get("app_id") == "org.verso.Daemon" and w.get("pid") != int(sys.argv[1])))
-' "$DAEMON_PID" 2>/dev/null)
+    other=$(niri_other_verso_count "$DAEMON_PID")
     [[ "$other" == "0" ]] && break
     sleep 0.1
 done
 
 ev '(ipc/open-default)' >/dev/null
-for _ in $(seq 1 140); do
-    [[ -n "$(window_id)" ]] && break
-    sleep 0.05
-done
+wait_for_app_window
 focus_app
 note "Daemon PID=$DAEMON_PID window=$(window_id) socket=$SOCK"
 

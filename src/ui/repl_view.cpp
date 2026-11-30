@@ -54,9 +54,7 @@ void on_entry_activate(GtkEntry *entry, gpointer user_data) {
 void on_entry_destroy(GtkWidget *widget, gpointer user_data) {
     auto *impl = static_cast<ReplViewImpl *>(user_data);
     if (!impl || !GTK_IS_ENTRY(widget)) return;
-    if (auto buf = App::instance().get_buffer(impl->buf_id)) {
-        buf->editor.detach_entry(GTK_ENTRY(widget));
-    }
+    if (auto buf = App::instance().get_buffer(impl->buf_id)) { buf->editor.detach_entry(GTK_ENTRY(widget)); }
     if (impl->entry == widget) impl->entry = nullptr;
 }
 
@@ -70,8 +68,7 @@ void on_entry_focus_enter(GtkEventControllerFocus * /*fc*/, gpointer user_data) 
     App::instance().set_capture_mode(false);
 }
 
-void on_history_click(GtkGestureClick * /*gesture*/, int /*n*/, double /*x*/,
-                      double /*y*/, gpointer user_data) {
+void on_history_click(GtkGestureClick * /*gesture*/, int /*n*/, double /*x*/, double /*y*/, gpointer user_data) {
     auto *impl = static_cast<ReplViewImpl *>(user_data);
     if (impl) App::instance().focus_pane_by_id(impl->pane_id);
 }
@@ -81,24 +78,17 @@ void on_history_click(GtkGestureClick * /*gesture*/, int /*n*/, double /*x*/,
 } // namespace lr
 
 static void lr_repl_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
-    if (GtkWidget *child = gtk_widget_get_first_child(widget)) {
-        gtk_widget_snapshot_child(widget, child, snapshot);
-    }
+    if (GtkWidget *child = gtk_widget_get_first_child(widget)) { gtk_widget_snapshot_child(widget, child, snapshot); }
 }
 
-static void lr_repl_view_size_allocate(GtkWidget *widget, int width, int height,
-                                       int baseline) {
+static void lr_repl_view_size_allocate(GtkWidget *widget, int width, int height, int baseline) {
     GtkAllocation alloc{0, 0, width, height};
-    if (GtkWidget *child = gtk_widget_get_first_child(widget)) {
-        gtk_widget_size_allocate(child, &alloc, baseline);
-    }
+    if (GtkWidget *child = gtk_widget_get_first_child(widget)) { gtk_widget_size_allocate(child, &alloc, baseline); }
 }
 
 static void lr_repl_view_dispose(GObject *obj) {
     GtkWidget *widget = GTK_WIDGET(obj);
-    while (GtkWidget *child = gtk_widget_get_first_child(widget)) {
-        gtk_widget_unparent(child);
-    }
+    while (GtkWidget *child = gtk_widget_get_first_child(widget)) { gtk_widget_unparent(child); }
     G_OBJECT_CLASS(lr_repl_view_parent_class)->dispose(obj);
 }
 
@@ -143,8 +133,7 @@ void build_view(LispReadReplView *view) {
     impl->scroll = gtk_scrolled_window_new();
     gtk_widget_set_hexpand(impl->scroll, TRUE);
     gtk_widget_set_vexpand(impl->scroll, TRUE);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(impl->scroll),
-                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(impl->scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(impl->scroll), TRUE);
 
     GtkTextBuffer *output = buf ? repl_output_for_buffer(impl->buf_id) : nullptr;

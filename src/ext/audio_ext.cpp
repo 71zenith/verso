@@ -42,23 +42,18 @@ public:
         std::lock_guard lk(mu_);
         unload_sound_locked();
         if (!ensure_engine_locked()) return false;
-
         ma_result rc = ma_sound_init_from_file(
             &engine_, path.c_str(),
             MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,
             nullptr, nullptr, &sound_);
-        if (rc != MA_SUCCESS) {
-            return false;
-        }
+        if (rc != MA_SUCCESS) { return false; }
         sound_loaded_ = true;
         path_ = path;
-
         ma_uint32 sr = 0;
         if (ma_sound_get_data_format(&sound_, nullptr, nullptr, &sr, nullptr, 0) != MA_SUCCESS || sr == 0) {
             sr = ma_engine_get_sample_rate(&engine_);
         }
         sample_rate_ = sr > 0 ? sr : 48000;
-
         ma_uint64 len = 0;
         if (ma_sound_get_length_in_pcm_frames(&sound_, &len) == MA_SUCCESS) {
             total_frames_ = len;
@@ -69,13 +64,8 @@ public:
                                   static_cast<double>(sample_rate_);
             duration_ms_ = static_cast<int64_t>(
                 std::llround(jhelp::bounded_number(raw_ms, 0.0, 9.0e18, 0.0)));
-        } else {
-            total_frames_ = 0;
-            duration_ms_ = 0;
-        }
-
+        } else { total_frames_ = 0; duration_ms_ = 0; }
         ma_sound_set_pitch(&sound_, static_cast<float>(speed_));
-
         uint64_t gen = load_gen_.load(std::memory_order_acquire);
         if (janet_checktype(on_end_val, JANET_FUNCTION)) {
             on_end_cb_id_ = MainCallbackStore::instance().store(on_end_val);
@@ -83,7 +73,6 @@ public:
         end_ctx_.gen.store(gen, std::memory_order_release);
         end_ctx_.cb_id.store(on_end_cb_id_, std::memory_order_release);
         ma_sound_set_end_callback(&sound_, &AudioEngine::on_end_trampoline, &end_ctx_);
-
         status_.store(PlaybackStatus::Stopped, std::memory_order_release);
         return true;
     }
@@ -91,9 +80,7 @@ public:
     bool play() {
         std::lock_guard lk(mu_);
         if (!sound_loaded_) return false;
-        if (ma_sound_at_end(&sound_)) {
-            ma_sound_seek_to_pcm_frame(&sound_, 0);
-        }
+        if (ma_sound_at_end(&sound_)) { ma_sound_seek_to_pcm_frame(&sound_, 0); }
         if (ma_sound_start(&sound_) != MA_SUCCESS) return false;
         status_.store(PlaybackStatus::Playing, std::memory_order_release);
         return true;
@@ -156,9 +143,7 @@ public:
     bool set_speed(double factor) {
         std::lock_guard lk(mu_);
         speed_ = jhelp::bounded_number(factor, 0.5, 3.0, 1.0);
-        if (sound_loaded_) {
-            ma_sound_set_pitch(&sound_, static_cast<float>(speed_));
-        }
+        if (sound_loaded_) { ma_sound_set_pitch(&sound_, static_cast<float>(speed_)); }
         return true;
     }
 
@@ -184,14 +169,8 @@ public:
     void shutdown() {
         std::lock_guard lk(mu_);
         unload_sound_locked();
-        if (engine_init_) {
-            ma_engine_uninit(&engine_);
-            engine_init_ = false;
-        }
-        if (context_init_) {
-            ma_context_uninit(&context_);
-            context_init_ = false;
-        }
+        if (engine_init_) { ma_engine_uninit(&engine_); engine_init_ = false; }
+        if (context_init_) { ma_context_uninit(&context_); context_init_ = false; }
     }
 
 private:
@@ -199,29 +178,20 @@ private:
 
     bool ensure_engine_locked() {
         if (engine_init_) return true;
-
         const char *force_null = std::getenv("VERSO_AUDIO_NULL");
         if (!force_null || std::string(force_null) != "1") {
-            if (ma_engine_init(nullptr, &engine_) == MA_SUCCESS) {
-                engine_init_ = true;
-                return true;
-            }
+            if (ma_engine_init(nullptr, &engine_) == MA_SUCCESS) { engine_init_ = true; return true; }
         }
-
         // Fall back to miniaudio null backend for headless CI / systems without an audio daemon
         ma_backend backends[1] = {ma_backend_null};
-        if (ma_context_init(backends, 1, nullptr, &context_) != MA_SUCCESS) {
-            return false;
-        }
+        if (ma_context_init(backends, 1, nullptr, &context_) != MA_SUCCESS) { return false; }
         context_init_ = true;
         ma_engine_config cfg = ma_engine_config_init();
         cfg.pContext = &context_;
         cfg.channels = 2;
         cfg.sampleRate = 48000;
         if (ma_engine_init(&cfg, &engine_) != MA_SUCCESS) {
-            ma_context_uninit(&context_);
-            context_init_ = false;
-            return false;
+            ma_context_uninit(&context_); context_init_ = false; return false;
         }
         engine_init_ = true;
         return true;
@@ -234,14 +204,9 @@ private:
         end_ctx_.cb_id.store(0, std::memory_order_release);
         status_.store(PlaybackStatus::Stopped, std::memory_order_release);
         if (sound_loaded_) {
-            ma_sound_stop(&sound_);
-            ma_sound_uninit(&sound_);
-            sound_loaded_ = false;
+            ma_sound_stop(&sound_); ma_sound_uninit(&sound_); sound_loaded_ = false;
         }
-        if (on_end_cb_id_ != 0) {
-            MainCallbackStore::instance().erase(on_end_cb_id_);
-            on_end_cb_id_ = 0;
-        }
+        if (on_end_cb_id_ != 0) { MainCallbackStore::instance().erase(on_end_cb_id_); on_end_cb_id_ = 0; }
         path_.clear();
         sample_rate_ = 0;
         total_frames_ = 0;
@@ -260,9 +225,7 @@ private:
             WorkerPool::post_main([gen, cb_id]() {
                 if (AudioEngine::instance().load_gen_.load(std::memory_order_acquire) != gen) return;
                 JanetRoot cb = MainCallbackStore::instance().get(cb_id);
-                if (JanetFunction *fn = cb.as_function()) {
-                    JanetVm::instance().pcall(fn, 0, nullptr);
-                }
+                if (JanetFunction *fn = cb.as_function()) { JanetVm::instance().pcall(fn, 0, nullptr); }
             });
         }
     }
@@ -298,23 +261,17 @@ extern "C" Janet cfun_audio_load(int32_t argc, Janet *argv) {
 
 extern "C" Janet cfun_audio_play(int32_t argc, Janet * /*argv*/) {
     janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([]() -> Janet {
-        return janet_wrap_boolean(AudioEngine::instance().play() ? 1 : 0);
-    });
+    return jhelp::safe_cfun([]() -> Janet { return janet_wrap_boolean(AudioEngine::instance().play() ? 1 : 0); });
 }
 
 extern "C" Janet cfun_audio_pause(int32_t argc, Janet * /*argv*/) {
     janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([]() -> Janet {
-        return janet_wrap_boolean(AudioEngine::instance().pause() ? 1 : 0);
-    });
+    return jhelp::safe_cfun([]() -> Janet { return janet_wrap_boolean(AudioEngine::instance().pause() ? 1 : 0); });
 }
 
 extern "C" Janet cfun_audio_stop(int32_t argc, Janet * /*argv*/) {
     janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([]() -> Janet {
-        return janet_wrap_boolean(AudioEngine::instance().stop() ? 1 : 0);
-    });
+    return jhelp::safe_cfun([]() -> Janet { return janet_wrap_boolean(AudioEngine::instance().stop() ? 1 : 0); });
 }
 
 extern "C" Janet cfun_audio_seek_ms(int32_t argc, Janet *argv) {
@@ -322,9 +279,7 @@ extern "C" Janet cfun_audio_seek_ms(int32_t argc, Janet *argv) {
     // Reject NaN/overflow before the double -> integer cast (UB otherwise).
     int64_t ms = static_cast<int64_t>(jhelp::bounded_number(
         janet_getnumber(argv, 0), 0.0, 7.0 * 24 * 60 * 60 * 1000.0, 0.0));
-    return jhelp::safe_cfun([&]() -> Janet {
-        return janet_wrap_boolean(AudioEngine::instance().seek_ms(ms) ? 1 : 0);
-    });
+    return jhelp::safe_cfun([&]() -> Janet { return janet_wrap_boolean(AudioEngine::instance().seek_ms(ms) ? 1 : 0); });
 }
 
 extern "C" Janet cfun_audio_position_ms(int32_t argc, Janet * /*argv*/) {
@@ -351,9 +306,7 @@ extern "C" Janet cfun_audio_set_speed(int32_t argc, Janet *argv) {
 
 extern "C" Janet cfun_audio_state(int32_t argc, Janet * /*argv*/) {
     janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([]() -> Janet {
-        return AudioEngine::instance().state_table();
-    });
+    return jhelp::safe_cfun([]() -> Janet { return AudioEngine::instance().state_table(); });
 }
 
 const JanetReg audio_cfuns[] = {

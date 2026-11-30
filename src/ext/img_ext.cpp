@@ -27,13 +27,8 @@ extern "C" Janet cfun_img_load_async(int32_t argc, Janet *argv) {
     const char *path_c = janet_getcstring(argv, 0);
     Janet opts = janet_wrap_nil();
     Janet cb_val = janet_wrap_nil();
-    if (argc == 2) {
-        cb_val = janet_wrap_function(janet_getfunction(argv, 1));
-    } else {
-        opts = argv[1];
-        cb_val = janet_wrap_function(janet_getfunction(argv, 2));
-    }
-
+    if (argc == 2) { cb_val = janet_wrap_function(janet_getfunction(argv, 1)); }
+    else { opts = argv[1]; cb_val = janet_wrap_function(janet_getfunction(argv, 2)); }
     return jhelp::safe_cfun([&]() -> Janet {
         std::string path = path_c ? path_c : "";
         int req_w = 0;
@@ -44,7 +39,6 @@ extern "C" Janet cfun_img_load_async(int32_t argc, Janet *argv) {
             if (auto h = jhelp::opt_number_field(opts, "height"))
                 req_h = static_cast<int>(jhelp::bounded_number(*h, 1, kMaxImageDim, 0));
         }
-
         asyncjob::Options<ImgLoadResult> job_opts;
         job_opts.emit = asyncjob::Emit::ValueAndExtra;
         job_opts.to_extra = [](const ImgLoadResult &res) {
@@ -53,7 +47,6 @@ extern "C" Janet cfun_img_load_async(int32_t argc, Janet *argv) {
             janet_table_put(meta, janet_ckeywordv("h"), janet_wrap_number(res.h));
             return janet_wrap_table(meta);
         };
-
         JobId jid = asyncjob::async_job<ImgLoadResult>(
             "img: " + path, cb_val,
             [path, req_w, req_h](const asyncjob::Ctx &, std::string &err) {
@@ -61,9 +54,7 @@ extern "C" Janet cfun_img_load_async(int32_t argc, Janet *argv) {
                 GdkPixbuf *pb = nullptr;
                 if (req_w > 0 && req_h > 0)
                     pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), req_w, req_h, TRUE, &gerr);
-                else
-                    pb = gdk_pixbuf_new_from_file(path.c_str(), &gerr);
-
+                else pb = gdk_pixbuf_new_from_file(path.c_str(), &gerr);
                 ImgLoadResult res;
                 if (!pb) {
                     err = (gerr && gerr->message && *gerr->message)
@@ -82,14 +73,11 @@ extern "C" Janet cfun_img_load_async(int32_t argc, Janet *argv) {
                         g_object_unref(pb);
                     } else {
                         auto *copy = static_cast<unsigned char *>(g_malloc(total));
-                        if (!copy) {
-                            err = "out of memory loading image: " + path;
-                        } else {
+                        if (!copy) { err = "out of memory loading image: " + path; }
+                        else {
                             std::memcpy(copy, gdk_pixbuf_get_pixels(pb), total);
                             res.bytes = g_bytes_new_take(copy, total);
-                            if (!res.bytes) {
-                                err = "out of memory loading image: " + path;
-                            }
+                            if (!res.bytes) { err = "out of memory loading image: " + path; }
                         }
                         g_object_unref(pb);
                     }
@@ -102,14 +90,10 @@ extern "C" Janet cfun_img_load_async(int32_t argc, Janet *argv) {
                 GdkTexture *tex = gdk_memory_texture_new(
                     res.w, res.h, fmt, res.bytes, static_cast<gsize>(res.stride));
                 g_bytes_unref(res.bytes);
-                if (!tex) {
-                    err = "failed to allocate texture";
-                    return janet_wrap_nil();
-                }
+                if (!tex) { err = "failed to allocate texture"; return janet_wrap_nil(); }
                 return jhelp::make_id(App::instance().register_texture(tex));
             },
             job_opts);
-
         return jhelp::make_id(jid);
     });
 }

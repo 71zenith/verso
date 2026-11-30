@@ -27,31 +27,22 @@ DEFAULT_FLM_URL = "http://127.0.0.1:52625/v1"
 DEFAULT_FLM_MODEL = "qwen3.5:4b"
 
 VOICE_POOLS: dict[str, dict[str, list[str]]] = {
-    "pocket": {
-        "female": ["alba", "fantine", "cosette", "eponine", "azelma"],
-        "male": ["marius", "javert", "jean"],
-        "default": ["alba"],
-    },
-    "kitten": {
-        "female": ["Eleanor", "Martha", "Serena", "Iris", "Grace", "Edith"],
-        "male": ["Otis", "Vincent", "Max", "Danny"],
-        "default": ["Eleanor"],
-    },
+    "pocket": {"female": ["alba", "fantine", "cosette", "eponine", "azelma"],
+               "male": ["marius", "javert", "jean"], "default": ["alba"]},
+    "kitten": {"female": ["Eleanor", "Martha", "Serena", "Iris", "Grace", "Edith"],
+               "male": ["Otis", "Vincent", "Max", "Danny"], "default": ["Eleanor"]},
 }
 
 POCKET_CATALOG_VOICES = {
-    "cosette", "marius", "javert", "alba", "jean", "anna", "vera", "fantine",
-    "charles", "paul", "eponine", "azelma", "george", "mary", "jane", "michael",
-    "eve", "bill_boerst", "peter_yearsley", "stuart_bell", "caro_davy",
-    "giovanni", "lola", "juergen", "rafael", "daan", "estelle",
+    "cosette", "marius", "javert", "alba", "jean", "anna", "vera", "fantine", "charles", "paul",
+    "eponine", "azelma", "george", "mary", "jane", "michael", "eve", "bill_boerst",
+    "peter_yearsley", "stuart_bell", "caro_davy", "giovanni", "lola", "juergen", "rafael", "daan", "estelle",
 }
 KITTEN_CATALOG_VOICES = {
-    "Eleanor", "Martha", "Serena", "Iris", "Grace", "Edith",
-    "Otis", "Vincent", "Max", "Danny",
-    "Anna", "Mia", "Lukas", "Paul", "Sofia", "Elena", "Pablo", "Mateo",
-    "Francesca", "Alessandro", "Giorgio", "Davide", "Juliana", "Larissa",
-    "Gustavo", "Caio", "Olga", "Tatiana", "Sergei", "Alexei", "Priya",
-    "Ananya", "Arjun", "Vikram", "Juliette", "Gabriel", "Nicolas",
+    "Eleanor", "Martha", "Serena", "Iris", "Grace", "Edith", "Otis", "Vincent", "Max", "Danny",
+    "Anna", "Mia", "Lukas", "Paul", "Sofia", "Elena", "Pablo", "Mateo", "Francesca", "Alessandro",
+    "Giorgio", "Davide", "Juliana", "Larissa", "Gustavo", "Caio", "Olga", "Tatiana", "Sergei",
+    "Alexei", "Priya", "Ananya", "Arjun", "Vikram", "Juliette", "Gabriel", "Nicolas",
 }
 
 
@@ -110,57 +101,36 @@ ATTR_JSON_SCHEMA = {
     "name": "dialogue_attributions",
     "schema": {
         "type": "object",
-        "properties": {
-            "attributions": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "span_id": {"type": "integer"},
-                        "speaker": {"type": "string"},
-                        "gender": {"type": "string", "enum": ["male", "female", "unknown"]},
-                        "delivery": {"type": "string", "enum": ["normal", "whisper", "excited"]},
-                    },
-                    "required": ["span_id", "speaker", "gender", "delivery"],
-                    "additionalProperties": False,
-                },
-            }
-        },
-        "required": ["attributions"],
-        "additionalProperties": False,
+        "properties": {"attributions": {
+            "type": "array", "items": {
+                "type": "object",
+                "properties": {"span_id": {"type": "integer"}, "speaker": {"type": "string"},
+                               "gender": {"type": "string", "enum": ["male", "female", "unknown"]},
+                               "delivery": {"type": "string", "enum": ["normal", "whisper", "excited"]}},
+                "required": ["span_id", "speaker", "gender", "delivery"], "additionalProperties": False,
+            },
+        }},
+        "required": ["attributions"], "additionalProperties": False,
     },
 }
 
 SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS tts_cast (
-  doc_hash TEXT NOT NULL, speaker TEXT NOT NULL, aliases_json TEXT DEFAULT '[]',
-  voice_id TEXT NOT NULL, speed REAL DEFAULT 1.0, color_hex TEXT, locked INTEGER DEFAULT 0,
-  PRIMARY KEY (doc_hash, speaker)
-);
-CREATE TABLE IF NOT EXISTS tts_chapters (
-  doc_hash TEXT NOT NULL, chapter_idx INTEGER NOT NULL, title TEXT, start_page INTEGER,
+CREATE TABLE IF NOT EXISTS tts_cast (doc_hash TEXT NOT NULL, speaker TEXT NOT NULL, aliases_json TEXT DEFAULT '[]',
+  voice_id TEXT NOT NULL, speed REAL DEFAULT 1.0, color_hex TEXT, locked INTEGER DEFAULT 0, PRIMARY KEY (doc_hash, speaker));
+CREATE TABLE IF NOT EXISTS tts_chapters (doc_hash TEXT NOT NULL, chapter_idx INTEGER NOT NULL, title TEXT, start_page INTEGER,
   end_page INTEGER, audio_path TEXT NOT NULL, duration_ms INTEGER NOT NULL, engine TEXT, updated_at INTEGER,
-  PRIMARY KEY (doc_hash, chapter_idx)
-);
-CREATE TABLE IF NOT EXISTS tts_words (
-  doc_hash TEXT NOT NULL, chapter_idx INTEGER NOT NULL, seq INTEGER NOT NULL, start_ms INTEGER NOT NULL,
-  end_ms INTEGER NOT NULL, page INTEGER NOT NULL, word_idx INTEGER NOT NULL, speaker TEXT NOT NULL,
-  bboxes_json TEXT NOT NULL, PRIMARY KEY (doc_hash, chapter_idx, seq)
-);
+  PRIMARY KEY (doc_hash, chapter_idx));
+CREATE TABLE IF NOT EXISTS tts_words (doc_hash TEXT NOT NULL, chapter_idx INTEGER NOT NULL, seq INTEGER NOT NULL,
+  start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, page INTEGER NOT NULL, word_idx INTEGER NOT NULL, speaker TEXT NOT NULL,
+  bboxes_json TEXT NOT NULL, PRIMARY KEY (doc_hash, chapter_idx, seq));
 CREATE INDEX IF NOT EXISTS idx_tts_words_time ON tts_words(doc_hash, chapter_idx, start_ms);
 CREATE INDEX IF NOT EXISTS idx_tts_words_page ON tts_words(doc_hash, page, word_idx);
 """
 
 
 class CliReporter:
-    STYLES = {
-        "info": ("cyan", "INFO"),
-        "ok": ("green", " OK "),
-        "warn": ("yellow", "WARN"),
-        "error": ("red", "ERR "),
-        "flm": ("magenta", "FLM "),
-        "tts": ("blue", "TTS "),
-    }
+    STYLES = {"info": ("cyan", "INFO"), "ok": ("green", " OK "), "warn": ("yellow", "WARN"),
+              "error": ("red", "ERR "), "flm": ("magenta", "FLM "), "tts": ("blue", "TTS ")}
 
     def __init__(self) -> None:
         self._on_bar = False
@@ -206,13 +176,7 @@ def default_cache_dir(doc_hash: str) -> Path:
 
 
 def compute_doc_hash(path: Path) -> str:
-    """Identity from file metadata, so in-place edits invalidate baked audio.
-
-    The path is included only as a namespace so two unrelated files with the
-    same size/mtime do not collide. A stable cross-rename ID needs a separate
-    field; see the report's runtime/storage.janet and runtime/library.janet
-    mirror note.
-    """
+    """Identity from file metadata (path/size/mtime) so in-place edits invalidate audio."""
     st = path.stat()
     raw = f"{path.resolve()}\0{st.st_size}\0{int(st.st_mtime)}".encode("utf-8")
     return xxhash.xxh3_64_hexdigest(raw)
@@ -233,19 +197,22 @@ def spans_match_words(spans: list[dict[str, Any]], word_count: int) -> bool:
     )
 
 
+def _interpolate(arr: np.ndarray, n_out: int, factor: float) -> np.ndarray:
+    """Linear-interpolate arr to n_out samples stepped by factor."""
+    positions = np.arange(n_out, dtype=np.float64) * factor
+    i0 = np.clip(np.floor(positions).astype(np.int64), 0, len(arr) - 1)
+    i1 = np.clip(i0 + 1, 0, len(arr) - 1)
+    frac = (positions - np.floor(positions)).astype(np.float32)
+    return (arr[i0] * (1.0 - frac) + arr[i1] * frac).astype(np.float32)
+
+
 def resample_audio(arr: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     """Cheap linear-interpolation resample; avoids corrupting speed/pitch on concat."""
     if src_sr == dst_sr or len(arr) == 0:
         return arr
     if src_sr <= 0 or dst_sr <= 0:
         raise ValueError(f"Invalid sample rate: {src_sr} -> {dst_sr}")
-    n_out = max(1, int(round(len(arr) * dst_sr / src_sr)))
-    positions = np.arange(n_out, dtype=np.float64) * (src_sr / dst_sr)
-    i0 = np.floor(positions).astype(np.int64)
-    i0 = np.clip(i0, 0, len(arr) - 1)
-    i1 = np.clip(i0 + 1, 0, len(arr) - 1)
-    frac = (positions - np.floor(positions)).astype(np.float32)
-    return (arr[i0] * (1.0 - frac) + arr[i1] * frac).astype(np.float32)
+    return _interpolate(arr, max(1, int(round(len(arr) * dst_sr / src_sr))), src_sr / dst_sr)
 
 
 def apply_speed(arr: np.ndarray, speed: float) -> np.ndarray:
@@ -256,13 +223,7 @@ def apply_speed(arr: np.ndarray, speed: float) -> np.ndarray:
         return arr
     if factor <= 0 or factor == 1.0 or len(arr) == 0:
         return arr
-    n_out = max(1, int(round(len(arr) / factor)))
-    positions = np.arange(n_out, dtype=np.float64) * factor
-    i0 = np.floor(positions).astype(np.int64)
-    i0 = np.clip(i0, 0, len(arr) - 1)
-    i1 = np.clip(i0 + 1, 0, len(arr) - 1)
-    frac = (positions - np.floor(positions)).astype(np.float32)
-    return (arr[i0] * (1.0 - frac) + arr[i1] * frac).astype(np.float32)
+    return _interpolate(arr, max(1, int(round(len(arr) / factor))), factor)
 
 
 def parse_page_range(spec: str, total_pages: int) -> tuple[int, int]:
@@ -338,10 +299,8 @@ def load_cast_from_db(conn: sqlite3.Connection, doc_hash: str) -> list[dict[str,
     ]
 
 
-def save_bake_to_db(
-    conn: sqlite3.Connection, doc_hash: str, chapter_idx: int, title: str,
-    start_page: int, end_page: int, result_doc: dict[str, Any],
-) -> None:
+def save_bake_to_db(conn: sqlite3.Connection, doc_hash: str, chapter_idx: int, title: str, start_page: int,
+                    end_page: int, result_doc: dict[str, Any]) -> None:
     with conn:
         for c in result_doc["cast"]:
             conn.execute(
@@ -602,7 +561,6 @@ def heuristic_attribute(spans: list[Span], speaker_names: list[str] | None = Non
     discovered: dict[str, dict[str, Any]] = {}
     named = [str(n).strip() for n in (speaker_names or []) if str(n).strip()]
     first, second = (named[0], named[1]) if len(named) >= 2 else (None, None)
-    prev: str | None = None
     next_is_second = True
 
     for idx, sp in enumerate(spans):
@@ -646,7 +604,6 @@ def heuristic_attribute(spans: list[Span], speaker_names: list[str] | None = Non
         sp.speaker = speaker or "Narrator"
         if sp.speaker != "Narrator":
             discovered.setdefault(sp.speaker, {"name": sp.speaker, "gender": "unknown", "aliases": []})
-            prev = sp.speaker
             if not recent or recent[-1] != sp.speaker:
                 recent = (recent + [sp.speaker])[-4:]
     return discovered
@@ -678,11 +635,8 @@ def parse_json_attributions(raw: str) -> list[tuple[int, str, str, str]]:
     return out
 
 
-def llm_attribute(
-    spans: list[Span], existing_cast: dict[str, dict[str, Any]],
-    endpoint: str, model: str, log_fn: Any, *,
-    book_title: str = "", chapter_title: str = "",
-) -> dict[str, dict[str, Any]]:
+def llm_attribute(spans: list[Span], existing_cast: dict[str, dict[str, Any]], endpoint: str, model: str, log_fn: Any, *,
+                  book_title: str = "", chapter_title: str = "") -> dict[str, dict[str, Any]]:
     url = endpoint.rstrip("/") + "/chat/completions"
     base = endpoint.rstrip("/").removesuffix("/v1")
     model = model.strip() or DEFAULT_FLM_MODEL
@@ -854,10 +808,8 @@ def llm_attribute(
     return discovered
 
 
-def decision_verify_spans(
-    spans: list[Span], existing_cast: dict[str, dict[str, Any]], discovered: dict[str, dict[str, Any]],
-    endpoint: str, model: str, log_fn: Any,
-) -> int:
+def decision_verify_spans(spans: list[Span], existing_cast: dict[str, dict[str, Any]],
+                          discovered: dict[str, dict[str, Any]], endpoint: str, model: str, log_fn: Any) -> int:
     """Second pass: ask an FLM decision model to confirm each dialogue speaker."""
     if not model:
         return 0
@@ -922,10 +874,8 @@ def decision_verify_spans(
     return changed
 
 
-def assign_voices(
-    doc_hash: str, engine: str, existing_cast: dict[str, dict[str, Any]],
-    discovered: dict[str, dict[str, Any]], narrator_voice: str,
-) -> dict[str, dict[str, Any]]:
+def assign_voices(doc_hash: str, engine: str, existing_cast: dict[str, dict[str, Any]],
+                  discovered: dict[str, dict[str, Any]], narrator_voice: str) -> dict[str, dict[str, Any]]:
     pools = VOICE_POOLS.get(engine, VOICE_POOLS["pocket"])
     cast = {k: dict(v) for k, v in existing_cast.items()}
     if "Narrator" not in cast:
@@ -966,9 +916,8 @@ def split_sentence_slices(words: list[dict[str, Any]], start: int, end: int) -> 
     return slices
 
 
-def estimate_word_timings(
-    doc_words: list[dict[str, Any]], start_idx: int, end_idx: int, offset_sec: float, dur_sec: float, speaker: str
-) -> list[dict[str, Any]]:
+def estimate_word_timings(doc_words: list[dict[str, Any]], start_idx: int, end_idx: int, offset_sec: float,
+                          dur_sec: float, speaker: str) -> list[dict[str, Any]]:
     weights: list[float] = []
     for i in range(start_idx, end_idx):
         txt = doc_words[i].get("text", "")
@@ -985,9 +934,8 @@ def estimate_word_timings(
     return out
 
 
-def align_native_timestamps(
-    tts_words: list[tuple[str, int, int]], doc_words: list[dict[str, Any]], start_idx: int, end_idx: int, speaker: str
-) -> list[dict[str, Any]]:
+def align_native_timestamps(tts_words: list[tuple[str, int, int]], doc_words: list[dict[str, Any]], start_idx: int,
+                            end_idx: int, speaker: str) -> list[dict[str, Any]]:
     aligned: list[dict[str, Any]] = []
     if not tts_words or start_idx >= end_idx:
         return aligned
@@ -1068,14 +1016,9 @@ def span_cache_key(engine: str, model_id: str, voice_id: str, speed: float, deli
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
-def bake_manifest(
-    manifest: dict[str, Any], output_dir: Path, *,
-    synth: Any = None, progress_fn: Any = None, log_fn: Any = None,
-    dry_run: bool = False,
-    reuse_spans: bool = False, use_span_cache: bool = True,
-    speaker_names: list[str] | None = None,
-    decision_model: str = "", decision_endpoint: str = "",
-) -> tuple[dict[str, Any], Any]:
+def bake_manifest(manifest: dict[str, Any], output_dir: Path, *, synth: Any = None, progress_fn: Any = None,
+                  log_fn: Any = None, dry_run: bool = False, reuse_spans: bool = False, use_span_cache: bool = True,
+                  speaker_names: list[str] | None = None, decision_model: str = "", decision_endpoint: str = "") -> tuple[dict[str, Any], Any]:
     progress = progress_fn or (lambda f, s: None)
     log = log_fn or (lambda l, m: None)
     doc_hash, chapter_idx = str(manifest["doc_hash"]), int(manifest["chapter_idx"])
@@ -1275,12 +1218,10 @@ def bake_manifest(
     return result_doc, synth
 
 
-def run_bake_targets(
-    file: Path, chapter_spec: str | None, page_spec: str | None, engine: str, model: str, attr: str,
-    flm_url: str, flm_model: str, narrator_voice: str, db_path: Path | None, no_db: bool,
-    force: bool, dry_run: bool, reuse_spans: bool, no_span_cache: bool,
-    decision_model: str, decision_endpoint: str,
-) -> None:
+def run_bake_targets(file: Path, chapter_spec: str | None, page_spec: str | None, engine: str, model: str,
+                     attr: str, flm_url: str, flm_model: str, narrator_voice: str, db_path: Path | None,
+                     force: bool, dry_run: bool, reuse_spans: bool, no_span_cache: bool,
+                     decision_model: str, decision_endpoint: str) -> None:
     rep = CliReporter()
     # One lifetime for the document across every success, error and sys.exit
     # path; no manual close() calls that can be skipped by an exception.
@@ -1288,7 +1229,7 @@ def run_bake_targets(
         doc_hash = compute_doc_hash(file)
         out_dir = default_cache_dir(doc_hash)
         resolved_db = db_path or default_db_path()
-        use_db = not (no_db or dry_run)
+        use_db = not dry_run
         book_title = (doc.metadata.get("title") or "").strip() or file.stem
 
         click.echo(click.style(f"\nverso-bake  {file.name}", bold=True))
@@ -1298,7 +1239,7 @@ def run_bake_targets(
         rep.log("flm", f"attribution: {attr_label}" + (f" (model={flm_model} @ {flm_url})" if attr_label == "llm" else ""))
         if decision_model and attr_label == "llm":
             rep.log("flm", f"decision pass: {decision_model} @ {decision_endpoint}")
-        rep.log("info", f"output     : {out_dir}" + (" [dry-run]" if dry_run else f" | db: {'disabled' if no_db else resolved_db}"))
+        rep.log("info", f"output     : {out_dir}" + (" [dry-run]" if dry_run else f" | db: {resolved_db}"))
 
         if page_spec:
             sp, ep = parse_page_range(page_spec, len(doc))
@@ -1339,26 +1280,20 @@ def run_bake_targets(
                 with closing(open_db(resolved_db)) as conn:
                     cast_rows = load_cast_from_db(conn, doc_hash)
             manifest = {
-                "doc_hash": doc_hash, "chapter_idx": idx,
-                "book_title": book_title, "chapter_title": title,
-                "words": words,
-                "cast": cast_rows,
+                "doc_hash": doc_hash, "chapter_idx": idx, "book_title": book_title, "chapter_title": title,
+                "words": words, "cast": cast_rows,
                 "config": {
-                    "engine": engine, "model": model, "attribution_mode": attr,
-                    "llm_endpoint": flm_url, "llm_model": flm_model, "narrator_voice": narrator_voice,
-                    "pause_dialogue_ms": 180, "pause_paragraph_ms": 350, "quote_pairs": DEFAULT_QUOTE_PAIRS,
-                    "dry_run": dry_run, "reuse_spans": reuse_spans,
-                    "use_span_cache": not no_span_cache,
+                    "engine": engine, "model": model, "attribution_mode": attr, "llm_endpoint": flm_url,
+                    "llm_model": flm_model, "narrator_voice": narrator_voice, "pause_dialogue_ms": 180,
+                    "pause_paragraph_ms": 350, "quote_pairs": DEFAULT_QUOTE_PAIRS, "dry_run": dry_run,
+                    "reuse_spans": reuse_spans, "use_span_cache": not no_span_cache,
                 },
             }
             t0 = time.perf_counter()
             try:
-                res, synth = bake_manifest(
-                    manifest, out_dir, synth=synth, progress_fn=rep.progress, log_fn=rep.log,
-                    dry_run=dry_run,
-                    reuse_spans=reuse_spans, use_span_cache=not no_span_cache,
-                    decision_model=decision_model, decision_endpoint=decision_endpoint,
-                )
+                res, synth = bake_manifest(manifest, out_dir, synth=synth, progress_fn=rep.progress, log_fn=rep.log,
+                                           dry_run=dry_run, reuse_spans=reuse_spans, use_span_cache=not no_span_cache,
+                                           decision_model=decision_model, decision_endpoint=decision_endpoint)
             except Exception as exc:
                 rep.log("error", str(exc))
                 sys.exit(1)
@@ -1399,18 +1334,13 @@ def cli(ctx: click.Context, manifest: Path | None, output_dir: Path | None) -> N
                 data, output_dir,
                 progress_fn=lambda f, s: _emit_jsonl({"type": "progress", "fraction": f, "stage": s}),
                 log_fn=lambda l, m: _emit_jsonl({"type": "log", "level": l, "msg": m}),
-                dry_run=bool(cfg.get("dry_run", False)),
-                reuse_spans=bool(cfg.get("reuse_spans", False)),
-                use_span_cache=bool(cfg.get("use_span_cache", True)),
-                speaker_names=list(cfg.get("speaker_names") or []),
-                decision_model=str(cfg.get("decision_model") or ""),
-                decision_endpoint=str(cfg.get("decision_endpoint") or DEFAULT_FLM_URL),
+                dry_run=bool(cfg.get("dry_run", False)), reuse_spans=bool(cfg.get("reuse_spans", False)),
+                use_span_cache=bool(cfg.get("use_span_cache", True)), speaker_names=list(cfg.get("speaker_names") or []),
+                decision_model=str(cfg.get("decision_model") or ""), decision_endpoint=str(cfg.get("decision_endpoint") or DEFAULT_FLM_URL),
             )
-            _emit_jsonl({
-                "type": "done", "audio_path": res["audio_path"],
-                "aligned_path": str(output_dir / f"ch_{res['chapter_idx']}.aligned.json"),
-                "duration_ms": res["duration_ms"], "cast": res["cast"],
-            })
+            _emit_jsonl({"type": "done", "audio_path": res["audio_path"],
+                         "aligned_path": str(output_dir / f"ch_{res['chapter_idx']}.aligned.json"),
+                         "duration_ms": res["duration_ms"], "cast": res["cast"]})
         except Exception as exc:
             _emit_jsonl({"type": "error", "msg": str(exc)})
             sys.exit(1)
@@ -1433,17 +1363,12 @@ def cli(ctx: click.Context, manifest: Path | None, output_dir: Path | None) -> N
 @click.option("--database", "db_path", type=click.Path(path_type=Path), default=None)
 @click.option("--decision-model", default="", help="FLM decision model for a second attribution pass.")
 @click.option("--decision-endpoint", default=DEFAULT_FLM_URL, show_default=True)
-def rebake(
-    file: Path, chapter_spec: str | None, page_spec: str | None, keep_attribution: bool, fresh_audio: bool,
-    engine: str, model: str, attr: str, flm_url: str, flm_model: str, narrator_voice: str,
-    db_path: Path | None, decision_model: str, decision_endpoint: str,
-) -> None:
+def rebake(file: Path, chapter_spec: str | None, page_spec: str | None, keep_attribution: bool, fresh_audio: bool,
+           engine: str, model: str, attr: str, flm_url: str, flm_model: str, narrator_voice: str,
+           db_path: Path | None, decision_model: str, decision_endpoint: str) -> None:
     """Force re-bake chapters (optionally keeping existing FLM speaker attribution)."""
-    run_bake_targets(
-        file, chapter_spec, page_spec, engine, model, attr, flm_url, flm_model, narrator_voice,
-        db_path, False, True, False, keep_attribution, fresh_audio,
-        decision_model, decision_endpoint,
-    )
+    run_bake_targets(file, chapter_spec, page_spec, engine, model, attr, flm_url, flm_model, narrator_voice,
+                     db_path, True, False, keep_attribution, fresh_audio, decision_model, decision_endpoint)
 
 
 @cli.command()
@@ -1463,10 +1388,8 @@ def recast(file: Path, chapter_spec: str | None, engine: str, model: str, narrat
         sys.exit(1)
     if chapter_spec is None:
         chapter_spec = ",".join(str(r[0]) for r in baked_rows)
-    run_bake_targets(
-        file, chapter_spec, None, engine, model, "llm", DEFAULT_FLM_URL, DEFAULT_FLM_MODEL, narrator_voice,
-        db_path, False, True, False, True, False, "", DEFAULT_FLM_URL,
-    )
+    run_bake_targets(file, chapter_spec, None, engine, model, "llm", DEFAULT_FLM_URL, DEFAULT_FLM_MODEL,
+                     narrator_voice, db_path, True, False, True, False, "", DEFAULT_FLM_URL)
 
 
 @cli.command()

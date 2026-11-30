@@ -14,7 +14,6 @@
 
 (def completion/search-state @{})
 (var completion/search-timer nil)
-
 (defn- cur-buf []
   (when-let [fid (frame/window/current)
              pid (frame/focus/pane fid)]
@@ -100,17 +99,13 @@
      :preset :compact
      :prompt ""
      :items (fn [q] (completion/rank-items "theme" q items 40))
-     :on-highlight (fn [item]
-                     (when (and item (item :id))
-                       (theme/load (item :id) true)))
+     :on-highlight (fn [item] (when (and item (item :id)) (theme/load (item :id) true)))
      :on-select (fn [item]
                   (set accepted true)
                   (when (and item (item :id))
                     (completion/record-usage "theme" (string (item :id)))
                     (theme/load (item :id))))
-     :on-close (fn []
-                 (unless accepted
-                   (theme/load orig-theme true)))}))
+     :on-close (fn [] (unless accepted (theme/load orig-theme true)))}))
 
 # ---------- Buffer Switchers (Clean vs All) ----------
 
@@ -124,8 +119,7 @@
       (def hint (string btype))
       (def meta
         (cond
-          info (string/format "p.%d/%d · %.0f%%"
-                              (info :page) (info :pages) (* 100 (info :zoom)))
+          info (string/format "p.%d/%d · %.0f%%" (info :page) (info :pages) (* 100 (info :zoom)))
           internal? "internal"
           (string btype)))
       (array/push out {:id bid
@@ -146,21 +140,15 @@
      :preset :compact
      :prompt prompt-str
      :items (fn [q] (completion/rank-items "buffer" q items 100))
-     :on-highlight (fn [item]
-                     (when (and pid item (item :id))
-                       (pane/buffer/set pid (item :id))))
+     :on-highlight (fn [item] (when (and pid item (item :id)) (pane/buffer/set pid (item :id))))
      :on-select (fn [item]
                   (set accepted true)
                   (when (and pid item (item :id))
                     (completion/record-usage "buffer" (or (item :frec-key) (item :title)))
                     (pane/buffer/set pid (item :id))))
-     :on-close (fn []
-                 (when (and (not accepted) pid orig-bid)
-                   (pane/buffer/set pid orig-bid)))}))
+     :on-close (fn [] (when (and (not accepted) pid orig-bid) (pane/buffer/set pid orig-bid)))}))
 
-(defcmd completion/open-buffers "Switch user/document buffer (SPC b b)" []
-  (open-buffer-picker "" false))
-
+(defcmd completion/open-buffers "Switch user/document buffer (SPC b b)" [] (open-buffer-picker "" false))
 (defcmd completion/open-all-buffers "Switch buffer including *Welcome*/*Log*/*Analytics*/*Library* (SPC b a)" []
   (open-buffer-picker "" true))
 
@@ -190,7 +178,6 @@
 (defcmd completion/open-unified-switcher "Unified switcher: b buffers, r recents, m bookmarks" []
   (def fid (frame/window/current))
   (def pid (when fid (frame/focus/pane fid)))
-
   (defn build-all [raw-q]
     (def trimmed (string/triml raw-q))
     (def prefix
@@ -201,14 +188,11 @@
         true :all))
     (def q (if (= prefix :all) raw-q (string/triml (string/slice trimmed 2))))
     (def res @[])
-
     (when (or (= prefix :all) (= prefix :buffers))
       (def bufs (completion/rank-items "buffer" q (buffer-picker-items false) 30))
       (when (> (length bufs) 0)
         (array/push res {:id :_hdr_buf :title "BUFFERS" :group-header true})
-        (each b bufs
-          (array/push res (merge b {:kind :buffer})))))
-
+        (each b bufs (array/push res (merge b {:kind :buffer})))))
     (when (or (= prefix :all) (= prefix :recents))
       (def recs-raw
         (map (fn [r]
@@ -223,7 +207,6 @@
       (when (> (length recs) 0)
         (array/push res {:id :_hdr_rec :title "RECENT FILES" :group-header true})
         (each r recs (array/push res r))))
-
     (when (or (= prefix :all) (= prefix :marks))
       (def bms-raw
         (map (fn [r]
@@ -240,7 +223,6 @@
         (array/push res {:id :_hdr_bm :title "BOOKMARKS" :group-header true})
         (each m bms (array/push res m))))
     res)
-
   (overlay/session/open
     {:mode :picker
      :preset :wide
@@ -253,12 +235,10 @@
                       (do
                         (completion/record-usage "buffer" (or (item :frec-key) (item :title)))
                         (pane/buffer/set pid (item :id)))
-
                       (= (item :kind) :recent)
                       (when (item :path)
                         (completion/record-usage "file" (item :path))
                         (open/resolve (item :path) {:target-pid pid :kind :document}))
-
                       (= (item :kind) :bookmark)
                       (when (item :path)
                         (completion/record-usage "bookmark" (string (item :id)))
@@ -284,9 +264,7 @@
 
 (defn completion/chapter-for-page [toc page]
   (var chap "Document")
-  (each entry toc
-    (when (<= (entry :page) page)
-      (set chap (entry :title))))
+  (each entry toc (when (<= (entry :page) page) (set chap (entry :title))))
   chap)
 
 (defn completion/group-search-hits [toc hits]
@@ -297,9 +275,7 @@
           chap (completion/chapter-for-page toc (h :page))]
       (unless (= chap last-chap)
         (set last-chap chap)
-        (array/push items {:id (string "_chap_" chap "_" i)
-                           :title chap
-                           :group-header true}))
+        (array/push items {:id (string "_chap_" chap "_" i) :title chap :group-header true}))
       (array/push items {:id h
                          :idx i
                          :title (string/trim (h :snippet))
@@ -315,23 +291,18 @@
              hits (get st :hits)]
     (def n (length hits))
     (when (> n 0)
-      {:current (+ 1 (max 0 (min (- n 1) (or (get st :idx) 0))))
-       :total n
-       :query (get st :query "")})))
+      {:current (+ 1 (max 0 (min (- n 1) (or (get st :idx) 0)))) :total n :query (get st :query "")})))
 
 (setdyn :verso/search-status-fn completion/search-status-for-buf)
 (set commands/search-status-fn completion/search-status-for-buf)
-
 (defn completion/clear-search-quiet
   "Clear active search state and highlights on `target-bid` without toast notification."
   [&opt target-bid]
   (when-let [bid (or target-bid (cur-buf))]
     (def had? (not (nil? (get completion/search-state bid))))
     (put completion/search-state bid nil)
-    (when (= (buf/state/type bid) :document)
-      (overlay/layer/draw bid :search @[]))
-    (when had?
-      (hook/run :on-header-refresh))
+    (when (= (buf/state/type bid) :document) (overlay/layer/draw bid :search @[]))
+    (when had? (hook/run :on-header-refresh))
     had?))
 
 (defn completion/jump-to-search-hit [buf-id idx]
@@ -348,16 +319,13 @@
       (doc/navigation/goto buf-id (hit :page))
       (apply-search-highlights buf-id hits next-idx)
       (hook/run :on-header-refresh))))
-
 (defcmd completion/clear-search "Clear search highlights on active document" []
-  (when-let [bid (cur-buf)]
-    (completion/clear-search-quiet bid)))
+  (when-let [bid (cur-buf)] (completion/clear-search-quiet bid)))
 
 (defn- cancel-search-timer []
   (when completion/search-timer
     (sys/timer/cancel completion/search-timer)
     (set completion/search-timer nil)))
-
 (defcmd completion/open-search "Live debounced chapter-grouped search with preview" []
   (prompt :done
     (def bid (cur-buf))
@@ -370,7 +338,6 @@
     (def toc (doc/content/toc bid))
     (var accepted false)
     (var seq-id 0)
-
     (overlay/session/open
       {:mode :search
        :preset :wide
@@ -438,7 +405,6 @@
                      (doc/navigation/goto bid orig-page orig-y)
                      (overlay/layer/draw bid :search @[])
                      (hook/run :on-header-refresh)))})))
-
 (defcmd completion/search-next "Jump to next search match" []
   (when-let [bid (cur-buf)
              st (get completion/search-state bid)]
@@ -468,9 +434,7 @@
            :hint (string "p." (e :page))
            :meta (string "Level " lvl)
            :page (e :page)})
-        (when-let [ch (get e :children)]
-          (when (> (length ch) 0)
-            (flatten-toc ch (+ lvl 1))))))
+        (when-let [ch (get e :children)] (when (> (length ch) 0) (flatten-toc ch (+ lvl 1))))))
     (flatten-toc (doc/content/toc bid) 1)
     (var accepted false)
     (overlay/session/open
@@ -485,9 +449,7 @@
                     (when (and item (item :page))
                       (completion/record-usage (string "toc:" (or (info :path) bid)) (string (item :id)))
                       (doc/navigation/goto bid (item :page))))
-       :on-close (fn []
-                   (unless accepted
-                     (doc/navigation/goto bid orig-page orig-y)))})))
+       :on-close (fn [] (unless accepted (doc/navigation/goto bid orig-page orig-y)))})))
 
 (defcmd completion/open-bookmarks "Open bookmarks picker" []
   (prompt :done
@@ -552,21 +514,17 @@
       (string/has-suffix? ".cbz" lo)
       (string/has-suffix? ".zip" lo)))
 
-(defn file/open-browser [&opt start-dir]
-  (open/resolve start-dir {:kind :directory}))
-
+(defn file/open-browser [&opt start-dir] (open/resolve start-dir {:kind :directory}))
 (defn file/open-browser-impl [&opt start-dir]
   (def bid (cur-buf))
   (def doc-dir
     (when (and bid (= (buf/state/type bid) :document))
-      (when-let [info (doc/state/info bid) p (info :path)]
-        (path-dirname p))))
+      (when-let [info (doc/state/info bid) p (info :path)] (path-dirname p))))
   (def raw-dir (util/expand-home (or start-dir doc-dir (os/getenv "HOME") "/")))
   (def dir
     (if (= :directory ((or (os/stat raw-dir) {}) :mode))
       (if (= raw-dir "/") "/" (string/trimr raw-dir "/"))
       (or (os/getenv "HOME") "/")))
-
   (def all-entries @[])
   (when (not= dir "/")
     (def pdir (path-dirname dir))
@@ -579,7 +537,6 @@
        :path pdir
        :dir? true
        :dot? false}))
-
   (def names (try (sort (os/dir dir)) ([_ _] @[])))
   (def dirs @[])
   (def priority-files @[])
@@ -615,7 +572,6 @@
             (array/push priority-files rec)
             (array/push other-files rec))))))
   (array/concat all-entries dirs priority-files other-files)
-
   (def fid (frame/window/current))
   (def pid (when fid (frame/focus/pane fid)))
   (overlay/session/open
@@ -629,12 +585,10 @@
                   (cond
                     (and (or (table? item) (struct? item)) (item :dir?))
                     (file/open-browser (item :path))
-
                     (and (or (table? item) (struct? item)) (item :path))
                     (do
                       (completion/record-usage "file" (item :path))
                       (open/resolve (item :path) {:target-pid pid :kind :document}))
-
                     (string? item)
                     (let [p (util/expand-home (string/trim item))
                           full (if (string/has-prefix? "/" p) p (if (= dir "/") (string "/" p) (string dir "/" p)))
@@ -650,6 +604,5 @@
 
 (open/register :directory
   (fn [p _o] (file/open-browser-impl p))
-  (fn [p] (and (string? p)
-               (= :directory (get (or (os/stat p) {}) :mode)))))
+  (fn [p] (and (string? p) (= :directory (get (or (os/stat p) {}) :mode)))))
 

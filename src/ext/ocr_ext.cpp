@@ -39,9 +39,7 @@ struct OcrPageText {
 };
 
 const char *resolve_tessdata_prefix() {
-    if (const char *p = std::getenv("TESSDATA_PREFIX"); p && *p) {
-        return p;
-    }
+    if (const char *p = std::getenv("TESSDATA_PREFIX"); p && *p) { return p; }
     return nullptr;
 }
 
@@ -53,36 +51,20 @@ double checked_bbox_coord(const Janet *coords, int32_t i) {
     return janet_unwrap_number(coords[i]);
 }
 
-OcrResult run_tesseract_rgba(const uint8_t *rgba,
-                               int w,
-                               int h,
-                               const RectF &coord_rect,
-                               int page_1b,
-                               const std::string &lang) {
+OcrResult run_tesseract_rgba(const uint8_t *rgba, int w, int h,
+                             const RectF &coord_rect, int page_1b,
+                             const std::string &lang) {
     OcrResult res;
     res.page = page_1b;
-
     tesseract::TessBaseAPI api;
     if (api.Init(resolve_tessdata_prefix(), lang.empty() ? "eng" : lang.c_str()) != 0) {
-        res.err = "tesseract Init failed for language: " + lang;
-        return res;
+        res.err = "tesseract Init failed for language: " + lang; return res;
     }
-
     api.SetImage(rgba, w, h, 4, w * 4);
-    if (api.Recognize(nullptr) != 0) {
-        api.End();
-        res.err = "tesseract Recognize failed";
-        return res;
-    }
-
-    if (char *utf8 = api.GetUTF8Text()) {
-        res.text = utf8;
-        delete[] utf8;
-    }
-
+    if (api.Recognize(nullptr) != 0) { api.End(); res.err = "tesseract Recognize failed"; return res; }
+    if (char *utf8 = api.GetUTF8Text()) { res.text = utf8; delete[] utf8; }
     double sx = static_cast<double>(coord_rect.x1 - coord_rect.x0) / std::max(1, w);
     double sy = static_cast<double>(coord_rect.y1 - coord_rect.y0) / std::max(1, h);
-
     if (tesseract::ResultIterator *ri = api.GetIterator()) {
         do {
             char *wtxt = ri->GetUTF8Text(tesseract::RIL_WORD);
@@ -100,7 +82,6 @@ OcrResult run_tesseract_rgba(const uint8_t *rgba,
         } while (ri->Next(tesseract::RIL_WORD));
         delete ri;
     }
-
     api.End();
     res.ok = true;
     return res;
@@ -115,10 +96,8 @@ Janet ocr_result_to_janet(const OcrResult &res) {
     JanetArray *warr = janet_array(static_cast<int32_t>(res.words.size()));
     for (const auto &w : res.words) {
         Janet bb[4] = {
-            janet_wrap_number(w.bbox.x0),
-            janet_wrap_number(w.bbox.y0),
-            janet_wrap_number(w.bbox.x1),
-            janet_wrap_number(w.bbox.y1),
+            janet_wrap_number(w.bbox.x0), janet_wrap_number(w.bbox.y0),
+            janet_wrap_number(w.bbox.x1), janet_wrap_number(w.bbox.y1),
         };
         JanetTable *wt = janet_table(2);
         janet_table_put(wt, janet_ckeywordv("text"), jhelp::make_str(w.text));
@@ -138,24 +117,16 @@ extern "C" Janet cfun_ocr_page(int32_t argc, Janet *argv) {
     int page = janet_getinteger(argv, 1);
     const char *lang_c = nullptr;
     Janet cb_val = janet_wrap_nil();
-    if (argc == 3) {
-        lang_c = "eng";
-        cb_val = janet_wrap_function(janet_getfunction(argv, 2));
-    } else {
-        lang_c = janet_getcstring(argv, 2);
-        cb_val = janet_wrap_function(janet_getfunction(argv, 3));
-    }
-
+    if (argc == 3) { lang_c = "eng"; cb_val = janet_wrap_function(janet_getfunction(argv, 2)); }
+    else { lang_c = janet_getcstring(argv, 2); cb_val = janet_wrap_function(janet_getfunction(argv, 3)); }
     return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid);
         if (!buf || !buf->doc) throw std::runtime_error("ocr/page/run: invalid document buffer");
         std::string lang = lang_c ? lang_c : "eng";
         auto doc = buf->doc;
-
         asyncjob::Options<OcrResult> opts;
         opts.emit = asyncjob::Emit::Single;
         opts.job_value = [](const OcrResult &res) { return jhelp::make_str(res.text); };
-
         JobId jid = asyncjob::async_job<OcrResult>(
             "ocr page " + std::to_string(page), cb_val,
             [doc, page, lang](const asyncjob::Ctx &, std::string &err) {
@@ -165,15 +136,12 @@ extern "C" Janet cfun_ocr_page(int32_t argc, Janet *argv) {
                 OcrResult res;
                 if (!doc->render_page_rgba_sync(page, 250.0f, rgba, w, h, pr)) {
                     res.err = "failed rendering page for OCR";
-                } else {
-                    res = run_tesseract_rgba(rgba.data(), w, h, pr, page, lang);
-                }
+                } else { res = run_tesseract_rgba(rgba.data(), w, h, pr, page, lang); }
                 if (!res.ok) err = res.err;
                 return res;
             },
             [](const OcrResult &res, std::string &) { return ocr_result_to_janet(res); },
             opts);
-
         return jhelp::make_id(jid);
     });
 }
@@ -185,7 +153,6 @@ extern "C" Janet cfun_ocr_region(int32_t argc, Janet *argv) {
     Janet bbox_val = argv[2];
     const char *lang_c = (argc == 5) ? janet_getcstring(argv, 3) : "eng";
     Janet cb_val = janet_wrap_function(janet_getfunction(argv, argc == 5 ? 4 : 3));
-
     return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid);
         if (!buf || !buf->doc) throw std::runtime_error("ocr/region/run: invalid document buffer");
@@ -195,24 +162,19 @@ extern "C" Janet cfun_ocr_region(int32_t argc, Janet *argv) {
             throw std::runtime_error("ocr/region/run expects [x0 y0 x1 y1] bbox");
         }
         RectF bbox{
-            static_cast<float>(checked_bbox_coord(coords, 0)),
-            static_cast<float>(checked_bbox_coord(coords, 1)),
-            static_cast<float>(checked_bbox_coord(coords, 2)),
-            static_cast<float>(checked_bbox_coord(coords, 3)),
+            static_cast<float>(checked_bbox_coord(coords, 0)), static_cast<float>(checked_bbox_coord(coords, 1)),
+            static_cast<float>(checked_bbox_coord(coords, 2)), static_cast<float>(checked_bbox_coord(coords, 3)),
         };
         std::string lang = lang_c ? lang_c : "eng";
         uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-
         buf->doc->render_region_async(
             page, bbox, 4.0f, App::instance().worker_pool(),
             [page, bbox, lang, cb_id](GBytes *bytes, int w, int h, std::string err) {
                 if (!bytes) {
                     JanetRoot cb = MainCallbackStore::instance().take(cb_id);
                     if (JanetFunction *fn = cb.as_function()) {
-                        OcrResult r;
-                        r.err = err;
-                        Janet arg = ocr_result_to_janet(r);
-                        JanetVm::instance().pcall(fn, 1, &arg);
+                        OcrResult r; r.err = err;
+                        Janet arg = ocr_result_to_janet(r); JanetVm::instance().pcall(fn, 1, &arg);
                     }
                     return;
                 }
@@ -220,14 +182,12 @@ extern "C" Janet cfun_ocr_region(int32_t argc, Janet *argv) {
                 const auto *raw = static_cast<const uint8_t *>(g_bytes_get_data(bytes, &sz));
                 std::vector<uint8_t> rgba(raw, raw + sz);
                 g_bytes_unref(bytes);
-
                 App::instance().worker_pool().post_background([rgba = std::move(rgba), w, h, bbox, page, lang, cb_id]() {
                     OcrResult res = run_tesseract_rgba(rgba.data(), w, h, bbox, page, lang);
                     WorkerPool::post_main([cb_id, res = std::move(res)]() {
                         JanetRoot cb = MainCallbackStore::instance().take(cb_id);
                         if (JanetFunction *fn = cb.as_function()) {
-                            Janet arg = ocr_result_to_janet(res);
-                            JanetVm::instance().pcall(fn, 1, &arg);
+                            Janet arg = ocr_result_to_janet(res); JanetVm::instance().pcall(fn, 1, &arg);
                         }
                     });
                 });
@@ -243,7 +203,6 @@ extern "C" Janet cfun_ocr_document(int32_t argc, Janet *argv) {
     Janet cb_val = (argc >= 3 && !janet_checktype(argv[2], JANET_NIL))
                        ? janet_wrap_function(janet_getfunction(argv, 2))
                        : janet_wrap_nil();
-
     return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid);
         if (!buf || !buf->doc) throw std::runtime_error("ocr/document/run: invalid document buffer");
@@ -251,10 +210,8 @@ extern "C" Janet cfun_ocr_document(int32_t argc, Janet *argv) {
         auto doc = buf->doc;
         int total = doc->page_count();
         std::string path = doc->path();
-
         asyncjob::Options<std::vector<OcrPageText>> opts;
         opts.emit = asyncjob::Emit::Single;
-
         JobId jid = asyncjob::async_job<std::vector<OcrPageText>>(
             "ocr: " + doc->title(), cb_val,
             [doc, total, lang](const asyncjob::Ctx &ctx, std::string &) {
@@ -265,16 +222,12 @@ extern "C" Janet cfun_ocr_document(int32_t argc, Janet *argv) {
                     RectF pr{};
                     if (doc->render_page_rgba_sync(p, 200.0f, rgba, w, h, pr)) {
                         OcrResult r = run_tesseract_rgba(rgba.data(), w, h, pr, p, lang);
-                        if (r.ok) {
-                            pages_out.push_back(OcrPageText{p, std::move(r.text)});
-                        }
+                        if (r.ok) { pages_out.push_back(OcrPageText{p, std::move(r.text)}); }
                     }
                     double frac = total > 0 ? static_cast<double>(p) / total : 1.0;
                     WorkerPool::post_main([jid = ctx.job, frac]() {
                         JobRegistry::instance().update_progress(jid, frac);
-                        if (Frame *f = App::instance().current_frame()) {
-                            f->set_progress(frac);
-                        }
+                        if (Frame *f = App::instance().current_frame()) { f->set_progress(frac); }
                     });
                 }
                 return pages_out;
@@ -292,20 +245,15 @@ extern "C" Janet cfun_ocr_document(int32_t argc, Janet *argv) {
                         janet_array_push(params, jhelp::make_str(pt.text));
                         if (!Database::instance().exec(
                                 "INSERT INTO ocr_pages_fts(doc_path, page, text) VALUES(?1, ?2, ?3);",
-                                janet_wrap_array(params), nullptr, nullptr, db_err)) {
-                            stored = false;
-                            break;
-                        }
+                                janet_wrap_array(params), nullptr, nullptr, db_err)) { stored = false; break; }
                     }
                 }
                 if (!stored) {
-                    err = db_err.empty() ? "failed to store OCR pages in database" : db_err;
-                    return janet_wrap_nil();
+                    err = db_err.empty() ? "failed to store OCR pages in database" : db_err; return janet_wrap_nil();
                 }
                 return janet_wrap_number(static_cast<double>(pages_out.size()));
             },
             opts);
-
         return jhelp::make_id(jid);
     });
 }
@@ -315,30 +263,22 @@ extern "C" Janet cfun_ocr_file(int32_t argc, Janet *argv) {
     const char *path_c = janet_getcstring(argv, 0);
     const char *lang_c = "eng";
     Janet cb_val = janet_wrap_nil();
-    if (argc == 2) {
-        cb_val = janet_wrap_function(janet_getfunction(argv, 1));
-    } else {
-        lang_c = janet_getcstring(argv, 1);
-        cb_val = janet_wrap_function(janet_getfunction(argv, 2));
-    }
-
+    if (argc == 2) { cb_val = janet_wrap_function(janet_getfunction(argv, 1)); }
+    else { lang_c = janet_getcstring(argv, 1); cb_val = janet_wrap_function(janet_getfunction(argv, 2)); }
     return jhelp::safe_cfun([&]() -> Janet {
         std::string path = path_c ? path_c : "";
         std::string lang = lang_c ? lang_c : "eng";
-
         asyncjob::Options<OcrResult> opts;
         opts.emit = asyncjob::Emit::Single;
         opts.job_value = [](const OcrResult &res) { return jhelp::make_str(res.text); };
         opts.before_complete = [](JobId jid, const OcrResult &, const std::string &err) {
             if (err.empty()) JobRegistry::instance().update_progress(jid, 1.0);
         };
-
         JobId jid = asyncjob::async_job<OcrResult>(
             "ocr file: " + path, cb_val,
             [path, lang](const asyncjob::Ctx &, std::string &err) {
                 OcrResult res;
                 res.page = 0; // file mode has no document page
-
                 PIX *pix = pixRead(path.c_str());
                 if (!pix) {
                     res.err = "ocr/file/run: failed to decode image: " + path;
@@ -347,18 +287,16 @@ extern "C" Janet cfun_ocr_file(int32_t argc, Janet *argv) {
                     const int h = pixGetHeight(pix);
                     constexpr int kMaxDim = 16384;
                     constexpr size_t kMaxBytes = 512ULL * 1024 * 1024;
-                    if (w <= 0 || h <= 0) {
-                        res.err = "ocr/file/run: invalid image dimensions";
-                    } else if (w > kMaxDim || h > kMaxDim ||
-                               static_cast<size_t>(w) * static_cast<size_t>(h) > kMaxBytes / 4) {
+                    if (w <= 0 || h <= 0) { res.err = "ocr/file/run: invalid image dimensions"; }
+                    else if (w > kMaxDim || h > kMaxDim ||
+                             static_cast<size_t>(w) * static_cast<size_t>(h) > kMaxBytes / 4) {
                         res.err = "ocr/file/run: image too large";
                     } else {
                         // Normalize any depth (gray, palette, 1bpp) to 32bpp so the
                         // pixel word is 0xRRGGBB before extracting RGBA bytes.
                         PIX *pix32 = pixConvertTo32(pix);
-                        if (!pix32) {
-                            res.err = "ocr/file/run: failed to convert image to RGBA";
-                        } else {
+                        if (!pix32) { res.err = "ocr/file/run: failed to convert image to RGBA"; }
+                        else {
                             std::vector<uint8_t> rgba(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
                             for (int y = 0; y < h; ++y) {
                                 for (int x = 0; x < w; ++x) {
@@ -384,7 +322,6 @@ extern "C" Janet cfun_ocr_file(int32_t argc, Janet *argv) {
             },
             [](const OcrResult &res, std::string &) { return ocr_result_to_janet(res); },
             opts);
-
         return jhelp::make_id(jid);
     });
 }

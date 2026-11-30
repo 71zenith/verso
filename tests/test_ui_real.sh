@@ -9,104 +9,22 @@
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="$ROOT_DIR/build/verso"
-FIXTURES="$ROOT_DIR/build/test_fixtures"
-WT="/nix/store/zv6mn1i94bpv08ba5038j28rmyk01isy-wtype-0.5/bin/wtype"
-IMPORT_BIN="/run/current-system/sw/bin/import"
+UI_TMP_TEMPLATE=/tmp/verso-ui-real-XXXXXX
+UI_KEEP_TAG=verso-ui-real
+UI_DAEMON_RETRY_MSG='daemon startup transient (rebuild/runtime edit); retrying launch (@ATTEMPT@)'
+UI_IMPORT_OK_MSG='import -window root available (secondary root captures enabled)'
+UI_IMPORT_FAIL_MSG='import -window root unavailable on this compositor; using test/frame/screenshot for pixel-accurate GTK window captures'
+# shellcheck source=tests/ui_harness_common.sh
+. "$ROOT_DIR/tests/ui_harness_common.sh"
 
-TMP_ROOT="$(mktemp -d /tmp/verso-ui-real-XXXXXX)"
-SOCK="$TMP_ROOT/verso.sock"
-DB="$TMP_ROOT/verso.db"
-SHOT_DIR="$TMP_ROOT/shots"
-export XDG_CONFIG_HOME="$TMP_ROOT/cfg"
-export XDG_CACHE_HOME="$TMP_ROOT/cache"
-export XDG_DATA_HOME="$TMP_ROOT/data"
-mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$SHOT_DIR"
-
-export VERSO_DB_PATH="$DB"
-export VERSO_RUNTIME_DIR="$ROOT_DIR/runtime"
-export VERSO_TEST_MODE=1
-export VERSO_NO_AUTO_DOWNLOAD=1
-export VERSO_AUDIO_NULL=1
-export USER="${USER:-reader}"
-
-DAEMON_PID=""
 APP_WID=""
-ORIG_FOCUS_ID=""
-FAILED=0
-SHOT_COUNT=0
-KEY_COUNT=0
-ROOT_IMPORT_OK=0
-
-fail() {
-    echo "FAIL: $*" >&2
-    FAILED=1
-    exit 1
-}
-
-note() { echo "[INFO] $*"; }
-keyseq() { echo "[KEYSEQ] $*"; }
-
-cleanup() {
-    set +e
-    if [[ -n "$SOCK" ]]; then
-        "$BIN" --client --socket "$SOCK" -e '(ipc/daemon/quit)' >/dev/null 2>&1
-    fi
-    sleep 0.2
-    if [[ -n "$DAEMON_PID" ]]; then
-        kill -TERM "$DAEMON_PID" 2>/dev/null
-        for _ in $(seq 1 40); do kill -0 "$DAEMON_PID" 2>/dev/null || break; sleep 0.05; done
-        kill -9 "$DAEMON_PID" 2>/dev/null
-        wait "$DAEMON_PID" 2>/dev/null
-    fi
-    pkill -9 -f -- "--daemon-child --socket $SOCK" 2>/dev/null
-    if command -v niri >/dev/null 2>&1 && [[ -n "$ORIG_FOCUS_ID" ]]; then
-        niri msg action focus-window --id "$ORIG_FOCUS_ID" >/dev/null 2>&1
-    fi
-    # Keep evidence on failure, but still remove the working temp directory.
-    if [[ "$FAILED" -eq 1 ]]; then
-        KEEP="/tmp/opencode/verso-ui-real-FAIL-$(date +%Y%m%d-%H%M%S)"
-        mkdir -p "$KEEP/shots" 2>/dev/null
-        cp -a "$SHOT_DIR"/. "$KEEP/shots/" 2>/dev/null
-        cp "$TMP_ROOT/daemon.out" "$TMP_ROOT/daemon.err" "$KEEP/" 2>/dev/null
-        echo "FAIL ARTIFACTS: $KEEP" >&2
-    fi
-    rm -rf "$TMP_ROOT"
-}
-trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
 
-ev() {
-    local out rc
-    out=$("$BIN" --client --socket "$SOCK" -e "$1" 2>&1)
-    rc=$?
-    if [[ $rc -ne 0 ]] || grep -qE '^(ERROR:|verso:)' <<<"$out"; then
-        fail "IPC eval failed: $1 => $out"
-    fi
-    printf '%s' "$out"
-}
-
-# Raw eval for polling: transient errors are not fatal while waiting.
-raw_ev() { "$BIN" --client --socket "$SOCK" -e "$1" 2>/dev/null; }
-
-assert_true() {
-    local out
-    out=$(ev "$1")
-    [[ "$out" == "true" ]] || fail "assertion failed: ${2:-$1} (got: $out)"
-}
-
-wait_state() {
-    local expr="$1" label="${2:-$1}" out=""
-    for _ in $(seq 1 120); do
-        out=$(raw_ev "$expr") || true
-        [[ "$out" == "true" ]] && return 0
-        sleep 0.05
-    done
-    fail "wait_state timed out: $label [expr: $expr] (last: $out)"
-}
+# ev/raw_ev/assert_true/wait_state/assert_alive/focused_id/snap/assert_diff,
+# the daemon startup and the cleanup trap live in ui_harness_common.sh.
 
 window_id() {
     local pid_arg="${1:-$DAEMON_PID}"
@@ -149,26 +67,6 @@ except Exception: print("")' 2>/dev/null)
     fail "verso window $wid did not take keyboard focus (got $got)"
 }
 
-focused_id() {
-    local id
-    id=$(niri msg --json focused-window 2>/dev/null | python3 -c '
-import json, sys
-try: print(json.load(sys.stdin).get("id", ""))
-except Exception: print("")' 2>/dev/null)
-    if [[ -n "$id" ]]; then
-        printf '%s' "$id"
-        return
-    fi
-    # focused-window can transiently return "null"/no JSON under rapid niri
-    # queries; the window list carries the same is_focused bit.
-    niri msg --json windows 2>/dev/null | python3 -c '
-import json, sys
-try:
-    print(next((str(w["id"]) for w in json.load(sys.stdin) if w.get("is_focused")), ""))
-except Exception:
-    print("")' 2>/dev/null
-}
-
 # Settle focus before every injected key. Another wtype harness on the same
 # compositor can steal focus between calls, so verify the actual focused id
 # (not just that focus-window returned) and retry with a short settle delay.
@@ -182,15 +80,7 @@ settle_focus() {
         # Do not fight a competing real-input harness: pause until its window
         # disappears, then focus ours. Titles are irrelevant here; only the
         # daemon pid distinguishes "our" window.
-        other=$(niri msg --json windows 2>/dev/null | python3 -c '
-import json, sys
-try:
-    ws = json.load(sys.stdin)
-except Exception:
-    print(0); sys.exit(0)
-pid = int(sys.argv[1]) if len(sys.argv) > 1 and str(sys.argv[1]).isdigit() else -1
-print(sum(1 for w in ws if w.get("app_id") == "org.verso.Daemon" and w.get("pid") != pid))
-' "$DAEMON_PID" 2>/dev/null)
+        other=$(niri_other_verso_count "$DAEMON_PID")
         [[ "${other:-0}" -eq 0 ]] || { sleep 0.25; continue; }
         # Do not fight another in-flight wtype burst: wait for it to finish.
         for _ in $(seq 1 40); do
@@ -217,17 +107,10 @@ fast_focus() { settle_focus; }
 # injected, re-focus and resend (up to 3 attempts) so real input is not silently
 # lost in a shared compositor.
 send_one_key() {
-    local tok="$1" k attempt got
+    local tok="$1" attempt got
     for attempt in $(seq 1 10); do
         settle_focus
-        if [[ "$tok" == shift+* ]]; then
-            k="${tok#shift+}"
-            "$WT" -- "$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]')" || fail "wtype failed for $tok"
-        elif [[ "$tok" =~ ^[A-Z]$ ]]; then
-            "$WT" -- "$tok" || fail "wtype failed for $tok"
-        else
-            "$WT" -k "$tok" || fail "wtype failed for $tok"
-        fi
+        inject_key_token "$tok" || fail "wtype failed for $tok"
         sleep 0.1
         got=$(focused_id)
         if [[ -z "$APP_WID" || "$got" == "$APP_WID" ]]; then
@@ -291,39 +174,6 @@ type_text() {
     fail "could not keep focus while typing '$1'"
 }
 
-snap() {
-    local name="$1"
-    local path="$SHOT_DIR/$name.png"
-    local ok dims w h std
-    for _ in $(seq 1 8); do
-        ok=$(ev "(test/frame/screenshot (frame/window/current) \"$path\")") || true
-        [[ "$ok" == "true" ]] && break
-        sleep 0.2
-    done
-    [[ "$ok" == "true" ]] || fail "screenshot failed for $name: $ok"
-    [[ -s "$path" ]] || fail "empty screenshot file for $name"
-    dims=$(identify -format '%wx%h' "$path" 2>/dev/null) || fail "identify failed for $name"
-    w=${dims%x*}; h=${dims#*x}
-    (( w > 0 && h > 0 )) || fail "bad screenshot dimensions for $name: $dims"
-    std=$(magick "$path" -format '%[fx:standard_deviation]' info: 2>/dev/null || echo 0)
-    awk -v s="$std" 'BEGIN { exit !(s + 0 > 0.0005) }' || fail "blank screenshot for $name (stddev=$std)"
-    SHOT_COUNT=$((SHOT_COUNT + 1))
-    if [[ "$ROOT_IMPORT_OK" -eq 1 ]]; then
-        timeout 3 env DISPLAY=:0 "$IMPORT_BIN" -window root "$SHOT_DIR/root-$name.png" >/dev/null 2>&1 || true
-    fi
-    note "SHOT $name ${w}x${h} stddev=$std"
-}
-
-# Pixel-level proof that an input changed the rendered frame.
-assert_diff() {
-    local a="$1" b="$2" min="$3" label="$4" out n
-    out=$(magick compare -metric AE "$SHOT_DIR/$a.png" "$SHOT_DIR/$b.png" null: 2>&1) || true
-    n=${out%% *}
-    awk -v n="$n" -v m="$min" 'BEGIN { exit !(n + 0 >= m + 0) }' \
-        || fail "$label: only $n pixels differ (expected >= $min)"
-    note "DIFF $label: $n pixels"
-}
-
 # ---------------------------------------------------------------------------
 # preflight + startup
 # ---------------------------------------------------------------------------
@@ -338,52 +188,11 @@ for _ in $(seq 1 120); do
 done
 [[ -x "$BIN" ]] || fail "verso binary not executable: $BIN"
 
-ORIG_FOCUS_ID=$(niri msg --json focused-window 2>/dev/null | python3 -c '
-import json, sys
-try: print(json.load(sys.stdin).get("id", ""))
-except Exception: print("")' 2>/dev/null)
-
-# `import -window root` requires an X11 root with the Wayland client composited;
-# on xwayland-satellite it cannot see native GTK windows. Probe once; the
-# precise per-frame screenshot always comes from test/frame/screenshot.
-if timeout 3 env DISPLAY=:0 "$IMPORT_BIN" -window root "$SHOT_DIR/import-probe.png" >/dev/null 2>&1 \
-   && [[ -s "$SHOT_DIR/import-probe.png" ]]; then
-    ROOT_IMPORT_OK=1
-    note "import -window root available (secondary root captures enabled)"
-else
-    note "import -window root unavailable on this compositor; using test/frame/screenshot for pixel-accurate GTK window captures"
-fi
-
-ready=0
-for attempt in $(seq 1 60); do
-    setsid "$BIN" --daemon-child --socket "$SOCK" >"$TMP_ROOT/daemon.out" 2>"$TMP_ROOT/daemon.err" < /dev/null &
-    DAEMON_PID=$!
-    for _ in $(seq 1 100); do
-        if ! kill -0 "$DAEMON_PID" 2>/dev/null; then break; fi
-        if [[ "$(raw_ev true)" == "true" ]]; then ready=1; break; fi
-        sleep 0.05
-    done
-    [[ "$ready" -eq 1 ]] && break
-    if grep -qE 'Text file busy|Permission denied|janet error|parse error|compile error|unknown symbol' "$TMP_ROOT/daemon.err" 2>/dev/null; then
-        note "daemon startup transient (rebuild/runtime edit); retrying launch ($attempt)"
-        DAEMON_PID=""
-        sleep 1
-        continue
-    fi
-    break
-done
-if [[ "$ready" -ne 1 ]]; then
-    echo "--- daemon.err ---" >&2; tail -40 "$TMP_ROOT/daemon.err" >&2
-    fail "daemon did not become ready"
-fi
-DAEMON_PID=$(pgrep -f -- "--daemon-child --socket $SOCK" | head -1)
-[[ -n "$DAEMON_PID" ]] || fail "cannot locate --daemon-child process"
+probe_root_import
+start_ui_daemon
 
 ev '(ipc/open-default)' >/dev/null
-for _ in $(seq 1 120); do
-    [[ -n "$(window_id)" ]] && break
-    sleep 0.05
-done
+wait_for_app_window
 focus_app
 note "Daemon PID=$DAEMON_PID window=$(window_id) socket=$SOCK"
 
@@ -407,6 +216,10 @@ DOC_BID=$(ev "(do
 assert_true "(> (get (doc/state/info $DOC_BID) :pages) 1)" "sample.pdf has multiple pages"
 wait_state "(= (get (doc/state/info $DOC_BID) :page) 1)" "document starts on page 1"
 snap doc_01_initial
+
+# Re-focus after IPC document setup: opening the buffer can change which pane
+# holds keyboard focus, and wtype keys must reach the document pane.
+focus_app
 
 y0=$(ev "(get (doc/state/info $DOC_BID) :y-offset)")
 keyseq "j j j (doc scroll down)"

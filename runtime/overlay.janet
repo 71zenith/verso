@@ -22,8 +22,7 @@
         (overlay/entry/text-set value)
         (when (and (> delta 0)
                    (= (get (history/cursor :overlay) :index (length items)) (length items)))
-          (when-let [draft (history/draft :overlay)]
-            (overlay/entry/text-set draft))))
+          (when-let [draft (history/draft :overlay)] (overlay/entry/text-set draft))))
       true)))
 
 (defn overlay/history/prev [] (overlay/history-move -1))
@@ -38,10 +37,7 @@
                (or (nil? consumed) (false? consumed))
                (not (or (nil? forward) (false? forward))))})
 
-(defn- printable? [k]
-  (or (= k "SPC")
-      (and (string? k) (= (length k) 1) (>= (k 0) 32))))
-
+(defn- printable? [k] (or (= k "SPC") (and (string? k) (= (length k) 1) (>= (k 0) 32))))
 (defn- text-input [ctx]
   (def k (or (get ctx :key) ""))
   (if (printable? k)
@@ -58,9 +54,7 @@
                       (selection/move :overlay (+ n (or (selection/cursor :overlay) 0)))
                       (ov-result true)))
 (defn- ov-activate [_ctx] (overlay/selection/activate) (selection/clear :overlay) (ov-result true))
-
-(defn- ov-count []
-  (or (get (overlay/state/get) :count) 0))
+(defn- ov-count [] (or (get (overlay/state/get) :count) 0))
 
 # ---------- eval-mode helpers ----------
 
@@ -130,11 +124,9 @@
 
 # ---------- dispatcher entry point used by input.janet ----------
 
-(defn input/overlay-handler
-  "Resolve an overlay key through `overlay/keymaps` for the overlay mode in ctx."
+(defn input/overlay-handler "Resolve an overlay key through `overlay/keymaps` for the overlay mode in ctx."
   [ctx]
-  (def mode (or (get ctx :overlay-mode)
-                (when (overlay/state/open?) (get (overlay/state/get) :mode))))
+  (def mode (or (get ctx :overlay-mode) (when (overlay/state/open?) (get (overlay/state/get) :mode))))
   (def kmap (or (get overlay/keymaps mode) (get overlay/keymaps :picker)))
   (def action (or (get kmap (get ctx :key)) (get kmap :any)))
   (if action
@@ -154,7 +146,6 @@
         # ESC/C-g always dismiss an open completion popup first (REPL suggestions).
         (and (completion/visible?) (or (= key "ESC") (= key "C-g")))
         (do (completion/hide) true)
-
         # Passthrough: ESC/C-g dismiss a visible popover, otherwise an open
         # overlay; if nothing was dismissed, REPL insert-mode gets the key.
         (and (not capture?) (or (= key "ESC") (= key "C-g")))
@@ -162,10 +153,8 @@
           pop? (do (ui/popover/hide) true)
           ov? (do (overlay/session/close) true)
           :else false)
-
         # Capture mode: q/ESC/C-g dismiss a visible popover; otherwise let
         # input/handle handle mode/prefix cancellation as usual.
         (and capture? pop? (or (= key "ESC") (= key "C-g") (= key "q")))
         (do (ui/popover/hide) true)
-
         :else false))))

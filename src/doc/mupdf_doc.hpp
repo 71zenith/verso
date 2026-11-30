@@ -16,7 +16,6 @@
 #include <vector>
 
 namespace lr {
-
 class MuPdfGlobal {
 public:
     static MuPdfGlobal &instance();
@@ -235,5 +234,4 @@ private:
     // Main-thread-only; protected against stale completions by its epoch.
     TileCache tiles_{kMaxTileBytes};
 };
-
 } // namespace lr

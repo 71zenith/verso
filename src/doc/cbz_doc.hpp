@@ -9,7 +9,6 @@
 #include <vector>
 
 namespace lr {
-
 struct CbzPageEntry {
     std::string archive_name;
     uint64_t zip_index = 0;
@@ -68,5 +67,4 @@ private:
     // Main-thread only; protected against stale completions by its epoch.
     TileCache tiles_{kMaxTileBytes};
 };
-
 } // namespace lr

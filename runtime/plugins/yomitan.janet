@@ -12,19 +12,14 @@
 (def yomitan/lookup-cache @{})
 (defn yomitan/preload
 "Collect Yomitan table counts at startup with a single query. The tables are
-registered at import time, so they always exist here."
-[&opt callback]
-(def started (os/clock)) (var dicts 0) (var terms 0)
-(try (when-let [row (first (db/sql/query
+registered at import time, so they always exist here." [&opt callback]
+(def started (os/clock)) (var dicts 0) (var terms 0) (try (when-let [row (first (db/sql/query
   "SELECT (SELECT COUNT(*) FROM yomitan_dicts) AS dicts,
-          (SELECT COUNT(*) FROM yomitan_terms) AS terms;"))]
-  (set dicts (or (get row :dicts) 0))
-  (set terms (or (get row :terms) 0)))
-  ([_ _] nil))
+          (SELECT COUNT(*) FROM yomitan_terms) AS terms;"))] (set dicts (or (get row :dicts) 0))
+  (set terms (or (get row :terms) 0))) ([_ _] nil))
 (def result @{:dicts dicts :terms terms :elapsed-ms (math/round (* 1000 (- (os/clock) started)))})
 (when callback (callback result)) result)
-(defn yomitan/invalidate-cache [] (table/clear yomitan/lookup-cache)
-(set yomitan/internal-has-meta nil))
+(defn yomitan/invalidate-cache [] (table/clear yomitan/lookup-cache) (set yomitan/internal-has-meta nil))
 (hook/add :on-word-hover :yomitan-track-hover (fn [buf-id word bbox]
 (set yomitan/last-hover @{:buf-id buf-id :word word :bbox bbox})) {:priority 75})
 (storage/register-schema :yomitan
@@ -44,8 +39,7 @@ registered at import time, so they always exist here."
          rules TEXT DEFAULT '',
          score INTEGER DEFAULT 0,
          glossary TEXT NOT NULL
-       );"
-  "CREATE INDEX IF NOT EXISTS idx_yt_expr ON yomitan_terms(expression);"
+       );" "CREATE INDEX IF NOT EXISTS idx_yt_expr ON yomitan_terms(expression);"
   "CREATE INDEX IF NOT EXISTS idx_yt_expr_lo ON yomitan_terms(LOWER(expression));"
   "CREATE INDEX IF NOT EXISTS idx_yt_read ON yomitan_terms(reading);"
   "CREATE INDEX IF NOT EXISTS idx_yt_read_lo ON yomitan_terms(LOWER(reading));"
@@ -55,8 +49,7 @@ registered at import time, so they always exist here."
          expression TEXT NOT NULL,
          mode TEXT NOT NULL,
          data TEXT NOT NULL
-       );"
-  "CREATE INDEX IF NOT EXISTS idx_ym_expr ON yomitan_meta(expression);"
+       );" "CREATE INDEX IF NOT EXISTS idx_ym_expr ON yomitan_meta(expression);"
   "CREATE TABLE IF NOT EXISTS yomitan_auto_state (
          dict_id TEXT PRIMARY KEY,
          url TEXT NOT NULL,
@@ -88,8 +81,7 @@ registered at import time, so they always exist here."
 (def no-env? (not (empty? (or (os/getenv "VERSO_NO_AUTO_DOWNLOAD") "")))) (cond
 (and (not force) (or no-env? (not (true? (get-opt :yomitan/auto-download true)))))
 (do (when on-all-done (on-all-done :skipped)) :skipped) yomitan/auto-running
-(do (when on-all-done (on-all-done :busy)) :busy) true
-(let [specs (or (get-opt :yomitan/default-dicts) @[])
+(do (when on-all-done (on-all-done :busy)) :busy) true (let [specs (or (get-opt :yomitan/default-dicts) @[])
 pending (filter (fn [s] (and (or force (not (dict-installed? (s :id))))
 (s :url) (not (empty? (s :url))))) specs)] (if (empty? pending)
 (do (when on-all-done (on-all-done @[])) @[]) (do (set yomitan/auto-running true) (def results @[])
@@ -105,8 +97,7 @@ dir (util/expand-home (get-opt :yomitan/dict-dir)) zpath (string dir "/" fnm)] (
                            VALUES(?1, ?2, ?3, ?4, ?5)
                            ON CONFLICT(dict_id) DO UPDATE SET
                              url=excluded.url, zip_path=excluded.zip_path, title=excluded.title, installed_at=excluded.installed_at;"
-@[did (spec :url) zpath ttl (os/time)])
-(array/push results @{:id did :title ttl :terms (get imp :terms 0)})
+@[did (spec :url) zpath ttl (os/time)]) (array/push results @{:id did :title ttl :terms (get imp :terms 0)})
 (ui/notification/send :info (string/format "Yomitan ready: %s (%d terms)" ttl (get imp :terms 0))
 {:timeout-ms 2500}))) (step-fn (+ idx 1))) (def st (try (os/stat zpath) ([_ _] nil)))
 (if (and st (= (st :mode) :file) (> (or (st :size) 0) 0)) (do
@@ -156,10 +147,8 @@ dir (util/expand-home (get-opt :yomitan/dict-dir)) zpath (string dir "/" fnm)] (
 (let [lo (string/ascii-lower s)] (add-c s) (add-c lo)
 (when (and (> (length lo) 4) (string/has-suffix? "ies" lo))
 (add-c (string (string/slice lo 0 (- (length lo) 3)) "y")))
-(when (and (> (length lo) 3) (string/has-suffix? "es" lo))
-(add-c (string/slice lo 0 (- (length lo) 2))))
-(when (and (> (length lo) 2) (string/has-suffix? "s" lo))
-(add-c (string/slice lo 0 (- (length lo) 1))))
+(when (and (> (length lo) 3) (string/has-suffix? "es" lo)) (add-c (string/slice lo 0 (- (length lo) 2))))
+(when (and (> (length lo) 2) (string/has-suffix? "s" lo)) (add-c (string/slice lo 0 (- (length lo) 1))))
 (when (and (> (length lo) 3) (string/has-suffix? "ed" lo))
 (add-c (string/slice lo 0 (- (length lo) 2))) (add-c (string/slice lo 0 (- (length lo) 1)))
 (add-c (string (string/slice lo 0 (- (length lo) 2)) "e")))
@@ -170,10 +159,8 @@ dir (util/expand-home (get-opt :yomitan/dict-dir)) zpath (string dir "/" fnm)] (
 (defn- yomitan/has-meta? [] (when (nil? yomitan/internal-has-meta)
 (def r (db/sql/query "SELECT 1 FROM yomitan_meta LIMIT 1;"))
 (set yomitan/internal-has-meta (> (length r) 0))) yomitan/internal-has-meta)
-(defn- format-glossary-block [raw-gloss pal]
-(def lines (string/split "\n" (string/trim (or raw-gloss ""))))
-(def clean (filter |(not (empty? (string/trim $))) lines)) (cond (empty? clean) ""
-(= (length clean) 1)
+(defn- format-glossary-block [raw-gloss pal] (def lines (string/split "\n" (string/trim (or raw-gloss ""))))
+(def clean (filter |(not (empty? (string/trim $))) lines)) (cond (empty? clean) "" (= (length clean) 1)
 (string "<span foreground=\"" (pal :base05) "\">" (util/pango-escape (clean 0)) "</span>") true
 (string/join (seq [i :range [0 (length clean)]]
 (string "<span foreground=\"" (pal :base04) "\">" (+ i 1) ".</span> "
@@ -181,8 +168,7 @@ dir (util/expand-home (get-opt :yomitan/dict-dir)) zpath (string dir "/" fnm)] (
 (defn- render-yomitan-popover [buf-id bbox page results max-res pal]
 (def info (doc/state/info buf-id)) (def p (or page (when info (info :page)) 1)) (def blocks @[])
 (def dim (fn [s] (string "<span foreground=\"" (pal :base04) "\">" (util/pango-escape s) "</span>")))
-(each r (array/slice results 0 (min max-res (length results)))
-(def rd (if (empty? (or (r :reading) "")) ""
+(each r (array/slice results 0 (min max-res (length results))) (def rd (if (empty? (or (r :reading) "")) ""
 (string "  <span foreground=\"" (pal :base07) "\">[" (util/pango-escape (r :reading)) "]</span>")))
 (def tg (if (empty? (or (r :tags) "")) ""
 (string "  <span foreground=\"" (pal :base09) "\" size=\"smaller\">" (util/pango-escape (r :tags)) "</span>")))

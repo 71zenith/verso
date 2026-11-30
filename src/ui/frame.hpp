@@ -19,6 +19,13 @@ std::string normalize_key_event(guint keyval, GdkModifierType state);
 std::string normalize_overlay_key_event(guint keyval, GdkModifierType state);
 bool parse_key_str(const std::string &key_str, guint &keyval_out, GdkModifierType &state_out);
 
+// Pack already-wrapped Janet values and dispatch a VM global in one step.
+// Shared by UI views so call sites don't repeat the argv/JanetVm boilerplate.
+template <typename... Args> bool call_vm_global(const char *name, Janet *out, Args... args) {
+  Janet argv[] = {args...};
+  return JanetVm::instance().call_global(name, static_cast<int32_t>(sizeof...(args)), argv, out);
+}
+
 struct SidebarItem {
     std::string title;
     int page = 1;
@@ -45,12 +52,7 @@ struct AudioBarState {
 
 class Frame {
 public:
-    Frame(FrameId id,
-          GtkApplication *app,
-          const std::string &title,
-          int width,
-          int height,
-          BufId initial_buf,
+    Frame(FrameId id, GtkApplication *app, const std::string &title, int width, int height, BufId initial_buf,
           PaneId initial_pane);
     ~Frame();
 
@@ -81,7 +83,8 @@ public:
 
     void set_modeline_visible(bool visible);
     bool is_modeline_visible() const { return modeline_visible_; }
-    void set_modeline(const std::string &left, const std::string &center, const std::string &right, bool is_markup = false);
+    void set_modeline(const std::string &left, const std::string &center,
+                      const std::string &right, bool is_markup = false);
 
     void set_sidebar(const std::string &mode, const std::vector<SidebarItem> &items, int active_idx = -1);
     void set_sidebar_width(int px);
@@ -153,7 +156,8 @@ public:
     bool is_closing() const { return closing_ || destroying_; }
 
 private:
-    void build_ui(GtkApplication *app, const std::string &title, int width, int height, BufId initial_buf, PaneId initial_pane);
+    void build_ui(GtkApplication *app, const std::string &title, int width, int height,
+                  BufId initial_buf, PaneId initial_pane);
     void schedule_destroy_notification();
     void update_completion_completions();
     bool update_completion_doc_popup(int idx);
@@ -175,17 +179,21 @@ private:
     static void draw_audio_seekbar(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user_data);
     static void on_audio_seek_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
     static void on_audio_seek_drag_begin(GtkGestureDrag *gesture, double start_x, double start_y, gpointer user_data);
-    static void on_audio_seek_drag_update(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data);
+    static void on_audio_seek_drag_update(GtkGestureDrag *gesture, double offset_x,
+                                          double offset_y, gpointer user_data);
     static void on_audio_seek_drag_end(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data);
     static void on_audio_btn_clicked(GtkButton *btn, gpointer user_data);
-    static gboolean get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widget, GdkRectangle *alloc, gpointer user_data);
+    static gboolean get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widget,
+                                               GdkRectangle *alloc, gpointer user_data);
     struct OverlayRect { int x = 0, y = 0, w = 0, h = 0; };
     static OverlayRect completion_anchor_rect(GtkWidget *overlay, GtkWidget *popup, GtkWidget *entry);
     static gboolean on_close_request(GtkWindow *win, gpointer user_data);
     static void on_window_destroy(GtkWidget *widget, gpointer user_data);
     static void on_is_active_notify(GObject *obj, GParamSpec *pspec, gpointer user_data);
     static void on_window_size_notify(GObject *obj, GParamSpec *pspec, gpointer user_data);
-    static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer user_data);
+    static gboolean on_key_pressed(GtkEventControllerKey *ctrl, guint keyval,
+                                   guint keycode, GdkModifierType state,
+                                   gpointer user_data);
     static void on_right_click_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
     static void on_sidebar_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
     static void on_completion_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);

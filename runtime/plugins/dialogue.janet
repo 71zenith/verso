@@ -48,10 +48,8 @@
 (ui/notification/send :info (if on "Dialogue highlight ON" "Dialogue highlight OFF") {:timeout-ms 1500}))
 (ui/notification/send :warn "Dialogue highlight works only in document buffers"))))
 (hook/add :on-page-turn :dialogue-page (fn [buf-id page]
-(when (mode/active? buf-id :dialogue-highlight-mode) (dialogue/refresh buf-id page)))
-{:priority 65})
+(when (mode/active? buf-id :dialogue-highlight-mode) (dialogue/refresh buf-id page))) {:priority 65})
 (hook/add :on-doc-open :dialogue-open (fn [buf-id _path]
 (when (mode/active? buf-id :dialogue-highlight-mode) (dialogue/refresh buf-id))) {:priority 65})
 (hook/add :on-opt-change :dialogue-opt (fn [k _v]
-(when (or (= k :dialogue/quote-pairs) (= k :dialogue/dim-narration)) (dialogue/refresh)))
-{:priority 65})
+(when (or (= k :dialogue/quote-pairs) (= k :dialogue/dim-narration)) (dialogue/refresh))) {:priority 65})

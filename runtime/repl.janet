@@ -19,12 +19,8 @@
 # stores history any more — history.janet owns that state.
 (def repl/history/text-cfun repl/history/text)
 (def repl/history/clear-cfun repl/history/clear)
-
 (defn repl/status [] @{:exit repl/last-exit})
-
-(defn repl/set-env [env]
-  (set repl/root-env env))
-
+(defn repl/set-env [env] (set repl/root-env env))
 (defn repl/load-history [&opt limit]
   (def lim (max 1 (or limit 500)))
   (map |(get $ :item_key) (history/recent :repl lim)))
@@ -33,8 +29,7 @@
   (def c (string/trim (string (or cmd ""))))
   (unless (empty? c)
     (def last-cmd (get (first (history/recent :repl 1)) :item_key))
-    (when (not= last-cmd c)
-      (history/push :repl c))
+    (when (not= last-cmd c) (history/push :repl c))
     # H2: direct entry activation (src/ui/frame.cpp calls this) used to push
     # without moving the history cursor. After walking back with k and then
     # submitting from the GTK entry, the cursor stayed at the old index and
@@ -66,8 +61,7 @@
       (repl/entry-text-set value fid)
       # At the draft end, stepping forward again restores the saved draft.
       (when (and (> delta 0) (= (get (history/cursor :repl) :index total) total))
-        (when-let [draft (history/draft :repl)]
-          (repl/entry-text-set draft fid)))))
+        (when-let [draft (history/draft :repl)] (repl/entry-text-set draft fid)))))
   true)
 
 (defn repl/history/text [&opt fid]
@@ -107,15 +101,9 @@
     (string? c) c
     (pal :base05)))
 
-(defn- ensure-nl [s]
-  (if (or (empty? s) (string/has-suffix? "\n" s)) s (string s "\n")))
-
-(defn- target-frame [fid]
-  (or fid (frame/window/current)))
-
-(defn repl/color
-  "Print styled line in the REPL buffer using a palette keyword or hex color."
-  [col & args]
+(defn- ensure-nl [s] (if (or (empty? s) (string/has-suffix? "\n" s)) s (string s "\n")))
+(defn- target-frame [fid] (or fid (frame/window/current)))
+(defn repl/color "Print styled line in the REPL buffer using a palette keyword or hex color." [col & args]
   (when-let [fid (frame/window/current)]
     (def pal (theme/palette))
     (def fg (resolve-color col pal))
@@ -123,33 +111,22 @@
     (repl/output/markup-append fid (string "<span foreground=\"" (util/pango-escape fg) "\">" (util/pango-escape txt) "</span>"))
     txt))
 
-(defn repl/print
-  "Print formatted text (no trailing newline required) directly into REPL output."
-  [& args]
+(defn repl/print "Print formatted text (no trailing newline required) directly into REPL output." [& args]
   (def txt (string/join (map string args) " "))
-  (when-let [fid (frame/window/current)]
-    (repl/output/append fid txt))
+  (when-let [fid (frame/window/current)] (repl/output/append fid txt))
   nil)
 
-(defn repl/println
-  "Print line to REPL output followed by a newline."
-  [& args]
+(defn repl/println "Print line to REPL output followed by a newline." [& args]
   (def txt (string (string/join (map string args) " ") "\n"))
-  (when-let [fid (frame/window/current)]
-    (repl/output/append fid txt))
+  (when-let [fid (frame/window/current)] (repl/output/append fid txt))
   nil)
 
-(defn repl/printf
-  "Format string cleanly with `string/format` and print to REPL output."
-  [fmt & args]
+(defn repl/printf "Format string cleanly with `string/format` and print to REPL output." [fmt & args]
   (def txt (ensure-nl (string/format fmt ;args)))
-  (when-let [fid (frame/window/current)]
-    (repl/output/append fid txt))
+  (when-let [fid (frame/window/current)] (repl/output/append fid txt))
   nil)
 
-(defn repl/pp
-  "Pretty-print any Janet value cleanly to REPL output."
-  [val &opt fid]
+(defn repl/pp "Pretty-print any Janet value cleanly to REPL output." [val &opt fid]
   (def buf @"")
   (with-dyns [:out buf] (pp val))
   (def txt (ensure-nl (string buf)))
@@ -199,8 +176,7 @@
     (repl/output/markup-append f
       (string "<span foreground=\"" (pal :base03) "\">" (util/pango-escape line) "\n</span>"))))
 
-(defn repl/table
-  "Render a sequence of structs/tables or tuples as an aligned monospace table in REPL."
+(defn repl/table "Render a sequence of structs/tables or tuples as an aligned monospace table in REPL."
   [rows &opt cols fid]
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
@@ -215,8 +191,7 @@
                 (sort (keys r0) |(< (string $0) (string $1)))
                 (range (length r0))))))
         (def widths @{})
-        (each k ks
-          (put widths k (length (string k))))
+        (each k ks (put widths k (length (string k))))
         (each r rows
           (each k ks
             (def s (string (get r k "")))
@@ -234,16 +209,14 @@
         (repl/output/markup-append f
           (string "<span foreground=\"" (pal :base06) "\" weight=\"bold\">" (util/pango-escape hdr) "</span>\n"
                   "<span foreground=\"" (pal :base03) "\">" (util/pango-escape sep) "</span>\n"))
-        (each r rows
-          (repl/output/append f (string (fmt-row |(get r $ "")) "\n")))))))
+        (each r rows (repl/output/append f (string (fmt-row |(get r $ "")) "\n")))))))
 
 (defn- format-val-short [v]
   (def buf @"")
   (with-dyns [:out buf] (pp v))
   (string/trimr (string buf) "\n"))
 
-(defn repl/eval-captured
-  "Evaluate Janet source string in the root env while capturing stdout and stderr."
+(defn repl/eval-captured "Evaluate Janet source string in the root env while capturing stdout and stderr."
   [code]
   (def src (string (or code "")))
   (def env (or repl/root-env (curenv)))
@@ -262,17 +235,14 @@
       (if (= (parser/status p) :error)
         @{:ok false :stdout (string out-buf) :stderr (string err-buf) :err (or (parser/error p) "parse error")}
         @{:ok true :value res :formatted (format-val-short res) :stdout (string out-buf) :stderr (string err-buf)}))
-    ([err _fib]
-     @{:ok false :stdout (string out-buf) :stderr (string err-buf) :err (string err)})))
+    ([err _fib] @{:ok false :stdout (string out-buf) :stderr (string err-buf) :err (string err)})))
 
 (defn repl/eval-line
   "Evaluate `code` inside the interactive REPL on frame `fid` with captured I/O and formatted output."
   [fid code]
   (def r (repl/eval-captured code))
-  (when (not (empty? (get r :stdout "")))
-    (repl/output/append fid (ensure-nl (get r :stdout ""))))
-  (when (not (empty? (get r :stderr "")))
-    (repl/warn (get r :stderr "") fid))
+  (when (not (empty? (get r :stdout ""))) (repl/output/append fid (ensure-nl (get r :stdout ""))))
+  (when (not (empty? (get r :stderr ""))) (repl/warn (get r :stderr "") fid))
   (set repl/last-exit (if (get r :ok) 0 1))
   (if (get r :ok)
     (repl/ok (get r :formatted "nil") fid)
@@ -286,8 +256,7 @@
   (def fid (frame/window/current))
   (def pid (pane/focus/current))
   (when (and fid pid buf-id)
-    (def ratio (if (= (or dir :horizontal) :horizontal)
-                 (or (get-opt :repl/popup-ratio 0.7) 0.7) 0.5))
+    (def ratio (if (= (or dir :horizontal) :horizontal) (or (get-opt :repl/popup-ratio 0.7) 0.7) 0.5))
     (if-let [npid (pane/layout/split pid (or dir :horizontal) nil ratio)]
       (do
         (pane/buffer/set npid buf-id)
@@ -296,18 +265,15 @@
 
 (defn repl/ensure-buffer []
   (def alive? (util/buf-alive? repl/buf-id))
-  (unless alive?
-    (set repl/buf-id (buf/lifecycle/create :repl {:title "*REPL*" :internal true})))
+  (unless alive? (set repl/buf-id (buf/lifecycle/create :repl {:title "*REPL*" :internal true})))
   repl/buf-id)
 
 (defcmd repl/popup "Open *REPL* in a new pane below the current one" []
   (window/split-and-switch (repl/ensure-buffer) :horizontal))
 
 (var repl/return-buf nil)
-
 (defn- find-repl-pane [fid]
-  (when-let [bid repl/buf-id]
-    (find (fn [pid] (= (pane/buffer/get pid) bid)) (frame/layout/panes fid))))
+  (when-let [bid repl/buf-id] (find (fn [pid] (= (pane/buffer/get pid) bid)) (frame/layout/panes fid))))
 
 (defn- repl/open-buffer [&opt fid]
   "Open REPL as a normal buffer in the current pane. Never creates panes and
@@ -315,8 +281,7 @@
   (when-let [f (or fid (frame/window/current))
              pid (frame/focus/pane f)]
     (def rbid (repl/ensure-buffer))
-    (unless (mode/active? rbid :repl-mode)
-      (mode/enable rbid :repl-mode))
+    (unless (mode/active? rbid :repl-mode) (mode/enable rbid :repl-mode))
     (def cur (pane/buffer/get pid))
     (if (and cur (= cur rbid))
       rbid
@@ -352,12 +317,10 @@
     (repl/open-buffer fid)
     (when-let [pid (find (fn [p] (= (pane/buffer/get p) repl/buf-id))
                          (frame/layout/panes fid))]
-      (when (not= pid (frame/focus/pane fid))
-        (pane/focus/id pid)))
+      (when (not= pid (frame/focus/pane fid)) (pane/focus/id pid)))
     (repl/input/focus fid))
   (when-let [pid (when fid (frame/focus/pane fid))]
-    (when-let [bid (pane/buffer/get pid)]
-      (mode/enable bid :insert-mode)))
+    (when-let [bid (pane/buffer/get pid)] (mode/enable bid :insert-mode)))
   true)
 
 (defcmd repl/enter-visual "Enter REPL transcript VISUAL mode" []
@@ -441,25 +404,21 @@
     (cond
       (< b0 0x80)
       (do (array/push cps b0) (++ i))
-
       (and (>= b0 0xC0) (< b0 0xE0) (< (+ i 1) n))
       (do (array/push cps (bor (blshift (band b0 0x1F) 6)
                                (band (s (+ i 1)) 0x3F)))
           (+= i 2))
-
       (and (>= b0 0xE0) (< b0 0xF0) (< (+ i 2) n))
       (do (array/push cps (bor (blshift (band b0 0x0F) 12)
                                (blshift (band (s (+ i 1)) 0x3F) 6)
                                (band (s (+ i 2)) 0x3F)))
           (+= i 3))
-
       (and (>= b0 0xF0) (< (+ i 3) n))
       (do (array/push cps (bor (blshift (band b0 0x07) 18)
                                (blshift (band (s (+ i 1)) 0x3F) 12)
                                (blshift (band (s (+ i 2)) 0x3F) 6)
                                (band (s (+ i 3)) 0x3F)))
           (+= i 4))
-
       true (do (array/push cps b0) (++ i))))
   cps)
 
@@ -470,8 +429,7 @@
         (and (>= cp 97) (<= cp 122))
         (= cp 95)
         (> cp 127)) :word
-    (or (= cp 32) (= cp 9) (= cp 10) (= cp 11) (= cp 12) (= cp 13)
-        (= cp 0x3000)) :space
+    (or (= cp 32) (= cp 9) (= cp 10) (= cp 11) (= cp 12) (= cp 13) (= cp 0x3000)) :space
     :punct))
 
 (defn- repl/word-forward [txt pos len]
@@ -502,8 +460,7 @@
 (defn- repl/active-bid []
   (or (get (or (dyn :input/ctx) {}) :buf)
       (when-let [fid (frame/window/current)]
-        (when-let [pid (frame/focus/pane fid)]
-          (pane/buffer/get pid)))))
+        (when-let [pid (frame/focus/pane fid)] (pane/buffer/get pid)))))
 
 (defn- repl/cursor-step [delta]
   (when-let [bid (repl/active-bid)]
@@ -552,8 +509,7 @@
     (def msg (string/trim (string (or (get-opt :repl/welcome-message) ""))))
     (when (not (empty? msg))
       (def cur-hist (repl/history/text fid))
-      (when (empty? cur-hist)
-        (repl/info msg fid))))
+      (when (empty? cur-hist) (repl/info msg fid))))
   {:priority 40})
 
 (defn- resolve-root-val [sym-str]
@@ -562,8 +518,7 @@
   (var found nil)
   (while (and cur (nil? found))
     (def entry (get cur sym))
-    (when (table? entry)
-      (set found (get entry :value)))
+    (when (table? entry) (set found (get entry :value)))
     (set cur (table/getproto cur)))
   found)
 
@@ -586,24 +541,18 @@
           (def doc-str (or (get meta :doc) ""))
           (array/push out {:sym sname :kind kind :doc (if (string? doc-str) doc-str "")}))))
     (set cur (table/getproto cur))))
-
-(defn repl/complete
-  "Return completion candidates [{:sym :kind :doc}] matching `prefix`."
-  [prefix]
+(defn repl/complete "Return completion candidates [{:sym :kind :doc}] matching `prefix`." [prefix]
   (def pfx (or prefix ""))
   (def lo-pfx (string/ascii-lower pfx))
   (def seen @{})
   (def raw @[])
-
   # Collect runtime + root bindings
   (walk-env-symbols (or repl/root-env (curenv)) seen raw)
-
   # Add registered prompt commands not already present
   (eachp [cname entry] commands/registry
     (unless (get seen cname)
       (put seen cname true)
       (array/push raw {:sym cname :kind "cmd" :doc (or (entry :desc) "")})))
-
   # Add :option keywords from config/options when prefix begins with ":".
   # `(string :keyword)` drops the leading colon, so re-add it explicitly.
   (when (string/has-prefix? ":" pfx)
@@ -612,7 +561,6 @@
       (unless (get seen okey)
         (put seen okey true)
         (array/push raw {:sym okey :kind "opt" :doc (or (get meta :doc) "")}))))
-
   # Rank exact prefix matches ahead of substring matches
   (def prefix-hits @[])
   (def sub-hits @[])
@@ -624,7 +572,6 @@
       (array/push prefix-hits item)
       (string/find lo-pfx slo)
       (array/push sub-hits item)))
-
   (sort prefix-hits (fn [a b] (< (a :sym) (b :sym))))
   (sort sub-hits (fn [a b] (< (a :sym) (b :sym))))
   (def combined @[;prefix-hits ;sub-hits])
@@ -632,9 +579,7 @@
     (array/slice combined 0 32)
     combined))
 
-(defn- one-line [s]
-  (string/trim (string/replace-all "\n" " " (string (or s "")))))
-
+(defn- one-line [s] (string/trim (string/replace-all "\n" " " (string (or s "")))))
 (defcmd describe/functions "List matching functions with one-line docs in REPL" [&opt prefix]
   (each line
         (map (fn [c]
@@ -677,9 +622,7 @@
                 (string/find q (string/ascii-lower (string (o :doc))))))
           (config/list-options)))
 
-(defn db/tables []
-  (db/sql/query "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"))
-
+(defn db/tables [] (db/sql/query "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"))
 (defn db/count [table]
   (def name (string table))
   (var ok (> (length name) 0))
@@ -718,20 +661,14 @@
     (repl/history/text fid)
     ""))
 
-(defn repl/clear [&opt fid]
-  (repl/history/clear fid))
-
+(defn repl/clear [&opt fid] (repl/history/clear fid))
 (defn theme/swatches []
   (def pal (theme/palette))
   (def out @{})
-  (eachp [k v] pal
-    (when (string/has-prefix? "base" (string k)) (put out (string k) v)))
+  (eachp [k v] pal (when (string/has-prefix? "base" (string k)) (put out (string k) v)))
   out)
 
-(defn session/dump []
-  (when-let [f (resolve-root-val "session/collect-snapshot")]
-    (when (function? f) (f))))
-
+(defn session/dump [] (when-let [f (resolve-root-val "session/collect-snapshot")] (when (function? f) (f))))
 (defn tts/status-full []
   (def st (resolve-root-val "tts/state"))
   @{:audio (audio/playback/state) :tts st})

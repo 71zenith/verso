@@ -39,7 +39,6 @@ namespace lr::http_common {
 
 inline constexpr size_t kMaxBodyBytes = size_t{64} * 1024 * 1024;
 inline constexpr int64_t kMaxDownloadBytes = int64_t{2} * 1024 * 1024 * 1024;
-
 inline constexpr int kDefaultParallel = 4;
 inline constexpr int kDefaultRetries = 3;
 inline constexpr long kDefaultRetryDelayMs = 250;
@@ -102,8 +101,7 @@ struct BatchItem {
 
 inline std::string random_hex() {
     std::random_device rd;
-    unsigned long long bits = (static_cast<unsigned long long>(rd()) << 32) |
-                              static_cast<unsigned long long>(rd());
+    unsigned long long bits = (static_cast<unsigned long long>(rd()) << 32) | static_cast<unsigned long long>(rd());
     char buf[17];
     std::snprintf(buf, sizeof(buf), "%016llx", bits);
     return buf;
@@ -137,11 +135,7 @@ inline std::vector<std::string> parse_headers(Janet opts) {
         if (janet_checktype(kvs[i].key, JANET_NIL)) continue;
         std::string k = jhelp::sanitize_header_part(jhelp::to_std_string(kvs[i].key));
         std::string v = jhelp::sanitize_header_part(jhelp::to_std_string(kvs[i].value));
-        if (!k.empty()) {
-            std::string &h = out.emplace_back(k);
-            h += ": ";
-            h += v;
-        }
+        if (!k.empty()) { std::string &h = out.emplace_back(k); h += ": "; h += v; }
     }
     return out;
 }
@@ -164,11 +158,8 @@ inline void apply_common(CURL *curl, const std::string &url, long timeout_ms) {
 
 inline void apply_method_body(CURL *curl, const std::string &method, const std::string &body) {
     if (method == "GET" || method == "HEAD") return;
-    if (method == "POST") {
-        curl_easy_setopt(curl, CURLOPT_POST, 1L);
-    } else {
-        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str());
-    }
+    if (method == "POST") { curl_easy_setopt(curl, CURLOPT_POST, 1L); }
+    else { curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str()); }
     if (!body.empty()) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
@@ -198,9 +189,7 @@ inline bool is_blocked_fetch_url(const std::string &url) {
         "169.254.169.254", "169.254.170.2", "metadata.google.internal",
         "metadata.goog", "100.100.100.200", "instance-data.ec2.internal",
     };
-    for (const char *blocked : kBlockedHosts) {
-        if (host == blocked) return true;
-    }
+    for (const char *blocked : kBlockedHosts) { if (host == blocked) return true; }
     return false;
 }
 
@@ -232,7 +221,7 @@ inline HttpRequest parse_request(Janet spec, std::string_view api, bool batch) {
     if (auto tm = jhelp::opt_number_field(spec, "timeout-ms")) {
         if (batch) {
             req.timeout_ms = static_cast<long>(jhelp::bounded_number(*tm, kMinTimeoutMs, kMaxTimeoutMs,
-                                                                     kDownloadTimeoutMs));
+                                                                      kDownloadTimeoutMs));
         } else {
             if (!std::isfinite(*tm)) {
                 throw std::runtime_error(std::string(api) + ": :timeout-ms must be finite");
@@ -257,14 +246,10 @@ inline size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     long resp_code = 0;
     if (wc->curl) curl_easy_getinfo(wc->curl, CURLINFO_RESPONSE_CODE, &resp_code);
     const bool redirect = resp_code >= 300 && resp_code < 400;
-
     if (wc->file) {
         // Never write redirect bodies into the download file.
         if (redirect) return n;
-        if (wc->bytes_written + static_cast<int64_t>(n) > kMaxDownloadBytes) {
-            wc->write_failed = true;
-            return 0;
-        }
+        if (wc->bytes_written + static_cast<int64_t>(n) > kMaxDownloadBytes) { wc->write_failed = true; return 0; }
         if (std::fwrite(ptr, 1, n, wc->file) != n) { wc->write_failed = true; return 0; }
         wc->bytes_written += static_cast<int64_t>(n);
     } else if (wc->body) {
@@ -272,20 +257,15 @@ inline size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
         // Mirror the file branch: record the failure ourselves so overflow is
         // an error even if libcurl does not translate the short write into
         // CURLE_WRITE_ERROR.
-        if (wc->body->size() + n > kMaxBodyBytes) {
-            wc->write_failed = true;
-            return 0;
-        }
+        if (wc->body->size() + n > kMaxBodyBytes) { wc->write_failed = true; return 0; }
         wc->body->append(ptr, n);
         wc->bytes_written += static_cast<int64_t>(n);
     }
-
     // on-chunk fires per chunk for both modes, but never during a 3xx redirect.
     if (wc->on_chunk_id && n > 0 && !redirect) {
         std::string chunk(ptr, n);
         asyncjob::post_progress(wc->on_chunk_id, [chunk = std::move(chunk)](JanetFunction *fn) {
-            Janet arg = jhelp::make_str(chunk);
-            JanetVm::instance().pcall(fn, 1, &arg);
+            Janet arg = jhelp::make_str(chunk); JanetVm::instance().pcall(fn, 1, &arg);
         });
     }
     return n;
@@ -298,10 +278,8 @@ inline size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
 inline curl_slist *setup_easy(CURL *curl, const HttpRequest &req, WriteCtx *wctx, bool accept_encoding) {
     if (accept_encoding) curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     apply_common(curl, req.url, req.timeout_ms);
-
     curl_slist *headers = make_header_list(req.headers);
     if (headers) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, wctx->headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
@@ -322,18 +300,13 @@ inline bool open_part_file(const std::string &output_path, uint64_t job, std::st
     if (fd < 0) return false;
     file = ::fdopen(fd, "wb");
     if (!file) {
-        ::close(fd);
-        std::filesystem::remove(part_path, ec);
-        return false;
+        ::close(fd); std::filesystem::remove(part_path, ec); return false;
     }
     return true;
 }
 
 inline void close_file(FILE *&file) {
-    if (file) {
-        std::fclose(file);
-        file = nullptr;
-    }
+    if (file) { std::fclose(file); file = nullptr; }
 }
 
 inline void cleanup_part(std::string &part_path) {
@@ -351,9 +324,7 @@ inline Janet result_to_janet(const HttpResult &res) {
     JanetTable *t = janet_table(4);
     janet_table_put(t, janet_ckeywordv("status"), janet_wrap_number(res.status));
     JanetTable *hdr = janet_table(static_cast<int32_t>(res.headers.size()));
-    for (const auto &[k, v] : res.headers) {
-        janet_table_put(hdr, jhelp::make_str(k), jhelp::make_str(v));
-    }
+    for (const auto &[k, v] : res.headers) { janet_table_put(hdr, jhelp::make_str(k), jhelp::make_str(v)); }
     janet_table_put(t, janet_ckeywordv("headers"), janet_wrap_table(hdr));
     if (res.is_download) {
         janet_table_put(t, janet_ckeywordv("path"), jhelp::make_str(res.path));
@@ -385,13 +356,8 @@ inline JobId launch_http(const std::string &job_name, Janet done_cb, Janet error
 inline HttpResult perform_single(const HttpRequest &req, const asyncjob::Ctx &ctx, std::string &err) {
     HttpResult out;
     out.is_download = !req.output_path.empty();
-
     CURL *curl = curl_easy_init();
-    if (!curl) {
-        err = "curl_easy_init failed";
-        return out;
-    }
-
+    if (!curl) { err = "curl_easy_init failed"; return out; }
     WriteCtx wctx;
     wctx.curl = curl;
     wctx.headers = &out.headers;
@@ -399,7 +365,6 @@ inline HttpResult perform_single(const HttpRequest &req, const asyncjob::Ctx &ct
     std::string body;
     wctx.body = &body;
     curl_slist *headers = setup_easy(curl, req, &wctx, /*accept_encoding=*/true);
-
     FILE *out_file = nullptr;
     std::string part_path;
     if (out.is_download) {
@@ -412,38 +377,23 @@ inline HttpResult perform_single(const HttpRequest &req, const asyncjob::Ctx &ct
         wctx.file = out_file;
         wctx.body = nullptr;
     }
-
     CURLcode rc = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-
-    if (rc != CURLE_OK) {
-        err = curl_easy_strerror(rc);
-    } else if (wctx.write_failed) {
-        err = "Disk write failed for " + req.output_path;
-    } else if (out.is_download && (status < 200 || status >= 300)) {
-        err = "HTTP " + std::to_string(status);
-    }
-
+    if (rc != CURLE_OK) { err = curl_easy_strerror(rc); }
+    else if (wctx.write_failed) { err = "Disk write failed for " + req.output_path; }
+    else if (out.is_download && (status < 200 || status >= 300)) { err = "HTTP " + std::to_string(status); }
     if (out.is_download) {
         close_file(out_file);
         if (err.empty()) {
             // Keep the old file if the replacement cannot be published.
             if (!rename_part(part_path, req.output_path)) {
-                err = "Failed to rename downloaded file to " + req.output_path;
-                cleanup_part(part_path);
-            } else {
-                out.path = req.output_path;
-                out.bytes = wctx.bytes_written;
-            }
-        } else {
-            cleanup_part(part_path);
-        }
+                err = "Failed to rename downloaded file to " + req.output_path; cleanup_part(part_path);
+            } else { out.path = req.output_path; out.bytes = wctx.bytes_written; }
+        } else { cleanup_part(part_path); }
     }
-
     if (headers) curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
-
     out.status = status;
     out.body = std::move(body);
     return out;
@@ -455,7 +405,6 @@ inline JobId launch_single(Janet opts) {
     Janet done_cb = jhelp::opt_field(opts, "on-done");
     Janet error_cb = jhelp::opt_field(opts, "on-error");
     Janet chunk_cb = jhelp::opt_field(opts, "on-chunk");
-
     return launch_http<HttpResult>(
         job_name, done_cb, error_cb, chunk_cb,
         [req = std::move(req)](const asyncjob::Ctx &ctx, std::string &err) {
@@ -472,20 +421,15 @@ inline JobId launch_single(Janet opts) {
 inline void free_item_handles(BatchItem &it, CURLM *multi) {
     if (it.easy) {
         if (multi) curl_multi_remove_handle(multi, it.easy);
-        curl_easy_cleanup(it.easy);
-        it.easy = nullptr;
+        curl_easy_cleanup(it.easy); it.easy = nullptr;
     }
-    if (it.header_list) {
-        curl_slist_free_all(it.header_list);
-        it.header_list = nullptr;
-    }
+    if (it.header_list) { curl_slist_free_all(it.header_list); it.header_list = nullptr; }
     close_file(it.out_file);
 }
 
 inline bool prepare_easy(BatchItem &it, CURLM *multi, uint64_t job_id) {
     it.easy = curl_easy_init();
     if (!it.easy) return false;
-
     // Do not ask for compressed responses: some CDNs reject browser-like
     // Accept-Encoding. Callers supply only the headers they want via :headers.
     it.wctx = WriteCtx{};
@@ -493,24 +437,18 @@ inline bool prepare_easy(BatchItem &it, CURLM *multi, uint64_t job_id) {
     it.wctx.headers = &it.result.headers;
     it.wctx.body = &it.body_buf;
     it.header_list = setup_easy(it.easy, it.req, &it.wctx, /*accept_encoding=*/false);
-
     it.body_buf.clear();
     it.result.headers.clear();
     if (!it.req.output_path.empty()) {
         if (!open_part_file(it.req.output_path, job_id, it.part_path, it.out_file)) {
-            curl_easy_cleanup(it.easy);
-            it.easy = nullptr;
-            return false;
+            curl_easy_cleanup(it.easy); it.easy = nullptr; return false;
         }
         it.wctx.file = it.out_file;
         it.wctx.body = nullptr;
     }
-
     CURLMcode mc = curl_multi_add_handle(multi, it.easy);
     if (mc != CURLM_OK) {
-        free_item_handles(it, nullptr);
-        cleanup_part(it.part_path);
-        return false;
+        free_item_handles(it, nullptr); cleanup_part(it.part_path); return false;
     }
     return true;
 }
@@ -521,11 +459,9 @@ inline void finalize_attempt(BatchItem &it, CURLcode code) {
     it.result.status = status;
     it.result.is_download = !it.req.output_path.empty();
     close_file(it.out_file);
-    if (code != CURLE_OK) {
-        it.result.error = curl_easy_strerror(code);
-    } else if (it.wctx.write_failed) {
-        it.result.error = "download write failed or exceeded 2 GiB limit";
-    } else if (it.result.is_download && (status < 200 || status >= 300)) {
+    if (code != CURLE_OK) { it.result.error = curl_easy_strerror(code); }
+    else if (it.wctx.write_failed) { it.result.error = "download write failed or exceeded 2 GiB limit"; }
+    else if (it.result.is_download && (status < 200 || status >= 300)) {
         it.result.error = "HTTP " + std::to_string(status);
     }
     it.result.ok = it.result.error.empty();
@@ -533,15 +469,9 @@ inline void finalize_attempt(BatchItem &it, CURLcode code) {
 }
 
 inline void publish_download(BatchItem &it) {
-    if (!it.result.ok) {
-        cleanup_part(it.part_path);
-        return;
-    }
+    if (!it.result.ok) { cleanup_part(it.part_path); return; }
     if (!rename_part(it.part_path, it.req.output_path)) {
-        it.result.error = "failed to publish download";
-        it.result.ok = false;
-        cleanup_part(it.part_path);
-        return;
+        it.result.error = "failed to publish download"; it.result.ok = false; cleanup_part(it.part_path); return;
     }
     it.part_path.clear();
     it.result.path = it.req.output_path;
@@ -554,11 +484,7 @@ inline std::vector<BatchItem> perform_batch(std::vector<BatchItem> &items, int p
                                             long retry_delay, long start_delay,
                                             const asyncjob::Ctx &ctx, std::string &err) {
     CURLM *multi = curl_multi_init();
-    if (!multi) {
-        err = "curl_multi_init failed";
-        return {};
-    }
-
+    if (!multi) { err = "curl_multi_init failed"; return {}; }
     const size_t n = items.size();
     using clock = std::chrono::steady_clock;
     // Absolute deadlines keep delays from stalling unrelated in-flight
@@ -570,45 +496,31 @@ inline std::vector<BatchItem> perform_batch(std::vector<BatchItem> &items, int p
     size_t completed = 0;
     int in_flight = 0;
     bool fatal = false;
-
     auto start_item = [&](size_t idx) {
         BatchItem &it = items[idx];
         it.result.headers.clear();
         if (!prepare_easy(it, multi, ctx.job)) {
-            it.result.error = "failed to initialize request";
-            it.result.ok = false;
-            ++completed;
-            return;
+            it.result.error = "failed to initialize request"; it.result.ok = false; ++completed; return;
         }
         by_easy[it.easy] = idx;
         ++in_flight;
     };
-
     while (completed < n && !fatal) {
         const auto now = clock::now();
         while (in_flight < parallel) {
             bool started = false;
             for (auto r = retry_at.begin(); r != retry_at.end(); ++r) {
                 if (now >= r->second) {
-                    size_t idx = r->first;
-                    retry_at.erase(r);
-                    start_item(idx);
-                    started = true;
-                    break;
+                    size_t idx = r->first; retry_at.erase(r); start_item(idx); started = true; break;
                 }
             }
             if (started) continue;
-            if (now >= start_deadline && next < n) {
-                start_item(next++);
-                continue;
-            }
+            if (now >= start_deadline && next < n) { start_item(next++); continue; }
             break;
         }
-
         int still = 0;
         CURLMcode mc = curl_multi_perform(multi, &still);
         if (mc != CURLM_OK) { fatal = true; break; }
-
         int queued = 0;
         CURLMsg *msg = nullptr;
         std::vector<size_t> finished;
@@ -624,10 +536,7 @@ inline std::vector<BatchItem> perform_batch(std::vector<BatchItem> &items, int p
             finalize_attempt(it, msg->data.result);
             finished.push_back(idx);
             if (!it.result.ok && it.attempts < retries) {
-                ++it.attempts;
-                cleanup_part(it.part_path);
-                it.result.error.clear();
-                it.result.headers.clear();
+                ++it.attempts; cleanup_part(it.part_path); it.result.error.clear(); it.result.headers.clear();
                 retry_at[idx] = clock::now() + std::chrono::milliseconds(retry_delay);
             } else {
                 if (it.result.ok && it.result.is_download) publish_download(it);
@@ -656,20 +565,16 @@ inline std::vector<BatchItem> perform_batch(std::vector<BatchItem> &items, int p
         }
         curl_multi_poll(multi, nullptr, 0, poll_ms, nullptr);
     }
-
     if (fatal) {
         for (auto &it : items) {
             if (!it.result.ok) continue;
-            it.result.ok = false;
-            it.result.error = "batch transfer aborted";
+            it.result.ok = false; it.result.error = "batch transfer aborted";
         }
     }
     for (auto &it : items) {
-        free_item_handles(it, multi);
-        if (!it.result.ok) cleanup_part(it.part_path);
+        free_item_handles(it, multi); if (!it.result.ok) cleanup_part(it.part_path);
     }
     curl_multi_cleanup(multi);
-
     if (fatal) err = "http batch aborted";
     return items;
 }
@@ -679,7 +584,6 @@ inline JobId launch_batch(Janet requests, Janet opts) {
     int32_t count = 0;
     janet_indexed_view(requests, &raw, &count);
     if (count <= 0) throw std::runtime_error("http/request-batch: no requests");
-
     int parallel = kDefaultParallel;
     int retries = kDefaultRetries;
     long retry_delay = kDefaultRetryDelayMs;
@@ -688,7 +592,6 @@ inline JobId launch_batch(Janet requests, Janet opts) {
     if (auto v = jhelp::opt_number_field(opts, "retries")) retries = static_cast<int>(jhelp::bounded_number(*v, 0, 20, kDefaultRetries));
     if (auto v = jhelp::opt_number_field(opts, "retry-delay-ms")) retry_delay = static_cast<long>(jhelp::bounded_number(*v, 0, 60000, kDefaultRetryDelayMs));
     if (auto v = jhelp::opt_number_field(opts, "start-delay-ms")) start_delay = static_cast<long>(jhelp::bounded_number(*v, 0, 60000, 0));
-
     std::vector<BatchItem> items(static_cast<size_t>(count));
     for (int32_t i = 0; i < count; ++i) {
         Janet spec = raw[i];
@@ -697,11 +600,9 @@ inline JobId launch_batch(Janet requests, Janet opts) {
         }
         items[static_cast<size_t>(i)].req = parse_request(spec, "http/request-batch", /*batch=*/true);
     }
-
     Janet done_cb = jhelp::opt_field(opts, "on-done");
     Janet error_cb = jhelp::opt_field(opts, "on-error");
     Janet progress_cb = jhelp::opt_field(opts, "on-progress");
-
     return launch_http<std::vector<BatchItem>>(
         "http-batch", done_cb, error_cb, progress_cb,
         [items = std::move(items), parallel, retries, retry_delay, start_delay](

@@ -13,13 +13,11 @@
 (eprintf "[%s] %s\n" (string lvl) (string msg))) ([_ _] nil)))
 (defn discord/build-activity
 "Build the current Discord Rich Presence payload for the active or specified buffer." [&opt buf-id]
-(def bid (or buf-id (when-let [fid (frame/window/current) pid (frame/focus/pane fid)]
-(pane/buffer/get pid))))
+(def bid (or buf-id (when-let [fid (frame/window/current) pid (frame/focus/pane fid)] (pane/buffer/get pid))))
 (def info (when (and bid (= (buf/state/type bid) :document)) (doc/state/info bid)))
 (if (and info (not (info :needs-password))) (let [raw-title (or (info :title) "")
 title (if (empty? raw-title) (or (buf/state/title bid) "Untitled") raw-title)
-show-title? (true? (get-opt :discord/show-title true))
-show-chap? (true? (get-opt :discord/show-chapter true))
+show-title? (true? (get-opt :discord/show-title true)) show-chap? (true? (get-opt :discord/show-chapter true))
 show-page? (true? (get-opt :discord/show-page true))
 details (if show-title? (string "Reading " title) "Reading in verso")
 pages (max 1 (get info :pages 1)) page (max 1 (min pages (get info :page 1)))
@@ -28,11 +26,9 @@ chap (when show-chap? (ui/find-active-chapter (doc/content/toc bid) page pages))
 (when show-page? (array/push parts (string/format "Page %d / %d" page pages)))
 (def state (if (empty? parts) "In document" (string/join parts " · "))) @{:details details
 :state state :large-image "verso" :large-text (if show-title? title "verso")}) @{:details "verso"
-:state (or (get-opt :discord/idle-text) "On the dashboard") :large-image "verso"
-:large-text "verso"}))
+:state (or (get-opt :discord/idle-text) "On the dashboard") :large-image "verso" :large-text "verso"}))
 (defn discord/sync-now [&opt force] (if (not (true? (get-opt :discord/rpc-enabled false)))
-(let [st (try (discord/session/status) ([_ _] nil))]
-(when (or discord/connected? (and st (st :connected)))
+(let [st (try (discord/session/status) ([_ _] nil))] (when (or discord/connected? (and st (st :connected)))
 (try (discord/activity/clear) ([_ _] nil)) (try (discord/session/disconnect) ([_ _] nil))
 (set discord/connected? false) (set discord/last-activity-key nil) nil))
 (let [cid (string/trim (string (or (get-opt :discord/client-id) "")))] (if (empty? cid) (do
@@ -50,13 +46,11 @@ chap (when show-chap? (ui/find-active-chapter (doc/content/toc bid) page pages))
 (set discord/connecting? true) (set discord/last-connect-attempt now)
 (discord/session/connect cid nil (fn [ok err] (set discord/connecting? false) (if ok (do
 (set discord/connected? true) (set discord/last-activity-key nil)
-(log-rpc :rpc "Discord Rich Presence connected") (discord/sync-now true)) (do
-(set discord/connected? false)
+(log-rpc :rpc "Discord Rich Presence connected") (discord/sync-now true)) (do (set discord/connected? false)
 (log-rpc :warn (string "Discord RPC connect failed: " (or err "socket unavailable")))))))))))))))
 (defn discord/schedule-sync [&opt delay-ms force] (when discord/timer
 (try (sys/timer/cancel discord/timer) ([_ _] nil)) (set discord/timer nil)) (set discord/timer
-(sys/timer/set (max 10 (or delay-ms 1500)) (fn [] (set discord/timer nil)
-(discord/sync-now force)))))
+(sys/timer/set (max 10 (or delay-ms 1500)) (fn [] (set discord/timer nil) (discord/sync-now force)))))
 (defcmd discord/toggle "Toggle Discord Rich Presence on or off" []
 (def nxt (not (true? (get-opt :discord/rpc-enabled false)))) (set-opt :discord/rpc-enabled nxt)
 (if nxt (if (empty? (string/trim (string (or (get-opt :discord/client-id) ""))))

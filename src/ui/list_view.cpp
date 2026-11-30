@@ -81,9 +81,7 @@ static void lr_list_item_class_init(LispReadListItemClass *klass) {
     G_OBJECT_CLASS(klass)->finalize = lr_list_item_finalize;
 }
 
-static void lr_list_item_init(LispReadListItem *self) {
-    self->impl = new lr::ListItemImpl();
-}
+static void lr_list_item_init(LispReadListItem *self) { self->impl = new lr::ListItemImpl(); }
 
 struct _LispReadListView {
     GtkBox parent_instance;
@@ -109,9 +107,7 @@ struct CardWidgets {
     bool is_grid = false;
 };
 
-void card_widgets_free(gpointer data) {
-    delete static_cast<CardWidgets *>(data);
-}
+void card_widgets_free(gpointer data) { delete static_cast<CardWidgets *>(data); }
 
 void draw_card_progress(GtkDrawingArea * /*area*/, cairo_t *cr, int width, int height, gpointer user_data) {
     auto *cw = static_cast<CardWidgets *>(user_data);
@@ -120,7 +116,8 @@ void draw_card_progress(GtkDrawingArea * /*area*/, cairo_t *cr, int width, int h
                            RgbaColor{0.3725f, 0.6863f, 1.0f, 1.0f});   // base0B #5fafff
 }
 
-void start_async_thumb(LispReadListItem *item, GtkWidget *pic_widget, CardWidgets *cw, uint64_t expected_gen, int target_h) {
+void start_async_thumb(LispReadListItem *item, GtkWidget *pic_widget, CardWidgets *cw,
+                       uint64_t expected_gen, int target_h) {
     if (!item || !item->impl || item->impl->thumb_path.empty() || !pic_widget) return;
     if (item->impl->thumb) {
         gtk_picture_set_paintable(GTK_PICTURE(pic_widget), GDK_PAINTABLE(item->impl->thumb));
@@ -163,8 +160,7 @@ void start_async_thumb(LispReadListItem *item, GtkWidget *pic_widget, CardWidget
                     GdkTexture *tex = gdk_memory_texture_new(w, h, fmt, bytes, static_cast<gsize>(stride));
                     if (it->impl->thumb) g_object_unref(it->impl->thumb);
                     it->impl->thumb = tex;
-                    if (pic && GTK_IS_PICTURE(pic) &&
-                        (!cw || (cw->bind_gen == expected_gen && cw->bound_item == it))) {
+                    if (pic && GTK_IS_PICTURE(pic) && (!cw || (cw->bind_gen == expected_gen && cw->bound_item == it))) {
                         gtk_picture_set_paintable(GTK_PICTURE(pic), GDK_PAINTABLE(tex));
                         gtk_widget_set_visible(pic, TRUE);
                     }
@@ -188,11 +184,7 @@ CardWidgets *create_card_widgets(bool is_grid, int thumb_h, bool multi_line_titl
 
     GtkWidget *pic = gtk_picture_new();
     gtk_picture_set_content_fit(GTK_PICTURE(pic), GTK_CONTENT_FIT_CONTAIN);
-    if (is_grid) {
-        gtk_widget_set_size_request(pic, -1, thumb_h);
-    } else {
-        gtk_widget_set_size_request(pic, 48, 66);
-    }
+    if (is_grid) { gtk_widget_set_size_request(pic, -1, thumb_h); } else { gtk_widget_set_size_request(pic, 48, 66); }
     gtk_widget_set_visible(pic, FALSE);
     gtk_box_append(GTK_BOX(box), pic);
 
@@ -327,6 +319,14 @@ void emit_select_pos(ListViewImpl *impl, guint pos) {
     g_object_unref(item);
 }
 
+// Both list and grid views use the same scroll-to-positional API.
+void scroll_active_view_to(ListViewImpl *impl, guint pos) {
+    if (GTK_IS_LIST_VIEW(impl->active_view))
+        gtk_list_view_scroll_to(GTK_LIST_VIEW(impl->active_view), pos, GTK_LIST_SCROLL_NONE, nullptr);
+    else if (GTK_IS_GRID_VIEW(impl->active_view))
+        gtk_grid_view_scroll_to(GTK_GRID_VIEW(impl->active_view), pos, GTK_LIST_SCROLL_NONE, nullptr);
+}
+
 void on_selection_changed(GtkSingleSelection *sel, GParamSpec * /*pspec*/, gpointer user_data) {
     auto *impl = static_cast<ListViewImpl *>(user_data);
     guint pos = gtk_single_selection_get_selected(sel);
@@ -345,9 +345,7 @@ void select_section_flat_index(ListViewImpl *impl, guint flat_idx, bool scroll_i
             gtk_flow_box_unselect_all(GTK_FLOW_BOX(sec.flow));
         }
     }
-    if (ref.flow && ref.child) {
-        gtk_flow_box_select_child(GTK_FLOW_BOX(ref.flow), GTK_FLOW_BOX_CHILD(ref.child));
-    }
+    if (ref.flow && ref.child) { gtk_flow_box_select_child(GTK_FLOW_BOX(ref.flow), GTK_FLOW_BOX_CHILD(ref.child)); }
     impl->syncing_selection = false;
     impl->selected_flat_idx = clamped;
 
@@ -372,9 +370,7 @@ void on_section_selected_changed(GtkFlowBox *flow, gpointer user_data) {
     guint flat_idx = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(child), "lr-flat-idx"));
     impl->syncing_selection = true;
     for (const auto &sec : impl->sections) {
-        if (sec.flow && GTK_FLOW_BOX(sec.flow) != flow) {
-            gtk_flow_box_unselect_all(GTK_FLOW_BOX(sec.flow));
-        }
+        if (sec.flow && GTK_FLOW_BOX(sec.flow) != flow) { gtk_flow_box_unselect_all(GTK_FLOW_BOX(sec.flow)); }
     }
     impl->syncing_selection = false;
     impl->selected_flat_idx = flat_idx;
@@ -439,8 +435,7 @@ void build_sectioned_view(ListViewImpl *impl, const BufferModel *buf, bool is_gr
         gtk_widget_set_hexpand(hdr_title, TRUE);
         gtk_widget_add_css_class(hdr_title, "lr-series-title");
 
-        std::string cnt_str = std::to_string(sec_items.size()) +
-                              (sec_items.size() == 1 ? " book" : " books");
+        std::string cnt_str = std::to_string(sec_items.size()) + (sec_items.size() == 1 ? " book" : " books");
         GtkWidget *hdr_count = gtk_label_new(cnt_str.c_str());
         gtk_widget_add_css_class(hdr_count, "lr-series-count");
 
@@ -475,9 +470,7 @@ void build_sectioned_view(ListViewImpl *impl, const BufferModel *buf, bool is_gr
 
             gtk_flow_box_insert(GTK_FLOW_BOX(flow), cw->root, -1);
             GtkFlowBoxChild *fbc = gtk_flow_box_get_child_at_index(GTK_FLOW_BOX(flow), local);
-            if (fbc) {
-                g_object_set_data(G_OBJECT(fbc), "lr-flat-idx", GUINT_TO_POINTER(flat));
-            }
+            if (fbc) { g_object_set_data(G_OBJECT(fbc), "lr-flat-idx", GUINT_TO_POINTER(flat)); }
             SectionCardRef cref;
             cref.flow = flow;
             cref.child = fbc ? GTK_WIDGET(fbc) : nullptr;
@@ -498,9 +491,7 @@ void build_sectioned_view(ListViewImpl *impl, const BufferModel *buf, bool is_gr
     impl->active_view = root;
     impl->sectioned_root = root;
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(impl->scrolled), root);
-    if (!impl->section_cards.empty()) {
-        select_section_flat_index(impl, 0, false);
-    }
+    if (!impl->section_cards.empty()) { select_section_flat_index(impl, 0, false); }
 }
 
 void rebuild_inner_view(ListViewImpl *impl) {
@@ -563,12 +554,10 @@ static void lr_list_view_size_allocate(GtkWidget *widget, int width, int height,
             self->impl->grid_cols = want_cols;
             auto *weak = new GWeakRef();
             g_weak_ref_init(weak, self);
-            g_idle_add(
-                [](gpointer ud) -> gboolean {
+            g_idle_add( [](gpointer ud) -> gboolean {
                     auto *wr = static_cast<GWeakRef *>(ud);
                     if (auto *v = static_cast<LispReadListView *>(g_weak_ref_get(wr))) {
-                        if (v->impl && v->impl->active_sectioned &&
-                            v->impl->active_kind == lr::BufType::Grid) {
+                        if (v->impl && v->impl->active_sectioned && v->impl->active_kind == lr::BufType::Grid) {
                             guint cols = static_cast<guint>(std::clamp(v->impl->grid_cols, 2, 6));
                             for (const auto &sec : v->impl->sections) {
                                 if (sec.flow && GTK_IS_FLOW_BOX(sec.flow)) {
@@ -582,19 +571,16 @@ static void lr_list_view_size_allocate(GtkWidget *widget, int width, int height,
                     g_weak_ref_clear(wr);
                     delete wr;
                     return G_SOURCE_REMOVE;
-                },
-                weak);
+                }, weak);
         }
-    } else if (!self->impl->active_sectioned &&
-               self->impl->active_kind == lr::BufType::Grid &&
+    } else if (!self->impl->active_sectioned && self->impl->active_kind == lr::BufType::Grid &&
                self->impl->active_view && GTK_IS_GRID_VIEW(self->impl->active_view)) {
         int want_cols = std::clamp((width - 32) / 230, 1, 8);
         if (want_cols != self->impl->grid_cols) {
             self->impl->grid_cols = want_cols;
             auto *weak = new GWeakRef();
             g_weak_ref_init(weak, self);
-            g_idle_add(
-                [](gpointer ud) -> gboolean {
+            g_idle_add( [](gpointer ud) -> gboolean {
                     auto *wr = static_cast<GWeakRef *>(ud);
                     if (auto *v = static_cast<LispReadListView *>(g_weak_ref_get(wr))) {
                         if (v->impl && v->impl->active_view && GTK_IS_GRID_VIEW(v->impl->active_view)) {
@@ -606,8 +592,7 @@ static void lr_list_view_size_allocate(GtkWidget *widget, int width, int height,
                     g_weak_ref_clear(wr);
                     delete wr;
                     return G_SOURCE_REMOVE;
-                },
-                weak);
+                }, weak);
         }
     }
 }
@@ -650,14 +635,9 @@ static void lr_list_view_init(LispReadListView *self) {
 
 namespace lr {
 
-LispReadListItem *lr_list_item_new(const std::string & /*id*/,
-                                   const std::string &title,
-                                   const std::string &sub,
-                                   const std::string &meta,
-                                   const std::string &thumb_path,
-                                   double progress,
-                                   Janet raw_item,
-                                   const std::string &section) {
+LispReadListItem *lr_list_item_new(const std::string & /*id*/, const std::string &title, const std::string &sub,
+                                   const std::string &meta, const std::string &thumb_path, double progress,
+                                   Janet raw_item, const std::string &section) {
     auto *item = LR_LIST_ITEM(g_object_new(LR_TYPE_LIST_ITEM, nullptr));
     item->impl->section = section;
     item->impl->title = title;
@@ -698,11 +678,7 @@ void lr_list_view_move_selection(LispReadListView *view, int delta) {
     if (cur == GTK_INVALID_LIST_POSITION) cur = 0;
     int next = std::clamp(static_cast<int>(cur) + delta, 0, static_cast<int>(n) - 1);
     gtk_single_selection_set_selected(view->impl->selection, static_cast<guint>(next));
-    if (GTK_IS_LIST_VIEW(view->impl->active_view)) {
-        gtk_list_view_scroll_to(GTK_LIST_VIEW(view->impl->active_view), static_cast<guint>(next), GTK_LIST_SCROLL_NONE, nullptr);
-    } else if (GTK_IS_GRID_VIEW(view->impl->active_view)) {
-        gtk_grid_view_scroll_to(GTK_GRID_VIEW(view->impl->active_view), static_cast<guint>(next), GTK_LIST_SCROLL_NONE, nullptr);
-    }
+    scroll_active_view_to(view->impl, static_cast<guint>(next));
 }
 
 void lr_list_view_move_selection_2d(LispReadListView *view, int dx, int dy) {
@@ -714,9 +690,7 @@ void lr_list_view_move_selection_2d(LispReadListView *view, int dx, int dy) {
 
         int cur_flat = std::clamp(static_cast<int>(view->impl->selected_flat_idx),
                                   0, static_cast<int>(cards.size()) - 1);
-        if (dx != 0) {
-            cur_flat = std::clamp(cur_flat + dx, 0, static_cast<int>(cards.size()) - 1);
-        }
+        if (dx != 0) { cur_flat = std::clamp(cur_flat + dx, 0, static_cast<int>(cards.size()) - 1); }
         if (dy != 0) {
             const auto &ref = cards[static_cast<size_t>(cur_flat)];
             int sidx = ref.section_idx;
@@ -729,9 +703,7 @@ void lr_list_view_move_selection_2d(LispReadListView *view, int dx, int dy) {
                 } else if (sidx + 1 < static_cast<int>(secs.size())) {
                     const auto &nxt = secs[static_cast<size_t>(sidx + 1)];
                     cur_flat = nxt.start_flat + std::min(std::max(0, nxt.count - 1), col);
-                } else {
-                    cur_flat = static_cast<int>(cards.size()) - 1;
-                }
+                } else { cur_flat = static_cast<int>(cards.size()) - 1; }
             } else {
                 if (local - cols >= 0) {
                     cur_flat = secs[static_cast<size_t>(sidx)].start_flat + local - cols;
@@ -739,9 +711,7 @@ void lr_list_view_move_selection_2d(LispReadListView *view, int dx, int dy) {
                     const auto &prv = secs[static_cast<size_t>(sidx - 1)];
                     int last_row_start = ((prv.count - 1) / cols) * cols;
                     cur_flat = prv.start_flat + std::min(std::max(0, prv.count - 1), last_row_start + col);
-                } else {
-                    cur_flat = 0;
-                }
+                } else { cur_flat = 0; }
             }
         }
         select_section_flat_index(view->impl, static_cast<guint>(cur_flat), true);
@@ -760,8 +730,7 @@ void lr_list_view_select_index(LispReadListView *view, int index) {
         int clamped = std::clamp(resolved, 0, n - 1);
         select_section_flat_index(view->impl, static_cast<guint>(clamped), true);
         if (clamped == 0 && view->impl->scrolled) {
-            scroll_adjustment_to_start(gtk_scrolled_window_get_vadjustment(
-                GTK_SCROLLED_WINDOW(view->impl->scrolled)));
+            scroll_adjustment_to_start(gtk_scrolled_window_get_vadjustment( GTK_SCROLLED_WINDOW(view->impl->scrolled)));
         }
         return;
     }
@@ -771,11 +740,7 @@ void lr_list_view_select_index(LispReadListView *view, int index) {
     int resolved = (index < 0) ? (static_cast<int>(n) + index) : index;
     int clamped = std::clamp(resolved, 0, static_cast<int>(n) - 1);
     gtk_single_selection_set_selected(view->impl->selection, static_cast<guint>(clamped));
-    if (GTK_IS_LIST_VIEW(view->impl->active_view)) {
-        gtk_list_view_scroll_to(GTK_LIST_VIEW(view->impl->active_view), static_cast<guint>(clamped), GTK_LIST_SCROLL_NONE, nullptr);
-    } else if (GTK_IS_GRID_VIEW(view->impl->active_view)) {
-        gtk_grid_view_scroll_to(GTK_GRID_VIEW(view->impl->active_view), static_cast<guint>(clamped), GTK_LIST_SCROLL_NONE, nullptr);
-    }
+    scroll_active_view_to(view->impl, static_cast<guint>(clamped));
 }
 
 int lr_list_view_current_selection(const LispReadListView *view) {
@@ -837,8 +802,7 @@ void lr_list_view_jump_section(LispReadListView *view, int delta) {
     int target_flat = secs[static_cast<size_t>(target_sec)].start_flat;
     select_section_flat_index(view->impl, static_cast<guint>(target_flat), true);
     if (target_sec == 0 && view->impl->scrolled) {
-        scroll_adjustment_to_start(gtk_scrolled_window_get_vadjustment(
-            GTK_SCROLLED_WINDOW(view->impl->scrolled)));
+        scroll_adjustment_to_start(gtk_scrolled_window_get_vadjustment( GTK_SCROLLED_WINDOW(view->impl->scrolled)));
     }
 }
 
@@ -846,8 +810,7 @@ void lr_list_view_activate_selected(LispReadListView *view) {
     if (!view || !view->impl) return;
     if (view->impl->active_sectioned) {
         if (view->impl->section_cards.empty()) return;
-        guint cur = std::min(view->impl->selected_flat_idx,
-                             static_cast<guint>(view->impl->section_cards.size() - 1));
+        guint cur = std::min(view->impl->selected_flat_idx, static_cast<guint>(view->impl->section_cards.size() - 1));
         on_item_activate(view->impl->active_view, cur, view->impl);
         return;
     }

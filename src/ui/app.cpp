@@ -26,9 +26,7 @@ App &App::instance() {
 
 void App::init_css() {
     if (css_provider_) return;
-    if (GtkSettings *settings = gtk_settings_get_default()) {
-        g_object_set(settings, "gtk-cursor-blink", FALSE, nullptr);
-    }
+    if (GtkSettings *settings = gtk_settings_get_default()) g_object_set(settings, "gtk-cursor-blink", FALSE, nullptr);
     css_provider_ = gtk_css_provider_new();
     gtk_css_provider_load_from_string(css_provider_, kDefaultThemeCss);
     css_vars_provider_ = gtk_css_provider_new();
@@ -42,9 +40,7 @@ void App::init_css() {
 
 void App::load_css(const std::string &css) {
     init_css();
-    if (css_vars_provider_) {
-        gtk_css_provider_load_from_string(css_vars_provider_, css.c_str());
-    }
+    if (css_vars_provider_) gtk_css_provider_load_from_string(css_vars_provider_, css.c_str());
 }
 
 void App::call_hook_safe(const char *hook_name, const std::vector<Janet> &args) {
@@ -96,8 +92,7 @@ void App::on_app_activate(GtkApplication *gtk_app, gpointer user_data) {
     register_janet_bindings(vm.env());
 
     if (self->runtime_dir_.empty() || !std::filesystem::exists(self->runtime_dir_ / "init.janet")) {
-        std::fprintf(stderr, "verso: fatal: runtime/init.janet not found in '%s'\n",
-                     self->runtime_dir_.c_str());
+        std::fprintf(stderr, "verso: fatal: runtime/init.janet not found in '%s'\n", self->runtime_dir_.c_str());
         self->exit_code_ = 1;
         self->quit();
         return;
@@ -167,9 +162,7 @@ int App::run_gtk_lifecycle(const std::filesystem::path &sock_path,
     buffers_.clear();
     buffer_order_.clear();
     pane_to_frame_.clear();
-    for (auto &[id, tex] : textures_) {
-        if (tex) g_object_unref(tex);
-    }
+    for (auto &[id, tex] : textures_) if (tex) g_object_unref(tex);
     textures_.clear();
 
     ipc_.stop();
@@ -214,9 +207,7 @@ void App::quit() {
         std::vector<FrameId> fids;
         fids.reserve(frames_.size());
         for (const auto &[fid, _] : frames_) fids.push_back(fid);
-        for (FrameId fid : fids) {
-            close_frame(fid);
-        }
+        for (FrameId fid : fids) close_frame(fid);
         if (held_) {
             g_application_release(G_APPLICATION(gtk_app_));
             held_ = false;
@@ -228,9 +219,7 @@ void App::quit() {
 std::vector<FrameId> App::frame_ids() const {
     std::vector<FrameId> out;
     out.reserve(frames_.size());
-    for (const auto &[fid, frame] : frames_) {
-        if (frame && !frame->is_closing()) out.push_back(fid);
-    }
+    for (const auto &[fid, frame] : frames_) if (frame && !frame->is_closing()) out.push_back(fid);
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -314,9 +303,8 @@ Frame *App::get_frame(FrameId fid) {
 }
 
 Frame *App::current_frame() {
-    if (current_frame_id_ != 0) {
+    if (current_frame_id_ != 0)
         if (Frame *f = get_frame(current_frame_id_); f && !f->is_closing()) return f;
-    }
     for (const auto &[fid, frame] : frames_) {
         if (frame && !frame->is_closing()) return frame.get();
     }
@@ -324,9 +312,7 @@ Frame *App::current_frame() {
 }
 
 void App::set_current_frame(FrameId fid) {
-    if (frames_.contains(fid)) {
-        current_frame_id_ = fid;
-    }
+    if (frames_.contains(fid)) current_frame_id_ = fid;
 }
 
 PaneNode *App::find_pane(PaneId pane_id, Frame **out_frame) {
@@ -357,9 +343,7 @@ PaneId App::split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id, double
     PaneNode *pn = find_pane(pane_id, &f);
     if (!pn || !f) return 0;
 
-    if (new_buf_id == 0 || !get_buffer(new_buf_id)) {
-        new_buf_id = pn->buf_id;
-    }
+    if (new_buf_id == 0 || !get_buffer(new_buf_id)) new_buf_id = pn->buf_id;
     PaneId new_pid = next_handle_id();
     pane_to_frame_[new_pid] = f->id();
     if (!f->panes().split_pane(pane_id, horizontal, new_pid, new_buf_id, first_ratio)) {
@@ -427,9 +411,7 @@ void App::redraw_frame_panes(FrameId fid) {
     Frame *f = get_frame(fid);
     if (!f) return;
     f->panes().redraw_all();
-    if (f->root_overlay()) {
-        gtk_widget_queue_allocate(GTK_WIDGET(f->root_overlay()));
-    }
+    if (f->root_overlay()) gtk_widget_queue_allocate(GTK_WIDGET(f->root_overlay()));
 }
 
 bool App::focus_pane_dir(FrameId fid, const std::string &dir) {
@@ -501,11 +483,8 @@ BufId App::create_buffer(BufType type, const std::string &title, bool is_interna
     buf->type = type;
     buf->internal = is_internal;
     buf->title = title.empty() ? ("buf-" + std::to_string(id)) : title;
-    if (type == BufType::List || type == BufType::Grid) {
-        buf->list_store = g_list_store_new(LR_TYPE_LIST_ITEM);
-    } else if (type == BufType::Text) {
-        buf->text_buffer = gtk_text_buffer_new(nullptr);
-    }
+    if (type == BufType::List || type == BufType::Grid) buf->list_store = g_list_store_new(LR_TYPE_LIST_ITEM);
+    else if (type == BufType::Text) buf->text_buffer = gtk_text_buffer_new(nullptr);
     buffers_.emplace(id, buf);
     buffer_order_.push_back(id);
     return id;
@@ -537,9 +516,7 @@ BufId App::open_document_buffer(const std::string &path, std::string &err_out) {
 
     buffers_.emplace(id, buf);
     buffer_order_.push_back(id);
-    if (!buf->doc->needs_password()) {
-        call_hook_safe("on-doc-open", {jhelp::make_id(id), jhelp::make_str(canon)});
-    }
+    if (!buf->doc->needs_password()) call_hook_safe("on-doc-open", {jhelp::make_id(id), jhelp::make_str(canon)});
     return id;
 }
 
@@ -560,8 +537,7 @@ bool App::destroy_buffer(BufId bid) {
     std::erase(buffer_order_, bid);
     if (!affected_panes.empty()) {
         std::vector<uint64_t> candidates(buffer_order_.begin(), buffer_order_.end());
-        BufId replacement = static_cast<BufId>(ask_janet_id("buf/replacement",
-                                                          jhelp::make_id(bid), candidates));
+        BufId replacement = static_cast<BufId>(ask_janet_id("buf/replacement", jhelp::make_id(bid), candidates));
         // buf/replacement is a no-op; buf/on-last-closed materializes *Library* when no buffers remain.
         if (replacement == 0 && candidates.empty()) {
             auto &vm = JanetVm::instance();
@@ -589,9 +565,8 @@ bool App::destroy_buffer(BufId bid) {
         }
     }
 
-    if (owned->type == BufType::Document && owned->doc) {
+    if (owned->type == BufType::Document && owned->doc)
         call_hook_safe("on-doc-close", {jhelp::make_id(bid), jhelp::make_str(owned->doc->path())});
-    }
     return true;
 }
 
@@ -613,9 +588,7 @@ void App::attach_pane_to_buffer(PaneId pid, BufId bid) {
 }
 
 void App::detach_pane_from_buffer(PaneId pid, BufId bid) {
-    if (auto buf = get_buffer(bid)) {
-        std::erase(buf->attached_panes, pid);
-    }
+    if (auto buf = get_buffer(bid)) std::erase(buf->attached_panes, pid);
 }
 
 void App::redraw_all_windows() {
@@ -675,11 +648,8 @@ bool App::show_toast(const std::string &level, const std::string &msg, int timeo
 }
 
 void App::clipboard_set(const std::string &text) {
-    if (GdkDisplay *disp = gdk_display_get_default()) {
-        if (GdkClipboard *cb = gdk_display_get_clipboard(disp)) {
-            gdk_clipboard_set_text(cb, text.c_str());
-        }
-    }
+    if (GdkDisplay *disp = gdk_display_get_default())
+        if (GdkClipboard *cb = gdk_display_get_clipboard(disp)) gdk_clipboard_set_text(cb, text.c_str());
 }
 
 namespace {
@@ -694,9 +664,7 @@ void on_clipboard_text_ready(GObject *src, GAsyncResult *res, gpointer user_data
     if (err) g_error_free(err);
     Janet arg = jhelp::make_str(txt ? txt : "");
     if (txt) g_free(txt);
-    if (JanetFunction *fn = ctx->callback.as_function()) {
-        JanetVm::instance().pcall(fn, 1, &arg);
-    }
+    if (JanetFunction *fn = ctx->callback.as_function()) JanetVm::instance().pcall(fn, 1, &arg);
     delete ctx;
 }
 } // namespace
@@ -761,14 +729,10 @@ std::string App::clipboard_get_sync() {
         cancellable,
         [](gpointer ud) { g_object_unref(static_cast<GCancellable *>(ud)); });
 
-    for (int spins = 0; spins < 50 && !state->finished; ++spins) {
-        g_main_context_iteration(nullptr, TRUE);
-    }
+    for (int spins = 0; spins < 50 && !state->finished; ++spins) g_main_context_iteration(nullptr, TRUE);
     if (deadline_id != 0) g_source_remove(deadline_id);
     // Drain the cancellation completion so the callback's heap user_data is freed.
-    for (int spins = 0; spins < 20 && !state->finished; ++spins) {
-        g_main_context_iteration(nullptr, FALSE);
-    }
+    for (int spins = 0; spins < 20 && !state->finished; ++spins) g_main_context_iteration(nullptr, FALSE);
     return state->text;
 }
 
@@ -811,9 +775,7 @@ TimerId App::add_timer(int ms, Janet callback) {
             if (it == app->timers_.end()) return G_SOURCE_REMOVE;
             auto entry_owned = std::move(it->second);
             app->timers_.erase(it);
-            if (JanetFunction *fn = entry_owned->callback.as_function()) {
-                JanetVm::instance().pcall(fn, 0, nullptr);
-            }
+            if (JanetFunction *fn = entry_owned->callback.as_function()) JanetVm::instance().pcall(fn, 0, nullptr);
             return G_SOURCE_REMOVE;
         },
         ctx,
@@ -846,15 +808,10 @@ void on_file_monitor_changed(GFileMonitor * /*monitor*/, GFile *file, GFile * /*
     }
     gint64 now = g_get_monotonic_time();
     if (ev == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT) {
-        if (we->last_changed_us > 0 && (now - we->last_changed_us) < 500000) {
-            return;
-        }
+        if (we->last_changed_us > 0 && (now - we->last_changed_us) < 500000) return;
         we->last_changed_us = now;
-    } else if (ev == G_FILE_MONITOR_EVENT_CHANGED) {
-        we->last_changed_us = now;
-    } else {
-        we->last_changed_us = 0;
-    }
+    } else if (ev == G_FILE_MONITOR_EVENT_CHANGED) we->last_changed_us = now;
+    else we->last_changed_us = 0;
     const char *ev_kw = "changed";
     switch (ev) {
     case G_FILE_MONITOR_EVENT_CREATED: ev_kw = "created"; break;

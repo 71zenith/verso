@@ -38,71 +38,44 @@ public:
     bool connect_sync(const std::string &client_id, const std::string &explicit_sock, std::string &err_out) {
         std::lock_guard<std::mutex> lk(mu_);
         close_fd_locked(false);
-
         client_id_ = client_id;
         last_error_.clear();
-
         std::vector<std::string> candidates = discover_sockets(explicit_sock);
-        if (candidates.empty()) {
-            err_out = "No Discord IPC socket found";
-            last_error_ = err_out;
-            return false;
-        }
-
+        if (candidates.empty()) { err_out = "No Discord IPC socket found"; last_error_ = err_out; return false; }
         int new_fd = -1;
         std::string chosen;
         for (const auto &path : candidates) {
             int fd = try_connect_unix(path, err_out);
-            if (fd >= 0) {
-                new_fd = fd;
-                chosen = path;
-                break;
-            }
+            if (fd >= 0) { new_fd = fd; chosen = path; break; }
         }
         if (new_fd < 0) {
             if (err_out.empty()) err_out = "Failed to connect to Discord IPC socket";
-            last_error_ = err_out;
-            return false;
+            last_error_ = err_out; return false;
         }
-
         yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
         yyjson_mut_val *root = yyjson_mut_obj(doc);
         yyjson_mut_doc_set_root(doc, root);
         yyjson_mut_obj_add_int(doc, root, "v", 1);
         yyjson_mut_obj_add_str(doc, root, "client_id", client_id.c_str());
-
         size_t jlen = 0;
         char *jstr = yyjson_mut_write(doc, 0, &jlen);
         yyjson_mut_doc_free(doc);
         if (!jstr) {
-            ::close(new_fd);
-            err_out = "Failed to encode Discord RPC handshake";
-            last_error_ = err_out;
-            return false;
+            ::close(new_fd); err_out = "Failed to encode Discord RPC handshake"; last_error_ = err_out; return false;
         }
-
         bool wrote = write_packet_fd(new_fd, kRpcOpHandshake, jstr, jlen, err_out);
         std::free(jstr);
-        if (!wrote) {
-            ::close(new_fd);
-            last_error_ = err_out;
-            return false;
-        }
-
+        if (!wrote) { ::close(new_fd); last_error_ = err_out; return false; }
         uint32_t resp_op = 0;
         std::string resp_body;
         if (!read_packet_fd(new_fd, resp_op, resp_body, err_out)) {
-            ::close(new_fd);
-            last_error_ = err_out;
-            return false;
+            ::close(new_fd); last_error_ = err_out; return false;
         }
         if (resp_op == kRpcOpClose) {
             ::close(new_fd);
             err_out = resp_body.empty() ? "Discord rejected handshake" : resp_body;
-            last_error_ = err_out;
-            return false;
+            last_error_ = err_out; return false;
         }
-
         fd_ = new_fd;
         connected_ = true;
         sock_path_ = chosen;
@@ -120,38 +93,27 @@ public:
                                 const std::string &small_text,
                                 std::string &err_out) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!connected_ || fd_ < 0) {
-            err_out = "Discord IPC is not connected";
-            last_error_ = err_out;
-            return false;
-        }
-
+        if (!connected_ || fd_ < 0) { err_out = "Discord IPC is not connected"; last_error_ = err_out; return false; }
         drain_incoming_locked();
         if (!connected_ || fd_ < 0) {
-            err_out = last_error_.empty() ? "Discord IPC closed connection" : last_error_;
-            return false;
+            err_out = last_error_.empty() ? "Discord IPC closed connection" : last_error_; return false;
         }
-
         uint64_t n = ++nonce_;
         std::string nonce_str = "verso-" + std::to_string(n);
-
         yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
         yyjson_mut_val *root = yyjson_mut_obj(doc);
         yyjson_mut_doc_set_root(doc, root);
         yyjson_mut_obj_add_str(doc, root, "cmd", "SET_ACTIVITY");
         yyjson_mut_obj_add_strcpy(doc, root, "nonce", nonce_str.c_str());
-
         yyjson_mut_val *args = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_int(doc, args, "pid", static_cast<int64_t>(::getpid()));
-
         if (!clear) {
             yyjson_mut_val *act = yyjson_mut_obj(doc);
             if (!details.empty()) yyjson_mut_obj_add_strcpy(doc, act, "details", details.c_str());
             if (!state.empty()) yyjson_mut_obj_add_strcpy(doc, act, "state", state.c_str());
             if (start_ts > 0) {
                 yyjson_mut_val *ts = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_int(doc, ts, "start", start_ts);
-                yyjson_mut_obj_add_val(doc, act, "timestamps", ts);
+                yyjson_mut_obj_add_int(doc, ts, "start", start_ts); yyjson_mut_obj_add_val(doc, act, "timestamps", ts);
             }
             if (!large_img.empty() || !large_text.empty() || !small_img.empty() || !small_text.empty()) {
                 yyjson_mut_val *assets = yyjson_mut_obj(doc);
@@ -164,42 +126,26 @@ public:
             yyjson_mut_obj_add_val(doc, args, "activity", act);
         }
         yyjson_mut_obj_add_val(doc, root, "args", args);
-
         size_t jlen = 0;
         char *jstr = yyjson_mut_write(doc, 0, &jlen);
         yyjson_mut_doc_free(doc);
-        if (!jstr) {
-            err_out = "Failed to encode Discord SET_ACTIVITY payload";
-            last_error_ = err_out;
-            return false;
-        }
-
+        if (!jstr) { err_out = "Failed to encode Discord SET_ACTIVITY payload"; last_error_ = err_out; return false; }
         bool ok = write_packet_fd(fd_, kRpcOpFrame, jstr, jlen, err_out);
         std::free(jstr);
-        if (!ok) {
-            close_fd_locked(false);
-            last_error_ = err_out;
-            return false;
-        }
-
+        if (!ok) { close_fd_locked(false); last_error_ = err_out; return false; }
         // Read immediate reply if available within brief poll window without blocking UI.
         pollfd pfd{fd_, POLLIN, 0};
         if (::poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
-            uint32_t op = 0;
-            std::string body;
+            uint32_t op = 0; std::string body;
             if (!read_packet_fd(fd_, op, body, err_out)) {
-                close_fd_locked(false);
-                last_error_ = err_out;
-                return false;
+                close_fd_locked(false); last_error_ = err_out; return false;
             }
             if (op == kRpcOpClose) {
                 close_fd_locked(false);
                 err_out = body.empty() ? "Discord closed RPC channel" : body;
-                last_error_ = err_out;
-                return false;
+                last_error_ = err_out; return false;
             }
         }
-
         last_error_.clear();
         return true;
     }
@@ -228,14 +174,9 @@ private:
         std::vector<std::string> out;
         auto push_if_sock = [&](const std::string &p) {
             struct stat st{};
-            if (::stat(p.c_str(), &st) == 0 && S_ISSOCK(st.st_mode)) {
-                out.push_back(p);
-            }
+            if (::stat(p.c_str(), &st) == 0 && S_ISSOCK(st.st_mode)) { out.push_back(p); }
         };
-        if (!explicit_sock.empty()) {
-            push_if_sock(explicit_sock);
-            return out;
-        }
+        if (!explicit_sock.empty()) { push_if_sock(explicit_sock); return out; }
         std::vector<std::string> prefixes;
         if (const char *rt = std::getenv("XDG_RUNTIME_DIR"); rt && *rt) {
             std::string base = rt;
@@ -253,26 +194,17 @@ private:
     }
 
     static int try_connect_unix(const std::string &path, std::string &err_out) {
-        if (path.size() >= sizeof(sockaddr_un::sun_path)) {
-            err_out = "Socket path too long: " + path;
-            return -1;
-        }
+        if (path.size() >= sizeof(sockaddr_un::sun_path)) { err_out = "Socket path too long: " + path; return -1; }
         int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) {
-            err_out = std::strerror(errno);
-            return -1;
-        }
+        if (fd < 0) { err_out = std::strerror(errno); return -1; }
         timeval tv{0, 500000};
         ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
         if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-            err_out = std::strerror(errno);
-            ::close(fd);
-            return -1;
+            err_out = std::strerror(errno); ::close(fd); return -1;
         }
         return fd;
     }
@@ -284,8 +216,7 @@ private:
             ssize_t n = ::send(fd, p + off, len - off, MSG_NOSIGNAL);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                err_out = std::strerror(errno);
-                return false;
+                err_out = std::strerror(errno); return false;
             }
             off += static_cast<size_t>(n);
         }
@@ -299,13 +230,9 @@ private:
             ssize_t n = ::recv(fd, p + off, len - off, 0);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                err_out = std::strerror(errno);
-                return false;
+                err_out = std::strerror(errno); return false;
             }
-            if (n == 0) {
-                err_out = "Discord IPC EOF";
-                return false;
-            }
+            if (n == 0) { err_out = "Discord IPC EOF"; return false; }
             off += static_cast<size_t>(n);
         }
         return true;
@@ -338,10 +265,7 @@ private:
                        (static_cast<uint32_t>(hdr[5]) << 8) |
                        (static_cast<uint32_t>(hdr[6]) << 16) |
                        (static_cast<uint32_t>(hdr[7]) << 24);
-        if (len > 1024 * 1024) {
-            err_out = "Discord IPC frame too large";
-            return false;
-        }
+        if (len > 1024 * 1024) { err_out = "Discord IPC frame too large"; return false; }
         out_body.resize(len);
         if (len > 0 && !read_all_fd(fd, out_body.data(), len, err_out)) return false;
         return true;
@@ -353,26 +277,19 @@ private:
             int pr = ::poll(&pfd, 1, 0);
             if (pr <= 0) break;
             if (pfd.revents & (POLLERR | POLLHUP)) {
-                last_error_ = "Discord IPC disconnected";
-                close_fd_locked(false);
-                break;
+                last_error_ = "Discord IPC disconnected"; close_fd_locked(false); break;
             }
             if (pfd.revents & POLLIN) {
                 uint32_t op = 0;
                 std::string body, err;
                 if (!read_packet_fd(fd_, op, body, err)) {
-                    last_error_ = err;
-                    close_fd_locked(false);
-                    break;
+                    last_error_ = err; close_fd_locked(false); break;
                 }
                 if (op == kRpcOpClose) {
                     last_error_ = body.empty() ? "Discord closed RPC channel" : body;
-                    close_fd_locked(false);
-                    break;
+                    close_fd_locked(false); break;
                 }
-            } else {
-                break;
-            }
+            } else { break; }
         }
     }
 
@@ -417,16 +334,10 @@ extern "C" Janet cfun_discord_connect(int32_t argc, Janet *argv) {
     std::string explicit_sock;
     Janet cb_val = janet_wrap_nil();
     if (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) {
-        if (janet_checktype(argv[1], JANET_FUNCTION)) {
-            cb_val = argv[1];
-        } else {
-            explicit_sock = jhelp::to_std_string(argv[1]);
-        }
+        if (janet_checktype(argv[1], JANET_FUNCTION)) { cb_val = argv[1]; }
+        else { explicit_sock = jhelp::to_std_string(argv[1]); }
     }
-    if (argc >= 3 && !janet_checktype(argv[2], JANET_NIL)) {
-        cb_val = janet_wrap_function(janet_getfunction(argv, 2));
-    }
-
+    if (argc >= 3 && !janet_checktype(argv[2], JANET_NIL)) { cb_val = janet_wrap_function(janet_getfunction(argv, 2)); }
     return jhelp::safe_cfun([&]() -> Janet {
         std::string client_id = cid_c ? cid_c : "";
         async_bool(cb_val, [client_id, explicit_sock](const asyncjob::Ctx &, std::string &err) {
@@ -445,18 +356,15 @@ extern "C" Janet cfun_discord_set_activity(int32_t argc, Janet *argv) {
     if (!janet_checktype(opts, JANET_TABLE) && !janet_checktype(opts, JANET_STRUCT)) {
         janet_panic("discord/activity/set expects an options table or struct");
     }
-
     return jhelp::safe_cfun([&]() -> Janet {
         std::string details = jhelp::opt_string_field(opts, "details").value_or("");
         std::string state = jhelp::opt_string_field(opts, "state").value_or("");
         int64_t start_ts = static_cast<int64_t>(jhelp::bounded_number(
-            jhelp::opt_number_field(opts, "start-ts").value_or(0.0),
-            0.0, 4.0e18, 0.0));
+            jhelp::opt_number_field(opts, "start-ts").value_or(0.0), 0.0, 4.0e18, 0.0));
         std::string large_img = jhelp::opt_string_field(opts, "large-image").value_or("");
         std::string large_text = jhelp::opt_string_field(opts, "large-text").value_or("");
         std::string small_img = jhelp::opt_string_field(opts, "small-image").value_or("");
         std::string small_text = jhelp::opt_string_field(opts, "small-text").value_or("");
-
         async_bool(cb_val, [details, state, start_ts, large_img, large_text, small_img, small_text](
                                const asyncjob::Ctx &, std::string &err) {
             return DiscordIpcClient::instance().send_set_activity_sync(
@@ -482,10 +390,7 @@ extern "C" Janet cfun_discord_clear_activity(int32_t argc, Janet *argv) {
 
 extern "C" Janet cfun_discord_disconnect(int32_t argc, Janet * /*argv*/) {
     janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([&]() -> Janet {
-        DiscordIpcClient::instance().disconnect();
-        return janet_wrap_true();
-    });
+    return jhelp::safe_cfun([&]() -> Janet { DiscordIpcClient::instance().disconnect(); return janet_wrap_true(); });
 }
 
 extern "C" Janet cfun_discord_status(int32_t argc, Janet * /*argv*/) {

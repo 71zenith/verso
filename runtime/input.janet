@@ -22,12 +22,8 @@
 (var input/key-hints-timer nil)
 # Context that *started* the pending count/prefix. See sync-key-state-ctx.
 (var input/state-ctx-id nil)
-
 (defn- truthy [v] (not (or (nil? v) (false? v))))
-
-(defn input/result
-  "Build the canonical dispatcher result table."
-  [&opt consumed insert forward]
+(defn input/result "Build the canonical dispatcher result table." [&opt consumed insert forward]
   @{:consumed (truthy consumed)
     :insert (when (string? insert) insert)
     :forward (if (nil? forward) (not (truthy consumed)) (truthy forward))})
@@ -35,22 +31,18 @@
 (defn- ctx-bid [ctx]
   (or (get ctx :buf)
       (when-let [pid (get ctx :pane)] (pane/buffer/get pid))
-      (when-let [fid (get ctx :frame)]
-        (when-let [pid (frame/focus/pane fid)]
-          (pane/buffer/get pid)))))
+      (when-let [fid (get ctx :frame)] (when-let [pid (frame/focus/pane fid)] (pane/buffer/get pid)))))
 
 (defn- inserting? [ctx]
   (def bid (ctx-bid ctx))
   (or (and bid (mode/active? bid :insert-mode))
-      (and (or (= :repl (get ctx :view)) (= :repl-mode (get ctx :view)))
-           (false? (get ctx :capture?)))))
+      (and (or (= :repl (get ctx :view)) (= :repl-mode (get ctx :view))) (false? (get ctx :capture?)))))
 
 (defn- cancel-key-hints []
   (when input/key-hints-timer
     (sys/timer/cancel input/key-hints-timer)
     (set input/key-hints-timer nil))
-  (when (and (overlay/state/open?) (= :key-hints (get (overlay/state/get) :mode)))
-    (overlay/session/close)))
+  (when (and (overlay/state/open?) (= :key-hints (get (overlay/state/get) :mode))) (overlay/session/close)))
 
 (defn- reset-key-state []
   (set input/key-count-str "")
@@ -72,11 +64,9 @@
   (def id (ctx-state-id ctx))
   (when (and input/state-ctx-id
              (not= id input/state-ctx-id)
-             (or (> (length input/key-count-str) 0)
-                 (> (length input/pending-prefix-keys) 0)))
+             (or (> (length input/key-count-str) 0) (> (length input/pending-prefix-keys) 0)))
     (reset-key-state))
   (set input/state-ctx-id id))
-
 (defn- lookup-in-map [kmap path]
   (prompt :done
     (when (nil? kmap) (return :done nil))
@@ -103,8 +93,7 @@
 
 (defn- resolve-binding-with-source [ctx path]
   (prompt :resolved
-    (when-let [m (lookup-in-map modes/overlay-map path)]
-      (return :resolved {:action m :source "overlay"}))
+    (when-let [m (lookup-in-map modes/overlay-map path)] (return :resolved {:action m :source "overlay"}))
     (when-let [bid (ctx-bid ctx)]
       # Overlay keys still win; VISUAL then outranks all normal modes.
       (when-let [vis (visual-keymap-source bid)]
@@ -114,14 +103,10 @@
         (when-let [spec (get modes/registry mode-kw)
                    m (lookup-in-map (spec :keymap) path)]
           (return :resolved {:action m :source (string mode-kw)}))))
-    (when-let [m (lookup-in-map modes/global-map path)]
-      (return :resolved {:action m :source "global"}))
+    (when-let [m (lookup-in-map modes/global-map path)] (return :resolved {:action m :source "global"}))
     nil))
 
-(defn- resolve-binding [ctx path]
-  (when-let [res (resolve-binding-with-source ctx path)]
-    (res :action)))
-
+(defn- resolve-binding [ctx path] (when-let [res (resolve-binding-with-source ctx path)] (res :action)))
 (defn- show-key-hints [ctx prefix-path]
   (def bid (ctx-bid ctx))
   (def items @[])
@@ -139,8 +124,7 @@
   (collect-from modes/overlay-map)
   (when bid
     (each mode-kw (mode/list bid)
-      (when-let [spec (get modes/registry mode-kw)]
-        (collect-from (spec :keymap)))))
+      (when-let [spec (get modes/registry mode-kw)] (collect-from (spec :keymap)))))
   (collect-from modes/global-map)
   (sort items (fn [a b] (< (a :hint) (b :hint))))
   (when (and (> (length items) 0) (not (overlay/state/open?)))
@@ -158,29 +142,23 @@
   (cond
     (or (table? res) (struct? res))
     (input/result (get res :consumed) (get res :insert) (get res :forward))
-
     (false? res) (input/result false nil true)
-
     (nil? res)
     # Normal-mode actions historically consumed their key even when the action
     # produced no value; passthrough (entry) keys must fall through to GTK/IME.
     (if (get ctx :capture?) (input/result true) (input/result false nil true))
-
     :else (input/result true)))
 
 (defn- invoke-action [action cnt key ctx]
   (cond
     (or (function? action) (cfunction? action))
     (normalize-result (with-dyns [:input/ctx ctx] (action cnt key)) ctx)
-
     (or (string? action) (symbol? action) (keyword? action))
     (do
       (when-let [entry (get commands/registry (string action))]
         (def f (entry :fn))
-        (for _ 0 (min (or cnt 1) 100)
-          (f)))
+        (for _ 0 (min (or cnt 1) 100) (f)))
       (input/result true))
-
     :else (input/result false nil true)))
 
 (defn- describe-key-handle [ctx key-str]
@@ -191,7 +169,6 @@
       (array/clear modes/describe-prefix-keys)
       (ui/notification/send :info "Describe key cancelled" {:timeout-ms 1200})
       (input/result true))
-
     :else
     (let [path @[;modes/describe-prefix-keys key-str]
           res (resolve-binding-with-source ctx path)]
@@ -203,14 +180,12 @@
           (ui/notification/send :info (string "Key `" (string/join path " ") "` is unbound")
                                 {:timeout-ms 3500})
           (input/result true))
-
         (or (table? (res :action)) (struct? (res :action)))
         (do
           (set modes/describe-prefix-keys path)
           (ui/notification/send :info (string "Key prefix: " (string/join path " ") " ...")
                                 {:timeout-ms 2500})
           (input/result true))
-
         :else
         (let [action (res :action)
               text (cond
@@ -222,7 +197,6 @@
                          (get c :name)
                          (string (get c :name) " — " (get c :desc)))
                        (string action))
-
                      (or (function? action) (cfunction? action)) "lambda"
                      :else (string action))]
           (set modes/describe-key-active false)
@@ -235,30 +209,24 @@
   (prompt :handled
     (def key-str (or (get ctx :key) ""))
     (def cancel? (or (= key-str "ESC") (= key-str "C-g")))
-
     # One-shot describe-key inspection owns the next complete sequence.
-    (when (truthy modes/describe-key-active)
-      (return :handled (describe-key-handle ctx key-str)))
-
+    (when (truthy modes/describe-key-active) (return :handled (describe-key-handle ctx key-str)))
     # Dismissal policy lives here too, so it works whether or not C++ still fires
     # the legacy :on-cancel hook. Hiding completion leaves insert mode intact.
     (when cancel?
       (when (or (completion/doc-visible?) (completion/visible?))
         (completion/hide)
         (return :handled (input/result true))))
-
     # Dismiss a visible definition popover before cancelling a prefix/mode.
     (when (and cancel? (ui/popover/visible?))
       (ui/popover/hide)
       (return :handled (input/result true)))
-
     # Cancel a pending prefix or count.
     (when (and cancel?
                (or (> (length input/pending-prefix-keys) 0)
                    (> (length input/key-count-str) 0)))
       (reset-key-state)
       (return :handled (input/result true)))
-
     # Count prefixes are a normal-mode concept; in insert mode digits are text.
     (when (and (not (inserting? ctx))
                (= (length input/pending-prefix-keys) 0)
@@ -266,7 +234,6 @@
                (or (> (length input/key-count-str) 0) (not= key-str "0")))
       (set input/key-count-str (string input/key-count-str key-str))
       (return :handled (input/result true)))
-
     (def path @[;input/pending-prefix-keys key-str])
     (def resolved (resolve-binding ctx path))
     (cond
@@ -277,7 +244,6 @@
                                 {:timeout-ms 1500}))
         (reset-key-state)
         (input/result false nil true))
-
       (or (table? resolved) (struct? resolved))
       (do
         (cancel-key-hints)
@@ -291,7 +257,6 @@
                               (set input/key-hints-timer nil)
                               (show-key-hints ctx snap-path))))
         (input/result true))
-
       :else
       (let [has-count? (> (length input/key-count-str) 0)
             cnt (if has-count?
@@ -300,12 +265,8 @@
                   1)]
         (reset-key-state)
         (set modes/*explicit-count* (if has-count? cnt nil))
-        (defer (set modes/*explicit-count* nil)
-          (invoke-action resolved cnt key-str ctx))))))
-
-(defn input/handle
-  "Single dispatcher called by C++ for every key event."
-  [ctx]
+        (defer (set modes/*explicit-count* nil) (invoke-action resolved cnt key-str ctx))))))
+(defn input/handle "Single dispatcher called by C++ for every key event." [ctx]
   (with-dyns [:input/ctx ctx]
     # Context change must be detected for overlay-routed keys too, and before
     # any action runs, so clear stale count/prefix state at dispatcher entry.
@@ -316,14 +277,11 @@
       (input/overlay-handler ctx)
       (normal-handle ctx))))
 
-(defn input/reset
-  "Clear pending counts/prefixes and dismiss any key-hints overlay."
-  []
+(defn input/reset "Clear pending counts/prefixes and dismiss any key-hints overlay." []
   (reset-key-state)
   true)
 
 (set modes/reset-input input/reset)
-
 (defn dispatch-key
   "Compatibility wrapper for existing callers: (dispatch-key frame-id key-str).
    Builds the same context C++ supplies and returns the consumed flag."

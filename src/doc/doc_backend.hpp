@@ -15,7 +15,6 @@
 #include <vector>
 
 namespace lr {
-
 class WorkerPool;
 
 // Shared, allocation-light helpers used by both document backends and the view.
@@ -305,5 +304,4 @@ void extract_document_cover_async(const std::string &src_path,
                                   int target_h,
                                   WorkerPool &pool,
                                   std::function<void(bool ok, std::string out_path)> cb);
-
 } // namespace lr

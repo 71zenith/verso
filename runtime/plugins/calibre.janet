@@ -14,13 +14,11 @@
 (def cand (string (string/trimr cur "/") "/" entry))
 (when (and (= (string/ascii-lower entry) (string/ascii-lower seg))
 (= :directory (get (or (os/stat cand) {}) :mode))) (set cur cand))))) cur)))
-(defn- calibre/format-priority [fmt] (case (string/ascii-lower (string fmt)) "epub" 3 "pdf" 2
-"cbz" 1 0))
+(defn- calibre/format-priority [fmt] (case (string/ascii-lower (string fmt)) "epub" 3 "pdf" 2 "cbz" 1 0))
 (defn- calibre/book-path [dir rel name fmt]
 (def base (string (string/trimr dir "/") "/" (string/trimr (string rel) "/") "/"))
 (def lower (string base name "." (string/ascii-lower (string fmt))))
-(def upper (string base name "." (string fmt))) (cond
-(= :file (get (or (os/stat lower) {}) :mode)) lower
+(def upper (string base name "." (string fmt))) (cond (= :file (get (or (os/stat lower) {}) :mode)) lower
 (= :file (get (or (os/stat upper) {}) :mode)) upper true lower))
 (defn- calibre/ingest [dbpath dir] (db/sql/exec "ATTACH DATABASE ?1 AS calibre" @[dbpath])
 (defer (try (db/sql/exec "DETACH DATABASE calibre") ([_ _] nil)) (do (def has-series? (try
@@ -38,8 +36,7 @@
 "FROM calibre.books b JOIN calibre.data d ON d.book = b.id "
 "WHERE UPPER(d.format) IN ('EPUB','PDF','CBZ') " "ORDER BY b.last_modified DESC, b.id DESC;")))
 (def seen @{}) (def books @[]) (each r rows (def cid (math/round (or (get r :id) 0)))
-(def fmt (string/ascii-lower (string (or (get r :format) ""))))
-(def prio (calibre/format-priority fmt))
+(def fmt (string/ascii-lower (string (or (get r :format) "")))) (def prio (calibre/format-priority fmt))
 (def path (calibre/book-path dir (get r :path "") (string (or (get r :name) "")) (get r :format "")))
 (def cover (string (string/trimr dir "/") "/" (string/trimr (string (get r :path "")) "/") "/cover.jpg"))
 (def thumb (if (and (pos? (or (get r :has_cover) 0))
@@ -53,8 +50,7 @@
 :thumb-path thumb :_prio prio})))) (each b books (put b :_prio nil)) books)))
 (defn calibre/load-library [dir callback]
 "Read a Calibre metadata.db with db/sql/query (ATTACH) and pass book records to callback."
-(def resolved (calibre/resolve-dir dir))
-(def dbpath (string (string/trimr resolved "/") "/metadata.db"))
+(def resolved (calibre/resolve-dir dir)) (def dbpath (string (string/trimr resolved "/") "/metadata.db"))
 (if (not= :file (get (or (os/stat dbpath) {}) :mode))
 (do (when callback (callback @[] (string "Calibre metadata.db not found at " dbpath))) false)
 (let [result (try @{:ok true :books (calibre/ingest dbpath resolved)} ([err fib]
