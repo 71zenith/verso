@@ -169,8 +169,8 @@ assert_alive() {
 }
 
 start_daemon() {
-    local ready=0 attempt
-    for attempt in $(seq 1 60); do
+    local ready=0
+    for _ in $(seq 1 60); do
         setsid "$BIN" --daemon-child --socket "$SOCK" >"$TMP_ROOT/daemon.out" 2>"$TMP_ROOT/daemon.err" < /dev/null &
         DAEMON_PID=$!
         for _ in $(seq 1 100); do
