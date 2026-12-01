@@ -13,6 +13,8 @@
 (def modes/buffer-modes @{})  # Owner: buffer scopes  (bid -> @[newest-first mode-kw ...])
 (def modes/instances @{})     # Owner: buffer scopes  (bid -> @{mode-kw -> slot instance table})
 (def modes/meta @{})          # Owner: buffer scopes  (bid -> @{mode-kw -> @{:seq :scope-id :local-vars :hooks}})
+(def modes/redefinitions @[]) # Owner: global service (records differing mode redefinitions for config/check)
+(var modes/current-loading-file nil)
 (def modes/global-map @{})    # Owner: global service
 (def modes/overlay-map @{})   # Owner: global service
 (def modes/default-priority 400)
@@ -200,6 +202,14 @@
           (set cur (when-let [p (get sp :parent)] (keyword p))))))
     (or found modes/default-priority)))
 
+(defn- mode-spec-signature [spec]
+  @{:doc (string (or (get spec :doc) ""))
+    :priority (get spec :priority)
+    :parent (get spec :parent)
+    :modeline (get spec :modeline)
+    :slot-keys (sort (keys (or (get spec :slots) {})) |(< (string $0) (string $1)))
+    :keymap-keys (sort (map string (filter string? (keys (or (get spec :keymap) {})))))})
+
 (defn modes/register [name spec]
   (def mkw (keyword name))
   (def sp (or spec @{}))
@@ -217,21 +227,25 @@
       (table? raw-km) raw-km
       (struct? raw-km) (merge @{} raw-km)
       @{}))
-  (put modes/registry mkw
-       @{:name mkw
-         :parent parent-kw
-         :priority resolved-p
-         :slots (clone-table-or-empty (get sp :slots) true)
-         :local-vars (clone-table-or-empty (get sp :local-vars) false)
-         :hooks (clone-table-or-empty (get sp :hooks) false)
-         :keymap km
-         :modeline (or (get sp :modeline) (string mkw))
-         :doc (string (or (get sp :doc) ""))
-         :on-enable (get sp :on-enable)
-         :on-disable (get sp :on-disable)
-         :serialize (get sp :serialize)
-         :restore (get sp :restore)
-         :predicate (get sp :predicate)}))
+  (def new-entry
+    @{:name mkw
+      :parent parent-kw
+      :priority resolved-p
+      :slots (clone-table-or-empty (get sp :slots) true)
+      :local-vars (clone-table-or-empty (get sp :local-vars) false)
+      :hooks (clone-table-or-empty (get sp :hooks) false)
+      :keymap km
+      :modeline (or (get sp :modeline) (string mkw))
+      :doc (string (or (get sp :doc) ""))
+      :on-enable (get sp :on-enable)
+      :on-disable (get sp :on-disable)
+      :serialize (get sp :serialize)
+      :restore (get sp :restore)
+      :predicate (get sp :predicate)})
+  (when-let [prev (get modes/registry mkw)]
+    (unless (deep= (mode-spec-signature prev) (mode-spec-signature new-entry))
+      (array/push modes/redefinitions @{:mode mkw :file (or modes/current-loading-file (dyn :verso/loading-file))})))
+  (put modes/registry mkw new-entry))
 
 (defmacro defmode
   "Define a composable mode with :keymap, :on-enable, :on-disable, :modeline."

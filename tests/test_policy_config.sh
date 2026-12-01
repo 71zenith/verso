@@ -511,5 +511,130 @@ EOF
 
 check_m4t6_flags
 
+# ---------- M4-T7: Policy validation (config/check, --check-config, --json) ----------
+
+check "M4-T7: clean config/check passes and dry-run config/check catches all findings without polluting live state" "(do
+  (def clean-res (config/check))
+  (assert (true? (clean-res :ok)))
+  (assert (empty? (clean-res :errors)))
+
+  (defmode :m4t7/redef-mode {:priority 300 :keymap @{\"q\" \"describe/function\"}})
+  (def dup-dir (string \"$TMP_ROOT/m4t7_dup_lp\"))
+  (try (os/mkdir dup-dir) ([_ _] nil))
+  (spit (string dup-dir \"/my_layout_dup.janet\") \"(feature/provide :m4t7/dup)\\n\")
+  (spit (string \"$XDG_CONFIG_HOME/verso/lisp/m4t7_dup_shadow.janet\") \"(feature/provide :m4t7/dup)\\n\")
+  (def prev-lp (os/getenv \"VERSO_LOAD_PATH\"))
+  (os/setenv \"VERSO_LOAD_PATH\" dup-dir)
+
+  (def dry-p (string \"$TMP_ROOT/m4t7_dry.janet\"))
+  (spit dry-p (string
+    \"(set-opt :m4t7/unknown-opt 42)\\n\"
+    \"(set-opt :ui/chrome/overlay-width \\\"not-a-num\\\")\\n\"
+    \"(keymap/bind (keymap/global) \\\"F12\\\" \\\"m4t7/missing-cmd\\\")\\n\"
+    \"(keymap/bind (keymap/global) \\\"F11\\\" \\\"describe/function\\\")\\n\"
+    \"(defmode :m4t7/conflict-mode {:priority 500 :keymap @{\\\"F11\\\" \\\"config/reload\\\"}})\\n\"
+    \"(mode/enable \" $B1 \" :m4t7/conflict-mode)\\n\"
+    \"(defmode :m4t7/redef-mode {:priority 450 :keymap @{\\\"q\\\" \\\"describe/function\\\"}})\\n\"
+    \"(advice/add \\\"m4t7/missing-advice-target\\\" :before :m4t7/adv (fn [_] nil))\\n\"
+    \"(hook/add :m4t7/undoc-hook :h1 (fn [] nil))\\n\"
+    \"(sys/binding/set \\\"auto-rule/registry\\\" @{:bad-rule @{:modes @[:m4t7/no-mode] :options @{:m4t7/bad-rule-opt true}}} {:allow-new true})\\n\"
+    \"(feature/require :m4t7_dup_shadow)\\n\"
+    \"(feature/provide :m4t7/dup \\\"\" dup-dir \"/other.janet\\\")\\n\"))
+
+  (def gm-snap (keymap/bindings (keymap/global) false))
+  (defer (do
+           (os/setenv \"VERSO_LOAD_PATH\" prev-lp)
+           (put features/duplicate-paths :m4t7/dup nil)
+           (sys/binding/set \"auto-rule/registry\" nil)
+           (try (os/rm (string \"$XDG_CONFIG_HOME/verso/lisp/m4t7_dup_shadow.janet\")) ([_ _] nil))
+           (try (os/rm dry-p) ([_ _] nil)))
+    (def chk (config/check {:path dry-p :bid $B1}))
+    (assert (false? (chk :ok)))
+    (def err-cats @{})
+    (each e (chk :errors) (put err-cats (e :category) true))
+    (def warn-cats @{})
+    (each w (chk :warnings) (put warn-cats (w :category) true))
+    (assert (true? (get err-cats :unknown-option)))
+    (assert (true? (get err-cats :invalid-option-value)))
+    (assert (true? (get err-cats :missing-command)))
+    (assert (true? (get err-cats :missing-advice-target)))
+    (assert (true? (get err-cats :missing-rule-target)))
+    (assert (true? (get warn-cats :keymap-conflict)))
+    (assert (true? (get warn-cats :duplicate-mode)))
+    (assert (true? (get warn-cats :undocumented-hook)))
+    (assert (true? (get warn-cats :duplicate-feature)))
+    # Dry-run check rolled back all mutations cleanly
+    (assert (nil? (get modes/global-map \"F12\")))
+    (assert (nil? (get modes/registry :m4t7/conflict-mode)))
+    (assert (= (get-in modes/registry [:m4t7/redef-mode :priority]) 300))
+    (assert (nil? (get hook/table :m4t7/undoc-hook)))
+    (assert (nil? (get advice/table \"m4t7/missing-advice-target\")))
+    (assert (= (length gm-snap) (length (keymap/bindings (keymap/global) false))))
+
+    # Syntax-error file detection
+    (def syn-p (string \"$TMP_ROOT/m4t7_syn.janet\"))
+    (spit syn-p \"(error \\\"m4t7-syntax-fail\\\")\\n\")
+    (defer (try (os/rm syn-p) ([_ _] nil))
+      (def syn-chk (config/check {:path syn-p}))
+      (assert (false? (syn-chk :ok)))
+      (assert (not (nil? (find |(= ($ :category) :syntax-error) (syn-chk :errors)))))))
+  true)"
+
+check_m4t7_cli() {
+  local chk_xdg="$TMP_ROOT/chk_xdg"
+  mkdir -p "$chk_xdg"
+  cat > "$TMP_ROOT/chk_clean.janet" <<'EOF'
+(set-opt :theme/name :dark)
+EOF
+  cat > "$TMP_ROOT/chk_bad.janet" <<'EOF'
+(set-opt :no/such/option-m4t7 true)
+(keymap/bind (keymap/global) "F12" "m4t7/missing-cmd")
+EOF
+
+  local out_clean="" rc_clean=0
+  out_clean=$(XDG_CONFIG_HOME="$chk_xdg" "$BIN" --check-config --init-file "$TMP_ROOT/chk_clean.janet" 2>&1 >/dev/null) || rc_clean=$?
+  if [[ "$rc_clean" -eq 0 ]] && grep -q "verso config check: OK" <<<"$out_clean"; then
+    pass "M4-T7: --check-config exits 0 on clean init and prints OK report"
+  else
+    bad "M4-T7: --check-config exits 0 on clean init and prints OK report" "rc=$rc_clean out=$out_clean"
+  fi
+
+  local out_cjson="" rc_cjson=0
+  out_cjson=$(XDG_CONFIG_HOME="$chk_xdg" "$BIN" --check-config --json --init-file "$TMP_ROOT/chk_clean.janet" 2>&1 >/dev/null) || rc_cjson=$?
+  local cjson_line
+  cjson_line=$(grep -E '^\{' <<<"$out_cjson" | tail -n 1 || true)
+  printf '%s\n' "$cjson_line" > "$TMP_ROOT/cjson.txt"
+  local cjson_ok
+  cjson_ok=$(ev "(let [d (json/value/decode (slurp \"$TMP_ROOT/cjson.txt\"))] (and (true? (d :ok)) (empty? (d :errors))))" 2>/dev/null || true)
+  if [[ "$rc_cjson" -eq 0 && "$cjson_ok" == "true" ]]; then
+    pass "M4-T7: --check-config --json exits 0 with valid JSON on clean init"
+  else
+    bad "M4-T7: --check-config --json exits 0 with valid JSON on clean init" "rc=$rc_cjson json=[$cjson_line] dec=[$cjson_ok]"
+  fi
+
+  local out_bad="" rc_bad=0
+  out_bad=$(XDG_CONFIG_HOME="$chk_xdg" "$BIN" --check-config --init-file "$TMP_ROOT/chk_bad.janet" 2>&1 >/dev/null) || rc_bad=$?
+  if [[ "$rc_bad" -ne 0 ]] && grep -q "verso config check: FAIL" <<<"$out_bad"; then
+    pass "M4-T7: --check-config exits non-zero on broken init and prints FAIL report"
+  else
+    bad "M4-T7: --check-config exits non-zero on broken init and prints FAIL report" "rc=$rc_bad out=$out_bad"
+  fi
+
+  local out_bjson="" rc_bjson=0
+  out_bjson=$(XDG_CONFIG_HOME="$chk_xdg" "$BIN" --check-config --json --init-file "$TMP_ROOT/chk_bad.janet" 2>&1 >/dev/null) || rc_bjson=$?
+  local bjson_line
+  bjson_line=$(grep -E '^\{' <<<"$out_bjson" | tail -n 1 || true)
+  printf '%s\n' "$bjson_line" > "$TMP_ROOT/bjson.txt"
+  local bjson_ok
+  bjson_ok=$(ev "(let [d (json/value/decode (slurp \"$TMP_ROOT/bjson.txt\"))] (and (false? (d :ok)) (>= (length (d :errors)) 2)))" 2>/dev/null || true)
+  if [[ "$rc_bjson" -ne 0 && "$bjson_ok" == "true" ]] && grep -q 'unknown-option' <<<"$bjson_line" && grep -q 'missing-command' <<<"$bjson_line"; then
+    pass "M4-T7: --check-config --json exits non-zero with valid JSON errors on broken init"
+  else
+    bad "M4-T7: --check-config --json exits non-zero with valid JSON errors on broken init" "rc=$rc_bjson json=[$bjson_line] dec=[$bjson_ok]"
+  fi
+}
+
+check_m4t7_cli
+
 assert_alive "final"
 exit "$FAILED"

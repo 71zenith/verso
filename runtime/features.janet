@@ -14,6 +14,7 @@
 (def features/registry @{})         # keyword -> @{:name :path :builtin? :order}
 (def features/load-order @[])       # ordered list of loaded feature keywords
 (def features/loading-stack @[])    # active require chain for circularity detection
+(def features/file-stack @[])       # active loading file path stack (survives dofile child fibers)
 (def features/duplicate-paths @{})  # keyword -> @[distinct non-nil paths seen]
 (def features/after-load-hooks @{}) # keyword -> @[pending after-load entries]
 
@@ -22,6 +23,23 @@
 (var features/after-load-run-fn nil)
 (var features/seq 0)
 (var features/after-load-seq 0)
+
+(defn features/current-file
+  "Return the currently evaluating policy/feature file path (works across dofile fibers), or nil."
+  []
+  (or (when (not (empty? features/file-stack)) (last features/file-stack))
+      (dyn :verso/loading-file)))
+
+(defn features/push-file!
+  "Push PATH onto the active loading-file stack."
+  [path]
+  (array/push features/file-stack path))
+
+(defn features/pop-file!
+  "Pop the top entry from the active loading-file stack."
+  []
+  (unless (empty? features/file-stack)
+    (array/pop features/file-stack)))
 
 (defn features/set-env
   "Register the Janet environment table used when evaluating required feature files."
@@ -101,7 +119,7 @@
   (def kw (normalize-feature-name name))
   (def prev (get features/registry kw))
   (def old-path (when prev (prev :path)))
-  (def eff-path (or path (dyn :verso/loading-file) old-path))
+  (def eff-path (or path (features/current-file) old-path))
   (record-duplicate-path! kw old-path eff-path)
   (unless prev
     (array/push features/load-order kw))
@@ -181,7 +199,8 @@
           (string "Feature :" kw " not found; tried: " (string/join tried ", "))
           {:feature kw :tried tried}))
       (array/push features/loading-stack kw)
-      (defer (array/pop features/loading-stack)
+      (features/push-file! found-path)
+      (defer (do (features/pop-file!) (array/pop features/loading-stack))
         (with-dyns [:verso/loading-file found-path]
           (if features/file-loader-fn
             (features/file-loader-fn found-path)
@@ -243,7 +262,7 @@
                  :feature kw
                  :fn f
                  :scope sid
-                 :owner-file (dyn :verso/loading-file)
+                 :owner-file (features/current-file)
                  :fired false
                  :cancelled false
                  :context snap})

@@ -145,29 +145,32 @@
     (when (not using-custom?)
       (config/ensure-load-path-dirs)
       (config/ensure-default-init))
-    (when (= :file ((or (os/stat user-init) {}) :mode))
-      # A broken user config must not prevent the daemon from starting.
-      (try
-        (config/eval-user-init user-init)
-        ([err fib]
-          (def st
-            (try
-              (let [buf @""]
-                (with-dyns [:err buf :err-color false]
-                  (debug/stacktrace fib err ""))
-                (string/trim (string buf)))
-              ([_ _] "")))
-          (set config/init-error @{:path user-init :error (string err) :stack st})
-          (if config/debug-init
-            (do
-              (eprintf "verso [--debug-init]: error in %s: %v\n%s\n" user-init err st)
-              (errors/report err {:phase :init :path user-init} fib :config)
-              (when (not (empty? (frame/window/list)))
-                (errors/open-warnings)))
-            (unless check-config?
-              (eprintf "verso: ignoring invalid user config %s: %v\n" user-init err)))))
-      (unless check-config?
-        (config/watch user-init)))
+    (if (= :file ((or (os/stat user-init) {}) :mode))
+      (do
+        # A broken user config must not prevent the daemon from starting.
+        (try
+          (config/eval-user-init user-init)
+          ([err fib]
+            (def st
+              (try
+                (let [buf @""]
+                  (with-dyns [:err buf :err-color false]
+                    (debug/stacktrace fib err ""))
+                  (string/trim (string buf)))
+                ([_ _] "")))
+            (set config/init-error @{:path user-init :error (string err) :stack st})
+            (if config/debug-init
+              (do
+                (eprintf "verso [--debug-init]: error in %s: %v\n%s\n" user-init err st)
+                (errors/report err {:phase :init :path user-init} fib :config)
+                (when (not (empty? (frame/window/list)))
+                  (errors/open-warnings)))
+              (unless check-config?
+                (eprintf "verso: ignoring invalid user config %s: %v\n" user-init err)))))
+        (unless check-config?
+          (config/watch user-init)))
+      (when (and check-config? using-custom?)
+        (set config/init-error @{:path user-init :error (string "Init file not found: " user-init) :stack ""})))
     (unless check-config?
       (config/scan-load-path)))
   # Single startup path: config/finalize applies theme, view opts, overlay/REPL,
@@ -182,6 +185,12 @@
     (modes/derive-key-hints)))
 (init-user-config)
 (advice/install)
+(let [cli (or (try (sys/cli/opts) ([_ _] nil)) @{})]
+  (when (true? (get cli :check-config false))
+    (def chk (config/check))
+    (def fmt (if (true? (get cli :json false)) :json :text))
+    (eprintf "%s\n" (config/format-check chk fmt))
+    (ipc/daemon/quit (if (chk :ok) 0 1))))
 (let [tm (os/getenv "VERSO_TEST_MODE")]
   (when (and tm (not= tm "") (not= tm "0"))
     (import testing :prefix "")))

@@ -31,6 +31,8 @@
 (var config/loading-init false)
 (var config/debug-init false)
 (var config/init-error nil)
+(var config/record-issues? false)
+(def config/recorded-issues @[])
 (var config/user-env nil)
 (var config/post-reload-fn nil)
 (var config/active-init-path nil)
@@ -96,12 +98,20 @@
     (string? v) (let [s (string/trim v)] (if (empty? s) nil (scan-number s)))
     nil))
 
+(defn- record-issue! [entry]
+  (when (or config/record-issues? config/loading-init)
+    (array/push config/recorded-issues entry)))
+
+(defn- current-loading-file []
+  (features/current-file))
+
 (defn- coerce-opt
   "Apply the validation/coercion declared by an option spec. Bool/int/number
    options also accept common string and numeric forms. Unparseable input falls
    back to the declared default and raises a warning notification (never throws)."
   [spec v fallback]
   (var invalid false)
+  (var clamped false)
   (var out
        (case (or (spec :type) :any)
          :bool (let [b (parse-bool v)] (if (= b :invalid) (do (set invalid true) fallback) b))
@@ -111,14 +121,38 @@
          :keyword (if (nil? v) nil (keyword v))
          :color (if (valid-color? v) v (do (set invalid true) fallback))
          v))
-  (when-let [lo (spec :min)] (when (number? out) (set out (max lo out))))
-  (when-let [hi (spec :max)] (when (number? out) (set out (min hi out))))
+  (when-let [lo (spec :min)]
+    (when (and (number? out) (< out lo))
+      (set clamped true)
+      (set out lo)))
+  (when-let [hi (spec :max)]
+    (when (and (number? out) (> out hi))
+      (set clamped true)
+      (set out hi)))
   (when-let [co (spec :coerce)] (set out (co out)))
+  (when-let [ch (spec :choices)]
+    (unless (find |(= $ out) ch)
+      (set invalid true)
+      (set out fallback)))
   (when-let [vf (spec :validate)]
     (unless (vf out) (set invalid true) (set out fallback)))
   (when invalid
-    (ui/notification/send :warn
-      (string "Invalid value for " (or (spec :key) "option") ": " (string v) " (using default)")))
+    (record-issue! @{:category :invalid-option-value
+                     :severity :error
+                     :key (spec :key)
+                     :value v
+                     :file (current-loading-file)
+                     :message (string "Invalid value for :" (or (spec :key) "option") ": " (string v))})
+    (unless config/record-issues?
+      (ui/notification/send :warn
+        (string "Invalid value for " (or (spec :key) "option") ": " (string v) " (using default)"))))
+  (when clamped
+    (record-issue! @{:category :invalid-option-value
+                     :severity :error
+                     :key (spec :key)
+                     :value v
+                     :file (current-loading-file)
+                     :message (string "Out-of-range value for :" (or (spec :key) "option") ": " (string v))}))
   out)
 
 (defn config/opt-var-name
@@ -214,34 +248,51 @@
     (do
       (unless (table? val) (error (string "set-opt group " k " expects a table of leaves")))
       (each [leaf v] (pairs val)
-        (when (has-key? (gspec :options) leaf) (set-opt (compound-key k leaf) v)))
+        (if (has-key? (gspec :options) leaf)
+          (set-opt (compound-key k leaf) v)
+          (let [full-k (compound-key k leaf)]
+            (record-issue! @{:category :unknown-option
+                             :severity :error
+                             :key full-k
+                             :value v
+                             :file (current-loading-file)
+                             :message (string "Unknown option :" full-k)}))))
       (get-opt k))
     (do
-      (when-let [spec (get config/options k)]
-        (def old (opt-value k nil :global))
-        (def eff (config/coerce-and-validate k val))
-        (put-global-opt k eff)
-        (when (not= old eff)
-          # Remember what user init touched so callbacks can be fired exactly
-          # once after it finishes loading (see config/apply-init-opts).
-          (when config/loading-init (put config/init-changed k true))
-          (when (= k :theme/name) (when config/loading-init (set config/default-theme eff)))
-          (when (palette-leaf? k)
-            (put config/user-color-overrides (spec :leaf) (if (string? eff) eff nil))
+      (if-let [spec (get config/options k)]
+        (do
+          (def old (opt-value k nil :global))
+          (def eff (config/coerce-and-validate k val))
+          (put-global-opt k eff)
+          (when (not= old eff)
+            # Remember what user init touched so callbacks can be fired exactly
+            # once after it finishes loading (see config/apply-init-opts).
+            (when config/loading-init (put config/init-changed k true))
+            (when (= k :theme/name) (when config/loading-init (set config/default-theme eff)))
+            (when (palette-leaf? k)
+              (put config/user-color-overrides (spec :leaf) (if (string? eff) eff nil))
+              (unless config/loading-init
+                (set config/default-theme (theme/canonical-name (get-opt :theme/name :dark)))))
+            (when-let [cb (spec :on-change)]
+              (unless config/loading-init
+                (try
+                  (invoke-on-change cb eff old :global)
+                  ([err _fib]
+                   (ui/notification/send :error
+                     (string "Option " k " handler error: " err))))))
             (unless config/loading-init
-              (set config/default-theme (theme/canonical-name (get-opt :theme/name :dark)))))
-          (when-let [cb (spec :on-change)]
-            (unless config/loading-init
-              (try
-                (invoke-on-change cb eff old :global)
-                ([err _fib]
-                 (ui/notification/send :error
-                   (string "Option " k " handler error: " err))))))
-          (unless config/loading-init
-            (hook/run :on-opt-change k eff)
-            (when config/finalized-once?
-              (put config/applied k eff))))
-        eff))))
+              (hook/run :on-opt-change k eff)
+              (when config/finalized-once?
+                (put config/applied k eff))))
+          eff)
+        (do
+          (record-issue! @{:category :unknown-option
+                           :severity :error
+                           :key k
+                           :value val
+                           :file (current-loading-file)
+                           :message (string "Unknown option :" k)})
+          nil)))))
 
 (defn set-opt-local
   "Set option leaf or group NAME at WHERE ({:buffer bid}, {:pane pid}, {:frame fid}, :global, or nil -> focused buffer).
@@ -1476,6 +1527,9 @@
           snap (when outermost? (config/snapshot))
           prev-loading config/loading-init]
       (when (and outermost? reset-opts?)
+        (unless config/record-issues?
+          (array/clear config/recorded-issues)
+          (array/clear modes/redefinitions))
         (table/clear config/user-color-overrides)
         (table/clear config/init-changed)
         (table/clear config/values)
@@ -1486,6 +1540,8 @@
       (var res nil)
       (var caught nil)
       (var caught-fib nil)
+      (features/push-file! norm)
+      (set modes/current-loading-file norm)
       (try
         (do
           (after-load/clear-file norm)
@@ -1503,6 +1559,8 @@
         ([err fib]
          (set caught err)
          (set caught-fib fib)))
+      (features/pop-file!)
+      (set modes/current-loading-file (features/current-file))
       (-= config/load-depth 1)
       (set config/loading-init prev-loading)
       (if (nil? caught)
@@ -1601,6 +1659,265 @@
     (do
       (ui/notification/send :info (string "No config file at " p))
       false)))
+
+# ---------- Policy validation (M4-T7) ----------
+
+(defn- valid-live-option-value? [spec val]
+  (def t (or (spec :type) :any))
+  (def type-ok
+    (case t
+      :bool (boolean? val)
+      :int (and (number? val) (= val (math/round val)))
+      :number (number? val)
+      :string (string? val)
+      :keyword (or (keyword? val) (nil? val))
+      :color (valid-color? val)
+      true))
+  (def min-ok (if-let [lo (spec :min)] (if (number? val) (>= val lo) true) true))
+  (def max-ok (if-let [hi (spec :max)] (if (number? val) (<= val hi) true) true))
+  (def choices-ok (if-let [ch (spec :choices)] (not (nil? (find |(= $ val) ch))) true))
+  (def val-ok (if-let [vf (spec :validate)] (truthy? (vf val)) true))
+  (and type-ok min-ok max-ok choices-ok val-ok))
+
+(defn- collect-keymap-missing-commands! [errors]
+  (def visited @{})
+  (def scanned @{})
+  (defn scan-km [src km]
+    (var cur km)
+    (var cur-src src)
+    (while (and cur (or (table? cur) (struct? cur)) (not (get visited cur)))
+      (put visited cur true)
+      (each e (keymap/bindings cur false)
+        (def act (e :action))
+        (when (or (string? act) (symbol? act) (keyword? act))
+          (def cname (string act))
+          (when (and (nil? (get commands/registry cname))
+                     (not (get scanned [cur-src (e :key) cname])))
+            (put scanned [cur-src (e :key) cname] true)
+            (array/push errors
+              @{:category :missing-command
+                :severity :error
+                :source cur-src
+                :key (e :key)
+                :command cname
+                :message (string "Keymap " cur-src " binds '" (e :key) "' to unknown command '" cname "'")}))))
+      (set cur (keymap/parent cur))
+      (when cur
+        (set cur-src (or (when-let [nm (get-in cur [:_meta :name])] (string nm)) "parent-keymap")))))
+  (scan-km "overlay" modes/overlay-map)
+  (scan-km "global" modes/global-map)
+  (eachp [kw tbl] keymaps/registry
+    (unless (or (= kw :global) (= kw :overlay))
+      (scan-km (string kw) tbl)))
+  (eachp [bid tbl] keymaps/locals
+    (scan-km (string "local:" bid) tbl))
+  (each mkw (sort (keys modes/registry) |(< (string $0) (string $1)))
+    (when-let [spec (get modes/registry mkw)
+               km (get spec :keymap)]
+      (scan-km (string mkw) km))))
+
+(defn- scan-feature-duplicates! [warnings]
+  (eachp [kw paths] features/duplicate-paths
+    (array/push warnings
+      @{:category :duplicate-feature
+        :severity :warning
+        :feature kw
+        :paths @[;paths]
+        :message (string "Feature :" kw " provided from multiple paths: " (string/join paths ", "))}))
+  (def by-stem @{})
+  (each dir (config/load-path)
+    (when (= :directory (get (or (os/stat dir) {}) :mode))
+      (defn walk-dir [cur rel depth]
+        (when (< depth 6)
+          (each name (or (try (os/dir cur) ([_ _] @[])) @[])
+            (unless (ignored-watch-path? name)
+              (def full (normalize-file-path (string cur "/" name)))
+              (def mode (get (or (os/stat full) {}) :mode))
+              (cond
+                (= mode :directory)
+                (walk-dir full (if (empty? rel) name (string rel "/" name)) (+ depth 1))
+                (and (= mode :file) (string/has-suffix? ".janet" name))
+                (let [stem (if (= name "init.janet")
+                             rel
+                             (let [s (string/slice name 0 (- (length name) 6))]
+                               (if (empty? rel) s (string rel "/" s))))]
+                  (unless (empty? stem)
+                    (def lst (or (get by-stem stem) @[]))
+                    (unless (find |(= $ full) lst)
+                      (array/push lst full))
+                    (put by-stem stem lst))))))))
+      (walk-dir dir "" 0)))
+  (eachp [stem paths] by-stem
+    (when (> (length paths) 1)
+      (unless (get features/duplicate-paths (keyword stem))
+        (array/push warnings
+          @{:category :duplicate-feature
+            :severity :warning
+            :feature (keyword stem)
+            :paths paths
+            :message (string "Feature :" stem " exists at multiple load-path locations: " (string/join paths ", "))})))))
+
+(defn config/check
+  "Validate policy state (or dry-run evaluate OPTS `:path` with full rollback).
+   Returns `@{:ok bool :errors @[...] :warnings @[...]}`."
+  [&opt opts]
+  (def o (or opts {}))
+  (def target-path (get o :path))
+  (def errors @[])
+  (def warnings @[])
+  (var dry-snap nil)
+  (var prev-issues nil)
+  (var prev-redefs nil)
+  (var prev-rec nil)
+  (var dry-res nil)
+  (when target-path
+    (set dry-snap (config/snapshot))
+    (set prev-issues @[;(map copy-table config/recorded-issues)])
+    (set prev-redefs @[;(map copy-table modes/redefinitions)])
+    (set prev-rec config/record-issues?)
+    (array/clear config/recorded-issues)
+    (array/clear modes/redefinitions)
+    (set config/record-issues? true))
+  (defer (when target-path
+           (set config/record-issues? prev-rec)
+           (array/clear config/recorded-issues)
+           (array/concat config/recorded-issues prev-issues)
+           (array/clear modes/redefinitions)
+           (array/concat modes/redefinitions prev-redefs)
+           (when dry-snap (config/restore dry-snap)))
+    (when target-path
+      (set dry-res (config/load-file target-path {:reset-opts? false :finalize? false :watch? false :quiet? true})))
+
+    # 1. Syntax / load errors
+    (when (and dry-res (not (dry-res :ok)))
+      (array/push errors
+        @{:category :syntax-error
+          :severity :error
+          :path (dry-res :path)
+          :message (string "Syntax/load error in " (dry-res :path) ": " (dry-res :error))}))
+    (when (and (nil? target-path) config/init-error)
+      (array/push errors
+        @{:category :syntax-error
+          :severity :error
+          :path (get config/init-error :path)
+          :message (string "Init error in " (get config/init-error :path) ": " (get config/init-error :error))}))
+
+    # 2 & 3. Recorded unknown options and invalid option values + live value validation
+    (each iss config/recorded-issues
+      (array/push (if (= (iss :severity) :warning) warnings errors) iss))
+    (eachp [k v] config/values
+      (when-let [spec (get config/options k)]
+        (unless (valid-live-option-value? spec v)
+          (array/push errors
+            @{:category :invalid-option-value
+              :severity :error
+              :key k
+              :value v
+              :message (string "Option :" k " has invalid value: " (string v))}))))
+
+    # 4. Keymaps binding missing commands
+    (collect-keymap-missing-commands! errors)
+
+    # 5. Keymap conflicts
+    (each c (keymap/conflicts (get o :bid))
+      (def winner (c :winner))
+      (def shadowed-srcs (string/join (map |($ :source) (c :shadowed)) ", "))
+      (array/push warnings
+        @{:category :keymap-conflict
+          :severity :warning
+          :key (c :key)
+          :winner (winner :source)
+          :message (string "Key '" (c :key) "' in [" (winner :source) "] shadows [" shadowed-srcs "]")}))
+
+    # 6. Duplicate mode redefinitions with different specs
+    (each rd modes/redefinitions
+      (array/push warnings
+        @{:category :duplicate-mode
+          :severity :warning
+          :mode (rd :mode)
+          :file (rd :file)
+          :message (string "Mode :" (rd :mode) " redefined with a different spec"
+                           (if (rd :file) (string " in " (rd :file)) ""))}))
+
+    # 7. Advice targets that do not exist
+    (eachp [tgt lst] advice/table
+      (when (not (empty? lst))
+        (def exists?
+          (cond
+            (keyword? tgt) (or (not (nil? (get hook/defs tgt))) (not (nil? (get hook/table tgt))))
+            (string? tgt) (or (not (nil? (get commands/registry tgt)))
+                              (try (not (nil? (sys/binding/get tgt))) ([_ _] false)))
+            false))
+        (unless exists?
+          (array/push errors
+            @{:category :missing-advice-target
+              :severity :error
+              :target tgt
+              :message (string "Advice target does not exist: " (string tgt))}))))
+
+    # 8. Undocumented hooks
+    (eachp [hname _] hook/table
+      (unless (get hook/defs hname)
+        (array/push warnings
+          @{:category :undocumented-hook
+            :severity :warning
+            :hook hname
+            :message (string "Hook :" (string hname) " has handlers but no hook/define entry")})))
+
+    # 9. Rules / profiles referencing missing modes or options (forward-ready for M5)
+    (when-let [rules (try (sys/binding/get "auto-rule/registry") ([_ _] nil))]
+      (when (or (table? rules) (struct? rules))
+        (eachp [rname rspec] rules
+          (when (or (table? rspec) (struct? rspec))
+            (when-let [ms (get rspec :modes)]
+              (each m ms
+                (unless (get modes/registry (keyword m))
+                  (array/push errors
+                    @{:category :missing-rule-target
+                      :severity :error
+                      :rule rname
+                      :mode m
+                      :message (string "Rule :" rname " references unknown mode :" m)}))))
+            (when-let [os (get rspec :options)]
+              (when (or (table? os) (struct? os))
+                (each [ok _] (pairs os)
+                  (def okw (keyword ok))
+                  (unless (or (get config/options okw) (get config/groups okw))
+                    (array/push errors
+                      @{:category :missing-rule-target
+                        :severity :error
+                        :rule rname
+                        :option okw
+                        :message (string "Rule :" rname " references unknown option :" okw)})))))))))
+
+    # 10. Duplicate feature names / shadowed paths
+    (scan-feature-duplicates! warnings))
+
+  (def ok? (and (empty? errors)
+                (or (not (true? (get o :strict false))) (empty? warnings))))
+  @{:ok ok? :errors errors :warnings warnings})
+
+(defn- format-check-json-item [it]
+  (string "{\"category\":" (json/value/encode (string (get it :category "")))
+          ",\"severity\":" (json/value/encode (string (get it :severity "")))
+          ",\"message\":" (json/value/encode (string (get it :message ""))) "}"))
+
+(defn config/format-check
+  "Format a `config/check` result table as `:text` (default) or `:json`."
+  [res &opt fmt]
+  (if (= (keyword (or fmt :text)) :json)
+    (string "{\"ok\":" (if (res :ok) "true" "false")
+            ",\"errors\":[" (string/join (map format-check-json-item (get res :errors @[])) ",") "]"
+            ",\"warnings\":[" (string/join (map format-check-json-item (get res :warnings @[])) ",") "]}")
+    (let [lines @[ (string "verso config check: "
+                           (if (res :ok) "OK" "FAIL")
+                           " (" (length (res :errors)) " error(s), "
+                           (length (res :warnings)) " warning(s))") ]]
+      (each e (res :errors)
+        (array/push lines (string "  [ERROR] [" (string (e :category)) "] " (e :message))))
+      (each w (res :warnings)
+        (array/push lines (string "  [WARN] [" (string (w :category)) "] " (w :message))))
+      (string/join lines "\n"))))
 
 (hook/add :on-buf-switch :config-sync-overlay-width
   (fn [bid]
