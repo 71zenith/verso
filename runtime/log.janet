@@ -1,6 +1,9 @@
-# runtime/log.janet — Unified Colorized *Logs* Buffer
+# runtime/log.janet — Unified colorized *Logs* buffer and level helpers.
+# Ownership: global daemon service (*Logs* buffer, entries, search state).
+# Public API: log/init, log/append, log/error, log/warn, log/info, log/clear, log/get-text, log/stats, log/open, log/close, log/copy-all.
 
 (import hooks :prefix "")
+(import errors :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
 (import config :prefix "")
@@ -130,6 +133,10 @@
       (set trimmed? true))
     (unless trimmed? (text/content/markup-append bid markup)))
   line)
+
+(defn log/error "Append an ERROR entry to *Logs*." [msg] (log/append :error msg))
+(defn log/warn "Append a WARN entry to *Logs*." [msg] (log/append :warn msg))
+(defn log/info "Append an INFO entry to *Logs*." [msg] (log/append :info msg))
 
 (defn log/clear []
   (array/clear log/entries)
@@ -282,4 +289,5 @@
 (defn log/init []
   (log/buffer-id)
   (setdyn :verso/log-fn log/append)
+  (errors/set-log-fn log/append)
   log/buf-id)

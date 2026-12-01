@@ -773,6 +773,18 @@ and expose its state through prefixed names (`my/...`). Because all runtime modu
 Load it by adding `(import plugins/my_plugin :prefix "")` to `runtime/init.janet`. Reload
 with `config/reload` (`SPC f R`) after editing.
 
+### Module conventions, logging, and error containment
+
+Every new runtime module starts with a 3-line header stating its purpose, state ownership scope, and public API:
+
+```janet
+# runtime/foo.janet — one-line purpose.
+# Ownership: which scope owns state created here.
+# Public API: foo/bar, foo/baz.
+```
+
+Use the standard `*Logs*` wrappers (`log/info`, `log/warn`, `log/error` over `log/append`) for diagnostics, and wrap user or callback execution with `(errors/guard context fn & args)` (`runtime/errors.janet`), which returns `{:ok bool :value v :error rec}`, logs failures once, fires `:on-error`, and keeps recent entries inspectable via `(errors/last &opt n)`.
+
 ### Add a native primitive
 
 1. Write `extern "C" Janet cfun_my_thing(int32_t argc, Janet *argv)` in
@@ -979,6 +991,8 @@ search; `log/copy-all` copies it. From Janet or the shell:
 
 ```janet
 (log/get-text)                 ; full log text as a string
+(log/info "msg")               ; append [INFO] / [WARN] / [ERROR] via log/warn, log/error
+(errors/last 10)               ; recent contained policy errors from errors/guard
 (config/list-options)
 (commands/list "")
 (describe/functions "doc/")

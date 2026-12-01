@@ -1,6 +1,7 @@
 # runtime/init.janet — verso Main Janet Entrypoint
 
 (import hooks :prefix "")
+(import errors :prefix "")
 (import log :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
