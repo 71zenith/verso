@@ -311,8 +311,8 @@ check "priority ordering (insert > visual/caret > minor > document), tie breakin
     # Historical newest-first mode/list order is preserved
     (assert (deep= (mode/list $B1) @[:test/p-doc :test/p-minor]))
     # Sorted order puts minor (400) ahead of doc (300) and is deterministic
-    (def s1 (modes/sorted-active $B1))
-    (def s2 (modes/sorted-active $B1))
+    (def s1 (mode/active-sorted $B1))
+    (def s2 (mode/active-sorted $B1))
     (assert (deep= s1 @[:test/p-minor :test/p-doc]))
     (assert (deep= s1 s2))
     (assert (deep= (mode/active-sorted $B1) s1))
@@ -329,7 +329,7 @@ check "priority ordering (insert > visual/caret > minor > document), tie breakin
     (mode/enable $B1 :visual-mode)
     (mode/enable $B1 :pdf-mode)
     (assert (= ((mode/list $B1) 0) :pdf-mode))
-    (assert (= ((modes/sorted-active $B1) 0) :visual-mode))
+    (assert (= ((mode/active-sorted $B1) 0) :visual-mode))
     # 'j' is bound in both :visual-mode and :pdf-mode; VISUAL (900) wins without mutating doc
     (def j-res (input/handle {:frame $FID :pane $P1 :buf $B1 :view :document :key \"j\" :capture? true}))
     (assert (true? (j-res :consumed)))
@@ -338,7 +338,7 @@ check "priority ordering (insert > visual/caret > minor > document), tie breakin
     (assert (false? (a-vis :consumed)))
     # Insert mode (1000) beats visual (900) and receives printable keys
     (mode/enable $B1 :insert-mode)
-    (assert (= ((modes/sorted-active $B1) 0) :insert-mode))
+    (assert (= ((mode/active-sorted $B1) 0) :insert-mode))
     (def a-ins (input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"a\" :capture? false}))
     (and (true? (a-ins :consumed))
          (= (a-ins :insert) \"a\"))))"

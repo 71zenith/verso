@@ -405,5 +405,74 @@ check "M3-T4: help.janet where-is, describe/keymap, and describe/key use keymaps
     (assert (not (nil? (string/find \"C-h f -> [[cmd:describe/function]]\" dk-global)))))
   true)"
 
+# ---------- M3-T5: Shim removal, hygiene, and live input dispatch checks ----------
+
+check "M3-T5: modes/sorted-active shim is removed and runtime/input + runtime/modes hygiene holds" "(do
+  (assert (nil? (get (curenv) (quote modes/sorted-active))))
+  (def input-src (slurp \"runtime/input.janet\"))
+  (assert (nil? (string/find \"lookup-in-map\" input-src)))
+  (assert (nil? (string/find \"lookup-in-mode\" input-src)))
+  (assert (nil? (string/find \"visual-keymap-source\" input-src)))
+  (assert (nil? (string/find \"resolve-binding-with-source\" input-src)))
+  (assert (nil? (string/find \"modes/sorted-active\" input-src)))
+  (def modes-src (slurp \"runtime/modes.janet\"))
+  (assert (nil? (string/find \"modes/sorted-active\" modes-src)))
+  (assert (nil? (string/find \"(import keymaps\" modes-src)))
+  true)"
+
+check "M3-T5: C-h k, SPC leader, insert mode, and :any-guarded visual-style mode dispatch cleanly" "(do
+  (pane/focus/id $P1)
+  (pane/buffer/set $P1 $B1)
+  (defer (do
+           (set modes/describe-key-active false)
+           (array/clear modes/describe-prefix-keys)
+           (when (overlay/state/open?) (overlay/session/close))
+           (when (mode/active? $B1 :insert-mode) (mode/disable $B1 :insert-mode))
+           (when (mode/active? $B1 :test/vis-guard) (mode/disable $B1 :test/vis-guard))
+           (input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"ESC\" :capture? false :overlay? false :overlay-mode nil}))
+    (defn send-key [k]
+      (input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key k :capture? false :overlay? false :overlay-mode nil}))
+    # 1. C-h k describe-key flow
+    (assert (true? (get (send-key \"C-h\") :consumed)))
+    (assert (true? (get (send-key \"k\") :consumed)))
+    (assert (true? modes/describe-key-active))
+    (assert (true? (get (send-key \"F11\") :consumed)))
+    (assert (false? modes/describe-key-active))
+    # 2. SPC leader prefix + keymap children hints
+    (def spc-hints (keymaps/children {:buf $B1} \"SPC\"))
+    (assert (> (length spc-hints) 0))
+    (assert (true? (get (send-key \"SPC\") :consumed)))
+    (assert (deep= input/pending-prefix-keys @[\"SPC\"]))
+    (assert (true? (get (send-key \"ESC\") :consumed)))
+    (assert (empty? input/pending-prefix-keys))
+    # 3. :insert-mode text insertion
+    (mode/enable $B1 :insert-mode)
+    (def ins-r (send-key \"a\"))
+    (assert (true? (get ins-r :consumed)))
+    (assert (= (get ins-r :insert) \"a\"))
+    (mode/disable $B1 :insert-mode)
+    # 4. High-priority :any-guarded mode blocks lower-mode leakage without special cases
+    (var vis-ran 0)
+    (defmode :test/vis-guard
+      {:priority 800
+       :keymap @{\"j\" (fn [_ _] (+= vis-ran 1) true)
+                 :any (fn [_ _] false)}})
+    (var low-ran 0)
+    (defmode :test/low-under
+      {:priority 300
+       :keymap @{\"x\" (fn [_ _] (+= low-ran 1) true)}})
+    (defer (do
+             (when (mode/active? $B1 :test/low-under) (mode/disable $B1 :test/low-under))
+             (when (mode/active? $B1 :test/vis-guard) (mode/disable $B1 :test/vis-guard)))
+      (mode/enable $B1 :test/low-under)
+      (mode/enable $B1 :test/vis-guard)
+      (assert (true? (get (send-key \"j\") :consumed)))
+      (assert (= vis-ran 1))
+      (def x-res (send-key \"x\"))
+      (assert (false? (get x-res :consumed)))
+      (assert (true? (get x-res :forward)))
+      (assert (= low-ran 0))))
+  true)"
+
 assert_alive "final"
 exit "$FAILED"

@@ -503,12 +503,6 @@
             (< (string a) (string b)))))))
   out)
 
-# SHIM: remove in M3 (replaced by keymaps/resolve-modes)
-(defn modes/sorted-active
-  "Return active modes for BID in keymap-resolution order (priority descending, most-recent enable first)."
-  [bid]
-  (mode/active-sorted bid))
-
 (defn- invoke-mode-serialize [ser-fn bid inst]
   (def min-a
     (if (function? ser-fn)
@@ -944,7 +938,7 @@
                                :sub (describe-action v)
                                :meta (string "[" src "] " (describe-action v))})))))))
   (when bid
-    (each mode-kw (modes/sorted-active bid)
+    (each mode-kw (mode/active-sorted bid)
       (when-let [spec (get modes/registry mode-kw)]
         (walk (spec :keymap) "" (string mode-kw))
         (each pkw (mode/parents mode-kw)
