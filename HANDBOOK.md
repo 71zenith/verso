@@ -1167,6 +1167,19 @@ they are safe to run in parallel with a live desktop daemon as long as each uses
   such as the welcome dashboard, analytics, image viewer and TTS word highlight redraw the
   whole surface on resize, theme change or state change.
 
+### State ownership (M2)
+
+Per-buffer and singleton runtime state follows explicit ownership boundaries established in M2:
+
+| Pattern | Owner | Examples | Notes |
+|---|---|---|---|
+| **Mode slots** | `modes/instances` (`bid -> mode-kw -> instance`) | `:hint-mode`, `:dialogue-highlight-mode` | Scoped to `:buffer bid`; cleaned up automatically on scope close. |
+| **C++ per-buffer state** | `DocEngine` / buffer record | `magnifier` (`doc/magnifier/set`, `doc/magnifier/active?`) | Per-buffer lens activity lives in C++; radius/zoom/border are global options. |
+| **Singleton services** | Module globals (`*Gallery*` / `*Image*`, etc.) | `image_viewer` (`ensure-gallery`, `ensure-image`); deferred: `library`, `welcome`, `log`, `analytics`, `repl` | Intentionally single-instance across the session; only one UI buffer pair exists. |
+| **One-at-a-time globals** | Module `last-hover` / popover state | `yomitan`, `footnote` | Guarded by `:buf-id`; only one popover texture/cache can be active at once. |
+| **Per-buffer tables** | Module table keyed by `bid` | `selection` (`selection/domains`) | Cleaned on buffer close; keeps `selection/set-mode-fns` for C++ invocation. |
+| **Frozen v1 plugins** | Existing plugin state (unmodified) | `tts`, `comix` | Hard-frozen for v1; behavior preserved unchanged. |
+
 ## 16. Command and option reference by domain
 
 Use `(config/list-options)` and `(commands/list "prefix")` for the authoritative,

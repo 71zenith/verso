@@ -348,5 +348,33 @@ check "magnifier: C++ lens activity is per-buffer while radius and zoom remain g
          (false? (doc/magnifier/active? $D2))
          (not (mode/active? $D1 :magnifier-mode)))))"
 
+mkdir -p "$TMP_ROOT/img-singleton"
+printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=' | base64 -d > "$TMP_ROOT/img-singleton/a.png"
+cp "$TMP_ROOT/img-singleton/a.png" "$TMP_ROOT/img-singleton/b.png"
+
+check "M2-T7: image viewer keeps a single *Gallery* and *Image* buffer across repeated opens" "(do
+  (defn find-by-prefix [pfx]
+    (filter |(string/has-prefix? pfx (or (try (buf/state/title $) ([_ _] \"\")) \"\"))
+            (buf/lifecycle/list)))
+  (pane/focus/id $P1)
+  (defer (do
+           (pane/buffer/set $P1 $D1)
+           (each bid [;(find-by-prefix \"*Image*\") ;(find-by-prefix \"*Gallery*\")]
+             (try (buf/lifecycle/destroy bid) ([_ _] nil))))
+    (commands/run \"image/open\" \"$TMP_ROOT/img-singleton\")
+    (def g1 (find-by-prefix \"*Gallery*\"))
+    (commands/run \"image/open\" \"$TMP_ROOT/img-singleton\")
+    (def g2 (find-by-prefix \"*Gallery*\"))
+    (commands/run \"image/toggle\")
+    (def i1 (find-by-prefix \"*Image*\"))
+    (commands/run \"image/open\" \"$TMP_ROOT/img-singleton\")
+    (def g3 (find-by-prefix \"*Gallery*\"))
+    (def i2 (find-by-prefix \"*Image*\"))
+    (and (= (length g1) 1)
+         (deep= g1 g2)
+         (deep= g1 g3)
+         (= (length i1) 1)
+         (deep= i1 i2))))"
+
 assert_alive "final"
 exit "$FAILED"
