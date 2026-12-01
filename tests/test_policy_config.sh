@@ -348,5 +348,79 @@ check "M4-T3: deleting watched file removes its watch entry" "(do
 wait_check "M4-T3: watch entry removed after file deletion" \
   '(nil? (get config/watches (string (os/getenv "XDG_CONFIG_HOME") "/verso/lisp/m4t3_deb.janet")))'
 
+# ---------- M4-T5: config/finalize and single-fire callbacks ----------
+
+check "M4-T5: config/finalize fires changed callbacks once in sorted order, no-ops on repeat, and wraps apply-init-opts" "(do
+  (def spy-calls @[])
+  (config/defgroup :m4t5
+    {:doc \"M4-T5 finalize test\"
+     :options
+     {:z-opt {:default 10 :type :int
+              :on-change (fn [v old w] (array/push spy-calls [:z v old w]))}
+      :a-opt {:default \"init\" :type :string
+              :on-change (fn [v old w] (array/push spy-calls [:a v old w]))}
+      :untouched {:default 7 :type :int
+                  :on-change (fn [v old w] (array/push spy-calls [:untouched v old w]))}}})
+
+  # Spy on batch :on-theme-change and :on-opt-change hooks across multiple theme/view leaves
+  (var theme-calls 0)
+  (def opt-hooks @[])
+  (hook/add :on-theme-change :m4t5/theme-spy (fn [_] (+= theme-calls 1)))
+  (hook/add :on-opt-change :m4t5/opt-spy (fn [k _] (array/push opt-hooks k)))
+
+  (def init-p (string \"$TMP_ROOT/m4t5_init.janet\"))
+  (spit init-p (string
+    \"(set-opt :m4t5/z-opt 22)\\n\"
+    \"(set-opt :m4t5/a-opt \\\"changed\\\")\\n\"
+    \"(set-opt :theme/palette/base0B \\\"#abcdef\\\")\\n\"
+    \"(set-opt :ui/typography/size-text 16)\\n\"
+    \"(set-opt :ui/navigation/zoom-step 1.25)\\n\"))
+
+  (defer (do
+           (config/unwatch init-p)
+           (hook/remove :on-theme-change :m4t5/theme-spy)
+           (hook/remove :on-opt-change :m4t5/opt-spy)
+           (set-opt :m4t5/z-opt 10)
+           (set-opt :m4t5/a-opt \"init\")
+           (config/reset-group :theme/palette)
+           (set-opt :ui/typography/size-text 13.5)
+           (set-opt :ui/navigation/zoom-step 1.15)
+           (try (os/rm init-p) ([_ _] nil)))
+    # 1. Load init: callbacks fire in sorted order once each; two theme leaves batch into one theme/load
+    (def r1 (config/load-file init-p {:reset-opts? true :watch? false :quiet? true}))
+    (assert (true? (r1 :ok)))
+    (assert (deep= spy-calls @[[:a \"changed\" \"init\" :global] [:z 22 10 :global]]))
+    (assert (= theme-calls 1))
+    (assert (= (length (filter |(= $ :ui/navigation/zoom-step) opt-hooks)) 1))
+    # 2. Re-running config/finalize or config/apply-init-opts with no changes fires nothing
+    (array/clear spy-calls)
+    (array/clear opt-hooks)
+    (set theme-calls 0)
+    (assert (empty? (config/finalize)))
+    (assert (empty? (config/apply-init-opts)))
+    (assert (empty? spy-calls))
+    (assert (empty? opt-hooks))
+    (assert (= theme-calls 0))
+    # 3. Updating init fires only the modified leaf with (new prev :global)
+    (spit init-p (string
+      \"(set-opt :m4t5/z-opt 99)\\n\"
+      \"(set-opt :m4t5/a-opt \\\"changed\\\")\\n\"
+      \"(set-opt :theme/palette/base0B \\\"#abcdef\\\")\\n\"
+      \"(set-opt :ui/typography/size-text 16)\\n\"
+      \"(set-opt :ui/navigation/zoom-step 1.25)\\n\"))
+    (def r2 (config/reload-file init-p {:reset-opts? true :watch? false :quiet? true}))
+    (assert (true? (r2 :ok)))
+    (assert (deep= spy-calls @[[:z 99 22 :global]]))
+    (assert (= theme-calls 0))
+    # 4. Removing options from init reverts them to default and fires once with (default prev :global)
+    (array/clear spy-calls)
+    (array/clear opt-hooks)
+    (spit init-p \"# empty\\n\")
+    (def r3 (config/reload-file init-p {:reset-opts? true :watch? false :quiet? true}))
+    (assert (true? (r3 :ok)))
+    (assert (deep= spy-calls @[[:a \"init\" \"changed\" :global] [:z 10 99 :global]]))
+    (assert (= theme-calls 1)))
+  true)"
+
 assert_alive "final"
 exit "$FAILED"

@@ -25,6 +25,8 @@
 (def config/user-color-overrides @{})
 (def theme/registry @{})
 (def config/init-changed @{})
+(def config/applied @{})
+(var config/finalized-once? false)
 (var config/default-theme :dark)
 (var config/loading-init false)
 (var config/user-env nil)
@@ -233,7 +235,10 @@
                 ([err _fib]
                  (ui/notification/send :error
                    (string "Option " k " handler error: " err))))))
-          (unless config/loading-init (hook/run :on-opt-change k eff)))
+          (unless config/loading-init
+            (hook/run :on-opt-change k eff)
+            (when config/finalized-once?
+              (put config/applied k eff))))
         eff))))
 
 (defn set-opt-local
@@ -336,12 +341,15 @@
         (put-global-opt k eff)
         (when config/loading-init (put config/init-changed k true))
         (when (and config/loading-init (= k :theme/name)) (set config/default-theme eff))
-        (when-let [cb (spec :on-change)]
-          (try
-            (invoke-on-change cb eff old :global)
-            ([err _fib]
-             (ui/notification/send :error (string "Option " k " handler error: " err)))))
-        (hook/run :on-opt-change k eff)))
+        (unless config/loading-init
+          (when-let [cb (spec :on-change)]
+            (try
+              (invoke-on-change cb eff old :global)
+              ([err _fib]
+               (ui/notification/send :error (string "Option " k " handler error: " err)))))
+          (hook/run :on-opt-change k eff)
+          (when config/finalized-once?
+            (put config/applied k eff)))))
     true))
 
 (defn config/list-options []
@@ -1265,30 +1273,89 @@
       (= cb meta-style-change) (= cb repl-height-change) (= cb refresh-epub)
       (= cb header-refresh)))
 
-(defn config/apply-init-opts
-  "Fire on-change callbacks for leaves set by user init, once per changed leaf.
-   Callbacks are suppressed while loading-init is true. Pass SKIP-BATCH from
-   config/reload to omit the options it applies once in a batch after loading."
-  [&opt skip-batch]
-  (each [k _] (pairs config/init-changed)
-    (when-let [spec (get config/options k) cb (spec :on-change)]
-      (unless (and skip-batch (batch-applied-opt? k cb))
-        (try
-          (invoke-on-change cb (opt-value k nil :global) (spec :default) :global)
-          ([err _fib] (ui/notification/send :error (string "Option " k " handler error: " err)))))))
-  (table/clear config/init-changed))
+(defn config/finalize
+  "Diff current global options against last applied state (or defaults on first run),
+   apply theme/view/EPUB/overlay/REPL and sorted `:on-change` callbacks once in deterministic
+   order, and record applied values so repeat calls with no changes are no-ops."
+  [&opt changed-keys]
+  (def first? (not config/finalized-once?))
+  (def diff-keys @{}) # key -> prev-val
+  (each [k spec] (pairs config/options)
+    (def cur (opt-value k nil :global))
+    (def prev (if (has-key? config/applied k) (get config/applied k) (spec :default)))
+    (when (not= cur prev)
+      (put diff-keys k prev)))
+  (when changed-keys
+    (def candidate-keys (cond
+                          (or (table? changed-keys) (struct? changed-keys)) (keys changed-keys)
+                          (indexed? changed-keys) changed-keys
+                          @[]))
+    (each raw-k candidate-keys
+      (def k (keyword raw-k))
+      (when-let [spec (get config/options k)]
+        (unless (has-key? diff-keys k)
+          (def cur (opt-value k nil :global))
+          (def prev (if (has-key? config/applied k) (get config/applied k) (spec :default)))
+          (when (not= cur prev)
+            (put diff-keys k prev))))))
 
-(defn- apply-loaded-batch! []
-  (config/apply-init-opts true)
-  (theme/load (get-opt :theme/name :dark) true)
-  (sync-view-opts nil)
-  (overlay/width/set (numeric-opt :ui/chrome/overlay-width 620 480 4096))
-  (overlay/meta/style-set (keyword (or (get-opt :ui/chrome/meta-style) :compact)))
-  (each fid (frame/window/list)
-    (repl/display/height-set fid (max 140 (math/round (or (get-opt :repl/height) 260)))))
-  (config/apply-epub-layout)
-  (when config/post-reload-fn (config/post-reload-fn))
-  (hook/run :on-header-refresh))
+  (var need-theme? (or first? (has-key? diff-keys :theme/name)))
+  (var need-view? first?)
+  (var need-epub? false)
+  (var need-overlay-w? (or first? (has-key? diff-keys :ui/chrome/overlay-width)))
+  (var need-meta-style? (or first? (has-key? diff-keys :ui/chrome/meta-style)))
+  (var need-repl-h? (has-key? diff-keys :repl/height))
+  (var need-header? false)
+  (eachp [k _] diff-keys
+    (when-let [cb (get-in config/options [k :on-change])]
+      (cond
+        (= cb refresh-theme-soon) (set need-theme? true)
+        (= cb sync-view-opts) (set need-view? true)
+        (= cb refresh-epub) (set need-epub? true)
+        (= cb header-refresh) (set need-header? true))))
+  (when (and first? (not (empty? (frame/window/list))))
+    (set need-repl-h? true))
+
+  # Deterministic startup & reload application order
+  (when need-theme?
+    (theme/load (get-opt :theme/name :dark) true))
+  (when need-view?
+    (sync-view-opts nil))
+  (when need-epub?
+    (config/apply-epub-layout))
+  (when (and (not need-theme?) need-overlay-w?)
+    (overlay/width/set (numeric-opt :ui/chrome/overlay-width 620 480 4096)))
+  (when (and (not need-theme?) need-meta-style?)
+    (overlay/meta/style-set (keyword (or (get-opt :ui/chrome/meta-style) :compact))))
+  (when need-repl-h?
+    (repl-height-change (or (get-opt :repl/height) 260)))
+
+  (def sorted-diff (sort (keys diff-keys) |(< (string $0) (string $1))))
+  (each k sorted-diff
+    (def spec (get config/options k))
+    (def cur (opt-value k nil :global))
+    (def prev (get diff-keys k))
+    (when-let [cb (spec :on-change)]
+      (unless (batch-applied-opt? k cb)
+        (try
+          (invoke-on-change cb cur prev :global)
+          ([err _fib]
+           (ui/notification/send :error (string "Option " k " handler error: " err))))))
+    (hook/run :on-opt-change k cur))
+
+  (when need-header?
+    (hook/run :on-header-refresh))
+
+  (each [k _] (pairs config/options)
+    (put config/applied k (opt-value k nil :global)))
+  (table/clear config/init-changed)
+  (set config/finalized-once? true)
+  sorted-diff)
+
+(defn config/apply-init-opts
+  "Compatibility wrapper delegating to `config/finalize`."
+  [&opt _skip-batch]
+  (config/finalize config/init-changed))
 
 (var config/load-file-fn nil)
 (var config/reload-file-fn nil)
@@ -1428,7 +1495,8 @@
           (put config/tracked-files norm @{:mtime m :hash h})
           (when watch? (config/watch norm))
           (when (and outermost? do-finalize?)
-            (apply-loaded-batch!))
+            (config/finalize)
+            (when config/post-reload-fn (config/post-reload-fn)))
           (set res @{:ok true :path norm :mtime m :hash h}))
         ([err fib]
          (set caught err)
@@ -1497,7 +1565,9 @@
         (if (r :ok)
           (array/push reloaded active-init)
           (set failed r)))
-      (apply-loaded-batch!)))
+      (do
+        (config/finalize)
+        (when config/post-reload-fn (config/post-reload-fn)))))
   (if failed
     (do
       (config/restore snap)

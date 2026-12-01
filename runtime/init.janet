@@ -144,21 +144,14 @@
     (when (= :file ((or (os/stat user-init) {}) :mode))
       # A broken user config must not prevent the daemon from starting.
       (try
-        (do
-          (config/eval-user-init user-init)
-          (config/apply-init-opts))
+        (config/eval-user-init user-init)
         ([err fib]
           (eprintf "verso: ignoring invalid user config %s: %v\n" user-init err)))
       (config/watch user-init))
     (config/scan-load-path))
-  # Single startup path: config.janet's sync-view-opts applies the view opts
-  # (the same path config/reload uses), so values are set exactly once here.
-  (config/sync-view-opts nil)
-  (overlay/meta/style-set (keyword (or (get-opt :ui/chrome/meta-style) :compact)))
-  (overlay/width/set (max 480 (or (get-opt :ui/chrome/overlay-width) 620)))
-  (set modes/key-hints-delay-ms (or (get-opt :keys/hints-delay-ms) 280))
-  (magnifier/sync-opts)
-  (theme/load (get-opt :theme/name :dark) true))
+  # Single startup path: config/finalize applies theme, view opts, overlay/REPL,
+  # and changed option callbacks in deterministic order exactly once.
+  (config/finalize))
 
 (config/set-env (curenv))
 (config/set-post-reload-fn
