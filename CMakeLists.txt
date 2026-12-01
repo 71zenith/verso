@@ -195,3 +195,10 @@ set_tests_properties(verso_test_commands_b.sh PROPERTIES TIMEOUT 90 SKIP_RETURN_
 set_tests_properties(verso_test_commands_c.sh PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
 set_tests_properties(verso_test_robustness.sh PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
 set_tests_properties(verso_test_pickers_grid.sh PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+add_test(NAME verso_api_surface_test
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/api_surface_test.sh
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_api_surface_test PROPERTIES
+  LABELS "policy"
+  TIMEOUT 60
+  SKIP_RETURN_CODE 77)
