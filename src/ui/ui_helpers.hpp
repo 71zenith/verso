@@ -73,6 +73,7 @@ inline constexpr OverlayModeEntry kOverlayModes[] = {
     {OverlayMode::WhichKey, "key-hints"},
     {OverlayMode::Password, "password"},
     {OverlayMode::Eval, "eval"},
+    {OverlayMode::Prompt, "prompt"},
 };
 
 inline const char *overlay_mode_name(OverlayMode mode) {

@@ -20,7 +20,14 @@
 
 (def history/sep "\x1f")
 (def history/domains
-  {:repl true :overlay true :completion true :recent true :jump true :search true :clipboard true})
+  @{:repl true :overlay true :completion true :recent true :jump true :search true :clipboard true
+    :command true :prompt true})
+
+(defn history/register-domain
+  "Register a custom history DOMAIN keyword dynamically."
+  [domain]
+  (put history/domains domain true)
+  domain)
 
 (def history/cursor-states @{})
 (var history/clock 0)

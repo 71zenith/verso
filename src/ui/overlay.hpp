@@ -18,6 +18,7 @@ enum class OverlayMode {
     WhichKey,
     Password,
     Eval,
+    Prompt,
 };
 
 enum class MetaMode {

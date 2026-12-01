@@ -8,6 +8,7 @@
 (import hooks :prefix "")
 (import history :prefix "")
 (import selection :prefix "")
+(import prompt :prefix "")
 
 # Overlay prompt history lives in history.janet's `:overlay` domain. C++ only
 # renders the chosen value into the live entry; it stores no history itself.
@@ -138,11 +139,33 @@
   (put m "M-S-n" eval-hist-next)
   m)
 
+(defn- prompt-hist-prev [_ctx] (prompt/history-move -1) (ov-result true))
+(defn- prompt-hist-next [_ctx] (prompt/history-move 1) (ov-result true))
+(defn- prompt-up [ctx]
+  (if (and (= (ov-count) 0) (prompt/history-move -1))
+    (ov-result true)
+    ((ov-move -1) ctx)))
+(defn- prompt-down [ctx]
+  (if (and (= (ov-count) 0) (prompt/history-move 1))
+    (ov-result true)
+    ((ov-move 1) ctx)))
+
+(defn- prompt-keymap []
+  (def m (base-keymap))
+  (put m "UP" prompt-up)
+  (put m "DOWN" prompt-down)
+  (put m "M-p" prompt-hist-prev)
+  (put m "M-S-p" prompt-hist-prev)
+  (put m "M-n" prompt-hist-next)
+  (put m "M-S-n" prompt-hist-next)
+  m)
+
 (def overlay/keymaps
   {:picker (base-keymap)
    :search (base-keymap)
    :password (base-keymap)
    :eval (eval-keymap)
+   :prompt (prompt-keymap)
    :key-hints (base-keymap)})
 
 # ---------- dispatcher entry point used by input.janet ----------
@@ -150,11 +173,15 @@
 (defn input/overlay-handler "Resolve an overlay key through `overlay/keymaps` for the overlay mode in ctx."
   [ctx]
   (def mode (or (get ctx :overlay-mode) (when (overlay/state/open?) (get (overlay/state/get) :mode))))
-  (def kmap (or (get overlay/keymaps mode) (get overlay/keymaps :picker)))
-  (def action (or (get kmap (get ctx :key)) (get kmap :any)))
-  (if action
-    (action ctx)
-    (ov-result false nil true)))
+  (if (and (= mode :prompt) (prompt/key-capture-active?))
+    (do
+      (prompt/handle-key ctx)
+      (ov-result true))
+    (let [kmap (or (get overlay/keymaps mode) (get overlay/keymaps :picker))
+          action (or (get kmap (get ctx :key)) (get kmap :any))]
+      (if action
+        (action ctx)
+        (ov-result false nil true)))))
 
 # ---------- legacy cancellation hook (still fired by older C++ paths) ----------
 

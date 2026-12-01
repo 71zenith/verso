@@ -120,7 +120,7 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
     // option is accepted for compatibility but no longer copied into the UI.
 
     std::string prompt = jhelp::opt_string_field(opts, "prompt").value_or("");
-    const bool show_side_prompt = (mode_ == OverlayMode::WhichKey && !prompt.empty());
+    const bool show_side_prompt = ((mode_ == OverlayMode::WhichKey || mode_ == OverlayMode::Prompt) && !prompt.empty());
     gtk_label_set_text(GTK_LABEL(prompt_lbl_), show_side_prompt ? prompt.c_str() : "");
     gtk_widget_set_visible(prompt_lbl_, show_side_prompt);
 
@@ -129,8 +129,9 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
     int32_t arr_len = 0;
     const bool is_empty_or_nil_items = janet_checktype(raw_items, JANET_NIL) ||
         (janet_indexed_view(raw_items, &arr_ptr, &arr_len) && arr_len == 0);
-    is_text_prompt_ = (mode_ == OverlayMode::Password) || (mode_ == OverlayMode::Picker &&
-                       !janet_checktype(raw_items, JANET_FUNCTION) && is_empty_or_nil_items);
+    is_text_prompt_ = (mode_ == OverlayMode::Password) ||
+                       ((mode_ == OverlayMode::Picker || mode_ == OverlayMode::Prompt) &&
+                        !janet_checktype(raw_items, JANET_FUNCTION) && is_empty_or_nil_items);
 
     placeholder_ = jhelp::opt_string_field(opts, "placeholder").value_or("");
     if (mode_ == OverlayMode::Password && placeholder_.empty()) { placeholder_ = "Enter Password"; }
@@ -548,7 +549,8 @@ void OverlayPanel::activate_selected() {
     JanetRoot payload_root(payload);
     JanetRoot cb = on_select_;
     bool close_after = (mode_ == OverlayMode::Picker || mode_ == OverlayMode::Password ||
-                        mode_ == OverlayMode::Search || mode_ == OverlayMode::Eval);
+                        mode_ == OverlayMode::Search || mode_ == OverlayMode::Eval ||
+                        mode_ == OverlayMode::Prompt);
     if (close_after) { close(false); }
     if (JanetFunction *fn = cb.as_function()) {
         Janet argv[1] = {payload_root.get()};
@@ -564,7 +566,8 @@ void OverlayPanel::activate_raw() {
     JanetRoot payload_root(payload);
     JanetRoot cb = on_select_;
     bool close_after = (mode_ == OverlayMode::Picker || mode_ == OverlayMode::Password ||
-                        mode_ == OverlayMode::Search || mode_ == OverlayMode::Eval);
+                        mode_ == OverlayMode::Search || mode_ == OverlayMode::Eval ||
+                        mode_ == OverlayMode::Prompt);
     if (close_after) { close(false); }
     if (JanetFunction *fn = cb.as_function()) {
         Janet argv[1] = {payload_root.get()};
