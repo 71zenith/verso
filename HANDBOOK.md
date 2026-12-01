@@ -439,19 +439,32 @@ Other commands: `tts/stop`, `tts/seek-back`/`seek-forward` (±10 s),
 
 ```
 Usage: verso [OPTIONS] [FILES...]
-  --daemon               Start the IPC server in the background
-  --restart              Stop running daemon (if any) and start a fresh one
-  --stop                 Stop the running daemon gracefully
-  --status               Check whether daemon is running on --socket
-  --init-file <path>     Load alternate init.janet config file
-  -e, --eval <expr>      Evaluate Janet S-expression
-  --socket <path>        Unix domain socket path
-  --client               Fail instead of spawning daemon when unreachable
-  --version              Print version and exit
-  -h, --help             Show this help
+  --daemon                Start the IPC server in the background
+  --restart               Stop running daemon (if any) and start a fresh one
+  --stop                  Stop the running daemon gracefully
+  --status                Check whether daemon is running on --socket
+  --init-file <path>      Load alternate init.janet config file
+  -q, --no-init           Start without creating or loading user init.janet
+  --debug-init            Print Janet stack trace if init.janet fails
+  --check-config          Validate config policy, print report, and exit
+  --json                  Emit JSON report when combined with --check-config
+  -e, --eval <expr>       Evaluate Janet S-expression
+  --socket <path>         Unix domain socket path
+  --client                Fail instead of spawning daemon when unreachable
+  --version               Print version and exit
+  -h, --help              Show this help
 ```
 
 `--config <path>` is accepted as an alias of `--init-file` but is not shown in `--help`.
+`-q` / `--no-init` skips creating and loading `init.janet` as well as `<config-dir>/lisp`
+setup and load-path watching, applying defaults cleanly via `config/finalize`.
+`--debug-init` sets `config/debug-init` so init evaluation failures print a full Janet stack
+trace to stderr and open `*Warnings*` when a frame exists. `--check-config` (optionally
+paired with `--json`) runs in-process before binding the IPC socket, running
+`on-daemon-start`, or opening any window: it evaluates the target init file (capturing any
+syntax/load errors), runs `config/check`, prints the formatted `:text` or single-line `:json`
+report to stderr via `config/format-check`, and exits with code `0` when `:ok` is true, `1`
+when any `:error` is found, or `2` on a fatal runtime startup error.
 `--daemon`, `--restart` and `--stop` are handled before any launch decision; `--client`
 cannot be combined with `--daemon`/`--restart`. `--daemon-child` is the internal detached
 daemon mode. A bare first argument of `restart`, `stop` or `status` is also accepted when it
@@ -783,6 +796,17 @@ with `config/reload` (`SPC f R`) after editing.
 - **Advice (`runtime/advice.janet`):** `(advice/add target how id fn opts)` attaches `:before`, `:after`, or `:around` wrappers to commands (`"doc/next-page"`), hooks (`:on-buf-switch`), or global bindings (`"dispatch-key"` via `sys/binding/get` and `sys/binding/set`). Removing the last advice restores the original global binding verbatim, `advice/enable` toggles entries in place, and `advice/max-depth` (default `32`) stops runaway self-recursion.
 - **Hooks (`runtime/hooks.janet`):** Beyond `hook/add` and `hook/run` / `hook/run-filter`, hooks support metadata definitions (`hook/define`), single-shot handlers (`:once true`), per-handler enable/disable (`:disabled`, `hook/enable`, `hook/disable`), scope-owned auto-removal (`:owner scope-id`), selective/bulk cleanup (`hook/remove`, `hook/clear`), short-circuiting runners (`hook/run-until`, `hook/run-until-failure`), and `hook/describe`.
 - **Help & `C-h` prefix (`runtime/help.janet`, `runtime/vim.janet`):** `C-h` opens the global `+help` prefix tree (`c` `describe/command`, `f` `describe/function`, `v` `describe/variable`, `o` `describe/option`, `m` `describe/mode`, `h` `describe/hook`, `k` `help/describe-key`, `b` `describe/keymap`, `w` `where-is`, `a` `apropos`, `e` `describe/errors`). Output opens in the navigable `*Help*` buffer with clickable `[[kind:target]]` links (`RET` follows, `b` goes back, `q` closes). Pane focus stays on `C-w h/j/k/l` and `SPC w`; insert mode keeps `C-h` as backspace.
+
+### Layered configuration, features, reload, and validation (M4)
+
+- **Config layout & load path (`runtime/features.janet`, `runtime/config.janet`):** `config/user-init-path` stays at `$XDG_CONFIG_HOME/verso/init.janet` (overridable via `--init-file`). `(config/load-path)` returns the ordered, deduplicated search path: `<config-dir>/lisp`, `<config-dir>/plugins`, and `:`-separated entries from `$VERSO_LOAD_PATH`. On normal startup (`init-user-config` without `-q`/`--no-init` and without `--init-file`), `config/ensure-load-path-dirs` creates `<config-dir>/lisp` and `config/ensure-default-init` seeds `init.janet`.
+- **Feature registry (`runtime/features.janet`):** `(feature/provide :ns/name &opt path)` marks a feature as loaded; `(feature/require :foo/bar &opt {:reload true})` resolves `foo/bar.janet` or `foo/bar/init.janet` along `config/load-path`, detects circular requires cleanly, evaluates files inside `config/user-env`, and records loaded modules for `feature/loaded?`, `feature/list`, and `feature/path`. Built-in runtime modules are pre-registered as `:verso/*` (`:builtin`) on startup without mutating frozen plugins.
+- **Deferred loading:** `(after-load feature fn &opt {:scope sid})` and `(with-eval-after-load feature & body)` defer customization until `feature` is provided; if `feature` is already loaded, callbacks run on the next main-loop turn via `effect/now` (never synchronously). Pending entries attach to the active `scope/current` and cancel cleanly if a buffer scope closes first; callbacks capture caller context and run under `errors/guard`.
+- **Transactional reload & rollback (`config/load-file`, `config/reload-file`, `config/reload-all`):** Every policy file evaluation runs inside `config/user-env` guarded by `config/snapshot` / `config/restore` on the outermost load. A rollback restores `config/values` (and synced `vars/global` option vars), `config/init-changed`, `config/user-color-overrides`, `config/default-theme`, `theme/registry`, `commands/registry` + `commands/key-hints`, `modes/registry` (with deep-cloned `:keymap`s) + `modes/buffer-modes`, `hook/table` + `hook/defs` (unregistering newly added scope handles), `open/handlers`, `advice/table` (unwrapping newly wrapped globals), `modes/global-map` / `modes/overlay-map` / `keymaps/registry` / `keymaps/locals` (in place to preserve shared table identities, plus `keymaps/invalidate`), `vars/defs`, and `features/registry` / `features/load-order` / `features/duplicate-paths` / `features/after-load-hooks`. `config/reload-all` rescans the load path and reloads tracked feature files in dependency order before reloading active `init.janet`.
+- **Unified option finalization (`config/finalize`):** Both startup and hot reloads apply theme palettes, view options, EPUB layout, overlay width/meta style, REPL height, `:on-change` callbacks (in sorted key order, skipping batch-handled leaves), `:on-opt-change` hooks, and header refreshes through one idempotent diff against `config/applied`. Repeat calls with unchanged values are no-ops.
+- **Per-file watcher limits (`config/watch`, `config/unwatch`, `config/scan-load-path`):** Watching uses GIO's per-file `fs/watch/set` (`g_file_monitor_file`) with a `180` ms per-file `scope/timer :global` debounce—not directory monitoring or polling. It detects `:changed`, `:created`, and `:renamed` (re-attaching after atomic editor saves) and auto-unwatches on `:deleted`, ignoring dotfiles and `*~`, `*.swp`, `*.swo`, and `*.tmp` temp files. Brand-new `.janet` files created under `config/load-path` after startup are not auto-discovered until the next `config/reload-all` (or explicit `config/watch` / `feature/require`).
+- **Policy validation (`config/check`, `config/format-check`):** `config/check` validates init/syntax errors, unknown options, out-of-range/invalid option values, keymap references to missing commands, keymap priority conflicts, differing mode redefinitions, missing advice targets, undocumented hooks, missing rule/profile targets (when `auto-rule/registry` is present), and shadowed feature paths. Passing `{:path file}` performs an isolated dry-run evaluation and rolls back cleanly via `config/restore`. `config/format-check` formats results as `:text` or single-line `:json` (matching `--check-config` / `--json`).
+- **Deferred scope (v2):** Interactive `customize` (`M4-T4`, `runtime/customize.janet`, `*Customize*`, `custom.janet`), named profiles, and per-folder policy files are explicitly deferred from v1.
 
 ### Module conventions, logging, and error containment
 
@@ -1364,6 +1388,7 @@ its compound `<group>/<leaf>` key.
 | `VERSO_DB_PATH` | Override SQLite DB path |
 | `VERSO_FIXTURES_DIR` | Point tests at generated fixture files (default `build/test_fixtures`) |
 | `VERSO_TEST_MODE` | Exposes the `test/*` cfuns (`test/input/key`, `test/frame/screenshot`, …) |
+| `VERSO_LOAD_PATH` | `:`-separated extra policy/feature directories appended to `config/load-path` |
 | `VERSO_AUDIO_NULL` | Use a null audio device (no real output) |
 | `VERSO_NO_AUTO_DOWNLOAD` | Skip default Yomitan dictionary downloads |
 | `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_CACHE_HOME` / `XDG_RUNTIME_DIR` | Standard XDG bases for config, DB/dictionaries, covers/audio, socket |
@@ -1377,6 +1402,7 @@ its compound `<group>/<leaf>` key.
 | --- | --- |
 | Runtime Janet dir | `VERSO_RUNTIME_DIR` → `<exe>/runtime` → `<exe>/../runtime` → `<exe>/../share/verso/runtime` → compile-time source/install dir |
 | User config | `$XDG_CONFIG_HOME/verso/init.janet`, else `~/.config/verso/init.janet`; override `--init-file` / `--config` |
+| Config load path | `<config-dir>/lisp`, `<config-dir>/plugins`, and `:`-separated `$VERSO_LOAD_PATH` entries (`config/load-path`) |
 | SQLite DB | `VERSO_DB_PATH`, else `$XDG_DATA_HOME/verso/verso.db`, else `~/.local/share/verso/verso.db` (WAL) |
 | IPC socket | `--socket`, else `$XDG_RUNTIME_DIR/verso.sock`, else `/tmp/verso-<uid>.sock` |
 | Cover cache | `$XDG_CACHE_HOME/verso/covers/<doc-hash>.png` |
@@ -1438,7 +1464,8 @@ M1 substrate additions in `src/janet/bindings.cpp` expose `sys/main-thread?`, `s
 | Module | Public symbols |
 | --- | --- |
 | `runtime/context.janet` | `context/locate-buffer`, `context/normalize`, `context/bind`, `with-context`, `context/current`, `context/snapshot`, `context/buffer`, `context/frame`, `context/pane`, `context/view`, `context/command`, `context/with-buffer`, `context/assert-main-thread` |
-| `runtime/vars.janet` & `runtime/config.janet` | `vars/defs`, `vars/scope-alive?`, `var/define`, `defvar`, `var/default`, `var/resolve`, `var/get`, `var/set-local`, `var/set`, `var/unset-local`, `var/with`, `var/buffer-table`, `var/describe`, `var/list`, `vars/serialize-buffer`, `vars/restore-buffer`, `get-opt-local`, `set-opt-local`, `config/set-env`, `config/set-post-reload-fn`, `config/set-active-init-path` |
+| `runtime/vars.janet` & `runtime/config.janet` | `vars/defs`, `vars/scope-alive?`, `var/define`, `defvar`, `var/default`, `var/resolve`, `var/get`, `var/set-local`, `var/set`, `var/unset-local`, `var/with`, `var/buffer-table`, `var/describe`, `var/list`, `vars/serialize-buffer`, `vars/restore-buffer`, `get-opt-local`, `set-opt-local`, `config/set-env`, `config/set-post-reload-fn`, `config/set-active-init-path`, `config/snapshot`, `config/restore`, `config/finalize`, `config/load-file`, `config/reload-file`, `config/reload-all`, `config/watch`, `config/unwatch`, `config/scan-load-path`, `config/check`, `config/format-check`, `config/debug-init`, `config/init-error` |
+| `runtime/features.janet` | `config/load-path`, `config/ensure-load-path-dirs`, `feature/provide`, `feature/require`, `feature/loaded?`, `feature/list`, `feature/path`, `after-load`, `with-eval-after-load`, `after-load/run`, `after-load/clear-file`, `features/current-file`, `features/push-file!`, `features/pop-file!`, `features/set-env`, `features/set-file-loader-fn` |
 | `runtime/scope.janet` | `scope/alive?`, `scope/open`, `scope/ensure`, `scope/current`, `scope/register`, `scope/unregister`, `scope/on-close`, `scope/close`, `scope/with`, `scope/list`, `scope/describe`, `scope/timer`, `scope/watch` |
 | `runtime/effect.janet` | `effect/after`, `effect/now`, `effect/cancel`, `effect/queue` |
 | `runtime/prompt.janet` & `runtime/history.janet` | `prompt/active?`, `prompt/current`, `prompt/queue`, `prompt/key-capture-active?`, `prompt/history-move`, `prompt/handle-key`, `prompt/read`, `prompt/read-string`, `prompt/read-number`, `prompt/read-choice`, `prompt/read-file`, `prompt/read-key`, `prompt/y-or-n-p`, `prompt/yes-or-no-p`, `prompt/close`, `history/register-domain` |
