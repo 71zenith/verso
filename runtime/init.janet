@@ -163,6 +163,7 @@
 (config/set-post-reload-fn
   (fn []
     (advice/install)
+    (keymaps/invalidate)
     (modes/derive-key-hints)))
 (init-user-config)
 (advice/install)

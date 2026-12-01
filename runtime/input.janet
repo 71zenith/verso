@@ -18,6 +18,7 @@
 (import scope :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
+(import keymaps :prefix "")
 (import overlay :prefix "")
 
 (var input/key-count-str "")
@@ -73,62 +74,8 @@
              (or (> (length input/key-count-str) 0) (> (length input/pending-prefix-keys) 0)))
     (reset-key-state))
   (set input/state-ctx-id id))
-(defn- lookup-in-map [kmap path]
-  (prompt :done
-    (when (nil? kmap) (return :done nil))
-    (var cur kmap)
-    (each k path
-      (if (or (table? cur) (struct? cur))
-        (set cur (or (get cur k) (get cur :any)))
-        (return :done nil)))
-    cur))
-
-(defn- lookup-in-mode [mode-kw path]
-  (prompt :found
-    (when-let [spec (get modes/registry mode-kw)
-               m (lookup-in-map (spec :keymap) path)]
-      (return :found m))
-    (each pkw (mode/parents mode-kw)
-      (when-let [psp (get modes/registry pkw)
-                 m (lookup-in-map (psp :keymap) path)]
-        (return :found m)))
-    nil))
-
-(defn- resolve-binding-with-source [ctx path]
-  (prompt :resolved
-    (when-let [m (lookup-in-map modes/overlay-map path)] (return :resolved {:action m :source "overlay"}))
-    (when-let [bid (ctx-bid ctx)]
-      (each mode-kw (modes/sorted-active bid)
-        (when-let [m (lookup-in-mode mode-kw path)]
-          (return :resolved {:action m :source (string mode-kw)}))))
-    (when-let [m (lookup-in-map modes/global-map path)] (return :resolved {:action m :source "global"}))
-    nil))
-
-(defn- resolve-binding [ctx path] (when-let [res (resolve-binding-with-source ctx path)] (res :action)))
 (defn- show-key-hints [ctx prefix-path]
-  (def bid (ctx-bid ctx))
-  (def items @[])
-  (def seen @{})
-  (defn collect-from [kmap]
-    (when-let [sub (lookup-in-map kmap prefix-path)]
-      (when (or (table? sub) (struct? sub))
-        (eachp [k v] sub
-          (when (and (string? k) (not (get seen k)))
-            (put seen k true)
-            (array/push items {:id k
-                               :hint k
-                               :group (or (table? v) (struct? v))
-                               :title (modes/short-label v)}))))))
-  (collect-from modes/overlay-map)
-  (when bid
-    (each mode-kw (modes/sorted-active bid)
-      (when-let [spec (get modes/registry mode-kw)]
-        (collect-from (spec :keymap))
-        (each pkw (mode/parents mode-kw)
-          (when-let [psp (get modes/registry pkw)]
-            (collect-from (psp :keymap)))))))
-  (collect-from modes/global-map)
-  (sort items (fn [a b] (< (a :hint) (b :hint))))
+  (def items (keymaps/children ctx prefix-path))
   (when (and (> (length items) 0) (not (overlay/state/open?)))
     (overlay/session/open {:mode :key-hints
                            :preset :compact
@@ -180,7 +127,7 @@
       (input/result true))
     :else
     (let [path @[;modes/describe-prefix-keys key-str]
-          res (resolve-binding-with-source ctx path)]
+          res (keymaps/resolve ctx path)]
       (cond
         (nil? res)
         (do
@@ -246,7 +193,7 @@
       (set input/key-count-str (string input/key-count-str key-str))
       (return :handled (input/result true)))
     (def path @[;input/pending-prefix-keys key-str])
-    (def resolved (resolve-binding ctx path))
+    (def resolved (keymaps/resolve-action ctx path))
     (cond
       (nil? resolved)
       (do

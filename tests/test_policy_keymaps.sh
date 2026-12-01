@@ -194,5 +194,136 @@ check "M3-T2: buffer close cleans up keymaps/locals and buffer-versions via scop
   (assert (nil? (get keymaps/buffer-versions tb)))
   true)"
 
+# ---------- M3-T3: Resolver, precedence, versioned cache, and input integration ----------
+
+check "M3-T3: full precedence overlay > local > modes(+parents) > keymap-parent > global and ctx-bid" "(do
+  (def kp (keymap/define :test/mode-km-parent {:bindings {\"k\" \"km-parent-k\" \"m\" \"km-parent-m\"}}))
+  (defmode :test/res-base
+    {:priority 300
+     :keymap @{\"k\" \"base-mode-k\" \"p\" \"base-mode-p\"}})
+  (define-derived-mode :test/res-child :test/res-base
+    \"Derived resolution test mode\"
+    {:priority 450
+     :keymap @{\"c\" \"child-mode-c\"}})
+  (defmode :test/res-hi
+    {:priority 600
+     :keymap @{\"k\" \"hi-mode-k\" \"h\" \"hi-mode-h\"}})
+  (keymap/set-parent (get-in modes/registry [:test/res-child :keymap]) kp)
+
+  (keymap/clear-local $B1)
+  (bind-global \"F12\" \"global-f12\")
+  (bind-global \"F11\" \"global-f11\")
+  (defer (do
+           (keymap/unbind (keymap/overlay) \"k\")
+           (keymap/unbind (keymap/global) \"F12\")
+           (keymap/unbind (keymap/global) \"F11\")
+           (keymap/clear-local $B1)
+           (when (mode/active? $B1 :test/res-child) (mode/disable $B1 :test/res-child))
+           (when (mode/active? $B1 :test/res-hi) (mode/disable $B1 :test/res-hi)))
+    (mode/enable $B1 :test/res-child)
+    (mode/enable $B1 :test/res-hi)
+    # mode resolution alone picks hi-mode over child-mode; child-mode inherits base-mode + keymap parent
+    (assert (= (get (keymaps/resolve-modes $B1 [\"k\"]) :action) \"hi-mode-k\"))
+    (assert (= (get (keymaps/resolve-modes $B1 [\"m\"]) :action) \"km-parent-m\"))
+    (assert (= (get (keymaps/resolve-modes $B1 [\"p\"]) :action) \"base-mode-p\"))
+    # local overrides modes; overlay overrides local
+    (keymap/bind-local $B1 \"k\" \"local-k\")
+    (assert (= (get (keymaps/resolve {:buf $B1} [\"k\"]) :action) \"local-k\"))
+    (assert (= (get (keymaps/resolve {:buf $B1} [\"k\"]) :source) \"local\"))
+    (keymap/bind (keymap/overlay) \"k\" \"overlay-k\")
+    (assert (= (get (keymaps/resolve {:buf $B1} [\"k\"]) :action) \"overlay-k\"))
+    (assert (= (get (keymaps/resolve {:buf $B1} [\"k\"]) :source) \"overlay\"))
+    # removing overlay falls back to local; removing local falls back to hi-mode; disabling hi-mode falls back to child-mode (base-mode) and keymap parent ('m')
+    (keymap/unbind (keymap/overlay) \"k\")
+    (assert (= (get (keymaps/resolve {:buf $B1} [\"k\"]) :action) \"local-k\"))
+    (keymap/unbind-local $B1 \"k\")
+    (assert (= (get (keymaps/resolve {:buf $B1} [\"k\"]) :action) \"hi-mode-k\"))
+    (mode/disable $B1 :test/res-hi)
+    (assert (= (get (keymaps/resolve {:buf $B1} [\"k\"]) :action) \"base-mode-k\"))
+    (assert (= (get (keymaps/resolve {:buf $B1} [\"m\"]) :action) \"km-parent-m\"))
+    # global fallback and explicit {:buf nil} ignoring (context/buffer)
+    (assert (= (keymaps/resolve-action {:buf $B1} [\"F12\"]) \"global-f12\"))
+    (assert (= (get (keymaps/resolve {:buf $B1} [\"F12\"]) :source) \"global\"))
+    (assert (nil? (keymaps/resolve-action {:buf nil} [\"c\"])))
+    (assert (= (keymaps/resolve-action nil [\"c\"]) \"child-mode-c\"))
+    (assert (= (keymaps/resolve-action {:pane $P1} [\"c\"]) \"child-mode-c\"))
+    (assert (= (keymaps/resolve-action $B1 [\"c\"]) \"child-mode-c\"))
+    # disabling child-mode stops routing 'k' through test/res-child and leaves 'c' unbound
+    (mode/disable $B1 :test/res-child)
+    (assert (nil? (keymaps/resolve-action {:buf $B1} [\"c\"])))
+    (assert (not= (get (or (keymaps/resolve {:buf $B1} [\"k\"]) @{}) :source) \"test/res-child\")))
+  true)"
+
+check "M3-T3: prefix tables bypass cache, :any fallback works at leaf and parent, and cache invalidates/evicts cleanly" "(do
+  (keymap/clear-local $B1)
+  (def pkm (keymap/define :test/any-parent))
+  (keymap/bind pkm \"z\" @{\"q\" \"parent-zq\"})
+  (keymap/bind pkm :any (fn [_ _] :parent-any))
+  (defmode :test/any-mode
+    {:priority 520
+     :keymap @{\"p\" @{\"1\" \"leaf-p1\"}}})
+  (keymap/set-parent (get-in modes/registry [:test/any-mode :keymap]) pkm)
+  (keymap/bind-local $B1 \"p 2\" \"local-p2\")
+  (keymap/bind-local $B1 \"z\" \"local-scalar-z\")
+  (defer (do
+           (keymap/clear-local $B1)
+           (when (mode/active? $B1 :test/any-mode) (mode/disable $B1 :test/any-mode)))
+    (mode/enable $B1 :test/any-mode)
+    (keymaps/invalidate)
+    (def sz0 ((keymaps/stats) :size))
+    # Prefix resolution returns table but does NOT enter cache
+    (def p-res (keymaps/resolve {:buf $B1} [\"p\"]))
+    (assert (table? (p-res :action)))
+    (assert (= ((keymaps/stats) :size) sz0))
+    # keymaps/children merges local + mode across 'p', and stops on scalar local 'z'
+    (def p-ch (keymaps/children {:buf $B1} \"p\"))
+    (assert (deep= (map |($ :hint) p-ch) @[\"1\" \"2\"]))
+    (assert (deep= (keymaps/children {:buf $B1} \"z\") @[]))
+    # :any on parent catches unknown key for mode
+    (def any-r (keymaps/resolve {:buf $B1} [\"unknown-key\"]))
+    (assert (= (any-r :source) \"test/any-mode\"))
+    (assert (= ((any-r :action) 1 \"unknown-key\") :parent-any))
+    # Leaf hit populates cache; subsequent lookup hits cache
+    (def h0 ((keymaps/stats) :hits))
+    (assert (= (keymaps/resolve-action {:buf $B1} [\"p\" \"2\"]) \"local-p2\"))
+    (assert (= (keymaps/resolve-action {:buf $B1} [\"p\" \"2\"]) \"local-p2\"))
+    (assert (> ((keymaps/stats) :hits) h0))
+    # Updating local binding invalidates immediately
+    (keymap/bind-local $B1 \"p 2\" \"local-p2-v2\")
+    (assert (= (keymaps/resolve-action {:buf $B1} [\"p\" \"2\"]) \"local-p2-v2\"))
+    # Mode enable/disable invalidates buffer cache cleanly
+    (def miss-r (keymaps/resolve-action {:buf $B1} [\"p\" \"1\"]))
+    (assert (= miss-r \"leaf-p1\"))
+    (mode/disable $B1 :test/any-mode)
+    (assert (nil? (keymaps/resolve-action {:buf $B1} [\"p\" \"1\"])))
+    # Eviction caps cache size at keymaps/cache-limit
+    (keymaps/invalidate)
+    (for i 0 (+ keymaps/cache-limit 60)
+      (keymaps/resolve-action {:buf $B1} [(string \"perf-miss-\" i)]))
+    (def st (keymaps/stats))
+    (assert (<= (st :size) keymaps/cache-limit))
+    (assert (>= (st :evictions) 60)))
+  true)"
+
+check "M3-T3: input/handle dispatches local/mode/global through keymaps/resolve-action and 10k cached lookup benchmark passes" "(do
+  (keymap/clear-local $B1)
+  (var ran-local 0)
+  (keymap/bind-local $B1 \"j\" (fn [_ _] (+= ran-local 1) true))
+  (defer (keymap/clear-local $B1)
+    (def res (input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"j\" :capture? false :overlay? false :overlay-mode nil}))
+    (assert (true? (get res :consumed)))
+    (assert (= ran-local 1))
+    # Benchmark 10,000 cached key resolutions
+    (keymaps/resolve-action {:buf $B1} [\"j\"])
+    (def hits-before ((keymaps/stats) :hits))
+    (def t0 (os/clock :monotonic))
+    (for _ 0 10000
+      (keymaps/resolve-action {:buf $B1} [\"j\"]))
+    (def dt (- (os/clock :monotonic) t0))
+    (def hits-after ((keymaps/stats) :hits))
+    (assert (>= (- hits-after hits-before) 10000))
+    (assert (< dt 1.0)))
+  true)"
+
 assert_alive "final"
 exit "$FAILED"

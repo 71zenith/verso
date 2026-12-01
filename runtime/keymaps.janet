@@ -12,6 +12,11 @@
 (def keymaps/locals @{})          # bid -> buffer-local keymap table
 (var keymaps/global-version 0)    # bumped on global/overlay/named-map mutations
 (def keymaps/buffer-versions @{}) # bid -> version int (bumped on local/mode changes)
+(def keymaps/cache-limit 2048)
+(def keymaps/cache @{})           # [bid-or-:none path-key global-ver buf-ver] -> result or :keymaps/miss
+(def keymaps/cache-order @[])     # FIFO insertion queue of cache keys
+(var keymaps/cache-head 0)
+(def keymaps/stats-state @{:hits 0 :misses 0 :invalidations 0 :evictions 0})
 
 # Wired below to `keymaps/invalidate`.
 (var keymaps/on-mutate-fn nil)
@@ -20,11 +25,19 @@
   (when keymaps/on-mutate-fn
     (keymaps/on-mutate-fn target)))
 
+(defn- clear-cache! []
+  (table/clear keymaps/cache)
+  (array/clear keymaps/cache-order)
+  (set keymaps/cache-head 0))
+
 (defn keymaps/invalidate
   "Invalidate cached keymap lookups globally (when BID is nil) or for buffer BID."
   [&opt bid]
+  (put keymaps/stats-state :invalidations (+ 1 (get keymaps/stats-state :invalidations 0)))
   (if (nil? bid)
-    (+= keymaps/global-version 1)
+    (do
+      (+= keymaps/global-version 1)
+      (clear-cache!))
     (put keymaps/buffer-versions bid (+ 1 (get keymaps/buffer-versions bid 0))))
   true)
 
@@ -433,6 +446,225 @@
   (fn [kind id]
     (when (= kind :buffer)
       (put keymaps/locals id nil)
-      (put keymaps/buffer-versions id nil)))
+      (put keymaps/buffer-versions id nil)
+      (+= keymaps/global-version 1)
+      (clear-cache!)
+      (put keymaps/stats-state :invalidations (+ 1 (get keymaps/stats-state :invalidations 0)))))
   {:priority 50})
+
+# ---------- Layered resolution and bounded versioned cache ----------
+
+(defn- ctx-bid [ctx]
+  (cond
+    (nil? ctx) (context/buffer)
+    (number? ctx) ctx
+    (or (table? ctx) (struct? ctx))
+    (or (get ctx :buf)
+        (get ctx :buf-id)
+        (get ctx :buffer)
+        (when-let [pid (get ctx :pane)]
+          (try (pane/buffer/get pid) ([_ _] nil)))
+        (when-let [fid (get ctx :frame)]
+          (try (when-let [pid (frame/focus/pane fid)] (pane/buffer/get pid)) ([_ _] nil))))
+    nil))
+
+(defn- lookup-in-table [kmap path]
+  (if (or (nil? kmap) (empty? path))
+    nil
+    (do
+      (var cur kmap)
+      (var ok true)
+      (each k path
+        (if (or (table? cur) (struct? cur))
+          (let [nxt (or (get cur k) (get cur :any))]
+            (if (nil? nxt)
+              (do (set ok false) (break))
+              (set cur nxt)))
+          (do (set ok false) (break))))
+      (when ok cur))))
+
+(defn- lookup-with-parents [root path]
+  (when root
+    (if (nil? (keymap/parent root))
+      (lookup-in-table root path)
+      (do
+        (var cur root)
+        (var hit nil)
+        (def visited @{})
+        (while (and cur (not (get visited cur)))
+          (put visited cur true)
+          (when-let [m (lookup-in-table cur path)]
+            (set hit m)
+            (break))
+          (set cur (keymap/parent cur)))
+        hit))))
+
+(defn- lookup-in-mode [mode-kw path]
+  (prompt :found
+    (when-let [spec (get modes/registry mode-kw)]
+      (when-let [m (lookup-with-parents (spec :keymap) path)]
+        (return :found m))
+      (each pkw (mode/parents mode-kw)
+        (when-let [psp (get modes/registry pkw)
+                   m (lookup-with-parents (psp :keymap) path)]
+          (return :found m))))
+    nil))
+
+(defn- fast-normalize-path-and-key [path]
+  (if (and (indexed? path) (= (length path) 1))
+    (let [k0 (path 0)]
+      (cond
+        (= k0 :any) [path ":any"]
+        (and (string? k0) (not (empty? k0))) [path k0]
+        (let [p (normalize-path path)]
+          [p (if (= (length p) 1) (string (p 0)) (string/join (map string p) "\0"))])))
+    (let [p (normalize-path path)]
+      [p (if (= (length p) 1) (string (p 0)) (string/join (map string p) "\0"))])))
+
+(defn- cache-put! [ckey val]
+  (when (nil? (get keymaps/cache ckey))
+    (while (>= (length keymaps/cache) keymaps/cache-limit)
+      (when (>= keymaps/cache-head (length keymaps/cache-order))
+        (break))
+      (def old-k (keymaps/cache-order keymaps/cache-head))
+      (+= keymaps/cache-head 1)
+      (when (not (nil? (get keymaps/cache old-k)))
+        (put keymaps/cache old-k nil)
+        (put keymaps/stats-state :evictions (+ 1 (get keymaps/stats-state :evictions 0)))))
+    (when (>= keymaps/cache-head 1024)
+      (let [tail (array/slice keymaps/cache-order keymaps/cache-head)]
+        (array/clear keymaps/cache-order)
+        (array/concat keymaps/cache-order tail)
+        (set keymaps/cache-head 0)))
+    (array/push keymaps/cache-order ckey))
+  (put keymaps/cache ckey val))
+
+(defn keymaps/resolve-modes
+  "Resolve PATH across active modes for buffer BID (priority descending, most-recent enable first). Returns {:action :source :chain} or nil."
+  [bid path]
+  (when bid
+    (def [p _pk] (fast-normalize-path-and-key path))
+    (def chain @[])
+    (each mode-kw (mode/active-sorted bid)
+      (when-let [m (lookup-in-mode mode-kw p)]
+        (array/push chain @{:source (string mode-kw)
+                            :action m
+                            :priority (mode/priority mode-kw)})))
+    (when (not (empty? chain))
+      @{:action ((chain 0) :action)
+        :source ((chain 0) :source)
+        :chain chain})))
+
+(defn keymaps/resolve
+  "Resolve PATH in CTX across overlay -> local -> active modes -> global (with parent chains and :any at each table). Returns {:action :source :chain} or nil."
+  [ctx path]
+  (def [p pkey] (fast-normalize-path-and-key path))
+  (def bid (ctx-bid ctx))
+  (def bv (if bid (get keymaps/buffer-versions bid 0) 0))
+  (def ckey [(or bid :none) pkey keymaps/global-version bv])
+  (def cached (get keymaps/cache ckey))
+  (if (not (nil? cached))
+    (do
+      (put keymaps/stats-state :hits (+ 1 (get keymaps/stats-state :hits 0)))
+      (if (= cached :keymaps/miss) nil cached))
+    (do
+      (put keymaps/stats-state :misses (+ 1 (get keymaps/stats-state :misses 0)))
+      (def chain @[])
+      (when-let [m (lookup-with-parents modes/overlay-map p)]
+        (array/push chain @{:source "overlay" :action m :priority 10000}))
+      (when bid
+        (when-let [lm (get keymaps/locals bid)
+                   m (lookup-with-parents lm p)]
+          (array/push chain @{:source "local" :action m :priority 9000}))
+        (each mode-kw (mode/active-sorted bid)
+          (when-let [m (lookup-in-mode mode-kw p)]
+            (array/push chain @{:source (string mode-kw)
+                                :action m
+                                :priority (mode/priority mode-kw)}))))
+      (when-let [m (lookup-with-parents modes/global-map p)]
+        (array/push chain @{:source "global" :action m :priority 0}))
+      (def res (when (not (empty? chain))
+                 @{:action ((chain 0) :action)
+                   :source ((chain 0) :source)
+                   :chain chain}))
+      (if (nil? res)
+        (cache-put! ckey :keymaps/miss)
+        (unless (or (table? (res :action)) (struct? (res :action)))
+          (cache-put! ckey res)))
+      res)))
+
+(defn keymaps/resolve-action
+  "Return the winning action for PATH in CTX, or nil."
+  [ctx path]
+  (when-let [res (keymaps/resolve ctx path)]
+    (res :action)))
+
+(defn- collect-map-chain-children! [root path seen items]
+  (var shadowed false)
+  (def visited-maps @{})
+  (var cur root)
+  (while (and cur (not (get visited-maps cur)))
+    (put visited-maps cur true)
+    (def sub (exact-submap cur path))
+    (when (= sub :shadowed)
+      (set shadowed true)
+      (break))
+    (if (or (table? sub) (struct? sub))
+      (eachp [k v] sub
+        (when (and (binding-key? k) (not (get seen k)))
+          (put seen k true)
+          (def group? (or (table? v) (struct? v)))
+          (array/push items @{:id k
+                              :hint k
+                              :key k
+                              :group group?
+                              :title (modes/short-label v)
+                              :action v})))
+      (when (and (not (nil? sub)) (not (empty? path)))
+        (set shadowed true)
+        (break)))
+    (set cur (keymap/parent cur)))
+  shadowed)
+
+(defn keymaps/children
+  "Return sorted immediate child descriptors under PREFIX across overlay -> local -> active modes -> global (exact prefix descent; stops if shadowed by a scalar leaf)."
+  [ctx &opt prefix]
+  (def path (normalize-optional-prefix prefix))
+  (def bid (ctx-bid ctx))
+  (def items @[])
+  (def seen @{})
+  (var blocked false)
+  (unless blocked
+    (set blocked (collect-map-chain-children! modes/overlay-map path seen items)))
+  (when (and bid (not blocked))
+    (when-let [lm (get keymaps/locals bid)]
+      (set blocked (collect-map-chain-children! lm path seen items)))
+    (unless blocked
+      (each mode-kw (mode/active-sorted bid)
+        (when-let [spec (get modes/registry mode-kw)]
+          (when (collect-map-chain-children! (spec :keymap) path seen items)
+            (set blocked true)
+            (break))
+          (each pkw (mode/parents mode-kw)
+            (when-let [psp (get modes/registry pkw)]
+              (when (collect-map-chain-children! (psp :keymap) path seen items)
+                (set blocked true)
+                (break))))
+          (when blocked (break))))))
+  (unless blocked
+    (collect-map-chain-children! modes/global-map path seen items))
+  (sort items (fn [a b] (< (a :hint) (b :hint))))
+  items)
+
+(defn keymaps/stats
+  "Return keymap resolution cache counters and current global version."
+  []
+  @{:size (length keymaps/cache)
+    :limit keymaps/cache-limit
+    :hits (get keymaps/stats-state :hits 0)
+    :misses (get keymaps/stats-state :misses 0)
+    :invalidations (get keymaps/stats-state :invalidations 0)
+    :evictions (get keymaps/stats-state :evictions 0)
+    :global-version keymaps/global-version})
+
 
