@@ -273,3 +273,34 @@
     (unless (and info (true? (get info :needs-password false)))
       (auto-rule/run buf-id (auto-rule/context buf-id path))))
   {:priority 20})
+
+# Built-in document activation rules (priority -100 so user rules at default 0 always win).
+# Only :pdf-mode, :epub-mode, and :comic-mode are managed here; image_viewer owns image modes.
+(auto-rule/define :builtin/pdf
+  {:doc "Built-in PDF document activation: enables :pdf-mode."
+   :priority -100
+   :match (fn [ctx]
+            (and (= (ctx :kind) :pdf)
+                 (not (true? (get ctx :reflowable false)))))
+   :apply (fn [_bid _ctx]
+            {:modes @[:pdf-mode]})})
+
+(auto-rule/define :builtin/epub
+  {:doc "Built-in EPUB/reflowable document activation: enables :epub-mode and calls config/apply-epub-layout on the buffer (layout side effect skipped during auto-rule/explain)."
+   :priority -100
+   :match (fn [ctx]
+            (or (= (ctx :kind) :epub)
+                (true? (get ctx :reflowable false))))
+   :apply (fn [bid ctx]
+            (when (and bid (number? bid) (not (get ctx :explain? false)))
+              (context/with-buffer bid
+                (config/apply-epub-layout bid)))
+            {:modes @[:epub-mode]})})
+
+(auto-rule/define :builtin/comic
+  {:doc "Built-in comic archive activation: enables :comic-mode."
+   :priority -100
+   :match (fn [ctx]
+            (= (ctx :kind) :comic))
+   :apply (fn [_bid _ctx]
+            {:modes @[:comic-mode]})})

@@ -900,20 +900,13 @@
 (defmode :comic-mode {:keymap (merge @{} doc-common-keymap) :priority 300 :modeline "COMIC"})
 (defmode :dark-mode {:keymap @{} :priority 400 :modeline "DARK"})
 (defmode :sepia-mode {:keymap @{} :priority 400 :modeline "SEPIA"})
-(hook/add :on-doc-open :attach-major-mode
+# Document major mode selection lives in runtime/auto-mode.janet (:auto-mode-doc-open at priority 20);
+# this hook only installs VISUAL/CARET handlers.
+(hook/add :on-doc-open :attach-doc-visual
   (fn [buf-id _path]
     (when-let [info (doc/state/info buf-id)]
       (unless (info :needs-password)
-        (register-doc-visual buf-id)
-        (cond
-          (= (info :kind) :comic)
-          (mode/enable buf-id :comic-mode)
-          (or (= (info :kind) :epub) (info :reflowable))
-          (do
-            (mode/enable buf-id :epub-mode)
-            (config/apply-epub-layout buf-id))
-          true
-          (mode/enable buf-id :pdf-mode)))))
+        (register-doc-visual buf-id))))
   {:priority 15})
 
 # ---------- Global Bindings & SPC Leader Keytree ----------
