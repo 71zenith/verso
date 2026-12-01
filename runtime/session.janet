@@ -1,6 +1,7 @@
 # runtime/session.janet — Workspace Session Persistence (Frames, Splits, Docs & View State)
 
 (import hooks :prefix "")
+(import vars :prefix "")
 (import commands :prefix "")
 (import config :prefix "")
 (import storage :prefix "")
@@ -17,10 +18,32 @@
 
 # Thin idempotent wrapper: the schema is registered at import time above.
 (defn session/init-schema [] true)
+(defn- attach-leaf-vars [node doc-vars]
+  (when (or (table? node) (struct? node))
+    (if (get node :leaf)
+      (when-let [pid (get node :pane-id)
+                 bid (try (pane/buffer/get pid) ([_ _] nil))]
+        (def bvars (vars/serialize-buffer bid))
+        (def dh (when (= (keyword (get node :buf-type :text)) :document)
+                  (storage/doc-hash bid)))
+        (when dh (put node :doc-hash dh))
+        (when (> (length bvars) 0)
+          (put node :vars bvars)
+          (when dh (put doc-vars dh bvars))))
+      (do
+        (attach-leaf-vars (get node :first) doc-vars)
+        (attach-leaf-vars (get node :second) doc-vars)))))
+
 (defn session/collect-snapshot []
   (def frames-out @[])
-  (each fid (frame/window/list) (when-let [f (frame/layout/serialize fid)] (array/push frames-out f)))
-  @{:version 1 :current-frame (frame/window/current) :frames frames-out})
+  (def doc-vars @{})
+  (each fid (frame/window/list)
+    (when-let [f (frame/layout/serialize fid)]
+      (attach-leaf-vars (get f :tree) doc-vars)
+      (array/push frames-out f)))
+  (def snap @{:version 1 :current-frame (frame/window/current) :frames frames-out})
+  (when (> (length doc-vars) 0) (put snap :doc-vars doc-vars))
+  snap)
 
 (defcmd session/save "Save current Frame/Pane workspace layout & documents to SQLite" [&opt silent]
   (session/init-schema)
@@ -35,14 +58,34 @@
     (unless silent (ui/notification/send :info "Workspace session saved" {:timeout-ms 1500})))
   true)
 
-(defn- apply-leaf-state [pid node doc-cache]
+(defn- restore-leaf-vars [bid node doc-vars]
+  (when bid
+    (def dh (or (get node :doc-hash)
+                (when (= (keyword (get node :buf-type :text)) :document)
+                  (storage/doc-hash bid))))
+    (def saved-vars
+      (or (get node :vars)
+          (when (and dh (or (table? doc-vars) (struct? doc-vars)))
+            (or (get doc-vars (keyword dh)) (get doc-vars dh)))))
+    (when (or (table? saved-vars) (struct? saved-vars))
+      (vars/restore-buffer bid saved-vars)
+      (eachp [vname vval] saved-vars
+        (def ks (string vname))
+        (when (string/has-prefix? "option/" ks)
+          (def opt-k (keyword (string/slice ks (length "option/"))))
+          (when (get config/options opt-k)
+            (set-opt-local opt-k vval {:buffer bid})))))))
+
+(defn- apply-leaf-state [pid node doc-cache &opt doc-vars]
   (def btype (get node :buf-type "text"))
   (def path (get node :path))
+  (var target-bid nil)
   (cond
     (and (= btype "document") (string? path) (not (empty? path)) (= :file ((or (os/stat path) {}) :mode)))
     (try
       (let [res (or (get doc-cache path) (doc/lifecycle/open path))]
         (when (number? res)
+          (set target-bid res)
           (put doc-cache path res)
           (pane/buffer/set pid res)
           (when-let [z (get node :zoom)] (doc/zoom/set res z))
@@ -53,18 +96,20 @@
     true
     (let [title (or (get node :title) "scratch")]
       (when-let [match-bid (find |(= (buf/state/title $) title) (buf/lifecycle/list))]
-        (pane/buffer/set pid match-bid)))))
+        (set target-bid match-bid)
+        (pane/buffer/set pid match-bid))))
+  (restore-leaf-vars target-bid node doc-vars))
 
-(defn- restore-tree [pid node old-focused doc-cache]
+(defn- restore-tree [pid node old-focused doc-cache &opt doc-vars]
   (if (get node :leaf)
     (do
-      (apply-leaf-state pid node doc-cache)
+      (apply-leaf-state pid node doc-cache doc-vars)
       (if (= (get node :pane-id) old-focused) pid nil))
     (let [orient-str (get node :orient "vertical")
           orient (if (= orient-str "horizontal") :horizontal :vertical)
           pid2 (pane/layout/split pid orient)]
-      (def f1 (when-let [ch1 (get node :first)] (restore-tree pid ch1 old-focused doc-cache)))
-      (def f2 (when-let [ch2 (get node :second)] (restore-tree pid2 ch2 old-focused doc-cache)))
+      (def f1 (when-let [ch1 (get node :first)] (restore-tree pid ch1 old-focused doc-cache doc-vars)))
+      (def f2 (when-let [ch2 (get node :second)] (restore-tree pid2 ch2 old-focused doc-cache doc-vars)))
       (or f1 f2))))
 
 (defcmd session/restore "Restore saved workspace layout & open documents from SQLite" [&opt quiet]
@@ -84,6 +129,7 @@
         (do
           (set session/restoring true)
           (def doc-cache @{})
+          (def doc-vars (get snap :doc-vars))
           (defer (set session/restoring false)
             (try
               (do
@@ -103,7 +149,7 @@
                     (pane/layout/close-others root-pid)
                     (def tree (get fspec :tree))
                     (when tree
-                      (def focus-pid (restore-tree root-pid tree (get fspec :focused-pane) doc-cache))
+                      (def focus-pid (restore-tree root-pid tree (get fspec :focused-pane) doc-cache doc-vars))
                       (when focus-pid (pane/focus/id focus-pid)))))
                 # Focus the saved current frame when it survived the restore;
                 # fall back to the first restored frame otherwise. Snapshots

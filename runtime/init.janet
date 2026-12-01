@@ -3,6 +3,7 @@
 (import context :prefix "")
 (import hooks :prefix "")
 (import errors :prefix "")
+(import vars :prefix "")
 (import log :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")

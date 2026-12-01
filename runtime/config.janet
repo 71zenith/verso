@@ -5,7 +5,9 @@
 # :image/viewer/zoom-step. `get-opt` / `set-opt` accept either a leaf key or a
 # group keyword (the latter for atomic snapshot reads and bulk updates).
 
+(import context :prefix "")
 (import hooks :prefix "")
+(import vars :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
 (import util :prefix "")
@@ -90,10 +92,41 @@
       (string "Invalid value for " (or (spec :key) "option") ": " (string v) " (using default)")))
   out)
 
+(defn config/opt-var-name
+  "Return the variable name used by `runtime/vars.janet` for option K."
+  [k]
+  (string "option/" (string (keyword k))))
+
+(defn- put-global-opt [k v]
+  (put config/values k v)
+  (var/set (config/opt-var-name k) v :global)
+  v)
+
+(defn config/coerce-and-validate
+  "Coerce and validate VAL against option K's spec. Returns the effective value (or nil if K is unknown)."
+  [k val]
+  (def key (keyword k))
+  (when-let [spec (get config/options key)]
+    (coerce-opt spec val (get spec :default))))
+
+(defn- invoke-on-change
+  "Invoke `:on-change` callback CB safely across 1-arg `(v)`, 2-arg `(v old)`, and 3-arg `(v old where)` handlers."
+  [cb eff old where]
+  (def max-a
+    (if (function? cb)
+      (or (try (disasm cb :max-arity) ([_ _] nil)) 1)
+      3))
+  (cond
+    (>= max-a 3) (cb eff old where)
+    (= max-a 2) (cb eff old)
+    (= max-a 1) (cb eff)
+    (= max-a 0) (cb)
+    (cb eff)))
+
 (defn config/defgroup
   "Register an option group. SPEC is {:doc, :options {leaf {spec}}, :derive fn,
    :css {css-var leaf-or-derived-key}}. Each option spec may declare :default,
-   :doc, :type, :min, :max, :validate, :coerce, :css-format and :on-change."
+   :doc, :type, :min, :max, :validate, :coerce, :css-format, :session and :on-change."
   [group-name spec]
   (def g (keyword group-name))
   (def opts (or (spec :options) {}))
@@ -109,12 +142,19 @@
   (each [leaf ospec] (pairs opts)
     (def k (compound-key g leaf))
     (put config/options k (merge {:doc "" :type :any} ospec {:key k :group g :leaf leaf}))
-    (unless (has-key? config/values k) (put config/values k (get ospec :default))))
+    (var/define (config/opt-var-name k) (get ospec :default)
+                {:doc (or (ospec :doc) "")
+                 :type (or (ospec :type) :any)
+                 :session (true? (get ospec :session false))})
+    (unless (has-key? config/values k) (put-global-opt k (get ospec :default))))
   g)
 
-(defn- opt-value [k &opt fallback]
-  (if (has-key? config/values k) (get config/values k)
-    (if-let [spec (get config/options k)] (get spec :default) fallback)))
+(defn- opt-value [k &opt fallback where]
+  (def local-fb
+    (if (has-key? config/values k)
+      (get config/values k)
+      (if-let [spec (get config/options k)] (get spec :default) fallback)))
+  (var/get (config/opt-var-name k) where local-fb))
 
 (defn- palette-leaf? [k] (= (get-in config/options [k :group]) :theme/palette))
 (defn get-opt "Read a compound leaf key, or pass a group keyword to get a snapshot table."
@@ -124,6 +164,17 @@
     (let [snap @{}]
       (each [leaf _] (pairs (gspec :options)) (put snap leaf (opt-value (compound-key k leaf)))) snap)
     (opt-value k fallback)))
+
+(defn get-opt-local
+  "Read option leaf or group NAME scoped at WHERE (:global, {:buffer bid}, {:pane pid}, {:frame fid}, or nil)."
+  [name &opt where fallback]
+  (def k (if (keyword? name) name (keyword name)))
+  (if-let [gspec (get config/groups k)]
+    (let [snap @{}]
+      (each [leaf _] (pairs (gspec :options))
+        (put snap leaf (opt-value (compound-key k leaf) nil where)))
+      snap)
+    (opt-value k fallback where)))
 
 (defn set-opt
   "Set a compound leaf key, or bulk-update a group from a table of leaves.
@@ -138,9 +189,9 @@
       (get-opt k))
     (do
       (when-let [spec (get config/options k)]
-        (def old (opt-value k))
-        (def eff (coerce-opt spec val (get spec :default)))
-        (put config/values k eff)
+        (def old (opt-value k nil :global))
+        (def eff (config/coerce-and-validate k val))
+        (put-global-opt k eff)
         (when (not= old eff)
           # Remember what user init touched so callbacks can be fired exactly
           # once after it finishes loading (see config/apply-init-opts).
@@ -153,12 +204,85 @@
           (when-let [cb (spec :on-change)]
             (unless config/loading-init
               (try
-                (cb eff)
+                (invoke-on-change cb eff old :global)
                 ([err _fib]
                  (ui/notification/send :error
                    (string "Option " k " handler error: " err))))))
           (unless config/loading-init (hook/run :on-opt-change k eff)))
         eff))))
+
+(defn set-opt-local
+  "Set option leaf or group NAME at WHERE ({:buffer bid}, {:pane pid}, {:frame fid}, :global, or nil -> focused buffer).
+   Drops writes to dead scopes without leaking; invokes `:on-change` with `(value old where)`."
+  [name val &opt where]
+  (def k (if (keyword? name) name (keyword name)))
+  (def w (or where
+             (when-let [b (context/buffer)] {:buffer b})
+             :global))
+  (if (= w :global)
+    (set-opt k val)
+    (if-let [gspec (get config/groups k)]
+      (do
+        (unless (or (table? val) (struct? val))
+          (error (string "set-opt-local group " k " expects a table of leaves")))
+        (when (vars/scope-alive? w)
+          (each [leaf v] (pairs val)
+            (when (has-key? (gspec :options) leaf)
+              (set-opt-local (compound-key k leaf) v w))))
+        (get-opt-local k w))
+      (when (vars/scope-alive? w)
+        (when-let [spec (get config/options k)]
+          (def old (opt-value k nil w))
+          (def eff (config/coerce-and-validate k val))
+          (var/set-local (config/opt-var-name k) eff w)
+          (when (not= old eff)
+            (def scope-bid (or (get w :buffer) (get w :buf)))
+            (defn notify-local []
+              (when-let [cb (spec :on-change)]
+                (try
+                  (invoke-on-change cb eff old w)
+                  ([err _fib]
+                   (ui/notification/send :error
+                     (string "Option " k " handler error: " err)))))
+              (hook/run :on-opt-change k eff))
+            (if scope-bid
+              (context/with-buffer scope-bid (notify-local))
+              (notify-local)))
+          eff)))))
+
+(defn config/normalize-opt-bindings
+  "Normalize option bindings for `with-opt`, coercing values against option specs."
+  [bindings]
+  (def out @{})
+  (def pairs-list
+    (cond
+      (or (table? bindings) (struct? bindings)) (pairs bindings)
+      (indexed? bindings) bindings
+      true (error (string/format "with-opt expects table/struct or array/tuple of pairs, got %v" (type bindings)))))
+  (each item pairs-list
+    (unless (and (indexed? item) (>= (length item) 2))
+      (error (string/format "with-opt pair must be [key value], got %v" item)))
+    (def raw-k (item 0))
+    (def raw-v (item 1))
+    (def k (keyword raw-k))
+    (if-let [gspec (get config/groups k)]
+      (do
+        (unless (or (table? raw-v) (struct? raw-v))
+          (error (string "with-opt group " k " expects a table of leaves")))
+        (each [leaf lv] (pairs raw-v)
+          (when (has-key? (gspec :options) leaf)
+            (def lk (compound-key k leaf))
+            (put out (config/opt-var-name lk) (config/coerce-and-validate lk lv)))))
+      (put out (config/opt-var-name k)
+           (if (get config/options k) (config/coerce-and-validate k raw-v) raw-v))))
+  out)
+
+(defmacro with-opt
+  "Evaluate BODY with dynamic option BINDINGS (restored even if BODY throws)."
+  [bindings & body]
+  (with-syms [$b]
+    ~(let [,$b (config/normalize-opt-bindings ,bindings)]
+       (var/with ,$b ,;body))))
 
 (defn config/group-options "Introspect the specs of GROUP (leaf key → option spec)." [group]
   (when-let [gspec (get config/groups (keyword group))]
@@ -182,14 +306,14 @@
     (each [leaf spec] (pairs (gspec :options))
       (def k (compound-key g leaf))
       (def eff (coerce-opt (merge spec {:key k}) (get spec :default) (get spec :default)))
-      (def old (opt-value k))
+      (def old (opt-value k nil :global))
       (when (not= old eff)
-        (put config/values k eff)
+        (put-global-opt k eff)
         (when config/loading-init (put config/init-changed k true))
         (when (and config/loading-init (= k :theme/name)) (set config/default-theme eff))
         (when-let [cb (spec :on-change)]
           (try
-            (cb eff)
+            (invoke-on-change cb eff old :global)
             ([err _fib]
              (ui/notification/send :error (string "Option " k " handler error: " err)))))
         (hook/run :on-opt-change k eff)))
@@ -265,7 +389,7 @@
   (each g config/group-order
     (when-let [gspec (get config/groups g)]
       (when-let [css (gspec :css)]
-        (def group-vals (if (= g :theme/palette) pal (get-opt g)))
+        (def group-vals (if (= g :theme/palette) pal (get-opt-local g :global)))
         (def derived (if-let [df (gspec :derive)] (df group-vals) {}))
         (each [var ref] (pairs css)
           (def key (if (indexed? ref) (get ref 0) ref))
@@ -304,7 +428,7 @@
   (def k (theme/canonical-name (or theme-kw (get-opt :theme/name :dark))))
   (if (get theme/registry k)
     (do
-      (put config/values :theme/name k)
+      (put-global-opt :theme/name k)
       # A theme chosen from the user init file is the configured default: colour
       # overrides must then target this theme, not whichever one shipped as default.
       (when config/loading-init (set config/default-theme k))
@@ -393,7 +517,9 @@
 
 # ---------- On-change helpers ----------
 
-(defn- refresh-theme-soon [_] (theme/load (get-opt :theme/name :dark) true))
+(defn- refresh-theme-soon [_ &opt _old where]
+  (when (or (nil? where) (= where :global))
+    (theme/load (get-opt-local :theme/name :global :dark) true)))
 (defn- sync-view-opts [_]
   (doc/view/opts-set {:zoom-min (get-opt :ui/navigation/zoom-min 0.25)
                       :zoom-max (get-opt :ui/navigation/zoom-max 5.0)
@@ -406,7 +532,10 @@
 (defn- refresh-epub [_] (config/apply-epub-layout))
 (defn- header-refresh [_] (hook/run :on-header-refresh))
 (defn- meta-style-change [v] (overlay/meta/style-set (keyword v)))
-(defn- overlay-width-change [v] (overlay/width/set (max 480 v)))
+(defn- overlay-width-change [v &opt _old where]
+  (def scope-bid (when (or (table? where) (struct? where)) (or (get where :buffer) (get where :buf))))
+  (when (or (nil? where) (= where :global) (nil? scope-bid) (= scope-bid (context/buffer)))
+    (overlay/width/set (max 480 (or v 620)))))
 (defn- selection-color-change [v]
   (def raw (string/trim (string (or v ""))))
   (doc/selection/color-set (if (empty? raw) "#e0b85c47" raw)))
@@ -917,7 +1046,7 @@
   (table/clear config/user-color-overrides)
   (table/clear config/init-changed)
   (table/clear config/values)
-  (each [k spec] (pairs config/options) (put config/values k (spec :default)))
+  (each [k spec] (pairs config/options) (put-global-opt k (spec :default)))
   (set config/default-theme :dark)
   (set config/loading-init true)
   (defer (set config/loading-init false)
@@ -925,6 +1054,10 @@
       (dofile path)
       ([err _fib]
        (restore-table config/values (snapshot :values))
+       (each [k spec] (pairs config/options)
+         (var/set (config/opt-var-name k)
+                  (if (has-key? config/values k) (get config/values k) (spec :default))
+                  :global))
        (restore-table config/user-color-overrides (snapshot :overrides))
        (restore-table config/init-changed (snapshot :init-changed))
        (restore-table theme/registry (snapshot :themes))
@@ -949,7 +1082,7 @@
     (when-let [spec (get config/options k) cb (spec :on-change)]
       (unless (and skip-batch (batch-applied-opt? k cb))
         (try
-          (cb (opt-value k))
+          (invoke-on-change cb (opt-value k nil :global) (spec :default) :global)
           ([err _fib] (ui/notification/send :error (string "Option " k " handler error: " err)))))))
   (table/clear config/init-changed))
 
@@ -971,3 +1104,9 @@
         (ui/notification/send :info "Reloaded init.janet"))
       ([err _fib] (ui/notification/send :error (string "init.janet error: " err))))
     (ui/notification/send :info (string "No config file at " p))))
+
+(hook/add :on-buf-switch :config-sync-overlay-width
+  (fn [bid]
+    (context/with-buffer bid
+      (overlay/width/set (numeric-opt :ui/chrome/overlay-width 620 480 4096))))
+  {:priority 60})
