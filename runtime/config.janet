@@ -1188,6 +1188,13 @@
   (def feat-reg @{})
   (eachp [k v] features/registry
     (put feat-reg k (if (table? v) (copy-table v) v)))
+  (def auto-reg (try (sys/binding/get "auto-rule/registry") ([_ _] nil)))
+  (def auto-snap
+    (when (table? auto-reg)
+      (let [d @{}]
+        (eachp [k v] auto-reg
+          (put d k (if (table? v) (copy-table v) v)))
+        {:tbl auto-reg :data d})))
   @{:values (copy-table config/values)
     :overrides (copy-table config/user-color-overrides)
     :init-changed (copy-table config/init-changed)
@@ -1213,7 +1220,8 @@
     :features feat-reg
     :feature-order @[;features/load-order]
     :feature-dups (snapshot-array-map features/duplicate-paths)
-    :after-load (snapshot-array-map features/after-load-hooks)})
+    :after-load (snapshot-array-map features/after-load-hooks)
+    :auto-rules auto-snap})
 
 (defn config/restore
   "Restore all mutable policy registries and option values from SNAPSHOT."
@@ -1282,6 +1290,10 @@
   (array/concat features/load-order (snap :feature-order))
   (restore-table features/duplicate-paths (snap :feature-dups))
   (restore-table features/after-load-hooks (snap :after-load))
+  # 10. Auto-rule registry (preserve shared table identity and binding)
+  (when-let [rs (snap :auto-rules)]
+    (restore-table (rs :tbl) (rs :data))
+    (try (sys/binding/set "auto-rule/registry" (rs :tbl)) ([_ _] nil)))
   true)
 
 (defn- normalize-file-path [raw]
