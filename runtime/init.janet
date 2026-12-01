@@ -15,6 +15,7 @@
 (import modes :prefix "")
 (import input :prefix "")
 (import overlay :prefix "")
+(import decorations :prefix "")
 (import config :prefix "")
 (import open :prefix "")
 (import clipboard :prefix "")
