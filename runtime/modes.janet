@@ -637,9 +637,12 @@
 (defn bind-global [key-spec action]
   # Bindings are the single source of truth. Key hints are derived from the
   # finished keymaps by `modes/derive-key-hints`, never hand-maintained here.
-  (if (or (tuple? key-spec) (array? key-spec))
-    (insert-nested-key modes/global-map key-spec action)
-    (put modes/global-map key-spec action)))
+  (def res
+    (if (or (tuple? key-spec) (array? key-spec))
+      (insert-nested-key modes/global-map key-spec action)
+      (put modes/global-map key-spec action)))
+  (invalidate-keymap-cache nil)
+  res)
 
 (defn- add-derived-hint [action key-path]
   (when (or (string? action) (symbol? action) (keyword? action))

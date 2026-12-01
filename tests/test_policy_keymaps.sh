@@ -129,5 +129,70 @@ check "M3-T1: keymap/children descends by exact prefix, skips metadata and :any,
   (assert (deep= (keymap/children c \"q\") @[]))
   true)"
 
+# ---------- M3-T2: Local, global, overlay maps & invalidation wiring ----------
+
+check "M3-T2: global and overlay accessors wrap modes/global-map and modes/overlay-map" "(do
+  (assert (= (keymap/global) modes/global-map))
+  (assert (= (keymap/overlay) modes/overlay-map))
+  (assert (= (keymap/get :global) modes/global-map))
+  (assert (= (keymap/get :overlay) modes/overlay-map))
+  (assert (= (get-in modes/global-map [:_meta :name]) :global))
+  (assert (= (get-in modes/overlay-map [:_meta :name]) :overlay))
+  true)"
+
+check "M3-T2: buffer-local keymaps are isolated, invalidated per-buffer, and bind-global bumps global-version" "(do
+  (keymap/clear-local $B1)
+  (keymap/clear-local $B2)
+  (assert (false? (keymap/local? $B1)))
+  (assert (false? (keymap/local? $B2)))
+  (def gv0 keymaps/global-version)
+  (def bv1-0 (get keymaps/buffer-versions $B1 0))
+  (def bv2-0 (get keymaps/buffer-versions $B2 0))
+  # Calling bind-local creates local map and bumps only $B1 version
+  (keymap/bind-local $B1 \"z a\" \"local-action-1\")
+  (assert (true? (keymap/local? $B1)))
+  (assert (false? (keymap/local? $B2)))
+  (assert (= keymaps/global-version gv0))
+  (assert (> (get keymaps/buffer-versions $B1 0) bv1-0))
+  (assert (= (get keymaps/buffer-versions $B2 0) bv2-0))
+  (assert (= (get-in (keymap/local $B1) [\"z\" \"a\"]) \"local-action-1\"))
+  (assert (nil? (get keymaps/locals $B2)))
+  (assert (= (get keymaps/buffer-versions $B2 0) bv2-0))
+  # Calling (keymap/local $B2) creates on demand and bumps only $B2 version
+  (def lm2 (keymap/local $B2))
+  (assert (true? (keymap/local? $B2)))
+  (assert (nil? (get-in lm2 [\"z\" \"a\"])))
+  (def bv2-1 (get keymaps/buffer-versions $B2 0))
+  (assert (> bv2-1 bv2-0))
+  # Unbind-local prunes empty prefix and bumps $B1 version
+  (def bv1-1 (get keymaps/buffer-versions $B1 0))
+  (assert (true? (keymap/unbind-local $B1 \"z a\")))
+  (assert (false? (keymap/unbind-local $B1 \"z a\")))
+  (assert (nil? (get (keymap/local $B1) \"z\")))
+  (assert (> (get keymaps/buffer-versions $B1 0) bv1-1))
+  # bind-global bumps global-version without changing $B2 version
+  (defer (keymap/unbind (keymap/global) \"F12\")
+    (bind-global \"F12\" \"nop\")
+    (assert (> keymaps/global-version gv0))
+    (assert (= (get keymaps/buffer-versions $B2 0) bv2-1)))
+  (assert (true? (keymap/clear-local $B1)))
+  (assert (true? (keymap/clear-local $B2)))
+  (assert (false? (keymap/clear-local $B1)))
+  (assert (false? (keymap/local? $B1)))
+  (assert (false? (keymap/local? $B2)))
+  true)"
+
+check "M3-T2: buffer close cleans up keymaps/locals and buffer-versions via scope close" "(do
+  (def tb (buf/lifecycle/create :text {:title \"KM-TMP-LOCAL\" :content \"tmp\"}))
+  (keymap/bind-local tb \"x\" \"tmp-cmd\")
+  (assert (true? (keymap/local? tb)))
+  (assert (not (nil? (get keymaps/locals tb))))
+  (assert (not (nil? (get keymaps/buffer-versions tb))))
+  (buf/lifecycle/destroy tb)
+  (assert (false? (keymap/local? tb)))
+  (assert (nil? (get keymaps/locals tb)))
+  (assert (nil? (get keymaps/buffer-versions tb)))
+  true)"
+
 assert_alive "final"
 exit "$FAILED"

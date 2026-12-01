@@ -4,15 +4,39 @@
 
 (import errors :prefix "")
 (import modes :prefix "")
+(import scope :prefix "")
+(import hooks :prefix "")
+(import context :prefix "")
 
-(def keymaps/registry @{}) # keyword name -> keymap table
+(def keymaps/registry @{})        # keyword name -> keymap table
+(def keymaps/locals @{})          # bid -> buffer-local keymap table
+(var keymaps/global-version 0)    # bumped on global/overlay/named-map mutations
+(def keymaps/buffer-versions @{}) # bid -> version int (bumped on local/mode changes)
 
-# Wired in M3-T2 to `keymaps/invalidate`; stays decoupled so M3-T1 remains standalone.
+# Wired below to `keymaps/invalidate`.
 (var keymaps/on-mutate-fn nil)
 
 (defn- notify-mutate [&opt target]
   (when keymaps/on-mutate-fn
     (keymaps/on-mutate-fn target)))
+
+(defn keymaps/invalidate
+  "Invalidate cached keymap lookups globally (when BID is nil) or for buffer BID."
+  [&opt bid]
+  (if (nil? bid)
+    (+= keymaps/global-version 1)
+    (put keymaps/buffer-versions bid (+ 1 (get keymaps/buffer-versions bid 0))))
+  true)
+
+(set keymaps/on-mutate-fn
+     (fn [km-or-bid]
+       (def bid (cond
+                  (number? km-or-bid) km-or-bid
+                  (table? km-or-bid) (get-in km-or-bid [:_meta :buffer])
+                  nil))
+       (keymaps/invalidate bid)))
+
+(modes/set-keymap-cache-invalidate-fn (fn [bid] (keymaps/invalidate bid)))
 
 (defn- binding-key? [k]
   (and (string? k)
@@ -338,3 +362,77 @@
         (set cur (when do-inherit (keymap/parent cur))))
       (sort items (fn [a b] (< (a :hint) (b :hint))))
       items)))
+
+# ---------- Global, overlay, and buffer-local keymaps ----------
+
+(defn- init-builtin-meta! [tbl kw doc]
+  (when (table? tbl)
+    (let [m (ensure-meta! tbl)]
+      (put m :name kw)
+      (unless (get m :doc) (put m :doc doc)))
+    (put keymaps/registry kw tbl))
+  tbl)
+
+(init-builtin-meta! modes/global-map :global "Global fallback keymap")
+(init-builtin-meta! modes/overlay-map :overlay "Overlay override keymap")
+
+(defn keymap/global
+  "Return the shared global fallback keymap table (modes/global-map)."
+  []
+  modes/global-map)
+
+(defn keymap/overlay
+  "Return the shared overlay override keymap table (modes/overlay-map)."
+  []
+  modes/overlay-map)
+
+(defn keymap/local?
+  "Return true if buffer BID has an initialized buffer-local keymap."
+  [bid]
+  (and (not (nil? bid)) (not (nil? (get keymaps/locals bid)))))
+
+(defn keymap/local
+  "Return the buffer-local keymap for BID, creating it on demand under buffer scope."
+  [bid]
+  (when (nil? bid)
+    (errors/raise :keymaps "Buffer id is required for keymap/local" {:bid bid}))
+  (if-let [existing (get keymaps/locals bid)]
+    existing
+    (do
+      (scope/ensure :buffer bid :global)
+      (def tbl @{:_meta @{:name (keyword (string "local:" bid))
+                          :buffer bid
+                          :doc (string "Buffer-local keymap for buffer " bid)}})
+      (put keymaps/locals bid tbl)
+      (keymaps/invalidate bid)
+      tbl)))
+
+(defn keymap/bind-local
+  "Bind KEY-SPEC to ACTION in buffer BID's local keymap (creating it on demand). Returns the local keymap."
+  [bid key-spec action &opt opts]
+  (keymap/bind (keymap/local bid) key-spec action opts))
+
+(defn keymap/unbind-local
+  "Remove KEY-SPEC from buffer BID's local keymap if present. Returns true if removed."
+  [bid key-spec]
+  (if-let [lm (when bid (get keymaps/locals bid))]
+    (keymap/unbind lm key-spec)
+    false))
+
+(defn keymap/clear-local
+  "Remove buffer BID's local keymap entry if present. Returns true if cleared."
+  [bid]
+  (if-let [_ (when bid (get keymaps/locals bid))]
+    (do
+      (put keymaps/locals bid nil)
+      (keymaps/invalidate bid)
+      true)
+    false))
+
+(hook/add :on-scope-close :keymaps/cleanup-local
+  (fn [kind id]
+    (when (= kind :buffer)
+      (put keymaps/locals id nil)
+      (put keymaps/buffer-versions id nil)))
+  {:priority 50})
+
