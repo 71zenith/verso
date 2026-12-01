@@ -2285,6 +2285,7 @@ extern "C" Janet cfun_repl_scroll(int32_t argc, Janet *argv) { janet_arity(argc,
 // navigation lives in history.janet behind `repl/history/move-impl`.
 extern "C" Janet cfun_repl_history_move(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
     return jhelp::safe_cfun([&]() -> Janet { Janet out = janet_wrap_nil();
+        App::ScopedCallContext call_ctx("repl/history/move-impl");
         if (!JanetVm::instance().call_global("repl/history/move-impl", argc, argv, &out)) return janet_wrap_false();
         return out;
     });

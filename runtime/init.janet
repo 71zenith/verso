@@ -40,10 +40,9 @@
 (import help :prefix "")
 (import vim :prefix "")
 
-# Initialize the unified *Log* buffer. Every module now registers its SQLite
-# schema at import time through `schema/register` (`storage/register-schema`),
-# backed by the single `schema_migrations` ledger — no init ordering to manage.
+# Initialize the unified *Log* buffer and install policy error handlers.
 (log/init)
+(errors/install-handlers)
 
 # Give the completion popup full access to all imported/core symbols
 (repl/set-env (curenv))

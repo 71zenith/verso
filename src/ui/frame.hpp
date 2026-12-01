@@ -19,11 +19,17 @@ std::string normalize_key_event(guint keyval, GdkModifierType state);
 std::string normalize_overlay_key_event(guint keyval, GdkModifierType state);
 bool parse_key_str(const std::string &key_str, guint &keyval_out, GdkModifierType &state_out);
 
-// Pack already-wrapped Janet values and dispatch a VM global in one step.
-// Shared by UI views so call sites don't repeat the argv/JanetVm boilerplate.
+bool call_vm_global_safe(const char *name, Janet *out, int32_t argc, const Janet *argv);
+
+// Pack already-wrapped Janet values and dispatch a VM global safely without
+// allowing C++ exceptions or unreported policy errors to propagate out.
 template <typename... Args> bool call_vm_global(const char *name, Janet *out, Args... args) {
-  Janet argv[] = {args...};
-  return JanetVm::instance().call_global(name, static_cast<int32_t>(sizeof...(args)), argv, out);
+  if constexpr (sizeof...(Args) == 0) {
+    return call_vm_global_safe(name, out, 0, nullptr);
+  } else {
+    Janet argv[] = {args...};
+    return call_vm_global_safe(name, out, static_cast<int32_t>(sizeof...(args)), argv);
+  }
 }
 
 struct SidebarItem {

@@ -155,6 +155,21 @@ public:
     WatchId add_watch(const std::string &path, Janet callback, std::string &err_out);
     bool remove_watch(WatchId id);
 
+    // Error containment and active C++ -> Janet call context tracking.
+    struct ScopedCallContext {
+        explicit ScopedCallContext(const char *ctx)
+            : app_(App::instance()), prev_(app_.active_call_ctx_) {
+            if (ctx && *ctx) app_.active_call_ctx_ = ctx;
+        }
+        ~ScopedCallContext() { app_.active_call_ctx_ = prev_; }
+        ScopedCallContext(const ScopedCallContext &) = delete;
+        ScopedCallContext &operator=(const ScopedCallContext &) = delete;
+    private:
+        App &app_;
+        const char *prev_;
+    };
+    void report_policy_error(const std::string &err, const char *ctx = nullptr);
+
 private:
     App() = default;
     ~App() = default;
@@ -200,6 +215,8 @@ private:
     RgbaColor ocr_fill_color_{1.0f, 0.6863f, 0.0f, 0.14f};
     RgbaColor ocr_border_color_{1.0f, 0.6863f, 0.0f, 0.95f};
     bool notifying_ = false;
+    bool reporting_error_ = false;
+    const char *active_call_ctx_ = nullptr;
     std::string activation_token_;
 
     std::unordered_map<FrameId, std::unique_ptr<Frame>> frames_;
