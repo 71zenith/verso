@@ -122,6 +122,7 @@
   (do
     (def using-custom? (not (empty? custom-init)))
     (def user-init (if using-custom? custom-init (config/user-init-path)))
+    (config/set-active-init-path user-init)
     (when (not using-custom?)
       (config/ensure-default-init))
     (when (= :file ((or (os/stat user-init) {}) :mode))
@@ -156,5 +157,13 @@
   (magnifier/sync-opts)
   (theme/load (get-opt :theme/name :dark) true))
 
+(config/set-env (curenv))
+(config/set-post-reload-fn
+  (fn []
+    (advice/install)
+    (modes/derive-key-hints)))
 (init-user-config)
 (advice/install)
+(let [tm (os/getenv "VERSO_TEST_MODE")]
+  (when (and tm (not= tm "") (not= tm "0"))
+    (import testing :prefix "")))

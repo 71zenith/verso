@@ -21,6 +21,24 @@
 (def config/init-changed @{})
 (var config/default-theme :dark)
 (var config/loading-init false)
+(var config/user-env nil)
+(var config/post-reload-fn nil)
+(var config/active-init-path nil)
+
+(defn config/set-env
+  "Register the Janet environment table used when evaluating user `init.janet`."
+  [env]
+  (set config/user-env env))
+
+(defn config/set-post-reload-fn
+  "Register a callback invoked at the end of `config/reload` after option callbacks apply."
+  [f]
+  (set config/post-reload-fn f))
+
+(defn config/set-active-init-path
+  "Record the active init file path (`--init-file` or default XDG path)."
+  [path]
+  (set config/active-init-path path))
 (defn theme/canonical-name "Normalize a theme name to a keyword (defaults to :dark)." [name]
   (keyword (or name :dark)))
 
@@ -1036,6 +1054,7 @@
   dst)
 
 (defn config/eval-user-init [path]
+  (set config/active-init-path path)
   # Snapshot option state so a throwing init file is rolled back rather than
   # leaving partially applied values with no on-change callbacks.
   (def snapshot {:values (copy-table config/values)
@@ -1051,7 +1070,9 @@
   (set config/loading-init true)
   (defer (set config/loading-init false)
     (try
-      (dofile path)
+      (if config/user-env
+        (dofile path :env config/user-env)
+        (dofile path))
       ([err _fib]
        (restore-table config/values (snapshot :values))
        (each [k spec] (pairs config/options)
@@ -1086,8 +1107,8 @@
           ([err _fib] (ui/notification/send :error (string "Option " k " handler error: " err)))))))
   (table/clear config/init-changed))
 
-(defcmd config/reload "Reload user ~/.config/verso/init.janet" []
-  (def p (config/user-init-path))
+(defcmd config/reload "Reload user ~/.config/verso/init.janet (or active --init-file)" []
+  (def p (or config/active-init-path (config/user-init-path)))
   (if (= :file ((or (os/stat p) {}) :mode))
     (try
       (do
@@ -1100,6 +1121,7 @@
         (each fid (frame/window/list)
           (repl/display/height-set fid (max 140 (math/round (or (get-opt :repl/height) 260)))))
         (config/apply-epub-layout)
+        (when config/post-reload-fn (config/post-reload-fn))
         (hook/run :on-header-refresh)
         (ui/notification/send :info "Reloaded init.janet"))
       ([err _fib] (ui/notification/send :error (string "init.janet error: " err))))

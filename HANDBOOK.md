@@ -217,10 +217,12 @@ the `:consumed` flag.
 
 Resolution order inside `input/handle` is: overlay map → active buffer modes (newest first) →
 global map. Digits accumulate a count (clamped to 1…100) and are passed as the first argument
-to functions; named commands are invoked that many times. A prefix match waits for the next
-key and shows a hints popup after `:keys/hints-delay-ms` (default 280 ms). `M-x` opens the
-command prompt; `SPC` opens the leader tree; `help/describe-key` (`SPC h k`) describes the next
-sequence through the same binding lookup.
+to functions; named commands are invoked that many times (when a prompting command is missing a
+required argument and receives a prefix count `N`, it prompts once and executes `N` times with
+the entered argument). A prefix match waits for the next key and shows a hints popup after
+`:keys/hints-delay-ms` (default 280 ms). `M-x` opens the command prompt; `SPC` opens the leader
+tree; `C-h` opens the help prefix (`C-h k` or `SPC h k` describes the next key sequence through
+the same binding lookup).
 
 ESC / C-g dismiss a visible completion first, then a popover, then a pending prefix or count;
 this policy lives in `input/handle`. `input/normal-mode` also leaves insert mode. The legacy
@@ -236,8 +238,8 @@ by `input/handle` and `Frame::handle_cancel_action` (which re-dispatches ESC thr
 | Library / gallery | `h/j/k/l` and arrows move, `RET` open, `v` layout toggle, `/` filter, `[`/`]` sections, `gg/G/HOME/END` bounds, `d/u` half page, `C-f/C-b/PGDN/PGUP` full page |
 | Image viewer | `h/j/k/l` pan, `+/-/0` zoom/fit, `n/N` next/prev image, `m` lens, `o` OCR, `q/ESC` back to gallery; gallery `g` layout, `q` close |
 | REPL normal (`:repl-mode`) | `i`/`RET` insert, `h/l` cursor, `j/k` history, `0/$` line edges, `w/b` words, `A/I` append/insert, `v` transcript visual, `q` close |
-| Insert (`:insert-mode`) | `ESC`/`C-g` dismiss completion or call `input/normal-mode`; `C-a/C-e/C-b/C-f`, `C-d/C-h`, `C-k/C-u` line editing; `TAB`/`S-TAB` completion; `UP`/`DOWN`/`C-p`/`C-n` completion or history; `PGUP`/`PGDN` scroll; `C-l` clear display |
-| Global | `C-h/j/k/l` pane focus, `C-w v/s/h/j/k/l/H/J/K/L/…` window tree, `M-RIGHT/LEFT/UP/DOWN` resize, `C-=` zoom in, `C--` out, `C-0` reset, `C-c` copy, `F11` zen, `M-x` commands, `M-:` eval |
+| Insert (`:insert-mode`) | `ESC`/`C-g` dismiss completion or call `input/normal-mode`; `C-a/C-e/C-b/C-f`, `C-d`, `C-h` (backspace), `C-k/C-u` line editing; `TAB`/`S-TAB` completion; `UP`/`DOWN`/`C-p`/`C-n` completion or history; `PGUP`/`PGDN` scroll; `C-l` clear display |
+| Global | `C-h c/f/v/o/m/h/k/b/w/a/e` help prefix, `C-w v/s/h/j/k/l/H/J/K/L/…` and `SPC w` pane/window tree, `M-RIGHT/LEFT/UP/DOWN` resize, `C-=` zoom in, `C--` out, `C-0` reset, `C-c` copy, `F11` zen, `M-x` commands, `M-:` eval |
 
 `:insert-mode` is a real buffer mode defined with `defmode` in `runtime/modes.janet`; its
 catch-all `:any` binding inserts printable characters through the dispatcher's `:insert`
@@ -773,6 +775,15 @@ and expose its state through prefixed names (`my/...`). Because all runtime modu
 Load it by adding `(import plugins/my_plugin :prefix "")` to `runtime/init.janet`. Reload
 with `config/reload` (`SPC f R`) after editing.
 
+### Policy substrate: context, vars, scopes, commands, advice, hooks, help, and errors
+
+- **Context & scoped variables (`runtime/context.janet`, `runtime/vars.janet`):** `(context/current)` derives `{:frame :pane :buf :view :command ...}` dynamically (via `(context/with-buffer bid ...)`, `(context/with-context ctx ...)`, or live focus). Variables declared with `(defvar name default opts)` / `(var/define ...)` and options (`get-opt-local` / `set-opt-local`) resolve in order: dynamic `var/with` override → buffer-local → frame/pane-local → global default. Writes to dead buffer scopes are dropped safely, and closing a buffer or scope cleans up its local bindings.
+- **Scopes, effects & prompts (`runtime/scope.janet`, `runtime/effect.janet`, `runtime/prompt.janet`):** Resource lifetimes attach to scopes (`scope/open`, `scope/ensure`, `scope/register`, `scope/on-close`, `scope/with`, `scope/timer`, `scope/watch`), releasing resources LIFO when closed. Async timers, watches, `effect/after` / `effect/queue`, and `prompt/read*` capture `(context/snapshot)` at creation time and restore that caller context when callbacks run—even if focus has moved to another buffer. Queued prompts drain strictly FIFO through `OverlayMode::Prompt` (`:prompt`) and cancel with `nil` if their owning scope closes.
+- **Commands, args & history (`runtime/commands.janet`):** `defcommand` (and backwards-compatible `defcmd` / `defcmd-meta`) supports structured `:args` / `:arg-spec`, `:arg-source`, and `:doc`. Use `(commands/call name & args)` for strict synchronous calls (throws on missing required arguments), `(commands/invoke name args opts)` for interactive prompting on missing args (with prefix counts prompting once and executing `count` times), and `(commands/run name args)` for synchronous invocation through `commands/invoke` returning the result. `this-command`, `last-command`, `commands/history`, `commands/repeat`, `:before-command`, and `:after-command` track invocations automatically.
+- **Advice (`runtime/advice.janet`):** `(advice/add target how id fn opts)` attaches `:before`, `:after`, or `:around` wrappers to commands (`"doc/next-page"`), hooks (`:on-buf-switch`), or global bindings (`"dispatch-key"` via `sys/binding/get` and `sys/binding/set`). Removing the last advice restores the original global binding verbatim, `advice/enable` toggles entries in place, and `advice/max-depth` (default `32`) stops runaway self-recursion.
+- **Hooks (`runtime/hooks.janet`):** Beyond `hook/add` and `hook/run` / `hook/run-filter`, hooks support metadata definitions (`hook/define`), single-shot handlers (`:once true`), per-handler enable/disable (`:disabled`, `hook/enable`, `hook/disable`), scope-owned auto-removal (`:owner scope-id`), selective/bulk cleanup (`hook/remove`, `hook/clear`), short-circuiting runners (`hook/run-until`, `hook/run-until-failure`), and `hook/describe`.
+- **Help & `C-h` prefix (`runtime/help.janet`, `runtime/vim.janet`):** `C-h` opens the global `+help` prefix tree (`c` `describe/command`, `f` `describe/function`, `v` `describe/variable`, `o` `describe/option`, `m` `describe/mode`, `h` `describe/hook`, `k` `help/describe-key`, `b` `describe/keymap`, `w` `where-is`, `a` `apropos`, `e` `describe/errors`). Output opens in the navigable `*Help*` buffer with clickable `[[kind:target]]` links (`RET` follows, `b` goes back, `q` closes). Pane focus stays on `C-w h/j/k/l` and `SPC w`; insert mode keeps `C-h` as backspace.
+
 ### Module conventions, logging, and error containment
 
 Every new runtime module starts with a 3-line header stating its purpose, state ownership scope, and public API:
@@ -783,7 +794,7 @@ Every new runtime module starts with a 3-line header stating its purpose, state 
 # Public API: foo/bar, foo/baz.
 ```
 
-Use the standard `*Logs*` wrappers (`log/info`, `log/warn`, `log/error` over `log/append`) for diagnostics, and wrap user or callback execution with `(errors/guard context fn & args)` (`runtime/errors.janet`), which returns `{:ok bool :value v :error rec}`, logs failures once, fires `:on-error`, and keeps recent entries inspectable via `(errors/last &opt n)`.
+Use the standard `*Logs*` wrappers (`log/info`, `log/warn`, `log/error` over `log/append`) for diagnostics. Policy callbacks run inside `(errors/guard context fn & args)` (`runtime/errors.janet`), which logs failures once, records structured entries in `errors/history`, appends to `*Warnings*`, dispatches category handlers registered via `errors/handle` (fed by `(errors/raise category message &opt data)`), fires `:on-error` with recursion containment, and opens `*Warnings*` with stack traces when `debug-on-error` is true. `errors/warn` appends to `*Warnings*`, `errors/message` appends to `*Messages*`, `describe/errors` (`C-h e`) formats recent errors with source links, and C++ `call_vm_global_safe` / `App::report_policy_error` bridges uncaught VM/runtime errors back into `errors/on-cpp-error` so a policy error cannot abort the daemon.
 
 ### Add a native primitive
 
@@ -1090,6 +1101,9 @@ python3 tests/test_portal_dbus.py
 - `tests/test_portal_dbus.py` compiles a small mock GDBus portal in C and checks the three
   tiers: desktop portal, NixOS/dfiles-style portal and in-app fallback for file chooser and
   URI open (`portal/file/open`, `portal/uri/open`).
+- `tests/test_policy_*.sh` and `tests/policy/` (`ctest -L policy`) run end-to-end policy and
+  substrate tests over IPC, including the Janet `deftest` runner in `runtime/testing.janet`
+  (loaded under `VERSO_TEST_MODE`, using `testing/assert` / `testing/assert-eq` and `testing/run-all`).
 - `tests/test_visual_audit.sh` starts a daemon with its own socket and captures screenshots
   of representative states through the test cfuns into a temp `shots/` directory.
 - `tests/test_user_library.sh` is opt-in against the maintainer's real Calibre directory
@@ -1403,3 +1417,21 @@ Extensions, one line each (prefix → suffixes):
 | `discord_ext.cpp` | `discord` → `session/connect`, `activity/set`, `activity/clear`, `session/disconnect`, `session/status` |
 | `audio_ext.cpp` | `audio` → `playback/load`, `playback/play`, `playback/pause`, `playback/stop`, `seek`, `playback/position`, `playback/duration`, `speed/set`, `playback/state` |
 | `proc_ext.cpp` | `proc` → `lines/spawn`, `process/kill` |
+
+M1 substrate additions in `src/janet/bindings.cpp` expose `sys/main-thread?`, `sys/binding/get`, and `sys/binding/set`.
+
+### Policy API (M1)
+
+| Module | Public symbols |
+| --- | --- |
+| `runtime/context.janet` | `context/locate-buffer`, `context/normalize`, `context/bind`, `with-context`, `context/current`, `context/snapshot`, `context/buffer`, `context/frame`, `context/pane`, `context/view`, `context/command`, `context/with-buffer`, `context/assert-main-thread` |
+| `runtime/vars.janet` & `runtime/config.janet` | `vars/defs`, `vars/scope-alive?`, `var/define`, `defvar`, `var/default`, `var/resolve`, `var/get`, `var/set-local`, `var/set`, `var/unset-local`, `var/with`, `var/buffer-table`, `var/describe`, `var/list`, `vars/serialize-buffer`, `vars/restore-buffer`, `get-opt-local`, `set-opt-local`, `config/set-env`, `config/set-post-reload-fn`, `config/set-active-init-path` |
+| `runtime/scope.janet` | `scope/alive?`, `scope/open`, `scope/ensure`, `scope/current`, `scope/register`, `scope/unregister`, `scope/on-close`, `scope/close`, `scope/with`, `scope/list`, `scope/describe`, `scope/timer`, `scope/watch` |
+| `runtime/effect.janet` | `effect/after`, `effect/now`, `effect/cancel`, `effect/queue` |
+| `runtime/prompt.janet` & `runtime/history.janet` | `prompt/active?`, `prompt/current`, `prompt/queue`, `prompt/key-capture-active?`, `prompt/history-move`, `prompt/handle-key`, `prompt/read`, `prompt/read-string`, `prompt/read-number`, `prompt/read-choice`, `prompt/read-file`, `prompt/read-key`, `prompt/y-or-n-p`, `prompt/yes-or-no-p`, `prompt/close`, `history/register-domain` |
+| `runtime/commands.janet` | `defcommand`, `defcmd`, `defcmd-meta`, `commands/register`, `commands/has-flag?`, `commands/set-key-hint`, `commands/collect-args`, `commands/call`, `commands/invoke`, `commands/invoke-interactive`, `commands/run`, `commands/repeat`, `commands/history`, `commands/list`, `this-command`, `last-command` |
+| `runtime/advice.janet` | `advice/add`, `advice/remove`, `advice/enable`, `advice/list`, `advice/install`, `advice/uninstall`, `advice/max-depth` |
+| `runtime/hooks.janet` | `hook/define`, `hook/add`, `hook/remove`, `hook/enable`, `hook/disable`, `hook/clear`, `hook/list`, `hook/describe`, `hook/run`, `hook/run-filter`, `hook/run-until`, `hook/run-until-failure` |
+| `runtime/help.janet` | `help/open`, `help/render`, `help/get-text`, `help/follow-link`, `help/back`, `help/close`, `describe/command`, `describe/function`, `describe/variable`, `describe/option`, `describe/mode`, `describe/hook`, `describe/keymap`, `describe/buffer`, `describe/key`, `describe/errors`, `apropos`, `where-is` |
+| `runtime/errors.janet` | `debug-on-error`, `errors/history`, `errors/guard`, `errors/raise`, `errors/handle`, `errors/report`, `errors/warn`, `errors/message`, `errors/open-warnings`, `errors/warnings-buffer-id`, `errors/messages-buffer-id`, `errors/on-cpp-error`, `errors/install-handlers`, `errors/last` |
+| `runtime/testing.janet` (`VERSO_TEST_MODE`) | `testing/registry`, `testing/clear`, `testing/register`, `deftest`, `testing/assert`, `testing/assert-eq`, `testing/run-all`, `run-all` |
