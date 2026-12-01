@@ -39,7 +39,7 @@
 (when-let [bid (or buf-id (when-let [fid (frame/window/current) pid (frame/focus/pane fid)] (pane/buffer/get pid)))]
 (when (and (= (buf/state/type bid) :document) (mode/active? bid :dialogue-highlight-mode))
 (when-let [info (doc/state/info bid)] (dialogue/highlight-page bid (or page (info :page)))))))
-(defmode :dialogue-highlight-mode {:keymap @{} :modeline "DLG"
+(defmode :dialogue-highlight-mode {:keymap @{} :priority 400 :modeline "DLG"
 :on-enable (fn [buf-id] (dialogue/refresh buf-id))
 :on-disable (fn [buf-id] (overlay/layer/draw buf-id :dialogue @[]))})
 (defcmd dialogue/toggle "Toggle dialogue quotation highlighting minor mode" []

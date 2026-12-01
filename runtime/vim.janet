@@ -678,13 +678,14 @@
 (defmode :caret-mode
   {:keymap (merge selection/caret-keymap
                   @{"v" "vim/toggle-caret" "ESC" "vim/exit-modes" "C-g" "vim/exit-modes"})
+   :priority 900
    :modeline "CARET"})
 
 (defmode :visual-mode
   # Shared generic keymap: documents get their motions through the :document
   # handlers registered in register-doc-visual, every other buffer through its
   # own handlers. The badge stays "VISUAL" in all of them.
-  {:keymap selection/visual-keymap :modeline "VISUAL"})
+  {:keymap selection/visual-keymap :priority 900 :modeline "VISUAL"})
 
 # ---------- Hint-Jump Mode (link labels) ----------
 
@@ -784,6 +785,7 @@
 (defmode :hint-mode
   {:keymap @{:any (fn [_cnt key-str]
                     (when-let [bid (cur-buf)] (hint-handle-key bid key-str)))}
+   :priority 400
    :modeline "HINT"})
 
 # ---------- Unified Yomitan At-Point & Smart K ----------
@@ -885,11 +887,11 @@
     "y" "copy" "/" "completion/open-search" "n" "completion/search-next"
     "N" "completion/search-prev" "ESC" "vim/exit-modes"})
 
-(defmode :pdf-mode {:keymap (merge @{} doc-common-keymap) :modeline "PDF"})
-(defmode :epub-mode {:keymap (merge @{} doc-common-keymap) :modeline "EPUB"})
-(defmode :comic-mode {:keymap (merge @{} doc-common-keymap) :modeline "COMIC"})
-(defmode :dark-mode {:keymap @{} :modeline "DARK"})
-(defmode :sepia-mode {:keymap @{} :modeline "SEPIA"})
+(defmode :pdf-mode {:keymap (merge @{} doc-common-keymap) :priority 300 :modeline "PDF"})
+(defmode :epub-mode {:keymap (merge @{} doc-common-keymap) :priority 300 :modeline "EPUB"})
+(defmode :comic-mode {:keymap (merge @{} doc-common-keymap) :priority 300 :modeline "COMIC"})
+(defmode :dark-mode {:keymap @{} :priority 400 :modeline "DARK"})
+(defmode :sepia-mode {:keymap @{} :priority 400 :modeline "SEPIA"})
 (hook/add :on-doc-open :attach-major-mode
   (fn [buf-id _path]
     (when-let [info (doc/state/info buf-id)]

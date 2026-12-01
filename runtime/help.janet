@@ -226,6 +226,7 @@
 
 (defmode :help-mode
   {:doc "Mode for navigating *Help* documentation and cross-reference links."
+   :priority 300
    :modeline "HELP"
    :keymap @{"j" (fn [cnt _] (help/move-line (max 1 (or cnt 1))))
              "k" (fn [cnt _] (help/move-line (- (max 1 (or cnt 1)))))
@@ -741,10 +742,15 @@
   (when-let [act (lookup-path-in-map modes/overlay-map path)]
     (array/push candidates @{:source "overlay" :action act}))
   (when target-bid
-    (each mode-kw (mode/list target-bid)
-      (when-let [spec (get modes/registry mode-kw)
-                 act (lookup-path-in-map (spec :keymap) path)]
-        (array/push candidates @{:source (string mode-kw) :action act}))))
+    (each mode-kw (modes/sorted-active target-bid)
+      (when-let [spec (get modes/registry mode-kw)]
+        (if-let [act (lookup-path-in-map (spec :keymap) path)]
+          (array/push candidates @{:source (string mode-kw) :action act})
+          (each pkw (mode/parents mode-kw)
+            (when-let [psp (get modes/registry pkw)
+                       act (lookup-path-in-map (psp :keymap) path)]
+              (array/push candidates @{:source (string mode-kw) :action act})
+              (break)))))))
   (when-let [act (lookup-path-in-map modes/global-map path)]
     (array/push candidates @{:source "global" :action act}))
   (def lines @[])

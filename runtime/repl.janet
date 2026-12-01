@@ -568,6 +568,7 @@
              "q" "repl/toggle"
              "ESC" "input/normal-mode"
              "C-g" "input/normal-mode"}
+   :priority 300
    :modeline "REPL"})
 
 (hook/add :on-frame-new :repl-frame-setup

@@ -291,6 +291,7 @@
                    "v" "library/toggle-view"
                    "0" "library/clear-filter"
                    :_label "+library"}}
+   :priority 300
    :modeline "LIB"})
 
 (defn library/ensure-buffer []

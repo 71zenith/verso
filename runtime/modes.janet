@@ -503,6 +503,12 @@
             (< (string a) (string b)))))))
   out)
 
+# SHIM: remove in M3 (replaced by keymaps/resolve-modes)
+(defn modes/sorted-active
+  "Return active modes for BID in keymap-resolution order (priority descending, most-recent enable first)."
+  [bid]
+  (mode/active-sorted bid))
+
 (defn- insert-nested-key [root keys action]
   (var cur root)
   (for i 0 (- (length keys) 1)
@@ -659,13 +665,14 @@
              "DOWN" (fn [_ _] (insert-updown 1))
              "RET" (fn [_ _] (insert-return))
              :any insert-any}
+   :priority 1000
    :modeline "INSERT"})
 
 (defmode :repl-visual-mode
   # Same keymap as every VISUAL buffer. repl/enter-visual registers the :repl
   # handlers that give h/j/k/l (and arrows), y and ESC/C-g/v their REPL meaning.
   # The legacy keyword stays so existing REPL transitions/E2E checks hold.
-  {:keymap selection/visual-keymap :modeline "VISUAL"})
+  {:keymap selection/visual-keymap :priority 900 :modeline "VISUAL"})
 
 (def modes/short-labels
   @{"command-prompt" "commands"
@@ -821,8 +828,12 @@
                                :sub (describe-action v)
                                :meta (string "[" src "] " (describe-action v))})))))))
   (when bid
-    (each mode-kw (mode/list bid)
-      (when-let [spec (get modes/registry mode-kw)] (walk (spec :keymap) "" (string mode-kw)))))
+    (each mode-kw (modes/sorted-active bid)
+      (when-let [spec (get modes/registry mode-kw)]
+        (walk (spec :keymap) "" (string mode-kw))
+        (each pkw (mode/parents mode-kw)
+          (when-let [psp (get modes/registry pkw)]
+            (walk (psp :keymap) "" (string mode-kw)))))))
   (walk modes/global-map "" "global")
   (sort out (fn [a b] (< (a :title) (b :title))))
   out)

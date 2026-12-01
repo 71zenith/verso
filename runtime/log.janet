@@ -272,6 +272,7 @@
              "v" "selection/caret-toggle"
              "y" "log/point-copy"
              "q" "log/close"}
+   :priority 300
    :modeline "LOG"})
 
 (defcmd log/open "Open unified *Logs* buffer" []

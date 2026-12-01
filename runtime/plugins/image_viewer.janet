@@ -661,7 +661,7 @@
 (defmode :gallery-visual-mode
   # Legacy alias: 'v' now enables :visual-mode, but anything still enabling
   # this keyword gets the same shared keymap and VISUAL badge.
-  {:keymap selection/visual-keymap :modeline "VISUAL"})
+  {:keymap selection/visual-keymap :priority 900 :modeline "VISUAL"})
 (defmode :gallery-mode {:keymap @{"h" (fn [_ _] (image-viewer/gallery-move -1 0))
              "l" (fn [_ _] (image-viewer/gallery-move 1 0)) "j" (fn [_ _] (image-viewer/gallery-move 0 1))
              "k" (fn [_ _] (image-viewer/gallery-move 0 -1))
@@ -671,7 +671,7 @@
              "UP" (fn [_ _] (image-viewer/gallery-move 0 -1))
              "RET" (fn [_ _] (when (util/buf-alive? image-viewer/gallery-bid)
                                 (list/activation/trigger image-viewer/gallery-bid))) "g" "image/layout-toggle"
-             "v" "selection/caret-toggle" "q" "image/close"} :modeline "GAL"})
+             "v" "selection/caret-toggle" "q" "image/close"} :priority 300 :modeline "GAL"})
 # nsxiv conventions: n/SPC/Right = next, p/Left = prev, q/ESC = back.
 # vim keys h/l/j/k (and the remaining arrows) still pan, so they are aliases
 # for panning rather than navigation. N remains a prev alias for old muscle
@@ -681,7 +681,7 @@
              "+" "image/zoom-in" "=" "image/zoom-in" "-" "image/zoom-out" "_" "image/zoom-out" "0" "image/fit"
              "h" "image/pan-left" "l" "image/pan-right" "j" "image/pan-down" "k" "image/pan-up"
              "UP" "image/pan-up" "DOWN" "image/pan-down" "i" "image/info-toggle" "f" "image/fullscreen-toggle"
-             "m" "image/magnifier-toggle" "v" "selection/caret-toggle" "o" "image/ocr"} :modeline "IMAGE"})
+             "m" "image/magnifier-toggle" "v" "selection/caret-toggle" "o" "image/ocr"} :priority 300 :modeline "IMAGE"})
 # Stacked on top of :image-mode while the lens is on, so focus/zoom keys have
 # their own meanings without disturbing the underlying pan/zoom state.
 (defmode :image-magnifier-mode {:keymap @{"h" "image/magnifier-left" "l" "image/magnifier-right"
@@ -694,6 +694,7 @@
              # gallery" meaning. image/magnifier-toggle disables the mode and
              # clears the lens state without leaving the image view.
              "m" "image/magnifier-toggle" "ESC" "image/magnifier-toggle" "q" "image/toggle"}
+   :priority 400
    :modeline "LENS"})
 # ---- modeline ---------------------------------------------------------------
 (hook/add :filter-modeline :image-viewer-modeline (fn [segs fid]

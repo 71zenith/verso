@@ -33,7 +33,7 @@ bid (pane/buffer/get pid)] (when (= (buf/state/type bid) :document) bid)))
 (defmode :magnifier-mode {:keymap @{"+" "magnifier/zoom-in" "=" "magnifier/zoom-in"
 "-" "magnifier/zoom-out" "_" "magnifier/zoom-out" "]" "magnifier/radius-up"
 "[" "magnifier/radius-down" "m" "magnifier/disable" "ESC" "magnifier/disable"
-"C-g" "magnifier/disable"} :modeline "MAG"})
+"C-g" "magnifier/disable"} :priority 400 :modeline "MAG"})
 (hook/add :on-opt-change :magnifier-opts (fn [k _v] (when (or (= k :magnifier/radius)
 (= k :magnifier/zoom) (= k :magnifier/border-width) (= k :magnifier/border-color))
 (magnifier/sync-opts))) {:priority 70})

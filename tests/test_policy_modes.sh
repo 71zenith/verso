@@ -264,5 +264,84 @@ check "derived mode hook rule: inherit unoverridden hooks, replace same-named ho
     (hook/run :on-buf-switch $B1)
     (deep= hook-trace @[[:child-page 9] :parent-switch])))"
 
+# ---------- M2-T3: Explicit priority and removal of VISUAL special case ----------
+
+if grep -q "visual-keymap-source" "$ROOT_DIR/runtime/input.janet"; then
+    bad "runtime/input.janet still contains visual-keymap-source" "found in input.janet"
+else
+    pass "runtime/input.janet has no visual-keymap-source special case"
+fi
+
+check "built-in modes declare expected explicit priority bands" "(do
+  (and (= (mode/priority :insert-mode) 1000)
+       (= (mode/priority :visual-mode) 900)
+       (= (mode/priority :caret-mode) 900)
+       (= (mode/priority :repl-visual-mode) 900)
+       (= (mode/priority :gallery-visual-mode) 900)
+       (= (mode/priority :dialogue-highlight-mode) 400)
+       (= (mode/priority :hint-mode) 400)
+       (= (mode/priority :magnifier-mode) 400)
+       (= (mode/priority :image-magnifier-mode) 400)
+       (= (mode/priority :dark-mode) 400)
+       (= (mode/priority :sepia-mode) 400)
+       (= (mode/priority :pdf-mode) 300)
+       (= (mode/priority :epub-mode) 300)
+       (= (mode/priority :comic-mode) 300)
+       (= (mode/priority :gallery-mode) 300)
+       (= (mode/priority :image-mode) 300)
+       (= (mode/priority :repl-mode) 300)
+       (= (mode/priority :library-mode) 300)
+       (= (mode/priority :log-mode) 300)
+       (= (mode/priority :help-mode) 300)))"
+
+check "priority ordering (insert > visual/caret > minor > document), tie breaking, and non-mutation of mode/list" "(do
+  (def hits @[])
+  (defmode :test/p-doc   {:priority 300 :keymap @{\"k\" (fn [_ _] (array/push hits :doc) true)}})
+  (defmode :test/p-minor {:priority 400 :keymap @{\"k\" (fn [_ _] (array/push hits :minor) true)}})
+  (defmode :test/p-tie-a {:priority 400 :keymap @{\"t\" (fn [_ _] (array/push hits :tie-a) true)}})
+  (defmode :test/p-tie-b {:priority 400 :keymap @{\"t\" (fn [_ _] (array/push hits :tie-b) true)}})
+  (defer (do
+           (each m [:insert-mode :visual-mode :caret-mode :pdf-mode :test/p-doc :test/p-minor :test/p-tie-a :test/p-tie-b]
+             (when (mode/active? $B1 m) (mode/disable $B1 m)))
+           (each m [:test/p-doc :test/p-minor :test/p-tie-a :test/p-tie-b]
+             (put modes/registry m nil)))
+    # Enable minor first, then doc second: minor (400) still beats doc (300)
+    (mode/enable $B1 :test/p-minor)
+    (mode/enable $B1 :test/p-doc)
+    # Historical newest-first mode/list order is preserved
+    (assert (deep= (mode/list $B1) @[:test/p-doc :test/p-minor]))
+    # Sorted order puts minor (400) ahead of doc (300) and is deterministic
+    (def s1 (modes/sorted-active $B1))
+    (def s2 (modes/sorted-active $B1))
+    (assert (deep= s1 @[:test/p-minor :test/p-doc]))
+    (assert (deep= s1 s2))
+    (assert (deep= (mode/active-sorted $B1) s1))
+    # mode/list was NOT mutated
+    (assert (deep= (mode/list $B1) @[:test/p-doc :test/p-minor]))
+    (input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"k\" :capture? true})
+    (assert (deep= hits @[:minor]))
+    # Ties break by most-recent enable order
+    (mode/enable $B1 :test/p-tie-a)
+    (mode/enable $B1 :test/p-tie-b)
+    (input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"t\" :capture? true})
+    (assert (deep= hits @[:minor :tie-b]))
+    # Re-enabling :pdf-mode AFTER :visual-mode does NOT shadow VISUAL
+    (mode/enable $B1 :visual-mode)
+    (mode/enable $B1 :pdf-mode)
+    (assert (= ((mode/list $B1) 0) :pdf-mode))
+    (assert (= ((modes/sorted-active $B1) 0) :visual-mode))
+    # 'j' is bound in both :visual-mode and :pdf-mode; VISUAL (900) wins without mutating doc
+    (def j-res (input/handle {:frame $FID :pane $P1 :buf $B1 :view :document :key \"j\" :capture? true}))
+    (assert (true? (j-res :consumed)))
+    # 'a' is not in visual-keymap; visual :any returns false so it does not leak to :pdf-mode
+    (def a-vis (input/handle {:frame $FID :pane $P1 :buf $B1 :view :document :key \"a\" :capture? true}))
+    (assert (false? (a-vis :consumed)))
+    # Insert mode (1000) beats visual (900) and receives printable keys
+    (mode/enable $B1 :insert-mode)
+    (assert (= ((modes/sorted-active $B1) 0) :insert-mode))
+    (def a-ins (input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"a\" :capture? false}))
+    (and (true? (a-ins :consumed))
+         (= (a-ins :insert) \"a\"))))"
+
 assert_alive "final"
 exit "$FAILED"

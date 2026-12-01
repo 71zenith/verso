@@ -83,32 +83,23 @@
         (return :done nil)))
     cur))
 
-(defn- visual-keymap-source [bid]
-  # VISUAL is an absolute policy layer over every normal-mode keymap: it must
-  # not depend on mode-list order. `mode/enable` prepends modes, so a normal
-  # mode re-enabled by a refresh/buffer-set path can sit ahead of :visual-mode
-  # and shadow the shared motions/yank. Prefer the shared VISUAL/CARET keymap
-  # (and the legacy REPL/gallery aliases, which use the same keymap) whenever a
-  # VISUAL or CARET keyword is active on this buffer. CARET must also outrank
-  # normal modes so its v->VISUAL promotion and point-copy are not shadowed.
-  (var found nil)
-  (each mode-kw [:visual-mode :repl-visual-mode :gallery-visual-mode :caret-mode]
-    (when (and (nil? found) (mode/active? bid mode-kw))
-      (when-let [spec (get modes/registry mode-kw)]
-        (set found @{:keymap (spec :keymap) :source (string mode-kw)}))))
-  found)
+(defn- lookup-in-mode [mode-kw path]
+  (prompt :found
+    (when-let [spec (get modes/registry mode-kw)
+               m (lookup-in-map (spec :keymap) path)]
+      (return :found m))
+    (each pkw (mode/parents mode-kw)
+      (when-let [psp (get modes/registry pkw)
+                 m (lookup-in-map (psp :keymap) path)]
+        (return :found m)))
+    nil))
 
 (defn- resolve-binding-with-source [ctx path]
   (prompt :resolved
     (when-let [m (lookup-in-map modes/overlay-map path)] (return :resolved {:action m :source "overlay"}))
     (when-let [bid (ctx-bid ctx)]
-      # Overlay keys still win; VISUAL then outranks all normal modes.
-      (when-let [vis (visual-keymap-source bid)]
-        (when-let [m (lookup-in-map (vis :keymap) path)]
-          (return :resolved {:action m :source (vis :source)})))
-      (each mode-kw (mode/list bid)
-        (when-let [spec (get modes/registry mode-kw)
-                   m (lookup-in-map (spec :keymap) path)]
+      (each mode-kw (modes/sorted-active bid)
+        (when-let [m (lookup-in-mode mode-kw path)]
           (return :resolved {:action m :source (string mode-kw)}))))
     (when-let [m (lookup-in-map modes/global-map path)] (return :resolved {:action m :source "global"}))
     nil))
@@ -130,8 +121,12 @@
                                :title (modes/short-label v)}))))))
   (collect-from modes/overlay-map)
   (when bid
-    (each mode-kw (mode/list bid)
-      (when-let [spec (get modes/registry mode-kw)] (collect-from (spec :keymap)))))
+    (each mode-kw (modes/sorted-active bid)
+      (when-let [spec (get modes/registry mode-kw)]
+        (collect-from (spec :keymap))
+        (each pkw (mode/parents mode-kw)
+          (when-let [psp (get modes/registry pkw)]
+            (collect-from (psp :keymap)))))))
   (collect-from modes/global-map)
   (sort items (fn [a b] (< (a :hint) (b :hint))))
   (when (and (> (length items) 0) (not (overlay/state/open?)))
