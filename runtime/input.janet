@@ -12,6 +12,7 @@
 #
 #   {:consumed bool :insert string-or-nil :forward bool}
 
+(import context :prefix "")
 (import hooks :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
@@ -153,7 +154,11 @@
 (defn- invoke-action [action cnt key ctx]
   (cond
     (or (function? action) (cfunction? action))
-    (normalize-result (with-dyns [:input/ctx ctx] (action cnt key)) ctx)
+    (normalize-result
+      (with-context ctx
+        # COMPAT SHIM (remove in M2): keep :input/ctx alias alongside :verso/context.
+        (with-dyns [:input/ctx ctx] (action cnt key)))
+      ctx)
     (or (string? action) (symbol? action) (keyword? action))
     (do
       (when-let [entry (get commands/registry (string action))]
@@ -268,15 +273,17 @@
         (set modes/*explicit-count* (if has-count? cnt nil))
         (defer (set modes/*explicit-count* nil) (invoke-action resolved cnt key-str ctx))))))
 (defn input/handle "Single dispatcher called by C++ for every key event." [ctx]
-  (with-dyns [:input/ctx ctx]
-    # Context change must be detected for overlay-routed keys too, and before
-    # any action runs, so clear stale count/prefix state at dispatcher entry.
-    (sync-key-state-ctx ctx)
-    # The key-hints overlay is informational, not an input context: keys typed
-    # while it is visible must continue through the normal keymap pipeline.
-    (if (and (get ctx :overlay?) (not= :key-hints (get ctx :overlay-mode)))
-      (input/overlay-handler ctx)
-      (normal-handle ctx))))
+  (with-context ctx
+    # COMPAT SHIM (remove in M2): keep :input/ctx alias alongside :verso/context.
+    (with-dyns [:input/ctx ctx]
+      # Context change must be detected for overlay-routed keys too, and before
+      # any action runs, so clear stale count/prefix state at dispatcher entry.
+      (sync-key-state-ctx ctx)
+      # The key-hints overlay is informational, not an input context: keys typed
+      # while it is visible must continue through the normal keymap pipeline.
+      (if (and (get ctx :overlay?) (not= :key-hints (get ctx :overlay-mode)))
+        (input/overlay-handler ctx)
+        (normal-handle ctx)))))
 
 (defn input/reset "Clear pending counts/prefixes and dismiss any key-hints overlay." []
   (reset-key-state)

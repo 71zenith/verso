@@ -1,5 +1,6 @@
 # runtime/repl.janet — Completion Popup, REPL Buffer, Print Primitives & Direct Eval
 
+(import context :prefix "")
 (import hooks :prefix "")
 (import commands :prefix "")
 (import config :prefix "")
@@ -281,7 +282,7 @@
   (if (nil? bs) "" (string/slice s bs be)))
 
 (defn- repl/visual-bid [bid]
-  (or (get (or (dyn :input/ctx) {}) :buf) bid))
+  (or (when (dyn :verso/context) (context/buffer)) bid))
 
 (defn- repl/exit-visual [bid]
   (mode/disable bid :caret-mode)
@@ -526,9 +527,7 @@
 
 
 (defn- repl/active-bid []
-  (or (get (or (dyn :input/ctx) {}) :buf)
-      (when-let [fid (frame/window/current)]
-        (when-let [pid (frame/focus/pane fid)] (pane/buffer/get pid)))))
+  (context/buffer))
 
 (defn- repl/cursor-step [delta]
   (when-let [bid (repl/active-bid)]

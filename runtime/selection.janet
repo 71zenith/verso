@@ -5,6 +5,7 @@
 # existing callers and E2E assertions keep working, but every selection is
 # created, moved, queried and cleared through the API below.
 
+(import context :prefix "")
 (import commands :prefix "")
 (import hooks :prefix "")
 
@@ -67,7 +68,7 @@
   (put selection/visual-handlers buf-id nil)
   true)
 
-(defn- visual/bid [] (or (get (or (dyn :input/ctx) {}) :buf) (buf/focus/current)))
+(defn- visual/bid [] (or (context/buffer) (buf/focus/current)))
 (defn- visual/handlers [&opt bid] (get selection/visual-handlers (or bid (visual/bid))))
 (defn selection/visual-handler? [bid] (not (nil? (get selection/visual-handlers bid))))
 (defn visual/move [cnt dx dy]
@@ -185,7 +186,7 @@
     (f :warn msg {:timeout-ms 1200}))
   true)
 
-(defn caret/bid [] (or (get (or (dyn :input/ctx) {}) :buf) (buf/focus/current)))
+(defn caret/bid [] (or (context/buffer) (buf/focus/current)))
 
 (defn caret/handlers [&opt bid]
   (get selection/caret-handlers (or bid (caret/bid))))

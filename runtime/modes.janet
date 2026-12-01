@@ -1,5 +1,6 @@
 # runtime/modes.janet — Composable Modes, Keymaps, Count Prefixes, key-hints & Help
 
+(import context :prefix "")
 (import hooks :prefix "")
 (import commands :prefix "")
 (import selection :prefix "")
@@ -124,8 +125,8 @@
 
 # ---------- text-entry mode transitions & primitives ----------
 
-(defn- input-ctx [] (or (dyn :input/ctx) {}))
-(defn- input-bid [] (get (input-ctx) :buf))
+(defn- input-ctx [] (context/current))
+(defn- input-bid [] (context/buffer))
 (defn- editor-move [delta]
   (when-let [bid (input-bid)]
     (def st (or (editor/cursor bid) @{:pos 0 :len 0}))

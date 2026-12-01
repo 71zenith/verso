@@ -1,5 +1,7 @@
 # runtime/hooks.janet — Normal & Filter Hook Engine
 
+(import context :prefix "")
+
 (def hook/table @{})
 
 (defn hook/add
@@ -36,11 +38,35 @@
             maybe-buf (first (filter identity (map |(hook/arg-buf-id $ live) args)))] (filter (fn [e]
                   (or (nil? (e :buf)) (and (not (nil? maybe-buf)) (= (e :buf) maybe-buf)))) list))) @[]))
 
+(defn- hook/context-buf-id [args]
+  "Resolve the buffer id for dynamic context binding in `hook/run` / `hook/run-filter`.
+   Inspects any table/struct arg carrying `:buf`/`:buf-id`, else only the first
+   argument via `hook/arg-buf-id` so numeric second args (e.g. `:on-opt-change`
+   values) are never mistaken for buffer ids."
+  (when (> (length args) 0)
+    (def live (hook/live-bufs))
+    (or (first (filter identity
+                 (map (fn [a]
+                        (when (or (table? a) (struct? a))
+                          (def b (or (get a :buf) (get a :buf-id)))
+                          (when (and (number? b) (find |(= $ b) live)) b)))
+                      args)))
+        (hook/arg-buf-id (first args) live))))
+
 (defn- log-hook-error [msg] (if-let [log-fn (dyn :verso/log-fn)] (log-fn :error msg) (eprintf "%s" msg)))
 
 (defn hook/run "Run all matching normal hooks for `name` in ascending priority order." [name & args]
-  (each entry (matching-entries name args) (try ((entry :fn) ;args) ([err _fib]
-       (log-hook-error (string/format "hook %v (%v) error: %v" name (entry :id) err))))) nil)
+  (def entries (matching-entries name args))
+  (def ctx-buf (hook/context-buf-id args))
+  (defn run-all []
+    (each entry entries
+      (try ((entry :fn) ;args)
+           ([err _fib]
+            (log-hook-error (string/format "hook %v (%v) error: %v" name (entry :id) err))))))
+  (if ctx-buf
+    (context/with-buffer ctx-buf (run-all))
+    (run-all))
+  nil)
 
 (defn- hook/acc-snapshot
   "Shallow snapshot of a table accumulator so a filter that mutates it in place
@@ -50,6 +76,18 @@
   "Thread `value` through matching filter hooks for `name`, returning the final value.
    A filter that throws is skipped (the error is logged) and the accumulator is
    restored to the last good value, so one broken filter cannot discard or corrupt
-   earlier results." [name value & args] (var acc value) (each entry (matching-entries name args)
-    (def before (hook/acc-snapshot acc)) (try (set acc ((entry :fn) acc ;args)) ([err _fib] (set acc before)
-       (log-hook-error (string/format "filter hook %v (%v) error: %v" name (entry :id) err))))) acc)
+   earlier results." [name value & args]
+  (var acc value)
+  (def entries (matching-entries name args))
+  (def ctx-buf (hook/context-buf-id args))
+  (defn run-all []
+    (each entry entries
+      (def before (hook/acc-snapshot acc))
+      (try (set acc ((entry :fn) acc ;args))
+           ([err _fib]
+            (set acc before)
+            (log-hook-error (string/format "filter hook %v (%v) error: %v" name (entry :id) err))))))
+  (if ctx-buf
+    (context/with-buffer ctx-buf (run-all))
+    (run-all))
+  acc)
