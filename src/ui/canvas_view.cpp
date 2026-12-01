@@ -186,8 +186,8 @@ static void lr_canvas_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
             graphene_point_t offset = GRAPHENE_POINT_INIT(op.x - sx * scale_x, op.y - sy * scale_y);
             gtk_snapshot_translate(snapshot, &offset);
             gtk_snapshot_scale(snapshot, scale_x, scale_y);
-            graphene_rect_t full = GRAPHENE_RECT_INIT(0.0f, 0.0f, tex_w, tex_h);
-            gtk_snapshot_append_texture(snapshot, tex, &full);
+            graphene_rect_t tex_rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, tex_w, tex_h);
+            gtk_snapshot_append_texture(snapshot, tex, &tex_rect);
             gtk_snapshot_pop(snapshot);
             gtk_snapshot_restore(snapshot);
             break;

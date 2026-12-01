@@ -10,6 +10,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(GNUInstallDirs)
 
+option(VERSO_WERROR "Treat compiler warnings as errors for verso targets" OFF)
+option(VERSO_SANITIZERS "Build verso targets with ASan and UBSan" OFF)
+
 # Single-source stylesheet: generate the embedded C++ fallback from src/ui/theme.css.
 set(VERSO_THEME_CSS ${CMAKE_CURRENT_SOURCE_DIR}/src/ui/theme.css)
 set(VERSO_THEME_DEFAULTS ${CMAKE_CURRENT_SOURCE_DIR}/src/ui/theme_defaults.css)
@@ -166,6 +169,17 @@ target_link_libraries(verso-tests PRIVATE verso_core)
 target_compile_definitions(verso-tests PRIVATE
   VERSO_FIXTURES_DIR="${CMAKE_BINARY_DIR}/test_fixtures"
 )
+if(VERSO_WERROR)
+  foreach(tgt verso_core verso verso-tests)
+    target_compile_options(${tgt} PRIVATE -Werror)
+  endforeach()
+endif()
+if(VERSO_SANITIZERS)
+  foreach(tgt verso_core verso verso-tests)
+    target_compile_options(${tgt} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(${tgt} PRIVATE -fsanitize=address,undefined)
+  endforeach()
+endif()
 add_test(NAME verso_core_tests COMMAND verso-tests)
 set_tests_properties(verso_core_tests PROPERTIES TIMEOUT 60)
 # Guard the compaction claim: buffer.cpp and vm.cpp were pure layout reflow in

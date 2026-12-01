@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Cache CMake build directory
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: cmake-${{ runner.os }}-${{ hashFiles('flake.lock', 'CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            cmake-${{ runner.os }}-${{ hashFiles('flake.lock', 'CMakeLists.txt') }}-
+            cmake-${{ runner.os }}-
+      - name: Configure and build
+        run: |
+          nix develop -c cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          nix develop -c cmake --build build -j"$(nproc)"
+          nix develop -c python3 tests/generate_fixtures.py
+      - name: Run policy tests
+        run: nix develop -c ctest --test-dir build -L policy --output-on-failure
+      - name: Run full ctest suite
+        run: |
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a nix develop -c ctest --test-dir build --output-on-failure
+          else
+            nix develop -c ctest --test-dir build --output-on-failure
+          fi
+
+  werror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Configure and build with -DVERSO_WERROR=ON
+        run: |
+          nix develop -c cmake -S . -B build-werror -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DVERSO_WERROR=ON
+          nix develop -c cmake --build build-werror -j"$(nproc)"
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Build and test with ASan/UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          nix develop -c cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DVERSO_SANITIZERS=ON
+          nix develop -c cmake --build build-san --target verso-tests -j"$(nproc)"
+          nix develop -c python3 tests/generate_fixtures.py
+          cp -a build/test_fixtures build-san/test_fixtures
+          nix develop -c ctest --test-dir build-san -R verso_core_tests --output-on-failure
