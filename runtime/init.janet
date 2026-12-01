@@ -134,7 +134,11 @@
 (defn- init-user-config []
   (def cli (or (try (sys/cli/opts) ([_ _] nil)) @{}))
   (def custom-init (string/trim (string (or (get cli :init-file) ""))))
-  (do
+  (def no-init? (true? (get cli :no-init false)))
+  (def check-config? (true? (get cli :check-config false)))
+  (set config/debug-init (true? (get cli :debug-init false)))
+  (set config/init-error nil)
+  (when (not no-init?)
     (def using-custom? (not (empty? custom-init)))
     (def user-init (if using-custom? custom-init (config/user-init-path)))
     (config/set-active-init-path user-init)
@@ -146,9 +150,26 @@
       (try
         (config/eval-user-init user-init)
         ([err fib]
-          (eprintf "verso: ignoring invalid user config %s: %v\n" user-init err)))
-      (config/watch user-init))
-    (config/scan-load-path))
+          (def st
+            (try
+              (let [buf @""]
+                (with-dyns [:err buf :err-color false]
+                  (debug/stacktrace fib err ""))
+                (string/trim (string buf)))
+              ([_ _] "")))
+          (set config/init-error @{:path user-init :error (string err) :stack st})
+          (if config/debug-init
+            (do
+              (eprintf "verso [--debug-init]: error in %s: %v\n%s\n" user-init err st)
+              (errors/report err {:phase :init :path user-init} fib :config)
+              (when (not (empty? (frame/window/list)))
+                (errors/open-warnings)))
+            (unless check-config?
+              (eprintf "verso: ignoring invalid user config %s: %v\n" user-init err)))))
+      (unless check-config?
+        (config/watch user-init)))
+    (unless check-config?
+      (config/scan-load-path)))
   # Single startup path: config/finalize applies theme, view opts, overlay/REPL,
   # and changed option callbacks in deterministic order exactly once.
   (config/finalize))

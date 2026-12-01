@@ -29,6 +29,8 @@
 (var config/finalized-once? false)
 (var config/default-theme :dark)
 (var config/loading-init false)
+(var config/debug-init false)
+(var config/init-error nil)
 (var config/user-env nil)
 (var config/post-reload-fn nil)
 (var config/active-init-path nil)
@@ -1520,7 +1522,9 @@
             (unless quiet?
               (ui/notification/send :error (string "Config error in " norm ": " caught))))
           (when throw?
-            (error caught))
+            (if caught-fib
+              (propagate caught caught-fib)
+              (error caught)))
           @{:ok false :path norm :error (string caught) :stack stack})))))
 
 (set config/load-file-fn config/load-file)

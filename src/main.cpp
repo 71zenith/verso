@@ -54,6 +54,10 @@ void print_usage() {
         "  --stop                  Stop the running daemon gracefully\n"
         "  --status                Check whether daemon is running on --socket\n"
         "  --init-file <path>      Load alternate init.janet config file\n"
+        "  -q, --no-init           Start without creating or loading user init.janet\n"
+        "  --debug-init            Print Janet stack trace if init.janet fails\n"
+        "  --check-config          Validate config policy, print report, and exit\n"
+        "  --json                  Emit JSON report when combined with --check-config\n"
         "  -e, --eval <expr>       Evaluate Janet S-expression\n"
         "  --socket <path>         Unix domain socket path\n"
         "  --client                Fail instead of spawning daemon when unreachable\n"
@@ -96,6 +100,14 @@ int main(int argc, char **argv) {
             status_mode = true;
         } else if ((arg == "--init-file" || arg == "--config") && i + 1 < argc) {
             opts.init_file = argv[++i];
+        } else if (arg == "-q" || arg == "--no-init") {
+            opts.no_init = true;
+        } else if (arg == "--debug-init") {
+            opts.debug_init = true;
+        } else if (arg == "--check-config") {
+            opts.check_config = true;
+        } else if (arg == "--json") {
+            opts.check_json = true;
         } else if (arg == "--client") {
             client_only = true;
         } else if (arg == "--socket" && i + 1 < argc) {
@@ -121,6 +133,10 @@ int main(int argc, char **argv) {
         daemon_args.push_back("--init-file");
         daemon_args.push_back(opts.init_file.string());
     }
+    if (opts.no_init) daemon_args.push_back("--no-init");
+    if (opts.debug_init) daemon_args.push_back("--debug-init");
+    if (opts.check_config) daemon_args.push_back("--check-config");
+    if (opts.check_json) daemon_args.push_back("--json");
 
     // Control-only flags are handled before the daemon launch decision.
     if (status_mode) {
@@ -128,6 +144,9 @@ int main(int argc, char **argv) {
     }
     if (stop_mode) {
         return lr::IpcClient::stop_daemon(sock_path);
+    }
+    if (opts.check_config) {
+        return lr::App::instance().run_daemon(sock_path, rt_dir, opts);
     }
     if (daemon_start || restart_mode) {
         if (client_only) {

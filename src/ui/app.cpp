@@ -159,6 +159,11 @@ void App::on_app_activate(GtkApplication *gtk_app, gpointer user_data) {
         self->report_policy_error(err, nullptr);
     });
 
+    if (self->launch_opts_.check_config) {
+        self->quit();
+        return;
+    }
+
     {
         std::string ipc_err;
         if (!self->ipc_.start(self->sock_path_, ipc_err)) {

@@ -1667,8 +1667,12 @@ extern "C" Janet cfun_sys_timer_cancel(int32_t argc, Janet *argv) { janet_fixari
 }
 
 extern "C" Janet cfun_sys_cli_opts(int32_t argc, Janet * /*argv*/) { janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([]() -> Janet { const auto &o = App::instance().cli_opts(); JanetTable *t = janet_table(1);
+    return jhelp::safe_cfun([]() -> Janet { const auto &o = App::instance().cli_opts(); JanetTable *t = janet_table(5);
         janet_table_put(t, janet_ckeywordv("init-file"), jhelp::make_str(o.init_file.string()));
+        janet_table_put(t, janet_ckeywordv("no-init"), janet_wrap_boolean(o.no_init ? 1 : 0));
+        janet_table_put(t, janet_ckeywordv("debug-init"), janet_wrap_boolean(o.debug_init ? 1 : 0));
+        janet_table_put(t, janet_ckeywordv("check-config"), janet_wrap_boolean(o.check_config ? 1 : 0));
+        janet_table_put(t, janet_ckeywordv("json"), janet_wrap_boolean(o.check_json ? 1 : 0));
         return janet_wrap_table(t);
     });
 }
@@ -1775,8 +1779,15 @@ extern "C" Janet cfun_sys_dir_scan(int32_t argc, Janet *argv) { janet_fixarity(a
 
 // ---------- daemon/* ----------
 
-extern "C" Janet cfun_daemon_quit(int32_t argc, Janet *argv) { janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([&]() -> Janet { WorkerPool::post_main([]() { App::instance().quit(); });
+extern "C" Janet cfun_daemon_quit(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
+    int exit_code = 0;
+    bool has_code = (argc >= 1 && !janet_checktype(argv[0], JANET_NIL));
+    if (has_code) {
+        exit_code = janet_getinteger(argv, 0);
+    }
+    return jhelp::safe_cfun([&]() -> Janet {
+        if (has_code) App::instance().set_exit_code(exit_code);
+        WorkerPool::post_main([]() { App::instance().quit(); });
         return janet_wrap_true();
     });
 }
@@ -2175,7 +2186,7 @@ const JanetReg sys_cfuns[] = {
     {nullptr, nullptr, nullptr},
 };
 
-const JanetReg daemon_cfuns[] = { {"daemon/quit", cfun_daemon_quit, "(ipc/daemon/quit)"},
+const JanetReg daemon_cfuns[] = { {"daemon/quit", cfun_daemon_quit, "(ipc/daemon/quit &opt exit-code)"},
     {"activation/token-set", cfun_daemon_set_activation_token, "(ipc/activation/token-set token)"},
     {nullptr, nullptr, nullptr},
 };

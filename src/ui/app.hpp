@@ -36,6 +36,10 @@ struct WatchEntry {
 
 struct AppLaunchOpts {
     std::filesystem::path init_file;
+    bool no_init = false;
+    bool debug_init = false;
+    bool check_config = false;
+    bool check_json = false;
 };
 
 class App {
@@ -46,6 +50,8 @@ public:
                    const std::filesystem::path &runtime_dir,
                    const AppLaunchOpts &opts = {});
     void quit();
+    void set_exit_code(int code) { exit_code_ = code; }
+    int exit_code() const { return exit_code_; }
 
     WorkerPool &worker_pool() { return pool_; }
     const AppLaunchOpts &cli_opts() const { return launch_opts_; }

@@ -422,5 +422,94 @@ check "M4-T5: config/finalize fires changed callbacks once in sorted order, no-o
     (assert (= theme-calls 1)))
   true)"
 
+# ---------- M4-T6: Real -q / --no-init, --debug-init, --init-file CLI flags ----------
+
+check_m4t6_flags() {
+  local q_xdg="$TMP_ROOT/q_xdg"
+  mkdir -p "$q_xdg"
+  # 1. verso --daemon -q forwards --no-init, skips user init & does not touch lisp/ or init.janet
+  if XDG_CONFIG_HOME="$q_xdg" "$BIN" --daemon --socket "$TMP_ROOT/q.sock" -q >"$TMP_ROOT/q.out" 2>"$TMP_ROOT/q.err"; then
+    local q_res
+    q_res=$("$BIN" --client --socket "$TMP_ROOT/q.sock" -e '(do (def o (sys/cli/opts)) (and (true? (o :no-init)) (= (get-opt :theme/name) :dark)))' 2>/dev/null || true)
+    "$BIN" --stop --socket "$TMP_ROOT/q.sock" >/dev/null 2>&1 || true
+    if [[ "$q_res" == "true" && ! -e "$q_xdg/verso/init.janet" && ! -e "$q_xdg/verso/lisp" ]]; then
+      pass "M4-T6: -q skips user init, does not create init.janet or lisp/, keeps defaults"
+    else
+      bad "M4-T6: -q skips user init, does not create init.janet or lisp/, keeps defaults" "res=[$q_res] files=$(ls -la "$q_xdg/verso" 2>/dev/null || true)"
+    fi
+  else
+    bad "M4-T6: -q daemon start failed" "$(cat "$TMP_ROOT/q.err")"
+  fi
+
+  # 2. --no-init + --init-file ignores poisoned init file completely
+  cat > "$TMP_ROOT/poison_init.janet" <<'EOF'
+(set-opt :theme/name :light)
+(error "poison-init-must-not-run")
+EOF
+  if XDG_CONFIG_HOME="$q_xdg" "$BIN" --daemon --socket "$TMP_ROOT/qp.sock" --no-init --init-file "$TMP_ROOT/poison_init.janet" >"$TMP_ROOT/qp.out" 2>"$TMP_ROOT/qp.err"; then
+    local qp_res
+    qp_res=$("$BIN" --client --socket "$TMP_ROOT/qp.sock" -e '(and (= (get-opt :theme/name) :dark) (nil? config/init-error))' 2>/dev/null || true)
+    "$BIN" --stop --socket "$TMP_ROOT/qp.sock" >/dev/null 2>&1 || true
+    if [[ "$qp_res" == "true" ]]; then
+      pass "M4-T6: --no-init prevents loading even an explicit --init-file"
+    else
+      bad "M4-T6: --no-init prevents loading even an explicit --init-file" "res=[$qp_res]"
+    fi
+  else
+    bad "M4-T6: --no-init + --init-file daemon start failed" "$(cat "$TMP_ROOT/qp.err")"
+  fi
+
+  # 3. --debug-init prints Janet stack + filename/line on broken init and stays running on defaults
+  cat > "$TMP_ROOT/dbg_broken.janet" <<'EOF'
+(defn broken-inner []
+  (error "dbg-boom"))
+(broken-inner)
+EOF
+  setsid "$BIN" --daemon-child --socket "$TMP_ROOT/dbg.sock" --debug-init --init-file "$TMP_ROOT/dbg_broken.janet" >"$TMP_ROOT/dbg.out" 2>"$TMP_ROOT/dbg.err" < /dev/null &
+  local dbg_pid=$!
+  local dbg_ready=0
+  for _ in $(seq 1 100); do
+    kill -0 "$dbg_pid" 2>/dev/null || break
+    if [[ "$("$BIN" --client --socket "$TMP_ROOT/dbg.sock" -e 'true' 2>/dev/null || true)" == "true" ]]; then
+      dbg_ready=1
+      break
+    fi
+    sleep "$POLL_DELAY"
+  done
+  if [[ "$dbg_ready" -eq 1 ]]; then
+    local dbg_ok
+    dbg_ok=$("$BIN" --client --socket "$TMP_ROOT/dbg.sock" -e '(and (true? config/debug-init) (table? config/init-error) (= (get-opt :theme/name) :dark))' 2>/dev/null || true)
+    "$BIN" --stop --socket "$TMP_ROOT/dbg.sock" >/dev/null 2>&1 || true
+    wait_for_no_process "$dbg_pid" 40 || kill -9 "$dbg_pid" 2>/dev/null || true
+    if [[ "$dbg_ok" == "true" ]] && grep -q "dbg_broken.janet" "$TMP_ROOT/dbg.err" && grep -q "broken-inner" "$TMP_ROOT/dbg.err"; then
+      pass "M4-T6: --debug-init prints stack and file/line on broken init and stays up with defaults"
+    else
+      bad "M4-T6: --debug-init prints stack and file/line on broken init and stays up with defaults" "ok=[$dbg_ok] err=$(cat "$TMP_ROOT/dbg.err")"
+    fi
+  else
+    kill -9 "$dbg_pid" 2>/dev/null || true
+    bad "M4-T6: --debug-init daemon failed to start" "$(cat "$TMP_ROOT/dbg.err")"
+  fi
+
+  # 4. --init-file custom loads user init and runs startup config/finalize
+  cat > "$TMP_ROOT/cust_init.janet" <<'EOF'
+(set-opt :keys/hints-delay-ms 155)
+EOF
+  if XDG_CONFIG_HOME="$q_xdg" "$BIN" --daemon --socket "$TMP_ROOT/cust.sock" --init-file "$TMP_ROOT/cust_init.janet" >"$TMP_ROOT/cust.out" 2>"$TMP_ROOT/cust.err"; then
+    local cust_ok
+    cust_ok=$("$BIN" --client --socket "$TMP_ROOT/cust.sock" -e '(= modes/key-hints-delay-ms 155)' 2>/dev/null || true)
+    "$BIN" --stop --socket "$TMP_ROOT/cust.sock" >/dev/null 2>&1 || true
+    if [[ "$cust_ok" == "true" ]]; then
+      pass "M4-T6: --init-file custom loads and applies startup option callbacks once"
+    else
+      bad "M4-T6: --init-file custom loads and applies startup option callbacks once" "ok=[$cust_ok]"
+    fi
+  else
+    bad "M4-T6: --init-file custom daemon start failed" "$(cat "$TMP_ROOT/cust.err")"
+  fi
+}
+
+check_m4t6_flags
+
 assert_alive "final"
 exit "$FAILED"
