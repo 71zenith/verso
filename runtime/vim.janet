@@ -3,6 +3,7 @@
 (import hooks :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
+(import decorations :prefix "")
 (import config :prefix "")
 (import repl :prefix "")
 (import storage :prefix "")
@@ -29,7 +30,6 @@
 
 # ---------- Selection State & Explicit Copy (NO auto-copy) ----------
 
-(def hint/state @{})
 # `caret/state` and `selection/mouse-state` are the :caret/:mouse domain
 # tables owned by runtime/selection.janet (kept under their legacy names).
 (setdyn :verso/caret-state caret/state)
@@ -653,9 +653,7 @@
 (defcmd vim/exit-modes "Exit CARET/VISUAL/HINT/MAG/INSERT modes, close popovers, clear selection & search" []
   (ui/popover/hide)
   (when-let [bid (cur-buf)]
-    (put hint/state bid nil)
     (when (= (buf/state/type bid) :document)
-      (overlay/layer/draw bid :hints @[])
       (doc/magnifier/set bid false)
       (doc/region/cancel bid))
     (completion/clear-search-quiet bid)
@@ -704,21 +702,25 @@
         (string (string/slice hint-alphabet a (+ a 1)) (string/slice hint-alphabet b (+ b 1))))))
   labels)
 
-(defn- render-hint-layer [bid st]
-  (def pal (theme/palette))
-  (def pfx (or (get st :prefix) ""))
+(defn- hint/build-ops [st &opt page]
   (def ops @[])
-  (def box-col (string (get pal :base09 "#ffaf00") "24"))
-  (each entry (st :ordered)
-    (def lbl (entry :label))
-    (when (string/has-prefix? pfx lbl)
+  (when (or (table? st) (struct? st))
+    (def pal (theme/palette))
+    (def pfx (or (get st :prefix) ""))
+    (def box-col (string (get pal :base09 "#ffaf00") "24"))
+    (def bg (if (empty? pfx) (get pal :base09 "#ffaf00") (get pal :base07 "#00afaf")))
+    (def fg (get pal :base00 "#121212"))
+    (def border (get pal :base06 "#ffffff"))
+    (each entry (or (get st :ordered) @[])
+      (def lbl (entry :label))
       (def pg (entry :page))
-      (def l (entry :link))
-      (def b (l :bbox))
-      (def bg (if (empty? pfx) (get pal :base09 "#ffaf00") (get pal :base07 "#00afaf")))
-      (array/push ops [:rect pg (b 0) (b 1) (max 10 (- (b 2) (b 0))) (max 10 (- (b 3) (b 1))) box-col])
-      (array/push ops [:label pg (b 0) (max 0.0 (- (b 1) 14.0)) lbl (get pal :base00 "#121212") 10.5 bg (get pal :base06 "#ffffff")])))
-  (overlay/layer/draw bid :hints ops))
+      (when (and (string/has-prefix? pfx lbl)
+                 (or (nil? page) (= pg page)))
+        (def l (entry :link))
+        (def b (l :bbox))
+        (array/push ops [:rect pg (b 0) (b 1) (max 10 (- (b 2) (b 0))) (max 10 (- (b 3) (b 1))) box-col])
+        (array/push ops [:label pg (b 0) (max 0.0 (- (b 1) 14.0)) lbl fg 10.5 bg border]))))
+  ops)
 
 (defcmd hint/activate "Show keyboard hint labels on visible links" []
   (prompt :done
@@ -740,53 +742,59 @@
       (def item (merge (found i) @{:label lbl}))
       (put map-items lbl item)
       (array/push ordered item))
-    (def st @{:prefix "" :items map-items :ordered ordered})
-    (put hint/state bid st)
-    (render-hint-layer bid st)
-    (mode/enable bid :hint-mode)))
+    (mode/enable bid :hint-mode)
+    (mode/set-slot bid :hint-mode :prefix "")
+    (mode/set-slot bid :hint-mode :items map-items)
+    (mode/set-slot bid :hint-mode :ordered ordered)
+    (decorations/refresh bid)))
 
 (defn- hint-handle-key [bid key-str]
   (cond
     (or (= key-str "ESC") (= key-str "C-g"))
-    (do
-      (put hint/state bid nil)
-      (overlay/layer/draw bid :hints @[])
-      (mode/disable bid :hint-mode))
+    (mode/disable bid :hint-mode)
     (= key-str "BS")
-    (when-let [st (get hint/state bid)]
-      (def pfx (st :prefix))
+    (when (mode/active? bid :hint-mode)
+      (def pfx (or (mode/slot bid :hint-mode :prefix "") ""))
       (when (> (length pfx) 0)
-        (put st :prefix (string/slice pfx 0 (- (length pfx) 1)))
-        (render-hint-layer bid st)))
+        (mode/set-slot bid :hint-mode :prefix (string/slice pfx 0 (- (length pfx) 1)))
+        (decorations/refresh bid)))
     true
-    (when-let [st (get hint/state bid)]
-      (def typed (string (st :prefix) key-str))
-      (if-let [entry ((st :items) typed)]
+    (when (mode/active? bid :hint-mode)
+      (def pfx (or (mode/slot bid :hint-mode :prefix "") ""))
+      (def items (or (mode/slot bid :hint-mode :items) @{}))
+      (def typed (string pfx key-str))
+      (if-let [entry (get items typed)]
         (let [link (entry :link)
               uri (or (link :uri) (link :target) "")]
-          (put hint/state bid nil)
-          (overlay/layer/draw bid :hints @[])
           (mode/disable bid :hint-mode)
           (if (and (link :external) (not (empty? uri)))
             (portal/uri/open uri)
             (when (and (link :page) (> (link :page) 0))
               (jump/record bid)
               (doc/navigation/goto bid (link :page)))))
-        (let [matches (filter |(string/has-prefix? typed $) (keys (st :items)))]
+        (let [matches (filter |(string/has-prefix? typed $) (keys items))]
           (if (empty? matches)
+            (mode/disable bid :hint-mode)
             (do
-              (put hint/state bid nil)
-              (overlay/layer/draw bid :hints @[])
-              (mode/disable bid :hint-mode))
-            (do
-              (put st :prefix typed)
-              (render-hint-layer bid st))))))))
+              (mode/set-slot bid :hint-mode :prefix typed)
+              (decorations/refresh bid))))))))
 
 (defmode :hint-mode
   {:keymap @{:any (fn [_cnt key-str]
                     (when-let [bid (cur-buf)] (hint-handle-key bid key-str)))}
    :priority 400
+   :slots @{:prefix "" :items @{} :ordered @[]}
    :modeline "HINT"})
+
+(decorations/register
+  @{:id :hint-labels
+    :layer :hints
+    :priority 400
+    :scope :global
+    :doc "Keyboard hint rects and labels for active :hint-mode."
+    :predicate (fn [ctx] (mode/active? (ctx :buf) :hint-mode))
+    :draw (fn [ctx]
+            (hint/build-ops ((ctx :mode) :hint-mode) (ctx :page)))})
 
 # ---------- Unified Yomitan At-Point & Smart K ----------
 

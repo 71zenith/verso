@@ -204,5 +204,66 @@ check "throwing provider does not break decorations/compute and logs once" "(do
          (deep= (get c3 :test/boom-layer) @[])
          (= (length (get c1 :test/ok-after-boom-layer)) 1))))"
 
+# ---------- M2-T6.1: Hints migration ----------
+
+if grep -q "hint/state" "$ROOT_DIR/runtime/vim.janet"; then
+    bad "runtime/vim.janet still references hint/state" "found hint/state in vim.janet"
+else
+    pass "runtime/vim.janet removed hint/state global"
+fi
+
+if grep -q "overlay/layer/draw.*:hints" "$ROOT_DIR/runtime/vim.janet"; then
+    bad "runtime/vim.janet still draws :hints directly" "found direct overlay/layer/draw :hints"
+else
+    pass "runtime/vim.janet has no direct :hints overlay/layer/draw calls"
+fi
+
+check "hints: enable :hint-mode, set slots, compute :hints ops, filter prefix, isolate buffers, disable clears" "(do
+  (assert (nil? (get (curenv) (quote hint/state))))
+  (assert (not (nil? (get decorations/registry :hint-labels))))
+  (assert (= (get decorations/layers :hints) :hint-labels))
+  (mode/enable $D1 :hint-mode)
+  (mode/enable $D2 :hint-mode)
+  (defer (do
+           (when (mode/active? $D1 :hint-mode) (mode/disable $D1 :hint-mode))
+           (when (mode/active? $D2 :hint-mode) (mode/disable $D2 :hint-mode)))
+    (mode/set-slot $D1 :hint-mode :ordered
+      @[@{:page 1 :label \"a\" :link @{:bbox [10 20 30 40] :page 1}}
+        @{:page 1 :label \"b\" :link @{:bbox [50 60 70 80] :page 1}}])
+    (mode/set-slot $D1 :hint-mode :items
+      @{\"a\" @{:page 1 :label \"a\" :link @{:bbox [10 20 30 40] :page 1}}
+        \"b\" @{:page 1 :label \"b\" :link @{:bbox [50 60 70 80] :page 1}}})
+    (mode/set-slot $D2 :hint-mode :ordered
+      @[@{:page 1 :label \"z\" :link @{:bbox [1 1 5 5] :page 1}}])
+    # Two links -> 2 rects + 2 labels = 4 ops on D1 page 1; D2 has 2 ops; D1 page 2 has 0 ops
+    (def ops-d1 (get (decorations/compute $D1 1) :hints))
+    (def ops-d1-p2 (get (decorations/compute $D1 2) :hints))
+    (def ops-d2 (get (decorations/compute $D2 1) :hints))
+    (assert (= (length ops-d1) 4))
+    (assert (deep= ops-d1-p2 @[]))
+    (assert (= (length ops-d2) 2))
+    # Prefix filter narrows ops on D1 without touching D2
+    (mode/set-slot $D1 :hint-mode :prefix \"a\")
+    (assert (= (length (get (decorations/compute $D1 1) :hints)) 2))
+    (assert (= (length (get (decorations/compute $D2 1) :hints)) 2))
+    # Disabling :hint-mode clears :hints ops
+    (mode/disable $D1 :hint-mode)
+    (assert (deep= (get (decorations/compute $D1 1) :hints) @[]))
+    (assert (= (length (get (decorations/compute $D2 1) :hints)) 2))
+    true))"
+
+check "hints: real hint/activate populates slots, computes :hints ops, and ESC clears" "(do
+  (pane/focus/id $P1)
+  (pane/buffer/set $P1 $D1)
+  (commands/run \"hint/activate\")
+  (assert (true? (mode/active? $D1 :hint-mode)))
+  (def ordered (mode/slot $D1 :hint-mode :ordered))
+  (assert (> (length ordered) 0))
+  (def ops (get (decorations/compute $D1 1) :hints))
+  (assert (> (length ops) 0))
+  (dispatch-key $FID \"ESC\")
+  (assert (not (mode/active? $D1 :hint-mode)))
+  (deep= (get (decorations/compute $D1 1) :hints) @[]))"
+
 assert_alive "final"
 exit "$FAILED"
