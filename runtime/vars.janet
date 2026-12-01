@@ -293,4 +293,7 @@
         (when (true? (get d :session))
           (def coerced (if (and (= (get d :type) :keyword) (string? v)) (keyword v) v))
           (var/set-local k coerced {:buffer bid})))))
+
+(defvar this-command nil "Currently executing command name (string) or nil.")
+(defvar last-command nil "Most recently completed command name (string) or nil.")
   true)

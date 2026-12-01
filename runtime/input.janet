@@ -14,6 +14,7 @@
 
 (import context :prefix "")
 (import hooks :prefix "")
+(import errors :prefix "")
 (import scope :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
@@ -158,16 +159,19 @@
 (defn- invoke-action [action cnt key ctx]
   (cond
     (or (function? action) (cfunction? action))
-    (normalize-result
-      (with-context ctx
-        # COMPAT SHIM (remove in M2): keep :input/ctx alias alongside :verso/context.
-        (with-dyns [:input/ctx ctx] (action cnt key)))
-      ctx)
+    (with-context ctx
+      # COMPAT SHIM (remove in M2): keep :input/ctx alias alongside :verso/context.
+      (with-dyns [:input/ctx ctx]
+        (def res (errors/guard {:phase :key-action :key key} action cnt key))
+        (if (res :ok)
+          (normalize-result (res :value) ctx)
+          (input/result true))))
     (or (string? action) (symbol? action) (keyword? action))
     (do
-      (when-let [entry (get commands/registry (string action))]
-        (def f (entry :fn))
-        (for _ 0 (min (or cnt 1) 100) (f)))
+      (with-context ctx
+        # COMPAT SHIM (remove in M2): keep :input/ctx alias alongside :verso/context.
+        (with-dyns [:input/ctx ctx]
+          (commands/invoke (string action) @[] {:count (min (or cnt 1) 100) :interactive true})))
       (input/result true))
     :else (input/result false nil true)))
 

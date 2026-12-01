@@ -81,7 +81,7 @@
      :on-select (fn [item]
                   (when (or (table? item) (struct? item))
                     (completion/record-usage "command-prompt" (item :id))
-                    (commands/run (item :id))))}))
+                    (commands/invoke-interactive (item :id))))}))
 
 # ---------- Theme Picker with Live Preview (Frecency) ----------
 
