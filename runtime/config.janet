@@ -8,9 +8,14 @@
 (import context :prefix "")
 (import hooks :prefix "")
 (import vars :prefix "")
+(import scope :prefix "")
+(import errors :prefix "")
 (import commands :prefix "")
+(import advice :prefix "")
 (import modes :prefix "")
+(import keymaps :prefix "")
 (import features :prefix "")
+(import open :prefix "")
 (import util :prefix "")
 
 (def config/options @{})
@@ -1045,6 +1050,10 @@
       (spit path body))
     true))
 
+(def config/tracked-files @{})  # normalized path -> @{:mtime m :hash h}
+(def config/watches @{})        # normalized path -> @{:watch-id wid :mtime m :timer-id tid}
+(var config/load-depth 0)
+
 (defn- copy-table [t]
   (def out @{})
   (each [k v] (pairs t) (put out k v))
@@ -1055,37 +1064,197 @@
   (each [k v] (pairs src) (put dst k v))
   dst)
 
-(defn config/eval-user-init [path]
-  (set config/active-init-path path)
-  # Snapshot option state so a throwing init file is rolled back rather than
-  # leaving partially applied values with no on-change callbacks.
-  (def snapshot {:values (copy-table config/values)
-                 :overrides (copy-table config/user-color-overrides)
-                 :init-changed (copy-table config/init-changed)
-                 :default-theme config/default-theme
-                 :themes (copy-table theme/registry)})
-  (table/clear config/user-color-overrides)
-  (table/clear config/init-changed)
-  (table/clear config/values)
-  (each [k spec] (pairs config/options) (put-global-opt k (spec :default)))
-  (set config/default-theme :dark)
-  (set config/loading-init true)
-  (defer (set config/loading-init false)
-    (try
-      (if config/user-env
-        (dofile path :env config/user-env)
-        (dofile path))
-      ([err _fib]
-       (restore-table config/values (snapshot :values))
-       (each [k spec] (pairs config/options)
-         (var/set (config/opt-var-name k)
-                  (if (has-key? config/values k) (get config/values k) (spec :default))
-                  :global))
-       (restore-table config/user-color-overrides (snapshot :overrides))
-       (restore-table config/init-changed (snapshot :init-changed))
-       (restore-table theme/registry (snapshot :themes))
-       (set config/default-theme (snapshot :default-theme))
-       (error err)))))
+(defn- clone-keymap-val [v]
+  (cond
+    (table? v)
+    (let [out @{}]
+      (eachp [k sub] v
+        (if (= k :_meta)
+          (put out :_meta (if (table? sub) (copy-table sub) sub))
+          (put out k (clone-keymap-val sub))))
+      out)
+    v))
+
+(defn- restore-table-in-place! [dst src]
+  (table/clear dst)
+  (eachp [k v] src
+    (put dst k (clone-keymap-val v)))
+  dst)
+
+(defn- snapshot-array-map [tbl]
+  (def out @{})
+  (eachp [k arr] tbl
+    (put out k (map |(if (table? $) (copy-table $) $) arr)))
+  out)
+
+(defn config/snapshot
+  "Take a transactional snapshot of all mutable policy registries and option values."
+  []
+  (def cmd-reg @{})
+  (eachp [k v] commands/registry
+    (let [c (if (table? v) (copy-table v) v)]
+      (when (and (table? c) (indexed? (c :advice)))
+        (put c :advice @[;(c :advice)]))
+      (put cmd-reg k c)))
+  (def mode-reg @{})
+  (eachp [k spec] modes/registry
+    (if (or (table? spec) (struct? spec))
+      (let [c (copy-table spec)]
+        (when (get spec :keymap)
+          (put c :keymap (clone-keymap-val (spec :keymap))))
+        (put mode-reg k c))
+      (put mode-reg k spec)))
+  (def mode-bm @{})
+  (eachp [bid lst] modes/buffer-modes
+    (put mode-bm bid @[;lst]))
+  (def theme-reg @{})
+  (eachp [k v] theme/registry
+    (put theme-reg k (if (table? v) (copy-table v) v)))
+  (def open-reg @{})
+  (eachp [k v] open/handlers
+    (put open-reg k (if (table? v) (copy-table v) v)))
+  (def hook-handles @{})
+  (eachp [_ lst] hook/table
+    (each e lst
+      (when (get e :scope-handle)
+        (put hook-handles (e :scope-handle) true))))
+  (def km-reg @{})
+  (eachp [k tbl] keymaps/registry
+    (put km-reg k {:tbl tbl :data (clone-keymap-val tbl)}))
+  (def km-locs @{})
+  (eachp [bid tbl] keymaps/locals
+    (put km-locs bid {:tbl tbl :data (clone-keymap-val tbl)}))
+  (def feat-reg @{})
+  (eachp [k v] features/registry
+    (put feat-reg k (if (table? v) (copy-table v) v)))
+  @{:values (copy-table config/values)
+    :overrides (copy-table config/user-color-overrides)
+    :init-changed (copy-table config/init-changed)
+    :default-theme config/default-theme
+    :themes theme-reg
+    :commands cmd-reg
+    :command-hints (copy-table commands/key-hints)
+    :modes mode-reg
+    :buffer-modes mode-bm
+    :hooks (snapshot-array-map hook/table)
+    :hook-defs (snapshot-array-map hook/defs)
+    :hook-handles hook-handles
+    :open open-reg
+    :advice (snapshot-array-map advice/table)
+    :wrapped-globals (keys advice/wrapped-globals)
+    :global-map (clone-keymap-val modes/global-map)
+    :overlay-map (clone-keymap-val modes/overlay-map)
+    :keymap-registry km-reg
+    :keymap-locals km-locs
+    :var-defs (let [vd @{}]
+                (eachp [k v] vars/defs (put vd k (if (table? v) (copy-table v) v)))
+                vd)
+    :features feat-reg
+    :feature-order @[;features/load-order]
+    :feature-dups (snapshot-array-map features/duplicate-paths)
+    :after-load (snapshot-array-map features/after-load-hooks)})
+
+(defn config/restore
+  "Restore all mutable policy registries and option values from SNAPSHOT."
+  [snap]
+  # 1. Option values & themes
+  (restore-table config/values (snap :values))
+  (each [k spec] (pairs config/options)
+    (var/set (config/opt-var-name k)
+             (if (has-key? config/values k) (get config/values k) (spec :default))
+             :global))
+  (restore-table config/user-color-overrides (snap :overrides))
+  (restore-table config/init-changed (snap :init-changed))
+  (restore-table theme/registry (snap :themes))
+  (set config/default-theme (snap :default-theme))
+  # 2. Commands
+  (restore-table commands/registry (snap :commands))
+  (restore-table commands/key-hints (snap :command-hints))
+  # 3. Modes
+  (restore-table modes/registry (snap :modes))
+  (restore-table modes/buffer-modes (snap :buffer-modes))
+  # 4. Hooks (unregister newly added scope handles first)
+  (let [prev-handles (snap :hook-handles)]
+    (eachp [_ lst] hook/table
+      (each e lst
+        (let [sh (get e :scope-handle)]
+          (when (and sh (not (get prev-handles sh)) (get e :owner))
+            (try (scope/unregister (e :owner) sh) ([_ _] nil)))))))
+  (restore-table hook/table (snap :hooks))
+  (restore-table hook/defs (snap :hook-defs))
+  # 5. Open handlers
+  (restore-table open/handlers (snap :open))
+  # 6. Advice (un-wrap newly wrapped globals, then restore table & sync command advice)
+  (let [prev-wrapped @{}]
+    (each nm (snap :wrapped-globals) (put prev-wrapped nm true))
+    (each nm @[;(keys advice/wrapped-globals)]
+      (unless (get prev-wrapped nm)
+        (when-let [rec (get advice/wrapped-globals nm)]
+          (when (try (sys/binding/get nm) ([_ _] nil))
+            (try (sys/binding/set nm (rec :original)) ([_ _] nil)))
+          (put advice/wrapped-globals nm nil)))))
+  (restore-table advice/table (snap :advice))
+  (when advice/installed?
+    (advice/install))
+  (eachp [k entry] commands/registry
+    (when (table? entry)
+      (put entry :advice (if-let [al (get advice/table k)] @[;al] @[]))))
+  # 7. Keymaps (preserve shared table identities cleanly)
+  (restore-table-in-place! modes/global-map (snap :global-map))
+  (restore-table-in-place! modes/overlay-map (snap :overlay-map))
+  (table/clear keymaps/registry)
+  (eachp [k rec] (snap :keymap-registry)
+    (def tbl (rec :tbl))
+    (restore-table-in-place! tbl (rec :data))
+    (put keymaps/registry k tbl))
+  (table/clear keymaps/locals)
+  (eachp [bid rec] (snap :keymap-locals)
+    (def tbl (rec :tbl))
+    (restore-table-in-place! tbl (rec :data))
+    (put keymaps/locals bid tbl))
+  (keymaps/invalidate)
+  # 8. Variable definitions
+  (restore-table vars/defs (snap :var-defs))
+  # 9. Feature registry & queued after-load hooks
+  (restore-table features/registry (snap :features))
+  (array/clear features/load-order)
+  (array/concat features/load-order (snap :feature-order))
+  (restore-table features/duplicate-paths (snap :feature-dups))
+  (restore-table features/after-load-hooks (snap :after-load))
+  true)
+
+(defn- normalize-file-path [raw]
+  (let [exp (util/expand-home raw)]
+    (var s exp)
+    (while (string/find "//" s)
+      (set s (string/replace-all "//" "/" s)))
+    (when (and (> (length s) 1) (string/has-suffix? "/" s))
+      (set s (string/slice s 0 (- (length s) 1))))
+    s))
+
+(defn- ignored-watch-path? [path]
+  (if (not (string? path))
+    true
+    (let [slashes (or (string/find-all "/" path) @[])
+          base (if (> (length slashes) 0)
+                 (string/slice path (+ (last slashes) 1))
+                 path)]
+      (or (empty? base)
+          (string/has-prefix? "." base)
+          (string/has-suffix? "~" base)
+          (string/has-suffix? ".swp" base)
+          (string/has-suffix? ".swo" base)
+          (string/has-suffix? ".tmp" base)))))
+
+(defn- regular-file? [p]
+  (and (string? p)
+       (= :file (get (or (os/stat p) {}) :mode))))
+
+(defn- file-mtime-and-hash [path]
+  (def st (os/stat path))
+  (def m (when st (get st :modified)))
+  (def content (try (slurp path) ([_ _] "")))
+  [m (string (length content) ":" (hash content))])
 
 (defn- batch-applied-opt?
   "True for options whose effect config/reload applies once as a batch after
@@ -1109,25 +1278,255 @@
           ([err _fib] (ui/notification/send :error (string "Option " k " handler error: " err)))))))
   (table/clear config/init-changed))
 
+(defn- apply-loaded-batch! []
+  (config/apply-init-opts true)
+  (theme/load (get-opt :theme/name :dark) true)
+  (sync-view-opts nil)
+  (overlay/width/set (numeric-opt :ui/chrome/overlay-width 620 480 4096))
+  (overlay/meta/style-set (keyword (or (get-opt :ui/chrome/meta-style) :compact)))
+  (each fid (frame/window/list)
+    (repl/display/height-set fid (max 140 (math/round (or (get-opt :repl/height) 260)))))
+  (config/apply-epub-layout)
+  (when config/post-reload-fn (config/post-reload-fn))
+  (hook/run :on-header-refresh))
+
+(var config/load-file-fn nil)
+(var config/reload-file-fn nil)
+
+(defn config/unwatch
+  "Stop watching PATH for live reloads and cancel any pending debounce timer. Returns true if removed."
+  [path]
+  (def norm (normalize-file-path path))
+  (if-let [entry (get config/watches norm)]
+    (do
+      (when-let [tid (entry :timer-id)]
+        (scope/unregister :global tid)
+        (try (sys/timer/cancel tid) ([_ _] nil))
+        (put entry :timer-id nil))
+      (when-let [wid (entry :watch-id)]
+        (scope/unregister :global wid)
+        (try (fs/watch/cancel wid) ([_ _] nil)))
+      (put config/watches norm nil)
+      true)
+    false))
+
+(defn config/watch
+  "Watch an existing policy file PATH via `scope/watch :global` (180ms per-file debounce).
+   Ignores temporary files (`*~`, `.swp`, `.tmp`, dotfiles). Returns watch id or nil."
+  [path]
+  (def norm (normalize-file-path path))
+  (cond
+    (or (empty? norm) (ignored-watch-path? norm) (not (regular-file? norm))) nil
+    (get config/watches norm) (get-in config/watches [norm :watch-id])
+    (do
+      (def [m _] (file-mtime-and-hash norm))
+      (def entry @{:watch-id nil :mtime m :timer-id nil})
+      (put config/watches norm entry)
+      (def wid
+        (try
+          (scope/watch :global norm
+            (fn [ev-path ev]
+              (when (and (not (ignored-watch-path? (or ev-path norm)))
+                         (or (= ev :changed) (= ev :created) (= ev :renamed) (= ev :deleted)))
+                (if (or (= ev :deleted) (not (regular-file? norm)))
+                  (config/unwatch norm)
+                  (do
+                    (when-let [cur (get config/watches norm)]
+                      (when-let [tid (cur :timer-id)]
+                        (scope/unregister :global tid)
+                        (try (sys/timer/cancel tid) ([_ _] nil))
+                        (put cur :timer-id nil))
+                      (put cur :last-event ev)
+                      (put cur :timer-id
+                        (scope/timer :global 180
+                          (fn []
+                            (when-let [w (get config/watches norm)]
+                              (put w :timer-id nil)
+                              (if (not (regular-file? norm))
+                                (config/unwatch norm)
+                                (do
+                                  (let [lev (w :last-event)]
+                                    (when (or (= lev :created) (= lev :renamed))
+                                      # Re-attach monitor on atomic rename-over-file replacements.
+                                      (config/unwatch norm)
+                                      (config/watch norm)))
+                                  (when-let [w2 (get config/watches norm)]
+                                    (let [[nm _] (file-mtime-and-hash norm)]
+                                      (put w2 :mtime nm)))
+                                  (def active-init (normalize-file-path (or config/active-init-path (config/user-init-path))))
+                                  (if (= norm active-init)
+                                    (commands/run "config/reload")
+                                    (when config/reload-file-fn
+                                      (config/reload-file-fn norm)))))))))))))))
+          ([_ _] nil)))
+      (if wid
+        (do
+          (put entry :watch-id wid)
+          wid)
+        (do
+          (put config/watches norm nil)
+          nil)))))
+
+(defn config/scan-load-path
+  "Prune deleted watches and attach per-file watches to every `*.janet` file under `config/load-path`."
+  []
+  (each norm @[;(keys config/watches)]
+    (unless (regular-file? norm)
+      (config/unwatch norm)))
+  (defn scan-dir [dir depth]
+    (when (and (< depth 8) (= :directory (get (or (os/stat dir) {}) :mode)))
+      (each name (or (try (os/dir dir) ([_ _] @[])) @[])
+        (unless (ignored-watch-path? name)
+          (def full (normalize-file-path (string dir "/" name)))
+          (def mode (get (or (os/stat full) {}) :mode))
+          (cond
+            (= mode :directory) (scan-dir full (+ depth 1))
+            (and (= mode :file) (string/has-suffix? ".janet" name))
+            (config/watch full))))))
+  (each root (config/load-path)
+    (scan-dir root 0))
+  (length config/watches))
+
+(defn config/load-file
+  "Transactionally evaluate policy file PATH in `config/user-env`.
+   On outermost failure, restores the full registry/option snapshot.
+   OPTS: `{:reset-opts? false :throw? false :finalize? true :watch? true :quiet? false}`."
+  [path &opt opts]
+  (def o (or opts {}))
+  (def norm (normalize-file-path path))
+  (def throw? (true? (get o :throw? false)))
+  (def quiet? (true? (get o :quiet? false)))
+  (def watch? (if (has-key? o :watch?) (true? (get o :watch?)) true))
+  (def reset-opts? (true? (get o :reset-opts? false)))
+  (def do-finalize? (if (has-key? o :finalize?) (true? (get o :finalize?)) true))
+  (if (not (regular-file? norm))
+    (let [msg (string "Config file not found: " norm)]
+      (when throw? (error msg))
+      @{:ok false :path norm :error msg})
+    (let [outermost? (= config/load-depth 0)
+          snap (when outermost? (config/snapshot))
+          prev-loading config/loading-init]
+      (when (and outermost? reset-opts?)
+        (table/clear config/user-color-overrides)
+        (table/clear config/init-changed)
+        (table/clear config/values)
+        (each [k spec] (pairs config/options) (put-global-opt k (spec :default)))
+        (set config/default-theme :dark))
+      (set config/loading-init true)
+      (+= config/load-depth 1)
+      (var res nil)
+      (var caught nil)
+      (var caught-fib nil)
+      (try
+        (do
+          (after-load/clear-file norm)
+          (with-dyns [:verso/loading-file norm]
+            (if config/user-env
+              (dofile norm :env config/user-env)
+              (dofile norm)))
+          (def [m h] (file-mtime-and-hash norm))
+          (put config/tracked-files norm @{:mtime m :hash h})
+          (when watch? (config/watch norm))
+          (when (and outermost? do-finalize?)
+            (apply-loaded-batch!))
+          (set res @{:ok true :path norm :mtime m :hash h}))
+        ([err fib]
+         (set caught err)
+         (set caught-fib fib)))
+      (-= config/load-depth 1)
+      (set config/loading-init prev-loading)
+      (if (nil? caught)
+        res
+        (do
+          (def stack
+            (try
+              (let [buf @""]
+                (with-dyns [:err buf :err-color false]
+                  (debug/stacktrace caught-fib caught ""))
+                (string/trim (string buf)))
+              ([_ _] "")))
+          (when outermost?
+            (config/restore snap))
+          (when (and outermost? (not (and throw? quiet?)))
+            (errors/report caught {:phase :config-load :path norm} caught-fib :config)
+            (unless quiet?
+              (ui/notification/send :error (string "Config error in " norm ": " caught))))
+          (when throw?
+            (error caught))
+          @{:ok false :path norm :error (string caught) :stack stack})))))
+
+(set config/load-file-fn config/load-file)
+
+(defn config/reload-file
+  "Reload a single policy file PATH transactionally (re-running its own `after-load` entries)."
+  [path &opt opts]
+  (config/load-file path (merge {:reset-opts? false :finalize? true :watch? true :throw? false} (or opts {}))))
+
+(set config/reload-file-fn config/reload-file)
+
+(defn config/reload-all
+  "Rescan load path for watches and reload tracked feature files first, then active `init.janet`."
+  []
+  (config/scan-load-path)
+  (def active-init (normalize-file-path (or config/active-init-path (config/user-init-path))))
+  (def queue @[])
+  (def queued @{})
+  (each kw features/load-order
+    (when-let [p (get-in features/registry [kw :path])]
+      (when (string? p)
+        (def np (normalize-file-path p))
+        (when (and (not= np active-init) (regular-file? np) (not (get queued np)))
+          (put queued np true)
+          (array/push queue np)))))
+  (each p (sort (keys config/tracked-files))
+    (def np (normalize-file-path p))
+    (when (and (not= np active-init) (regular-file? np) (not (get queued np)))
+      (put queued np true)
+      (array/push queue np)))
+  (def snap (config/snapshot))
+  (def reloaded @[])
+  (var failed nil)
+  (each np queue
+    (def r (config/load-file np {:reset-opts? false :finalize? false :watch? true :quiet? true}))
+    (if (r :ok)
+      (array/push reloaded np)
+      (do (set failed r) (break))))
+  (when (nil? failed)
+    (if (regular-file? active-init)
+      (let [r (config/load-file active-init {:reset-opts? true :finalize? true :watch? true :quiet? true})]
+        (if (r :ok)
+          (array/push reloaded active-init)
+          (set failed r)))
+      (apply-loaded-batch!)))
+  (if failed
+    (do
+      (config/restore snap)
+      (ui/notification/send :error (string "Config reload-all failed in " (failed :path) ": " (failed :error)))
+      @{:ok false :reloaded reloaded :error (failed :error) :path (failed :path)})
+    @{:ok true :reloaded reloaded}))
+
+(features/set-file-loader-fn
+  (fn [p]
+    (config/load-file p {:reset-opts? false :throw? true :finalize? (= config/load-depth 0) :watch? true :quiet? true})))
+
+(defn config/eval-user-init [path]
+  (set config/active-init-path (normalize-file-path path))
+  (config/load-file path {:reset-opts? true :throw? true :finalize? false :watch? false :quiet? true}))
+
 (defcmd config/reload "Reload user ~/.config/verso/init.janet (or active --init-file)" []
   (def p (or config/active-init-path (config/user-init-path)))
-  (if (= :file ((or (os/stat p) {}) :mode))
-    (try
-      (do
-        (config/eval-user-init p)
-        (config/apply-init-opts true)
-        (theme/load (get-opt :theme/name :dark) true)
-        (sync-view-opts nil)
-        (overlay/width/set (numeric-opt :ui/chrome/overlay-width 620 480 4096))
-        (overlay/meta/style-set (keyword (or (get-opt :ui/chrome/meta-style) :compact)))
-        (each fid (frame/window/list)
-          (repl/display/height-set fid (max 140 (math/round (or (get-opt :repl/height) 260)))))
-        (config/apply-epub-layout)
-        (when config/post-reload-fn (config/post-reload-fn))
-        (hook/run :on-header-refresh)
-        (ui/notification/send :info "Reloaded init.janet"))
-      ([err _fib] (ui/notification/send :error (string "init.janet error: " err))))
-    (ui/notification/send :info (string "No config file at " p))))
+  (if (regular-file? (normalize-file-path p))
+    (let [r (config/reload-file p {:reset-opts? true :quiet? true})]
+      (if (r :ok)
+        (do
+          (ui/notification/send :info "Reloaded init.janet")
+          true)
+        (do
+          (ui/notification/send :error (string "init.janet error: " (r :error)))
+          false)))
+    (do
+      (ui/notification/send :info (string "No config file at " p))
+      false)))
 
 (hook/add :on-buf-switch :config-sync-overlay-width
   (fn [bid]

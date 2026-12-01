@@ -130,9 +130,7 @@
         (yomitan/ensure-default-dicts false))))
   {:priority 80})
 
-# First-launch user init.janet auto-export + load + fs/watch/set hot-reload
-(var user-init-reload-timer nil)
-
+# First-launch user init.janet auto-export + load + per-file fs/watch/set hot-reload
 (defn- init-user-config []
   (def cli (or (try (sys/cli/opts) ([_ _] nil)) @{}))
   (def custom-init (string/trim (string (or (get cli :init-file) ""))))
@@ -151,21 +149,8 @@
           (config/apply-init-opts))
         ([err fib]
           (eprintf "verso: ignoring invalid user config %s: %v\n" user-init err)))
-      (do
-        (try
-          (scope/watch :global user-init
-            (fn [_p ev]
-              (when (or (= ev :changed) (= ev :created) (= ev :renamed))
-                (when user-init-reload-timer
-                  (scope/unregister :global user-init-reload-timer)
-                  (sys/timer/cancel user-init-reload-timer)
-                  (set user-init-reload-timer nil))
-                (set user-init-reload-timer
-                  (scope/timer :global 180
-                    (fn []
-                      (set user-init-reload-timer nil)
-                      (config/reload)))))))
-          ([_err _f] nil)))))
+      (config/watch user-init))
+    (config/scan-load-path))
   # Single startup path: config.janet's sync-view-opts applies the view opts
   # (the same path config/reload uses), so values are set exactly once here.
   (config/sync-view-opts nil)

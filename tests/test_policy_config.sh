@@ -157,5 +157,196 @@ check "M4-T2: after-load on an already-loaded feature does not run synchronously
 wait_check "M4-T2: already-loaded after-load callbacks execute on next main-loop turn" \
   '(deep= (sys/binding/get "m4t2/async-order") @[:async-1 :async-2])'
 
+# ---------- M4-T3: Transactional reload and per-file watching ----------
+
+check "M4-T3: broken config file rolls back all mutable registries and preserves table identity" "(do
+  (def lisp-dir \"$XDG_CONFIG_HOME/verso/lisp\")
+  (def keep-fn (fn [& _] :keep))
+  (commands/register \"m4t3/keep-cmd\" \"Keep\" keep-fn)
+  (set-opt :dialogue/dim-narration true)
+  (defmode :m4t3/keep-mode {:priority 510 :keymap @{\"q\" \"m4t3/keep-cmd\"}})
+  (mode/enable $B1 :m4t3/keep-mode)
+  (hook/add :on-page-turn :m4t3/keep-hook (fn [_ _] :ok) {:priority 77})
+  (open/register :m4t3-kind (fn [_ _] :keep-open))
+  (advice/add \"m4t3/keep-cmd\" :before :m4t3/keep-adv (fn [_] nil))
+  (keymap/bind (keymap/global) \"F12\" \"m4t3/keep-cmd\")
+  (keymap/bind-local $B1 \"F11\" \"m4t3/keep-cmd\")
+  (var/define \"m4t3/keep-var\" :orig {:type :keyword})
+  (def gm-before modes/global-map)
+  (def lm-before (keymap/local $B1))
+
+  (def bad-file (string \"$TMP_ROOT/bad_tx.janet\"))
+  (spit bad-file (string
+    \"(commands/register \\\"m4t3/keep-cmd\\\" \\\"Mutated\\\" (fn [] :bad))\\n\"
+    \"(commands/register \\\"m4t3/bad-cmd\\\" \\\"Bad\\\" (fn [] :bad))\\n\"
+    \"(set-opt :dialogue/dim-narration false)\\n\"
+    \"(defmode :m4t3/keep-mode {:priority 111 :keymap @{\\\"q\\\" \\\"bad\\\"}})\\n\"
+    \"(defmode :m4t3/bad-mode {:priority 222 :keymap @{}})\\n\"
+    \"(mode/disable \" $B1 \" :m4t3/keep-mode)\\n\"
+    \"(hook/add :on-page-turn :m4t3/bad-hook (fn [_ _] :bad))\\n\"
+    \"(open/register :m4t3-kind (fn [_ _] :bad-open))\\n\"
+    \"(open/register :m4t3-bad (fn [_ _] :bad))\\n\"
+    \"(advice/add \\\"m4t3/keep-cmd\\\" :before :m4t3/bad-adv (fn [_] nil))\\n\"
+    \"(keymap/bind (keymap/global) \\\"F12\\\" \\\"bad\\\")\\n\"
+    \"(keymap/bind-local \" $B1 \" \\\"F11\\\" \\\"bad\\\")\\n\"
+    \"(var/define \\\"m4t3/bad-var\\\" :bad {:type :keyword})\\n\"
+    \"(feature/provide :m4t3/bad-feat \\\"\" bad-file \"\\\")\\n\"
+    \"(error \\\"intentional-tx-abort\\\")\\n\"))
+
+  (defer (do
+           (keymap/unbind (keymap/global) \"F12\")
+           (keymap/clear-local $B1)
+           (when (mode/active? $B1 :m4t3/keep-mode) (mode/disable $B1 :m4t3/keep-mode))
+           (hook/remove :on-page-turn :m4t3/keep-hook)
+           (advice/remove \"m4t3/keep-cmd\" :before :m4t3/keep-adv)
+           (set-opt :dialogue/dim-narration false)
+           (put open/handlers :m4t3-kind nil))
+    (def res (config/load-file bad-file {:quiet? true}))
+    (assert (false? (res :ok)))
+    (assert (not (nil? (string/find \"intentional-tx-abort\" (res :error)))))
+    (assert (= (get-in commands/registry [\"m4t3/keep-cmd\" :desc]) \"Keep\"))
+    (assert (nil? (get commands/registry \"m4t3/bad-cmd\")))
+    (assert (true? (get-opt :dialogue/dim-narration)))
+    (assert (true? (var/get (config/opt-var-name :dialogue/dim-narration) :global)))
+    (assert (= (get-in modes/registry [:m4t3/keep-mode :priority]) 510))
+    (assert (nil? (get modes/registry :m4t3/bad-mode)))
+    (assert (true? (mode/active? $B1 :m4t3/keep-mode)))
+    (assert (nil? (find |(= ($ :id) :m4t3/bad-hook) (get hook/table :on-page-turn @[]))))
+    (assert (nil? (get open/handlers :m4t3-bad)))
+    (assert (= ((get-in open/handlers [:m4t3-kind :handler]) nil nil) :keep-open))
+    (assert (= (length (get advice/table \"m4t3/keep-cmd\" @[])) 1))
+    (assert (= gm-before modes/global-map (keymap/global)))
+    (assert (= lm-before (keymap/local $B1)))
+    (assert (= (get modes/global-map \"F12\") \"m4t3/keep-cmd\"))
+    (assert (= (get (keymap/local $B1) \"F11\") \"m4t3/keep-cmd\"))
+    (assert (nil? (get vars/defs \"m4t3/bad-var\")))
+    (assert (false? (feature/loaded? :m4t3/bad-feat))))
+  true)"
+
+check "M4-T3: reload-file reloads only that file idempotently, invalidates keymaps, and preserves open prompt" "(do
+  (def lisp-dir \"$XDG_CONFIG_HOME/verso/lisp\")
+  (def fa (string lisp-dir \"/m4t3_mod_a.janet\"))
+  (def fb (string lisp-dir \"/m4t3_mod_b.janet\"))
+  (sys/binding/set \"m4t3/a-al\" 0 {:allow-new true})
+  (sys/binding/set \"m4t3/b-al\" 0 {:allow-new true})
+  (spit fa (string
+    \"(defcmd m4t3/idemp \\\"v1\\\" [] :v1)\\n\"
+    \"(defmode :m4t3/idemp-mode {:priority 505 :keymap @{\\\"z\\\" \\\"m4t3/idemp\\\"}})\\n\"
+    \"(hook/add :on-page-turn :m4t3/idemp-hook (fn [_ _] :v1))\\n\"
+    \"(advice/add \\\"m4t3/idemp\\\" :before :m4t3/idemp-adv (fn [_] nil))\\n\"
+    \"(open/register :m4t3-idemp (fn [_ _] :v1))\\n\"
+    \"(keymap/bind (keymap/global) \\\"F10\\\" \\\"m4t3/idemp\\\")\\n\"
+    \"(after-load :verso/tts (fn [] (sys/binding/set \\\"m4t3/a-al\\\" (+ 1 (sys/binding/get \\\"m4t3/a-al\\\")))))\\n\"
+    \"(feature/provide :m4t3_mod_a)\\n\"))
+  (spit fb (string
+    \"(after-load :verso/comix (fn [] (sys/binding/set \\\"m4t3/b-al\\\" (+ 1 (sys/binding/get \\\"m4t3/b-al\\\")))))\\n\"
+    \"(feature/provide :m4t3_mod_b)\\n\"))
+  (defer (do
+           (config/unwatch fa)
+           (config/unwatch fb)
+           (keymap/unbind (keymap/global) \"F10\")
+           (hook/remove :on-page-turn :m4t3/idemp-hook)
+           (advice/remove \"m4t3/idemp\" :before :m4t3/idemp-adv)
+           (put open/handlers :m4t3-idemp nil)
+           (when (prompt/active?) (prompt/close)))
+    (feature/require :m4t3_mod_a)
+    (feature/require :m4t3_mod_b)
+    (spit fa (string
+      \"(defcmd m4t3/idemp \\\"v2\\\" [] :v2)\\n\"
+      \"(defmode :m4t3/idemp-mode {:priority 506 :keymap @{\\\"z\\\" \\\"m4t3/idemp\\\"}})\\n\"
+      \"(hook/add :on-page-turn :m4t3/idemp-hook (fn [_ _] :v2))\\n\"
+      \"(advice/add \\\"m4t3/idemp\\\" :before :m4t3/idemp-adv (fn [_] nil))\\n\"
+      \"(open/register :m4t3-idemp (fn [_ _] :v2))\\n\"
+      \"(keymap/bind (keymap/global) \\\"F10\\\" \\\"m4t3/idemp\\\")\\n\"
+      \"(after-load :verso/tts (fn [] (sys/binding/set \\\"m4t3/a-al\\\" (+ 1 (sys/binding/get \\\"m4t3/a-al\\\")))))\\n\"
+      \"(feature/provide :m4t3_mod_a)\\n\"))
+    (def gv0 keymaps/global-version)
+    (prompt/read \"Open during reload: \" (fn [_] nil))
+    (assert (true? (prompt/active?)))
+    (def r (config/reload-file fa))
+    (assert (true? (r :ok)))
+    (assert (true? (prompt/active?)))
+    (prompt/close)
+    (assert (> keymaps/global-version gv0))
+    (assert (= (get-in commands/registry [\"m4t3/idemp\" :desc]) \"v2\"))
+    (assert (= (get-in modes/registry [:m4t3/idemp-mode :priority]) 506))
+    (assert (= (length (filter |(= ($ :id) :m4t3/idemp-hook) (get hook/table :on-page-turn @[]))) 1))
+    (assert (= (length (get advice/table \"m4t3/idemp\" @[])) 1)))
+  true)"
+
+wait_check "M4-T3: mod_a after-load re-ran on main loop while mod_b stayed untouched" \
+  '(and (= (sys/binding/get "m4t3/a-al") 2) (= (sys/binding/get "m4t3/b-al") 1))'
+
+check "M4-T3: config/reload-all runs features before init.janet and picks up new file watches" "(do
+  (def lisp-dir \"$XDG_CONFIG_HOME/verso/lisp\")
+  (def ord-feat (string lisp-dir \"/m4t3_ord.janet\"))
+  (def custom-init (string \"$TMP_ROOT/m4t3_init.janet\"))
+  (def prev-init config/active-init-path)
+  (sys/binding/set \"m4t3/ord-trace\" @[] {:allow-new true})
+  (spit ord-feat \"(array/push (sys/binding/get \\\"m4t3/ord-trace\\\") :feature)\\n(feature/provide :m4t3_ord)\\n\")
+  (spit custom-init \"(array/push (sys/binding/get \\\"m4t3/ord-trace\\\") :init)\\n\")
+  (def brand-new (string lisp-dir \"/m4t3_brand_new.janet\"))
+  (defer (do
+           (config/unwatch ord-feat)
+           (config/unwatch brand-new)
+           (config/unwatch custom-init)
+           (set config/active-init-path prev-init)
+           (try (os/rm ord-feat) ([_ _] nil))
+           (try (os/rm brand-new) ([_ _] nil))
+           (try (os/rm custom-init) ([_ _] nil)))
+    (feature/require :m4t3_ord)
+    (set config/active-init-path custom-init)
+    (spit brand-new \"# untouched helper\n(feature/provide :m4t3_brand_new)\n\")
+    (assert (nil? (get config/watches brand-new)))
+    (sys/binding/set \"m4t3/ord-trace\" @[])
+    (def ra (config/reload-all))
+    (assert (true? (ra :ok)))
+    (assert (not (nil? (get config/watches brand-new))))
+    (def idx-f (find-index |(= $ :feature) (sys/binding/get \"m4t3/ord-trace\")))
+    (def idx-i (find-index |(= $ :init) (sys/binding/get \"m4t3/ord-trace\")))
+    (assert (and idx-f idx-i (< idx-f idx-i))))
+  true)"
+
+check "M4-T3: watcher ignores temp/dot files and rapid 5-save burst triggers debounced reload setup" "(do
+  (def lisp-dir \"$XDG_CONFIG_HOME/verso/lisp\")
+  (def dot-p (string lisp-dir \"/.hidden.janet\"))
+  (def tilde-p (string lisp-dir \"/foo.janet~\"))
+  (def swp-p (string lisp-dir \"/foo.swp\"))
+  (def tmp-p (string lisp-dir \"/foo.tmp\"))
+  (each p [dot-p tilde-p swp-p tmp-p]
+    (spit p \"1\"))
+  (assert (nil? (config/watch dot-p)))
+  (assert (nil? (config/watch tilde-p)))
+  (assert (nil? (config/watch swp-p)))
+  (assert (nil? (config/watch tmp-p)))
+  (each p [dot-p tilde-p swp-p tmp-p]
+    (try (os/rm p) ([_ _] nil)))
+
+  (def deb-p (string lisp-dir \"/m4t3_deb.janet\"))
+  (sys/binding/set \"m4t3/deb-ver\" 0 {:allow-new true})
+  (sys/binding/set \"m4t3/deb-reloads\" 0 {:allow-new true})
+  (spit deb-p \"(sys/binding/set \\\"m4t3/deb-ver\\\" 0)\\n(feature/provide :m4t3_deb)\\n\")
+  (feature/require :m4t3_deb)
+  (assert (not (nil? (get config/watches deb-p))))
+  # 5 rapid writes without sleeps; debounced to a single reload on version 5
+  (for i 1 6
+    (spit deb-p
+      (string \"(sys/binding/set \\\"m4t3/deb-ver\\\" \" i \")\\n\"
+              \"(sys/binding/set \\\"m4t3/deb-reloads\\\" (+ 1 (sys/binding/get \\\"m4t3/deb-reloads\\\")))\\n\"
+              \"(feature/provide :m4t3_deb)\\n\")))
+  true)"
+
+wait_check "M4-T3: rapid saves debounced to single reload reaching version 5" \
+  '(and (= (sys/binding/get "m4t3/deb-ver") 5) (= (sys/binding/get "m4t3/deb-reloads") 1))'
+
+check "M4-T3: deleting watched file removes its watch entry" "(do
+  (def deb-p \"$XDG_CONFIG_HOME/verso/lisp/m4t3_deb.janet\")
+  (assert (not (nil? (get config/watches deb-p))))
+  (os/rm deb-p)
+  true)"
+
+wait_check "M4-T3: watch entry removed after file deletion" \
+  '(nil? (get config/watches (string (os/getenv "XDG_CONFIG_HOME") "/verso/lisp/m4t3_deb.janet")))'
+
 assert_alive "final"
 exit "$FAILED"
