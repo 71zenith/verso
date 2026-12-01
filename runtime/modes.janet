@@ -2,13 +2,23 @@
 
 (import context :prefix "")
 (import hooks :prefix "")
+(import vars :prefix "")
+(import scope :prefix "")
+(import errors :prefix "")
+(import util :prefix "")
 (import commands :prefix "")
 (import selection :prefix "")
 
-(def modes/registry @{})
-(def modes/buffer-modes @{})
-(def modes/global-map @{})
-(def modes/overlay-map @{})
+(def modes/registry @{})      # Owner: global service (mode-kw -> normalized spec table)
+(def modes/buffer-modes @{})  # Owner: buffer scopes  (bid -> @[newest-first mode-kw ...])
+(def modes/instances @{})     # Owner: buffer scopes  (bid -> @{mode-kw -> slot instance table})
+(def modes/meta @{})          # Owner: buffer scopes  (bid -> @{mode-kw -> @{:seq :scope-id :local-vars :hooks}})
+(def modes/global-map @{})    # Owner: global service
+(def modes/overlay-map @{})   # Owner: global service
+(def modes/default-priority 400)
+(var modes/seq 0)
+# Hook point for M3 keymap cache invalidation (no cache exists before M3).
+(var modes/keymap-cache-invalidate-fn nil)
 
 # Describe-key state lives here so `help/describe-key` can start it; the
 # dispatcher in runtime/input.janet consumes it. All other transient key state
@@ -23,18 +33,166 @@
   "Register callback `(fn [path res] ...)` run when one-shot key description resolves."
   [f]
   (set modes/describe-key-fn f))
+
+(defn modes/set-keymap-cache-invalidate-fn
+  "Register optional M3 keymap cache invalidation callback `(fn [bid] ...)`."
+  [f]
+  (set modes/keymap-cache-invalidate-fn f))
+
+(defn- invalidate-keymap-cache [bid]
+  (when modes/keymap-cache-invalidate-fn
+    (try (modes/keymap-cache-invalidate-fn bid) ([_ _] nil))))
+
+(defn- clone-slot-val [v &opt depth]
+  (def d (or depth 0))
+  (if (>= d 16)
+    v
+    (cond
+      (table? v)
+      (let [out @{}]
+        (eachp [k val] v (put out k (clone-slot-val val (+ d 1))))
+        out)
+      (array? v)
+      (let [out @[]]
+        (each elem v (array/push out (clone-slot-val elem (+ d 1))))
+        out)
+      v)))
+
+(defn- clone-table-or-empty [v &opt deep?]
+  (def out @{})
+  (when (or (table? v) (struct? v))
+    (eachp [k val] v
+      (put out k (if deep? (clone-slot-val val) val))))
+  out)
+
+(defn- mode-lineage [mode-kw]
+  (def chain @[])
+  (def seen @{})
+  (var cur (keyword mode-kw))
+  (while (and cur (not (get seen cur)))
+    (put seen cur true)
+    (array/push chain cur)
+    (def sp (get modes/registry cur))
+    (set cur (when-let [p (when sp (get sp :parent))] (keyword p))))
+  (reverse chain))
+
+(defn- collect-lineage-slots [lineage]
+  (def inst @{})
+  (each mkw lineage
+    (when-let [sp (get modes/registry mkw)
+               slots (get sp :slots)]
+      (eachp [k v] slots
+        (put inst k (clone-slot-val v)))))
+  inst)
+
+(defn- collect-lineage-table [lineage field]
+  (def out @{})
+  (each mkw lineage
+    (when-let [sp (get modes/registry mkw)
+               tbl (get sp field)]
+      (eachp [k v] tbl
+        (put out k v))))
+  out)
+
+(defn- invoke-mode-cb [cb bid inst]
+  (def max-a
+    (if (function? cb)
+      (or (try (disasm cb :max-arity) ([_ _] nil)) 2)
+      2))
+  (cond
+    (>= max-a 2) (cb bid inst)
+    (= max-a 1) (cb bid)
+    (= max-a 0) (cb)
+    (cb bid inst)))
+
+(defn- wrap-mode-hook [hfn inst]
+  (def max-a (when (function? hfn) (try (disasm hfn :max-arity) ([_ _] nil))))
+  (fn [& args]
+    (if (and (number? max-a) (= max-a (+ (length args) 1)))
+      (hfn ;args inst)
+      (hfn ;args))))
+
+(defn- drop-mode-records! [bid mode-kw]
+  (def mkw (keyword mode-kw))
+  (when-let [list (get modes/buffer-modes bid)]
+    (def kept (filter |(not= $ mkw) list))
+    (if (empty? kept)
+      (put modes/buffer-modes bid nil)
+      (put modes/buffer-modes bid kept)))
+  (when-let [insts (get modes/instances bid)]
+    (put insts mkw nil)
+    (when (empty? insts) (put modes/instances bid nil)))
+  (when-let [bmeta (get modes/meta bid)]
+    (put bmeta mkw nil)
+    (when (empty? bmeta) (put modes/meta bid nil))))
+
+(hook/add :on-scope-close :modes-drop-buffer-scope
+  (fn [kind id]
+    (when (= kind :buffer)
+      (put modes/buffer-modes id nil)
+      (put modes/instances id nil)
+      (put modes/meta id nil)
+      (invalidate-keymap-cache id)))
+  {:priority 50})
+
+(defn mode/scope-id
+  "Return the stable resource scope id for MODE-KW on buffer BID."
+  [bid mode-kw]
+  (string "mode:" bid ":" (keyword mode-kw)))
+
+(defn mode/spec
+  "Return the normalized registry spec table for MODE-KW, or nil."
+  [mode-kw]
+  (get modes/registry (keyword mode-kw)))
+
+(defn mode/priority
+  "Return the effective priority for MODE-KW (walking parents if unset), or nil if unknown."
+  [mode-kw]
+  (def start (keyword mode-kw))
+  (when (get modes/registry start)
+    (def seen @{})
+    (var cur start)
+    (var found nil)
+    (while (and cur (nil? found) (not (get seen cur)))
+      (put seen cur true)
+      (when-let [sp (get modes/registry cur)]
+        (if (number? (get sp :priority))
+          (set found (get sp :priority))
+          (set cur (when-let [p (get sp :parent)] (keyword p))))))
+    (or found modes/default-priority)))
+
 (defn modes/register [name spec]
-  (put modes/registry name
-       {:name name
-        :doc (or (spec :doc) "")
-        :priority (spec :priority)
-        :slots (spec :slots)
-        :local-vars (spec :local-vars)
-        :hooks (spec :hooks)
-        :keymap (or (spec :keymap) @{})
-        :on-enable (spec :on-enable)
-        :on-disable (spec :on-disable)
-        :modeline (or (spec :modeline) (string name))}))
+  (def mkw (keyword name))
+  (def sp (or spec @{}))
+  (def raw-p (get sp :priority))
+  (def parent-kw (when-let [p (get sp :parent)] (keyword p)))
+  (def resolved-p
+    (cond
+      (number? raw-p) raw-p
+      (and parent-kw (get modes/registry parent-kw)) (mode/priority parent-kw)
+      parent-kw nil
+      modes/default-priority))
+  (def raw-km (get sp :keymap))
+  (def km
+    (cond
+      (table? raw-km) raw-km
+      (struct? raw-km) (merge @{} raw-km)
+      @{}))
+  (put modes/registry mkw
+       @{:name mkw
+         :parent parent-kw
+         :priority resolved-p
+         :slots (clone-table-or-empty (get sp :slots) true)
+         :local-vars (clone-table-or-empty (get sp :local-vars) false)
+         :hooks (clone-table-or-empty (get sp :hooks) false)
+         :keymap km
+         :modeline (or (get sp :modeline) (string mkw))
+         :doc (string (or (get sp :doc) ""))
+         :on-enable (get sp :on-enable)
+         :on-disable (get sp :on-disable)
+         :serialize (get sp :serialize)
+         :restore (get sp :restore)
+         :predicate (get sp :predicate)}))
 
 (defmacro defmode
   "Define a composable mode with :keymap, :on-enable, :on-disable, :modeline."
@@ -42,27 +200,161 @@
   ~(modes/register ,name ,spec))
 
 (defn mode/list [buf-id] (or (get modes/buffer-modes buf-id) @[]))
-(defn mode/active? [buf-id mode-kw] (not (nil? (find |(= $ mode-kw) (mode/list buf-id)))))
-(defn mode/enable "Enable `mode-kw` on `buf-id`, prepending it so the newest mode takes precedence."
+(defn mode/active? [buf-id mode-kw]
+  (def mkw (keyword mode-kw))
+  (not (nil? (find |(= $ mkw) (mode/list buf-id)))))
+
+(defn mode/instance
+  "Return the mutable slot instance table for MODE-KW on buffer BID, or nil."
+  [bid mode-kw]
+  (when-let [bm (get modes/instances bid)]
+    (get bm (keyword mode-kw))))
+
+(defn mode/state
+  "Return the active state instance for MODE-KW on buffer BID, or nil."
+  [bid mode-kw]
+  (mode/instance bid mode-kw))
+
+(defn mode/slots
+  "Return a shallow copy of MODE-KW's slot table on buffer BID, or nil."
+  [bid mode-kw]
+  (when-let [inst (mode/instance bid mode-kw)]
+    (table/clone inst)))
+
+(defn mode/slot
+  "Read slot KEY from MODE-KW on buffer BID, returning FALLBACK if absent or inactive."
+  [bid mode-kw key &opt fallback]
+  (if-let [inst (mode/instance bid mode-kw)]
+    (if (has-key? inst key) (get inst key) fallback)
+    fallback))
+
+(defn mode/set-slot
+  "Write VALUE to slot KEY of active MODE-KW on buffer BID. Returns VALUE or nil if inactive."
+  [bid mode-kw key value]
+  (when-let [inst (mode/instance bid mode-kw)]
+    (put inst key value)
+    value))
+
+(defn mode/update
+  "Update slot KEY of active MODE-KW on buffer BID with `(f cur ;args)`. Returns new value or nil."
+  [bid mode-kw key f & args]
+  (when-let [inst (mode/instance bid mode-kw)]
+    (def nxt (f (get inst key) ;args))
+    (put inst key nxt)
+    nxt))
+
+(defmacro mode/with-slot
+  "Temporarily bind slot KEY on MODE-KW in buffer BID to VALUE for the dynamic extent of BODY."
+  [bid mode-kw key value & body]
+  (with-syms [$b $m $k $v $inst $had $prev]
+    ~(let [,$b ,bid
+           ,$m ,mode-kw
+           ,$k ,key
+           ,$v ,value
+           ,$inst (mode/instance ,$b ,$m)]
+       (if (nil? ,$inst)
+         (do ,;body)
+         (let [,$had (has-key? ,$inst ,$k)
+               ,$prev (get ,$inst ,$k)]
+           (put ,$inst ,$k ,$v)
+           (defer (if ,$had
+                    (put ,$inst ,$k ,$prev)
+                    (put ,$inst ,$k nil))
+             ,;body))))))
+
+(defn modes/run-on-enable
+  "Invoke `:on-enable` for already-instantiated MODE-KW on buffer BID inside `errors/guard`."
   [buf-id mode-kw]
-  (def list (or (get modes/buffer-modes buf-id) @[]))
-  (put modes/buffer-modes buf-id list)
-  (unless (find |(= $ mode-kw) list)
-    (array/insert list 0 mode-kw)
-    (when-let [spec (get modes/registry mode-kw)
-               on-en (spec :on-enable)]
-      (on-en buf-id))
-    (hook/run :on-mode-change buf-id mode-kw true))
-  true)
+  (def mkw (keyword mode-kw))
+  (when-let [spec (get modes/registry mkw)
+             on-en (spec :on-enable)]
+    (def inst (mode/instance buf-id mkw))
+    (context/with-buffer buf-id
+      (errors/guard {:phase :mode-on-enable :mode mkw :buf buf-id}
+                    invoke-mode-cb on-en buf-id inst))))
+
+(defn mode/enable
+  "Enable `mode-kw` on `buf-id`, creating slot instance, applying local vars/hooks, and running `:on-enable`."
+  [buf-id mode-kw &opt opts]
+  (if (nil? buf-id)
+    false
+    (let [mkw (keyword mode-kw)
+          spec (get modes/registry mkw)]
+      (cond
+        (nil? spec)
+        (do
+          (errors/warn (string "Unknown mode: " mkw) :modes)
+          false)
+        (mode/active? buf-id mkw)
+        true
+        true
+        (do
+          (def lineage (mode-lineage mkw))
+          (def inst (collect-lineage-slots lineage))
+          (def binsts (or (get modes/instances buf-id)
+                          (do (def t @{}) (put modes/instances buf-id t) t)))
+          (put binsts mkw inst)
+          (def buf-sid (scope/ensure :buffer buf-id :global))
+          (def mode-sid (mode/scope-id buf-id mkw))
+          (scope/ensure :mode mode-sid buf-sid)
+          (scope/on-close mode-sid (fn [_] (drop-mode-records! buf-id mkw)) 90)
+          (def merged-lvars (collect-lineage-table lineage :local-vars))
+          (def applied-lvars @[])
+          (eachp [vk vv] merged-lvars
+            (var/set-local vk vv {:buffer buf-id})
+            (array/push applied-lvars vk))
+          (def merged-hooks (collect-lineage-table lineage :hooks))
+          (def reg-hooks @[])
+          (eachp [hname hspec] merged-hooks
+            (def hfn (if (or (table? hspec) (struct? hspec)) (get hspec :fn) hspec))
+            (when (or (function? hfn) (cfunction? hfn))
+              (def hid (keyword (string "mode/" mkw "/" hname)))
+              (def hopts @{:buf buf-id :owner mode-sid})
+              (when (or (table? hspec) (struct? hspec))
+                (when (has-key? hspec :priority) (put hopts :priority (get hspec :priority)))
+                (when (has-key? hspec :once) (put hopts :once (get hspec :once)))
+                (when (has-key? hspec :doc) (put hopts :doc (get hspec :doc))))
+              (hook/add hname hid (wrap-mode-hook hfn inst) hopts)
+              (array/push reg-hooks [hname hid])))
+          (def bmeta (or (get modes/meta buf-id)
+                         (do (def t @{}) (put modes/meta buf-id t) t)))
+          (put bmeta mkw @{:seq (++ modes/seq)
+                           :scope-id mode-sid
+                           :local-vars applied-lvars
+                           :hooks reg-hooks})
+          (def list (or (get modes/buffer-modes buf-id) @[]))
+          (put modes/buffer-modes buf-id list)
+          (array/insert list 0 mkw)
+          (unless (and (or (table? opts) (struct? opts)) (true? (get opts :defer-on-enable)))
+            (modes/run-on-enable buf-id mkw))
+          (hook/run :on-mode-change buf-id mkw true)
+          (invalidate-keymap-cache buf-id)
+          true)))))
 
 (defn mode/disable [buf-id mode-kw]
+  (def mkw (keyword mode-kw))
   (when-let [list (get modes/buffer-modes buf-id)]
-    (when (find |(= $ mode-kw) list)
-      (put modes/buffer-modes buf-id (filter |(not= $ mode-kw) list))
-      (when-let [spec (get modes/registry mode-kw)
+    (when (find |(= $ mkw) list)
+      (def kept (filter |(not= $ mkw) list))
+      (if (empty? kept)
+        (put modes/buffer-modes buf-id nil)
+        (put modes/buffer-modes buf-id kept))
+      (def inst (mode/instance buf-id mkw))
+      (def meta (get-in modes/meta [buf-id mkw]))
+      (when-let [spec (get modes/registry mkw)
                  on-dis (spec :on-disable)]
-        (on-dis buf-id))
-      (hook/run :on-mode-change buf-id mode-kw false)
+        (context/with-buffer buf-id
+          (errors/guard {:phase :mode-on-disable :mode mkw :buf buf-id}
+                        invoke-mode-cb on-dis buf-id inst)))
+      (when meta
+        (each [hname hid] (get meta :hooks @[])
+          (hook/remove hname hid buf-id))
+        (each vk (get meta :local-vars @[])
+          (var/unset-local vk {:buffer buf-id})))
+      (scope/close (or (when meta (meta :scope-id)) (mode/scope-id buf-id mkw)))
+      (drop-mode-records! buf-id mkw)
+      (hook/run :on-mode-change buf-id mkw false)
+      (invalidate-keymap-cache buf-id)
       true)))
 
 # selection.janet is imported above, before these mode/* functions exist, so it
@@ -76,7 +368,26 @@
 (defn mode/toggle [buf-id mode-kw]
   (if (mode/active? buf-id mode-kw)
     (do (mode/disable buf-id mode-kw) false)
-    (do (mode/enable buf-id mode-kw) true)))
+    (true? (mode/enable buf-id mode-kw))))
+
+(defn mode/active-sorted
+  "Return active modes on BID sorted by priority descending, then most-recently-enabled first, then name."
+  [bid]
+  (def raw (mode/list bid))
+  (def out @[;raw])
+  (def bmeta (get modes/meta bid))
+  (sort out
+    (fn [a b]
+      (def pa (or (mode/priority a) modes/default-priority))
+      (def pb (or (mode/priority b) modes/default-priority))
+      (if (not= pa pb)
+        (> pa pb)
+        (let [sa (or (when-let [ma (when bmeta (get bmeta a))] (ma :seq)) 0)
+              sb (or (when-let [mb (when bmeta (get bmeta b))] (mb :seq)) 0)]
+          (if (not= sa sb)
+            (> sa sb)
+            (< (string a) (string b)))))))
+  out)
 
 (defn- insert-nested-key [root keys action]
   (var cur root)

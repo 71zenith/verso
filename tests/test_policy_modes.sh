@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# tests/test_policy_modes.sh — M2a mode objects, slots, inheritance, priority, and serialization.
+# shellcheck disable=SC2034
+UI_IPC_TAG="policy-modes"
+UI_IPC_REPORT_NAME="test_policy_modes.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/ipc_harness_common.sh"
+
+DOC="$FIXTURES/sample.pdf"
+[[ -x "$BIN" ]] && "$BIN" --version >/dev/null 2>&1 || fail "verso binary not executable: $BIN"
+[[ -f "$DOC" ]] || fail "missing fixture: $DOC"
+
+start_daemon
+ev '(ipc/open-default)' >/dev/null
+
+SETUP=$(ev "(do
+  (def fid (frame/window/current))
+  (def p1 (frame/focus/pane fid))
+  (pane/layout/close-others p1)
+  (def b1 (buf/lifecycle/create :text {:title \"MODES-B1\" :content \"one\"}))
+  (def b2 (buf/lifecycle/create :text {:title \"MODES-B2\" :content \"two\"}))
+  (pane/buffer/set p1 b1)
+  (def p2 (pane/layout/split p1 :vertical b2))
+  (pane/focus/id p1)
+  (string fid \" \" p1 \" \" p2 \" \" b1 \" \" b2))")
+SETUP=$(unquote "$SETUP")
+read -r FID P1 P2 B1 B2 <<< "$SETUP"
+for v in "$FID" "$P1" "$P2" "$B1" "$B2"; do
+    [[ "$v" =~ ^[0-9]+$ ]] || fail "setup returned invalid id: [$SETUP]"
+done
+
+# ---------- M2-T1: Mode schema, instances and slots ----------
+
+check "two buffers have independent slot values and slot accessors work" "(do
+  (defmode :test/slot-mode
+    {:doc \"Per-buffer slot isolation test mode\"
+     :priority 420
+     :modeline \"TSLOT\"
+     :slots @{:rtl false :zoom 1.0 :tags @[\"init\"] :nested @{:count 0} :flag false}})
+  (assert (true? (mode/enable $B1 :test/slot-mode)))
+  (assert (true? (mode/enable $B2 :test/slot-mode)))
+  (defer (do
+           (mode/disable $B1 :test/slot-mode)
+           (mode/disable $B2 :test/slot-mode)
+           (put modes/registry :test/slot-mode nil))
+    (assert (table? (mode/instance $B1 :test/slot-mode)))
+    (assert (= (mode/instance $B1 :test/slot-mode) (mode/state $B1 :test/slot-mode)))
+    (assert (not= (mode/instance $B1 :test/slot-mode) (mode/instance $B2 :test/slot-mode)))
+    (assert (= (mode/priority :test/slot-mode) 420))
+    (assert (= (get (mode/spec :test/slot-mode) :modeline) \"TSLOT\"))
+    # false slot value must not trigger fallback
+    (assert (false? (mode/slot $B1 :test/slot-mode :flag :unexpected)))
+    (assert (= (mode/slot $B1 :test/slot-mode :missing :fallback-val) :fallback-val))
+    # Mutate slots on B1 only (including nested array/table defaults)
+    (mode/set-slot $B1 :test/slot-mode :rtl true)
+    (mode/update $B1 :test/slot-mode :zoom + 0.5)
+    (array/push (mode/slot $B1 :test/slot-mode :tags) \"b1-only\")
+    (put (mode/slot $B1 :test/slot-mode :nested) :count 7)
+    (assert (true? (mode/slot $B1 :test/slot-mode :rtl)))
+    (assert (= (mode/slot $B1 :test/slot-mode :zoom) 1.5))
+    (assert (deep= (mode/slot $B1 :test/slot-mode :tags) @[\"init\" \"b1-only\"]))
+    (assert (= (get (mode/slot $B1 :test/slot-mode :nested) :count) 7))
+    # B2 stays completely isolated at defaults
+    (assert (false? (mode/slot $B2 :test/slot-mode :rtl)))
+    (assert (= (mode/slot $B2 :test/slot-mode :zoom) 1.0))
+    (assert (deep= (mode/slot $B2 :test/slot-mode :tags) @[\"init\"]))
+    (assert (= (get (mode/slot $B2 :test/slot-mode :nested) :count) 0))
+    # mode/slots returns a copy, mode/with-slot restores even on throw
+    (def snap (mode/slots $B1 :test/slot-mode))
+    (put snap :zoom 99.0)
+    (assert (= (mode/slot $B1 :test/slot-mode :zoom) 1.5))
+    (var inner-zoom nil)
+    (try
+      (mode/with-slot $B1 :test/slot-mode :zoom 3.25
+        (set inner-zoom (mode/slot $B1 :test/slot-mode :zoom))
+        (error \"unwind-slot\"))
+      ([_ _] nil))
+    (and (= inner-zoom 3.25)
+         (= (mode/slot $B1 :test/slot-mode :zoom) 1.5))))"
+
+check "disabling a mode preserves callback order and removes local vars, hooks, timers, and instance" "(do
+  (def trace @[])
+  (var timer-ran false)
+  (var hook-hits 0)
+  (defvar test/mode-local-var :global-default \"mode local var test\" {:type :keyword})
+  (defmode :test/lifecycle-mode
+    {:slots @{:step 42}
+     :local-vars @{\"test/mode-local-var\" :mode-override}
+     :hooks @{:on-page-turn (fn [bid pg inst]
+                              (++ hook-hits)
+                              (array/push trace [:hook bid pg (get inst :step)]))}
+     :on-enable (fn [bid inst]
+                  (array/push trace [:enable bid (mode/active? bid :test/lifecycle-mode) (get inst :step)]))
+     :on-disable (fn [bid inst]
+                   (array/push trace [:disable bid (mode/active? bid :test/lifecycle-mode)
+                                      (mode/slot bid :test/lifecycle-mode :step) (get inst :step)]))})
+  (mode/enable $B1 :test/lifecycle-mode)
+  (defer (put modes/registry :test/lifecycle-mode nil)
+    (assert (= (context/with-buffer $B1 (var/get 'test/mode-local-var)) :mode-override))
+    (assert (= (context/with-buffer $B2 (var/get 'test/mode-local-var)) :global-default))
+    (hook/run :on-page-turn $B1 3)
+    (assert (= hook-hits 1))
+    (def msid (mode/scope-id $B1 :test/lifecycle-mode))
+    (assert (scope/alive? msid))
+    (def tid (scope/timer msid 400 (fn [] (set timer-ran true))))
+    (assert (number? tid))
+    (assert (true? (mode/disable $B1 :test/lifecycle-mode)))
+    (assert (not (mode/active? $B1 :test/lifecycle-mode)))
+    (assert (nil? (mode/instance $B1 :test/lifecycle-mode)))
+    (assert (nil? (mode/state $B1 :test/lifecycle-mode)))
+    (assert (not (scope/alive? msid)))
+    # sys/timer/cancel returns false because scope/close on disable already cancelled tid
+    (assert (false? (sys/timer/cancel tid)))
+    (assert (false? timer-ran))
+    (assert (= (context/with-buffer $B1 (var/get 'test/mode-local-var)) :global-default))
+    (hook/run :on-page-turn $B1 4)
+    (assert (= hook-hits 1))
+    (deep= trace @[[:enable $B1 true 42]
+                   [:hook $B1 3 42]
+                   [:disable $B1 false 42 42]])))"
+
+check "closing buffer cancels mode-owned timer and cleans up instances, hooks, and buffer-modes" "(do
+  (var timer-ran false)
+  (var hook-hits 0)
+  (def tb (buf/lifecycle/create :text {:title \"MODES-CLOSE\" :content \"tmp\"}))
+  (defmode :test/close-mode
+    {:slots @{:k :v}
+     :local-vars @{\"test/close-var\" 99}
+     :hooks @{:on-page-turn (fn [_bid _pg] (++ hook-hits))}})
+  (defer (put modes/registry :test/close-mode nil)
+    (mode/enable tb :test/close-mode)
+    (def msid (mode/scope-id tb :test/close-mode))
+    (def tid (scope/timer msid 400 (fn [] (set timer-ran true))))
+    (assert (number? tid))
+    (assert (table? (mode/instance tb :test/close-mode)))
+    (buf/lifecycle/destroy tb)
+    (assert (false? (sys/timer/cancel tid)))
+    (assert (false? timer-ran))
+    (assert (not (scope/alive? msid)))
+    (assert (nil? (get modes/instances tb)))
+    (assert (nil? (get modes/buffer-modes tb)))
+    (assert (nil? (get modes/meta tb)))
+    (hook/run :on-page-turn tb 1)
+    (= hook-hits 0)))"
+
+check "enabling twice is idempotent and defer-on-enable runs callback once on demand" "(do
+  (var en-count 0)
+  (var def-count 0)
+  (defmode :test/idem-mode
+    {:slots @{:x 1}
+     :on-enable (fn [_bid _inst] (++ en-count))})
+  (defmode :test/defer-mode
+    {:slots @{:y 10}
+     :on-enable (fn [_bid inst] (++ def-count) (put inst :seen-y (get inst :y)))})
+  (defer (do
+           (mode/disable $B1 :test/idem-mode)
+           (mode/disable $B1 :test/defer-mode)
+           (put modes/registry :test/idem-mode nil)
+           (put modes/registry :test/defer-mode nil))
+    (assert (true? (mode/enable $B1 :test/idem-mode)))
+    (mode/set-slot $B1 :test/idem-mode :x 77)
+    (assert (true? (mode/enable $B1 :test/idem-mode)))
+    (assert (= en-count 1))
+    (assert (= (mode/slot $B1 :test/idem-mode :x) 77))
+    (assert (true? (mode/enable $B1 :test/defer-mode {:defer-on-enable true})))
+    (assert (= def-count 0))
+    (mode/set-slot $B1 :test/defer-mode :y 99)
+    (modes/run-on-enable $B1 :test/defer-mode)
+    (and (= def-count 1)
+         (= (mode/slot $B1 :test/defer-mode :seen-y) 99))))"
+
+check "one-argument :on-enable and :on-disable callbacks keep working (custom and dialogue)" "(do
+  (var seen-en nil)
+  (var seen-dis nil)
+  (defmode :test/one-arg-mode
+    {:on-enable (fn [bid] (set seen-en bid))
+     :on-disable (fn [bid] (set seen-dis bid))})
+  (mode/enable $B1 :test/one-arg-mode)
+  (mode/disable $B1 :test/one-arg-mode)
+  (put modes/registry :test/one-arg-mode nil)
+  (assert (= seen-en $B1))
+  (assert (= seen-dis $B1))
+  # Real 1-arg plugin mode: :dialogue-highlight-mode
+  (def dbid (doc/lifecycle/open \"$DOC\"))
+  (defer (buf/lifecycle/destroy dbid)
+    (assert (true? (mode/enable dbid :dialogue-highlight-mode)))
+    (assert (mode/active? dbid :dialogue-highlight-mode))
+    (assert (table? (mode/instance dbid :dialogue-highlight-mode)))
+    (assert (true? (mode/disable dbid :dialogue-highlight-mode)))
+    (not (mode/active? dbid :dialogue-highlight-mode))))"
+
+assert_alive "final"
+exit "$FAILED"
