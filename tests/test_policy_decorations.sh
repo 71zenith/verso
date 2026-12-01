@@ -304,5 +304,49 @@ check "dialogue: enable, refresh, compute :dialogue ops, toggle dim-narration, i
     (mode/disable $D1 :dialogue-highlight-mode)
     (deep= (get (decorations/compute $D1 1) :dialogue) @[])))"
 
+# ---------- M2-T6.4: Magnifier per-buffer verification (no plugin rewrite) ----------
+
+check "magnifier: C++ lens activity is per-buffer while radius and zoom remain global options" "(do
+  (def orig-zoom (get-opt-local :magnifier/zoom :global))
+  (def orig-radius (get-opt-local :magnifier/radius :global))
+  (pane/buffer/set $P1 $D1)
+  (pane/buffer/set $P2 $D2)
+  (defer (do
+           (doc/magnifier/set $D1 false)
+           (when (mode/active? $D1 :magnifier-mode) (mode/disable $D1 :magnifier-mode))
+           (set-opt :magnifier/zoom orig-zoom)
+           (set-opt :magnifier/radius orig-radius)
+           (magnifier/sync-opts))
+    (assert (false? (doc/magnifier/active? $D1)))
+    (assert (false? (doc/magnifier/active? $D2)))
+    (mode/enable $D1 :magnifier-mode)
+    (doc/magnifier/set $D1 true)
+    (assert (true? (doc/magnifier/active? $D1)))
+    (assert (false? (doc/magnifier/active? $D2)))
+    (assert (true? (mode/active? $D1 :magnifier-mode)))
+    (assert (not (mode/active? $D2 :magnifier-mode)))
+    # Changing radius/zoom uses global options, no per-buffer slots or local option vars
+    (commands/run \"magnifier/zoom-in\")
+    (commands/run \"magnifier/radius-up\")
+    (def g-zoom (get-opt-local :magnifier/zoom :global))
+    (def g-rad (get-opt-local :magnifier/radius :global))
+    (assert (not= g-zoom orig-zoom))
+    (assert (not= g-rad orig-radius))
+    (assert (= (context/with-buffer $D1 (get-opt :magnifier/zoom)) g-zoom))
+    (assert (= (context/with-buffer $D2 (get-opt :magnifier/zoom)) g-zoom))
+    (assert (= (context/with-buffer $D1 (get-opt :magnifier/radius)) g-rad))
+    (assert (= (context/with-buffer $D2 (get-opt :magnifier/radius)) g-rad))
+    (assert (empty? (mode/slots $D1 :magnifier-mode)))
+    (assert (nil? (get (var/buffer-table $D1) \"option/magnifier/zoom\")))
+    (assert (nil? (get (var/buffer-table $D2) \"option/magnifier/zoom\")))
+    (assert (nil? (get (var/buffer-table $D1) \"option/magnifier/radius\")))
+    (assert (nil? (get (var/buffer-table $D2) \"option/magnifier/radius\")))
+    # Disable on A; both A and B are false
+    (doc/magnifier/set $D1 false)
+    (mode/disable $D1 :magnifier-mode)
+    (and (false? (doc/magnifier/active? $D1))
+         (false? (doc/magnifier/active? $D2))
+         (not (mode/active? $D1 :magnifier-mode)))))"
+
 assert_alive "final"
 exit "$FAILED"
