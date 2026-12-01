@@ -18,7 +18,7 @@
 
 # Globals and parameters here are consumed by the scripts that source this file.
 # shellcheck disable=SC2034
-set -uo pipefail
+set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT_DIR/build/verso"
@@ -56,6 +56,41 @@ UI_IPC_FAIL_TAG="${UI_IPC_FAIL_TAG:-${UI_IPC_TAG:-ipc}}"
 UI_IPC_REPORT_NAME="${UI_IPC_REPORT_NAME:-$(basename "${BASH_SOURCE[1]:-ipc}")}"
 
 # ---------------------------------------------------------------------------
+# deterministic wait helpers (condition polls, never fixed sleeps)
+# ---------------------------------------------------------------------------
+wait_for_socket() { # wait_for_socket <sock-path> [tries]
+    local sock="$1" tries="${2:-$POLL_TRIES}" i
+    for ((i = 1; i <= tries; i++)); do
+        [[ -S "$sock" ]] && return 0
+        sleep "$POLL_DELAY"
+    done
+    return 1
+}
+
+wait_for_eval() { # wait_for_eval <janet-expr> [expected=true] [tries]
+    local expr="$1" expected="${2:-true}" tries="${3:-$POLL_TRIES}" out="" i
+    for ((i = 1; i <= tries; i++)); do
+        out=$(raw_ev "$expr" 2>/dev/null) || out=""
+        [[ "$out" == "$expected" ]] && return 0
+        sleep "$POLL_DELAY"
+    done
+    return 1
+}
+
+wait_for_no_process() { # wait_for_no_process <pid-or-pattern> [tries]
+    local target="$1" tries="${2:-40}" i
+    for ((i = 1; i <= tries; i++)); do
+        if [[ "$target" =~ ^[0-9]+$ ]]; then
+            kill -0 "$target" 2>/dev/null || return 0
+        else
+            pgrep -f -- "$target" >/dev/null 2>&1 || return 0
+        fi
+        sleep "$POLL_DELAY"
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------------------
 # reporting / cleanup (FINAL report is always printed, success or failure)
 # ---------------------------------------------------------------------------
 cleanup() {
@@ -63,12 +98,16 @@ cleanup() {
     if [[ -n "$SOCK" ]]; then
         "$BIN" --client --socket "$SOCK" -e '(ipc/daemon/quit)' >/dev/null 2>&1
     fi
-    sleep 0.2
     if [[ -n "$DAEMON_PID" ]]; then
-        kill -TERM "$DAEMON_PID" 2>/dev/null
-        for _ in $(seq 1 40); do kill -0 "$DAEMON_PID" 2>/dev/null || break; sleep 0.05; done
+        wait_for_no_process "$DAEMON_PID" 40 || true
+        if kill -0 "$DAEMON_PID" 2>/dev/null; then
+            kill -TERM "$DAEMON_PID" 2>/dev/null
+            wait_for_no_process "$DAEMON_PID" 40 || true
+        fi
         kill -9 "$DAEMON_PID" 2>/dev/null
         wait "$DAEMON_PID" 2>/dev/null
+    else
+        wait_for_no_process "--daemon-child --socket $SOCK" 40 || true
     fi
     pkill -9 -f -- "--daemon-child --socket $SOCK" 2>/dev/null
     if [[ "$FAILED" -ne 0 ]]; then
@@ -83,8 +122,9 @@ cleanup() {
 
 report() {
     local rc=$?
+    set +e
     trap - EXIT
-    [[ "$rc" -ne 0 || "$FAILED" -ne 0 ]] && FAILED=1
+    if [[ "$rc" -ne 0 || "$FAILED" -ne 0 ]]; then FAILED=1; fi
     echo "================ ${UI_IPC_REPORT_NAME} report ================"
     echo "final rc=$rc"
     if [[ -n "${UI_IPC_COVERAGE_LINE:-}" ]]; then
@@ -135,8 +175,8 @@ evq() { ipc "$1"; }
 
 # Setup eval: a transport/Janet error is fatal (loud), not silently ignored.
 ev() {
-    local out rc
-    out=$(ipc "$1"); rc=$?
+    local out rc=0
+    out=$(ipc "$1") || rc=$?
     if [[ "$rc" -ne 0 || "$out" == ERROR:* || "$out" == verso:* ]]; then
         fail "IPC eval failed: $1 => [$out]"
     fi
@@ -153,8 +193,8 @@ unquote() {
 }
 
 check() { # check <label> <janet-expr-returning-bool>
-    local label="$1" expr="$2" out rc
-    out=$(evq "$expr"); rc=$?
+    local label="$1" expr="$2" out rc=0
+    out=$(evq "$expr") || rc=$?
     if [[ "$rc" -eq 0 && "$out" == "true" ]]; then
         pass "$label"
         return 0
@@ -167,7 +207,7 @@ assert_true() { check "$@"; }
 wait_check() { # wait_check <label> <janet-expr> [tries]
     local label="$1" expr="$2" tries="${3:-$POLL_TRIES}" out="" i
     for ((i = 1; i <= tries; i++)); do
-        out=$(raw_ev "$expr" 2>/dev/null) || true
+        out=$(raw_ev "$expr" 2>/dev/null) || out=""
         [[ "$out" == "true" ]] && { pass "$label"; return 0; }
         sleep "$POLL_DELAY"
     done
@@ -177,7 +217,9 @@ wait_check() { # wait_check <label> <janet-expr> [tries]
 wait_ipc_true() { wait_check "$@"; }
 
 command_registered() {
-    [[ "$(raw_ev "(not (nil? (get commands/registry \"$1\")))" 2>/dev/null)" == "true" ]]
+    local out=""
+    out=$(raw_ev "(not (nil? (get commands/registry \"$1\")))" 2>/dev/null) || out=""
+    [[ "$out" == "true" ]]
 }
 
 require_cmd() {
@@ -188,7 +230,7 @@ require_cmd() {
 
 assert_alive() {
     kill -0 "$DAEMON_PID" 2>/dev/null || fail "daemon died at ${1:-checkpoint}"
-    [[ "$(raw_ev true 2>/dev/null)" == "true" ]] || fail "daemon not answering IPC at ${1:-checkpoint}"
+    [[ "$(raw_ev true 2>/dev/null || true)" == "true" ]] || fail "daemon not answering IPC at ${1:-checkpoint}"
 }
 
 start_daemon() {
@@ -198,14 +240,14 @@ start_daemon() {
         DAEMON_PID=$!
         for _ in $(seq 1 100); do
             kill -0 "$DAEMON_PID" 2>/dev/null || break
-            if [[ "$(raw_ev true 2>/dev/null)" == "true" ]]; then ready=1; break; fi
+            if [[ "$(raw_ev true 2>/dev/null || true)" == "true" ]]; then ready=1; break; fi
             sleep "$POLL_DELAY"
         done
         [[ "$ready" -eq 1 ]] && break
         if grep -qE 'Text file busy|Permission denied|janet error|parse error|compile error|unknown symbol' \
                 "$TMP_ROOT/daemon.err" 2>/dev/null; then
+            wait_for_no_process "$DAEMON_PID" 40 || true
             DAEMON_PID=""
-            sleep 1
             continue
         fi
         break
@@ -215,6 +257,6 @@ start_daemon() {
         tail -40 "$TMP_ROOT/daemon.err" >&2
         fail "daemon did not become ready at $SOCK"
     fi
-    DAEMON_PID=$(pgrep -f -- "--daemon-child --socket $SOCK" | head -1)
+    DAEMON_PID=$(pgrep -f -- "--daemon-child --socket $SOCK" | head -1 || true)
     [[ -n "$DAEMON_PID" ]] || fail "cannot locate --daemon-child process"
 }

@@ -30,11 +30,7 @@ CALIBRE="$FIXTURES/calibre_mock"
 # ---------------------------------------------------------------------------
 # preflight + startup
 # ---------------------------------------------------------------------------
-for _ in $(seq 1 120); do
-    [[ -x "$BIN" ]] && "$BIN" --version >/dev/null 2>&1 && break
-    sleep 0.5
-done
-[[ -x "$BIN" ]] || fail "verso binary not executable: $BIN"
+[[ -x "$BIN" ]] && "$BIN" --version >/dev/null 2>&1 || fail "verso binary not executable: $BIN"
 for f in "$DOC" "$EPUB" "$CBZ" "$CALIBRE/metadata.db"; do
     [[ -f "$f" ]] || fail "missing fixture: $f"
 done
@@ -53,7 +49,7 @@ for c in library/filter library/clear-filter library/refresh library/toggle-view
          frame/new-window magnifier/zoom-in magnifier/zoom-out \
          magnifier/radius-up magnifier/radius-down magnifier/toggle \
          footnote/peek-at-point smart/peek-or-lookup; do
-    require_cmd "$c" || true
+    require_cmd "$c"
 done
 
 # The default :library/path points at a real user Calibre library on this
@@ -451,4 +447,4 @@ if [[ "$FAILED" -ne 0 || ${#FAILED_ASSERTS[@]} -gt 0 ]]; then
     exit 1
 fi
 echo "[PASS] all commands_b behavior assertions passed"
-exit 0
+exit "$FAILED"

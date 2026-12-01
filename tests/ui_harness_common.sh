@@ -24,7 +24,7 @@
 # centrally, for every buffer type.
 BIN="$ROOT_DIR/build/verso"
 export FIXTURES="$ROOT_DIR/build/test_fixtures"
-WT="/nix/store/zv6mn1i94bpv08ba5038j28rmyk01isy-wtype-0.5/bin/wtype"
+WT="${WT:-$(command -v wtype 2>/dev/null || echo /nix/store/zv6mn1i94bpv08ba5038j28rmyk01isy-wtype-0.5/bin/wtype)}"
 IMPORT_BIN="/run/current-system/sw/bin/import"
 TMP_ROOT="$(mktemp -d "${UI_TMP_TEMPLATE:-/tmp/verso-ui-XXXXXX}")"
 SOCK="$TMP_ROOT/verso.sock"
@@ -41,7 +41,7 @@ export VERSO_NO_AUTO_DOWNLOAD=1
 export VERSO_AUDIO_NULL=1
 export USER="${USER:-reader}"
 DAEMON_PID=""
-ORIG_FOCUS_ID=$(niri msg --json focused-window 2>/dev/null | python3 -c $'import json, sys\ntry: print(json.load(sys.stdin).get("id", ""))\nexcept Exception: print("")' 2>/dev/null)
+ORIG_FOCUS_ID=$(niri msg --json focused-window 2>/dev/null | python3 -c $'import json, sys\ntry: print(json.load(sys.stdin).get("id", ""))\nexcept Exception: print("")' 2>/dev/null) || ORIG_FOCUS_ID=""
 FAILED=0
 SHOT_COUNT=0
 KEY_COUNT=0
@@ -59,17 +59,50 @@ keyseq() {
     fi
 }
 skip() { echo "[SKIP] $*"; }
+wait_for_socket() {
+    local sock="$1" tries="${2:-120}" i
+    for ((i = 1; i <= tries; i++)); do
+        [[ -S "$sock" ]] && return 0
+        sleep 0.05
+    done
+    return 1
+}
+wait_for_eval() {
+    local expr="$1" expected="${2:-true}" tries="${3:-120}" out="" i
+    for ((i = 1; i <= tries; i++)); do
+        out=$(raw_ev "$expr" 2>/dev/null) || out=""
+        [[ "$out" == "$expected" ]] && return 0
+        sleep 0.05
+    done
+    return 1
+}
+wait_for_no_process() {
+    local target="$1" tries="${2:-40}" i
+    for ((i = 1; i <= tries; i++)); do
+        if [[ "$target" =~ ^[0-9]+$ ]]; then
+            kill -0 "$target" 2>/dev/null || return 0
+        else
+            pgrep -f -- "$target" >/dev/null 2>&1 || return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
 cleanup() {
     set +e
     if [[ -n "$SOCK" ]]; then
         "$BIN" --client --socket "$SOCK" -e '(ipc/daemon/quit)' >/dev/null 2>&1
     fi
-    sleep 0.2
     if [[ -n "$DAEMON_PID" ]]; then
-        kill -TERM "$DAEMON_PID" 2>/dev/null
-        for _ in $(seq 1 40); do kill -0 "$DAEMON_PID" 2>/dev/null || break; sleep 0.05; done
+        wait_for_no_process "$DAEMON_PID" 40 || true
+        if kill -0 "$DAEMON_PID" 2>/dev/null; then
+            kill -TERM "$DAEMON_PID" 2>/dev/null
+            wait_for_no_process "$DAEMON_PID" 40 || true
+        fi
         kill -9 "$DAEMON_PID" 2>/dev/null
         wait "$DAEMON_PID" 2>/dev/null
+    else
+        wait_for_no_process "--daemon-child --socket $SOCK" 40 || true
     fi
     pkill -9 -f -- "--daemon-child --socket $SOCK" 2>/dev/null
     if command -v niri >/dev/null 2>&1 && [[ -n "$ORIG_FOCUS_ID" ]]; then
@@ -207,8 +240,8 @@ start_ui_daemon() {
         if grep -qE 'Text file busy|Permission denied|janet error|parse error|compile error|unknown symbol' "$TMP_ROOT/daemon.err" 2>/dev/null; then
             local retry_msg="${UI_DAEMON_RETRY_MSG:-daemon startup transient; retrying launch (@ATTEMPT@)}"
             note "${retry_msg//@ATTEMPT@/$attempt}"
+            wait_for_no_process "$DAEMON_PID" 40 || true
             DAEMON_PID=""
-            sleep 1
             continue
         fi
         break
@@ -217,7 +250,7 @@ start_ui_daemon() {
         echo "--- daemon.err ---" >&2; tail -40 "$TMP_ROOT/daemon.err" >&2
         fail "daemon did not become ready"
     fi
-    DAEMON_PID=$(pgrep -f -- "--daemon-child --socket $SOCK" | head -1)
+    DAEMON_PID=$(pgrep -f -- "--daemon-child --socket $SOCK" | head -1 || true)
     [[ -n "$DAEMON_PID" ]] || fail "cannot locate --daemon-child process"
 }
 wait_for_app_window() {
@@ -281,14 +314,14 @@ visual_key_until() {
             # Poll before deciding the key had no effect: overlays and smooth
             # scrolling settle on a timer, not synchronously with the key press.
             for _ in $(seq 1 30); do
-                out=$(raw_ev "$expr")
+                out=$(raw_ev "$expr") || out=""
                 [[ "$out" == "true" ]] && return 0
                 sleep 0.05
             done
         else
             out="focus-unverified"
         fi
-        fid=$(focused_id)
+        fid=$(focused_id) || fid=""
         note "$label: attempt $attempt: $diag_expr=$(raw_ev "$diag_expr") focused-id=$fid verso-id=$(window_id) focus-buf=$(raw_ev '(buf/focus/current)') focus-modes=$(raw_ev '(mode/list (buf/focus/current))') ov=$(raw_ev '(get (overlay/state/get) :mode)') (last: $out)"
         # Short settle between attempts: let a competing wtype burst finish and
         # give the compositor time to settle before re-focusing and resending.

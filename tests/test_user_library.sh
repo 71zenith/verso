@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 # Opt-in test against the maintainer's real Calibre library and CBZ folder.
-set -uo pipefail
+set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/build/verso"
 CALIBRE_DIR="$HOME/docs/books/Kindle"
 [[ -f "$CALIBRE_DIR/metadata.db" ]] || CALIBRE_DIR="$HOME/docs/books/kindle"
-CBZ_DIR="$(find "$HOME/dl" -maxdepth 1 -type d -iname '*chainsaw*' 2>/dev/null | head -1)"
-CBZ_FILE="$(find "$CBZ_DIR" -maxdepth 1 -type f -iname '*.cbz' 2>/dev/null | sort | head -1)"
+CBZ_DIR=""
+if [[ -d "$HOME/dl" ]]; then
+    CBZ_DIR="$(find "$HOME/dl" -maxdepth 1 -type d -iname '*chainsaw*' 2>/dev/null | head -1 || true)"
+fi
+CBZ_FILE=""
+if [[ -n "$CBZ_DIR" ]]; then
+    CBZ_FILE="$(find "$CBZ_DIR" -maxdepth 1 -type f -iname '*.cbz' 2>/dev/null | sort | head -1 || true)"
+fi
 
 if [[ ! -f "$CALIBRE_DIR/metadata.db" || -z "$CBZ_FILE" ]]; then
     echo "SKIP: real library files not present (calibre=$CALIBRE_DIR, cbz=$CBZ_FILE)"
-    exit 0
+    exit 77
 fi
 
 T=$(mktemp -d /tmp/verso-userlib-XXXXXX)
@@ -55,16 +61,26 @@ LIB=$(ev "(do (set-opt :library/path \"$CALIBRE_DIR\") (library/open) (assert (=
 echo "[PASS] Calibre merged into *Library*: $LIB"
 
 for k in j j k l h G g g ENTER; do ev "(dispatch-key (frame/window/current) \"$k\")" >/dev/null; done
-sleep 0.3
-ev "(test/frame/screenshot (frame/window/current) \"$SHOTS/library.png\")" >/dev/null
+for _ in $(seq 1 40); do
+    if [[ "$(ev "(test/frame/screenshot (frame/window/current) \"$SHOTS/library.png\")" 2>/dev/null || true)" == "true" && -s "$SHOTS/library.png" ]]; then
+        break
+    fi
+    sleep 0.05
+done
+test -s "$SHOTS/library.png"
 echo "[PASS] Library hjkl/gg/G simulated; screenshot saved"
 
 CBZ=$(ev "(do (def bid (verso/open-path \"$CBZ_FILE\")) (assert (number? bid)) (def inf (doc/state/info bid)) (assert (= (inf :kind) :comic)) (assert (> (inf :pages) 0)) (string \"pages=\" (inf :pages)))")
 echo "[PASS] Real CBZ opened: $CBZ"
 
 for k in j j J k K l h g g G; do ev "(dispatch-key (frame/window/current) \"$k\")" >/dev/null; done
-sleep 0.3
-ev "(test/frame/screenshot (frame/window/current) \"$SHOTS/cbz.png\")" >/dev/null
+for _ in $(seq 1 40); do
+    if [[ "$(ev "(test/frame/screenshot (frame/window/current) \"$SHOTS/cbz.png\")" 2>/dev/null || true)" == "true" && -s "$SHOTS/cbz.png" ]]; then
+        break
+    fi
+    sleep 0.05
+done
+test -s "$SHOTS/cbz.png"
 echo "[PASS] CBZ hjkl/J/K simulated; screenshot saved"
 
 ev '(ipc/daemon/quit)' >/dev/null 2>&1

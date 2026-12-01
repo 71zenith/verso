@@ -8,7 +8,7 @@
 # window via wtype. IPC is used only for setup, state assertions and the precise
 # per-frame screenshot primitive. No dispatch-key/test-input shortcuts are used
 # for the interactions under test.
-set -uo pipefail
+set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Unique namespace: never touch another agent's daemon/socket/temp tree.
 UI_TMP_TEMPLATE=/tmp/verso-ui-vn-XXXXXX
@@ -137,9 +137,9 @@ key_until() {
     shift 2
     for attempt in $(seq 1 12); do
         key "$@"
-        out=$(raw_ev "$expr")
+        out=$(raw_ev "$expr") || out=""
         [[ "$out" == "true" ]] && return 0
-        note "retrying real key sequence for $label (attempt $attempt/12; modes=$(raw_ev '(mode/list (buf/focus/current))'))"
+        note "retrying real key sequence for $label (attempt $attempt/12; modes=$(raw_ev '(mode/list (buf/focus/current))' || true))"
     done
     fid=$(focused_id)
     fail "real key sequence '$*' never landed after 12 focus-verified attempts: \
@@ -206,7 +206,7 @@ esc_exits_visual() {
     for attempt in 1 2; do
         keyseq "ESC (exit VISUAL; attempt $attempt)"
         key Escape
-        [[ "$(raw_ev "$expr")" == "true" ]] && return 0
+        [[ "$(raw_ev "$expr" || true)" == "true" ]] && return 0
         note "ESC attempt $attempt did not exit VISUAL; clearing transients and retrying"
         clear_transient_ui
     done
@@ -223,20 +223,11 @@ for tool in niri "$WT" identify magick compare python3; do
     command -v "$tool" >/dev/null 2>&1 || [[ -x "$tool" ]] || fail "missing required tool: $tool"
 done
 [[ -d "$FIXTURES" ]] || fail "fixtures missing: $FIXTURES"
-# Another agent may be relinking verso; wait for a usable, non-empty binary.
-ready_bin=0
-for attempt in $(seq 1 120); do
-    if [[ -x "$BIN" && -s "$BIN" ]] && "$BIN" --version >/dev/null 2>&1; then ready_bin=1; break; fi
-    sleep 0.5
-done
-[[ "$ready_bin" -eq 1 ]] || fail "verso binary not usable: $BIN"
+[[ -x "$BIN" && -s "$BIN" ]] && "$BIN" --version >/dev/null 2>&1 || fail "verso binary not usable: $BIN"
 # Other agents relink build/verso while this harness runs. Run from a private
 # copy so a concurrent relink cannot SIGBUS our daemon or swap its runtime.
 LOCAL_BIN="$TMP_ROOT/verso-harness"
-for attempt in $(seq 1 40); do
-    if cp "$BIN" "$LOCAL_BIN" 2>/dev/null && [[ -s "$LOCAL_BIN" ]] && chmod +x "$LOCAL_BIN"; then break; fi
-    sleep 0.25
-done
+cp "$BIN" "$LOCAL_BIN" 2>/dev/null && [[ -s "$LOCAL_BIN" ]] && chmod +x "$LOCAL_BIN" || fail "could not snapshot verso binary into $LOCAL_BIN"
 [[ -s "$LOCAL_BIN" ]] || fail "could not snapshot verso binary into $LOCAL_BIN"
 BIN="$LOCAL_BIN"
 note "Using private binary snapshot: $BIN"
@@ -888,13 +879,13 @@ keyseq "wtype text nonexistent path, RET (picker invalid path)"
 type_text "$BAD_PATH"
 wait_state "(= (get (overlay/state/get) :query) \"$BAD_PATH\")" "picker typed path landed"
 key Return
-sleep 0.3
+wait_state '(> (length (filter |(string/find "Path does not exist" $) log/entries)) 0)' "picker invalid typed path warned in *Logs*"
 # Invalid typed path must emit a warning in *Logs*. OverlayPanel closes a
 # picker on RET before invoking on-select (src/ui/overlay.cpp:550-552), so the
 # picker legitimately closes; the observable contract is the warning. A prior
 # version of image/picker silently ignored invalid paths; the product fix at
 # runtime/plugins/image_viewer.janet adds the [WARN] notification.
-PICK_WARN_COUNT=$(raw_ev '(length (filter |(string/find "Path does not exist" $) log/entries))')
+PICK_WARN_COUNT=$(raw_ev '(length (filter |(string/find "Path does not exist" $) log/entries))' || echo 0)
 if [[ "$PICK_WARN_COUNT" =~ ^[0-9]+$ ]] && (( PICK_WARN_COUNT > 0 )); then
     note "[PASS] picker invalid typed path logged a warning ($PICK_WARN_COUNT)"
 else
@@ -925,4 +916,4 @@ if [[ ${#BUGS[@]} -gt 0 ]]; then
 else
     echo "PRODUCT_BUGS=0"
 fi
-exit 0
+exit "$FAILED"

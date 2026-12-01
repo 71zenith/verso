@@ -39,11 +39,7 @@ PNG="$FIXTURES/sample.png"
 # ---------------------------------------------------------------------------
 # preflight + startup
 # ---------------------------------------------------------------------------
-for _ in $(seq 1 120); do
-    [[ -x "$BIN" ]] && "$BIN" --version >/dev/null 2>&1 && break
-    sleep 0.5
-done
-[[ -x "$BIN" ]] || fail "verso binary not executable: $BIN"
+[[ -x "$BIN" ]] && "$BIN" --version >/dev/null 2>&1 || fail "verso binary not executable: $BIN"
 [[ -f "$PNG" ]] || fail "missing fixture: $PNG"
 cp "$PNG" "$IMG_DIR/a.png"
 cp "$PNG" "$IMG_DIR/b.jpg"
@@ -52,8 +48,8 @@ ev '(ipc/open-default)' >/dev/null
 [[ "$(raw_ev true 2>/dev/null)" == "true" ]] || fail "IPC not answering after startup"
 note "daemon pid=$DAEMON_PID socket=$SOCK tmp=$TMP_ROOT"
 
-require_cmd image/fullscreen-toggle || true
-require_cmd image/open || true
+require_cmd image/fullscreen-toggle
+require_cmd image/open
 
 # Document the skipped items in the live report as well as in the header.
 skip "ocr/run-region interactive drag: headless IPC has no pointer drag; explicit page/bbox branch covered in test_ipc_e2e.sh section 17d"
@@ -112,4 +108,4 @@ if [[ "$FAILED" -ne 0 || ${#FAILED_ASSERTS[@]} -gt 0 ]]; then
     exit 1
 fi
 echo "[PASS] all commands_c behavior assertions passed"
-exit 0
+exit "$FAILED"

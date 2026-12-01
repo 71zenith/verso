@@ -10,7 +10,7 @@
 # Uses tests/ui_harness_common.sh read-only for daemon startup, ev/wait_state,
 # focus helpers and snap. Every key in section 2 and the RET/ESC/C-g activations
 # below are injected physically with wtype; IPC is used for setup and state.
-set -uo pipefail
+set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UI_TMP_TEMPLATE=/tmp/verso-pickers-XXXXXX
 UI_KEEP_TAG=verso-pickers
@@ -43,8 +43,13 @@ bad() {
 bug() { BUGS+=("$1"); }
 report() {
     local rc=$?
+    set +e
     trap - EXIT
-    [[ "$rc" -ne 0 || "$FAILED" -ne 0 ]] && FAILED=1
+    if [[ "$rc" -eq 77 && "$FAILED" -eq 0 ]]; then
+        cleanup
+        exit 77
+    fi
+    if [[ "$rc" -ne 0 || "$FAILED" -ne 0 ]]; then FAILED=1; fi
     echo "================ test_pickers_grid.sh report ================"
     echo "final rc=$rc"
     echo "passed assertions (${#PASSED[@]}):"
@@ -55,7 +60,7 @@ report() {
     if [[ ${#BUGS[@]} -eq 0 ]]; then echo "  (none)"; else printf '  - %s\n' "${BUGS[@]}"; fi
     echo "============================================================="
     cleanup
-    exit "$rc"
+    exit "$FAILED"
 }
 trap report EXIT
 
@@ -65,8 +70,8 @@ trap report EXIT
 # Non-fatal eval: missing commands must be reported, not abort the whole run.
 evq() { "$BIN" --client --socket "$SOCK" -e "$1" 2>&1; }
 check() { # check <label> <janet-expr-returning-bool>
-    local label="$1" expr="$2" out rc
-    out=$(evq "$expr"); rc=$?
+    local label="$1" expr="$2" out rc=0
+    out=$(evq "$expr") || rc=$?
     if [[ "$rc" -eq 0 && "$out" == "true" ]]; then
         pass "$label"
         return 0
@@ -77,7 +82,7 @@ check() { # check <label> <janet-expr-returning-bool>
 wait_check() { # wait_check <label> <janet-expr> [polls]
     local label="$1" expr="$2" tries="${3:-120}" out=""
     for _ in $(seq 1 "$tries"); do
-        out=$(raw_ev "$expr" 2>/dev/null) || true
+        out=$(raw_ev "$expr" 2>/dev/null) || out=""
         [[ "$out" == "true" ]] && { pass "$label"; return 0; }
         sleep 0.05
     done
@@ -85,7 +90,9 @@ wait_check() { # wait_check <label> <janet-expr> [polls]
     return 1
 }
 command_registered() {
-    [[ "$(raw_ev "(not (nil? (get commands/registry \"$1\")))" 2>/dev/null)" == "true" ]]
+    local out=""
+    out=$(raw_ev "(not (nil? (get commands/registry \"$1\")))" 2>/dev/null) || out=""
+    [[ "$out" == "true" ]]
 }
 require_cmd() {
     command_registered "$1" && return 0
@@ -98,9 +105,9 @@ require_cmd() {
     esac
     return 1
 }
-close_overlay() { evq '(when (overlay/state/open?) (overlay/session/close))' >/dev/null 2>&1 || true; }
-reset_input()   { evq '(do (input/reset) true)' >/dev/null 2>&1 || true; }
-overlay_open()  { [[ "$(raw_ev '(overlay/state/open?)' 2>/dev/null)" == "true" ]]; }
+close_overlay() { ev '(when (overlay/state/open?) (overlay/session/close))' >/dev/null; }
+reset_input()   { ev '(do (input/reset) true)' >/dev/null; }
+overlay_open()  { local o=""; o=$(raw_ev '(overlay/state/open?)' 2>/dev/null) || o=""; [[ "$o" == "true" ]]; }
 window_id() {
     niri msg --json windows 2>/dev/null | python3 -c '
 import json, sys
@@ -175,11 +182,14 @@ type_path() {
     local text="$1" q="" attempt
     for attempt in $(seq 1 3); do
         settle_focus || return 1
-        evq '(overlay/entry/text-set "")' >/dev/null 2>&1 || true
+        ev '(overlay/entry/text-set "")' >/dev/null
         if ! "$WT" -d 30 -- "$text"; then sleep 0.1; continue; fi
         KEY_COUNT=$((KEY_COUNT + 1))
-        sleep 0.25
-        q=$(unquote "$(raw_ev '(get (overlay/state/get) :query)' 2>/dev/null)")
+        for _ in $(seq 1 20); do
+            q=$(unquote "$(raw_ev '(get (overlay/state/get) :query)' 2>/dev/null || true)")
+            [[ "$q" == "$text" ]] && break
+            sleep 0.05
+        done
         if [[ "$q" == "$text" ]]; then
             pass "wtype typed path: ${text##*/}"
             return 0
@@ -214,7 +224,11 @@ clear_state() { close_overlay; reset_input; }
 # ---------------------------------------------------------------------------
 # preflight + startup
 # ---------------------------------------------------------------------------
-for tool in niri "$WT" python3 identify magick; do
+if [[ -z "${WAYLAND_DISPLAY:-}" ]] || ! command -v niri >/dev/null 2>&1 || ! (command -v "$WT" >/dev/null 2>&1 || [[ -x "$WT" ]]); then
+    echo "SKIP: Wayland compositor (niri) or wtype unavailable for test_pickers_grid.sh"
+    exit 77
+fi
+for tool in python3 identify magick; do
     command -v "$tool" >/dev/null 2>&1 || [[ -x "$tool" ]] || fail "missing required tool: $tool"
 done
 [[ -d "$FIXTURES" ]] || fail "fixtures missing: $FIXTURES"
@@ -225,11 +239,7 @@ if [[ -d "$HOME/pix/wallpapers" ]]; then IMG_DIR="$HOME/pix/wallpapers"; fi
 [[ -f "$DOC" ]] || fail "missing document fixture: $DOC"
 [[ -f "$IMG" ]] || fail "missing image fixture: $IMG"
 [[ -d "$IMG_DIR" ]] || fail "missing image directory: $IMG_DIR"
-for _ in $(seq 1 120); do
-    [[ -x "$BIN" ]] && "$BIN" --version >/dev/null 2>&1 && break
-    sleep 0.5
-done
-[[ -x "$BIN" ]] || fail "verso binary not executable: $BIN"
+[[ -x "$BIN" ]] && "$BIN" --version >/dev/null 2>&1 || fail "verso binary not executable: $BIN"
 start_ui_daemon
 ev '(ipc/open-default)' >/dev/null
 wait_for_app_window
@@ -272,10 +282,10 @@ if require_cmd library/grid-mode; then
     ev '(do (set library/layout :list) true)' >/dev/null
     clear_state
     keyseq "SPC f g (real wtype: library/grid-mode)"
-    keys space || true
+    keys space
     wait_check "SPC opened key-hints leader" '(= (get (overlay/state/get) :mode) :key-hints)' 60
-    keys f || true
-    keys g || true
+    keys f
+    keys g
     wait_check "SPC f g focused *Library*" '(= (buf/state/title (buf/focus/current)) "*Library*")' 120
     wait_check "SPC f g set library/layout :grid" '(= library/layout :grid)' 120
     wait_check "SPC f g left library in :grid buffer" '(= (buf/state/type (buf/focus/current)) :grid)' 120
@@ -303,7 +313,7 @@ if require_cmd file/picker; then
     fi
     # ESC must leave no overlay and no side effects on the focused document.
     DOC_NOW=$(raw_ev '(buf/focus/current)' 2>/dev/null)
-    evq '(commands/run "file/picker")' >/dev/null 2>&1 || true
+    ev '(commands/run "file/picker")' >/dev/null
     wait_check "file/picker reopened overlay" '(overlay/state/open?)' 60
     cancel_overlay Escape "file/picker ESC cancelled"
     check "file/picker ESC closed with mode :none" '(= (get (overlay/state/get) :mode) :none)'
@@ -319,7 +329,7 @@ fi
 note "=== 4. image/picker ==="
 clear_state
 if require_cmd image/picker; then
-    evq '(commands/run "image/picker")' >/dev/null 2>&1 || true
+    ev '(commands/run "image/picker")' >/dev/null
     wait_check "image/picker opened overlay" '(overlay/state/open?)' 60
     wait_check "image/picker overlay mode :picker" '(= (get (overlay/state/get) :mode) :picker)' 60
     if type_path "$IMG_DIR" && activate_overlay; then
@@ -331,7 +341,7 @@ if require_cmd image/picker; then
     fi
     # Individual image -> full :canvas image view.
     clear_state
-    evq '(commands/run "image/picker")' >/dev/null 2>&1 || true
+    ev '(commands/run "image/picker")' >/dev/null
     wait_check "image/picker reopened overlay (file case)" '(overlay/state/open?)' 60
     if type_path "$IMG" && activate_overlay; then
         check "image/picker file activation closed the overlay" '(not (overlay/state/open?))'
@@ -346,7 +356,7 @@ if require_cmd image/picker; then
     fi
     # ESC must close cleanly with no selection left behind.
     clear_state
-    evq '(commands/run "image/picker")' >/dev/null 2>&1 || true
+    ev '(commands/run "image/picker")' >/dev/null
     wait_check "image/picker reopened overlay (ESC case)" '(overlay/state/open?)' 60
     cancel_overlay Escape "image/picker ESC cancelled"
     check "image/picker ESC closed with mode :none" '(= (get (overlay/state/get) :mode) :none)'
@@ -367,7 +377,7 @@ ev "(do (set-opt :image/viewer/default-dir \"\") true)" >/dev/null
 # registry so later evals can read it.
 ev "(do (when-let [e (get commands/registry \"image/picker\")] (def orig (e :fn)) (def wrapped (fn [& args] (def cur (get commands/registry \"image/picker\")) (put commands/registry \"image/picker\" (merge cur @{:pickers-probe-called (+ 1 (get cur :pickers-probe-called 0))})) (orig ;args))) (put commands/registry \"image/picker\" (merge e @{:fn wrapped :pickers-probe-called 0}))) true)" >/dev/null
 if require_cmd image/open; then
-    evq '(commands/run "image/open")' >/dev/null 2>&1 || true
+    ev '(commands/run "image/open")' >/dev/null
     wait_check "image/open (no args, no default-dir) opened an overlay" '(overlay/state/open?)' 60
     if command_registered image/picker; then
         wait_check "image/open dispatched to image/picker" '(>= (get (get commands/registry "image/picker") :pickers-probe-called 0) 1)' 60
@@ -386,22 +396,22 @@ clear_state
 SEQ_OK=1
 for round in 1 2 3; do
     # file picker -> C-g
-    evq '(commands/run "file/picker")' >/dev/null 2>&1 || true
+    ev '(commands/run "file/picker")' >/dev/null
     if ! wait_check "round $round: file/picker opened" '(overlay/state/open?)' 60; then SEQ_OK=0; fi
     if ! cancel_overlay ctrl+g "round $round: file/picker C-g cancelled"; then SEQ_OK=0; fi
     # image picker -> ESC
     if command_registered image/picker; then
-        evq '(commands/run "image/picker")' >/dev/null 2>&1 || true
+        ev '(commands/run "image/picker")' >/dev/null
         if ! wait_check "round $round: image/picker opened" '(overlay/state/open?)' 60; then SEQ_OK=0; fi
         if ! cancel_overlay Escape "round $round: image/picker ESC cancelled"; then SEQ_OK=0; fi
     fi
     # switch to library grid, then to gallery, checking for stale state
     if command_registered library/grid-mode; then
-        evq '(commands/run "library/grid-mode")' >/dev/null 2>&1 || true
+        ev '(commands/run "library/grid-mode")' >/dev/null
         if ! wait_check "round $round: library grid focused" '(and (= library/layout :grid) (= (buf/state/title (buf/focus/current)) "*Library*") (= (buf/state/type (buf/focus/current)) :grid))' 120; then SEQ_OK=0; fi
     fi
     if command_registered image/viewer-open; then
-        evq "(commands/run \"image/viewer-open\" \"$IMG_DIR\")" >/dev/null 2>&1 || true
+        ev "(commands/run \"image/viewer-open\" \"$IMG_DIR\")" >/dev/null
         if ! wait_check "round $round: gallery loaded after library grid" '(and (= (buf/state/type (buf/focus/current)) :grid) (> (image-viewer/state :total) 0))' 160; then SEQ_OK=0; fi
     fi
     check "round $round: no overlay left open" '(not (overlay/state/open?))'
@@ -423,4 +433,4 @@ if [[ "$FAILED" -ne 0 || ${#FAILED_ASSERTS[@]} -gt 0 ]]; then
     exit 1
 fi
 echo "[PASS] all picker/grid IPC + real-wtype assertions passed"
-exit 0
+exit "$FAILED"

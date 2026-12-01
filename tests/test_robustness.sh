@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Robustness regressions: malformed IPC inputs, untrusted numbers, bounded resources.
 # Table-driven: every assertion contributes to FAIL, which is the script's exit code.
-set -uo pipefail
+set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT_DIR/build/verso"
@@ -21,15 +21,31 @@ mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
 
 FAIL=0
 
+wait_for_no_process() {
+  local pat="$1" tries="${2:-40}" i
+  for ((i = 1; i <= tries; i++)); do
+    pgrep -f -- "$pat" >/dev/null 2>&1 || return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+wait_for_eval() {
+  local expr="$1" expected="${2:-true}" tries="${3:-120}" out="" i
+  for ((i = 1; i <= tries; i++)); do
+    out=$(ev "$expr" 2>/dev/null) || out=""
+    [[ "$out" == "$expected" ]] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
 cleanup() {
   set +e
   "$BIN" --client --socket "$SOCK" -e "(ipc/daemon/quit)" >/dev/null 2>&1
-  for _ in $(seq 1 40); do
-    pgrep -f -- "--daemon-child --socket $SOCK" >/dev/null 2>&1 || break
-    sleep 0.05
-  done
+  wait_for_no_process "--daemon-child --socket $SOCK" 40 || true
   pkill -9 -f -- "--daemon-child --socket $SOCK" 2>/dev/null
-  if [ -f "$TMP_ROOT/janet-errors.log" ]; then
+  if [[ -f "$TMP_ROOT/janet-errors.log" ]]; then
     cp "$TMP_ROOT/janet-errors.log" /tmp/verso-janet-errors.log 2>/dev/null || true
   fi
   rm -rf "$TMP_ROOT"
@@ -47,7 +63,7 @@ dump_janet_log() {
   local tag="$1" logfile="$TMP_ROOT/janet-errors.log"
   {
     echo "=== $tag: *Log* buffer ==="
-    "$BIN" --client --socket "$SOCK" -e '(log/get-text)' 2>&1 | tail -40
+    "$BIN" --client --socket "$SOCK" -e '(log/get-text)' 2>&1 | tail -40 || true
     echo "=== end *Log* buffer ==="
   } >>"$logfile" 2>&1
   tail -45 "$logfile" >&2 || true
@@ -55,24 +71,19 @@ dump_janet_log() {
 
 # Daemon readiness is an assertion, not a best-effort loop: a dead daemon must
 # fail the suite instead of making every subsequent `ev` time out "successfully".
-DAEMON_READY=1
-for _ in $(seq 1 120); do
-  if ev 'true' >/dev/null 2>&1; then DAEMON_READY=0; break; fi
-  sleep 0.05
-done
-if [ "$DAEMON_READY" -ne 0 ]; then
+if ! wait_for_eval 'true' 'true' 120; then
   echo "FAIL: verso daemon did not become ready at $SOCK"
-  echo "--- daemon.out ---"; cat "$TMP_ROOT/daemon.out" 2>/dev/null
-  echo "--- daemon.err ---"; cat "$TMP_ROOT/daemon.err" 2>/dev/null
+  echo "--- daemon.out ---"; cat "$TMP_ROOT/daemon.out" 2>/dev/null || true
+  echo "--- daemon.err ---"; cat "$TMP_ROOT/daemon.err" 2>/dev/null || true
   exit 1
 fi
 
 assert_no_crash() {
-  local tag="$1" code="$2" out rc
-  out=$(ev "$code" | head -c 4096)
-  rc=$?
-  if [ $rc -eq 124 ]; then echo "FAIL [$tag] timed out"; dump_janet_log "$tag"; return 1; fi
-  if echo "$out" | grep -qiE 'segmentation|core dumped|assertion .* failed'; then
+  local tag="$1" code="$2" out="" rc=0
+  out=$(ev "$code") || rc=$?
+  out="${out:0:4096}"
+  if [[ "$rc" -eq 124 ]]; then echo "FAIL [$tag] timed out"; dump_janet_log "$tag"; return 1; fi
+  if grep -qiE 'segmentation|core dumped|assertion .* failed' <<<"$out"; then
     echo "FAIL [$tag] crash marker: $out"; dump_janet_log "$tag"; return 1
   fi
   if ! ev 'true' >/dev/null 2>&1; then echo "FAIL [$tag] daemon died"; dump_janet_log "$tag"; return 1; fi
@@ -106,7 +117,7 @@ add batch-huge-parallel '(try (http/request-batch @[{:url "http://127.0.0.1:1/"}
 add batch-crlf-header '(try (http/request-batch @[{:url "http://127.0.0.1:1/" :headers {:X "a\r\nHost: evil"}}]) ([_] :rejected))'
 
 for i in "${!TAGS[@]}"; do
-  assert_no_crash "${TAGS[$i]}" "${CODES[$i]}" || FAIL=1
+  if ! assert_no_crash "${TAGS[$i]}" "${CODES[$i]}"; then FAIL=1; fi
 done
 
 if [ "$FAIL" -eq 0 ]; then

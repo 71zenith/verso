@@ -60,15 +60,16 @@ verso_eval() {
 }
 
 shot() {
-    local name="$1"
-    sleep 0.18
-    local ok
-    ok=$(verso_eval "(test/frame/screenshot (frame/window/current) \"$SHOT_DIR/$name\")")
-    if [[ "$ok" != "true" ]]; then
-        echo "FAIL: test/frame/screenshot returned $ok for $name" >&2
-        exit 1
-    fi
-    test -s "$SHOT_DIR/$name"
+    local name="$1" ok=""
+    for _ in $(seq 1 20); do
+        ok=$(verso_eval "(test/frame/screenshot (frame/window/current) \"$SHOT_DIR/$name\")" 2>/dev/null || true)
+        if [[ "$ok" == "true" && -s "$SHOT_DIR/$name" ]]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    echo "FAIL: test/frame/screenshot returned $ok for $name" >&2
+    exit 1
 }
 
 echo "SHOT_DIR=$SHOT_DIR"

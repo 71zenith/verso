@@ -167,6 +167,7 @@ target_compile_definitions(verso-tests PRIVATE
   VERSO_FIXTURES_DIR="${CMAKE_BINARY_DIR}/test_fixtures"
 )
 add_test(NAME verso_core_tests COMMAND verso-tests)
+set_tests_properties(verso_core_tests PROPERTIES TIMEOUT 60)
 # Guard the compaction claim: buffer.cpp and vm.cpp were pure layout reflow in
 # the trim commit and must stay token-identical to the pre-trim baseline.
 # bindings.cpp was also token-identical at trim time, but later intentional
@@ -175,15 +176,22 @@ add_test(NAME verso_token_stability_buffer
   COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check_token_stability.sh
           src/ui/buffer.cpp f9ba265^
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_token_stability_buffer PROPERTIES TIMEOUT 30)
 add_test(NAME verso_token_stability_vm
   COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check_token_stability.sh
           src/janet/vm.cpp f9ba265^
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_token_stability_vm PROPERTIES TIMEOUT 30)
 # Portable IPC suites (no compositor needed) so `ctest` catches command-level
 # regressions, not just core/token stability. The wtype harnesses need niri and
 # are intentionally excluded; they are run by the full battery script.
-foreach(suite test_ipc_e2e.sh test_commands_b.sh test_commands_c.sh test_pickers_grid.sh)
+foreach(suite test_ipc_e2e.sh test_commands_b.sh test_commands_c.sh test_robustness.sh test_pickers_grid.sh)
   add_test(NAME verso_${suite}
     COMMAND bash ${CMAKE_SOURCE_DIR}/tests/${suite}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endforeach()
+set_tests_properties(verso_test_ipc_e2e.sh PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+set_tests_properties(verso_test_commands_b.sh PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
+set_tests_properties(verso_test_commands_c.sh PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+set_tests_properties(verso_test_robustness.sh PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
+set_tests_properties(verso_test_pickers_grid.sh PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)

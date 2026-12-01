@@ -18,7 +18,7 @@
 #
 # Usage: see --help.
 
-set -u
+set -euo pipefail
 
 usage() {
   cat <<'EOF'

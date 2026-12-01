@@ -6,7 +6,7 @@
 # interactions: every key listed in KEYSEQ lines below is physically injected
 # into the focused GTK window by wtype. IPC is used only for setup, for reading
 # state, and for the frame-level screenshot primitive.
-set -uo pipefail
+set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UI_TMP_TEMPLATE=/tmp/verso-ui-real-XXXXXX
 UI_KEEP_TAG=verso-ui-real
@@ -131,7 +131,7 @@ key_expect() {
         # Poll before deciding the key had no effect: overlays and smooth
         # scrolling settle on a timer, not synchronously with the key press.
         for _ in $(seq 1 30); do
-            [[ "$(raw_ev "$expr")" == "true" ]] && return 0
+            [[ "$(raw_ev "$expr" || true)" == "true" ]] && return 0
             sleep 0.05
         done
         note "$label: no state change (attempt $attempt); re-focus + resend"
@@ -179,11 +179,7 @@ for tool in niri "$WT" identify magick compare; do
     command -v "$tool" >/dev/null 2>&1 || [[ -x "$tool" ]] || fail "missing required tool: $tool"
 done
 [[ -d "$FIXTURES" ]] || fail "fixtures missing: $FIXTURES"
-for _ in $(seq 1 120); do
-    [[ -x "$BIN" ]] && "$BIN" --version >/dev/null 2>&1 && break
-    sleep 0.5
-done
-[[ -x "$BIN" ]] || fail "verso binary not executable: $BIN"
+[[ -x "$BIN" ]] && "$BIN" --version >/dev/null 2>&1 || fail "verso binary not executable: $BIN"
 probe_root_import
 start_ui_daemon
 ev '(ipc/open-default)' >/dev/null
@@ -291,7 +287,7 @@ key Escape
 wait_state '(not (get (overlay/state/get) :open))' "ESC closed command prompt"
 keyseq "SPC SPC + welcome/open + RET (activate)"
 key space
-sleep 0.35
+wait_state '(= (get (overlay/state/get) :mode) :key-hints)' "SPC opened key hints before second SPC"
 key space
 wait_state '(= (get (overlay/state/get) :mode) :picker)' "prompt reopened"
 type_text "welcome/open"
@@ -402,7 +398,7 @@ keyseq "SPC f l (open library)"
 ev '(input/reset)' >/dev/null
 ev '(overlay/session/close)' >/dev/null
 key space
-sleep 0.35
+wait_state '(= (get (overlay/state/get) :mode) :key-hints)' "SPC opened key hints before f l"
 key f l
 wait_state '(= (buf/state/title (buf/focus/current)) "*Library*")' "library buffer opened"
 wait_state '(> (length library/items) 0)' "library items loaded"
@@ -588,12 +584,15 @@ note "PLACEMENT ${ww}x${wh} (tile $place)"
 snap window_01_placed
 before_dims=$(identify -format '%wx%h' "$SHOT_DIR/window_01_placed.png")
 niri msg action set-window-width +90 >/dev/null 2>&1 || fail "niri set-window-width failed"
-sleep 0.6
-after_dims=$(identify -format '%wx%h' "$SHOT_DIR/window_01_placed.png" 2>/dev/null)
+new_place="$ww $wh"
+for _ in $(seq 1 40); do
+    new_place=$(niri msg --json focused-window 2>/dev/null | python3 -c 'import json,sys; print(*json.load(sys.stdin)["layout"]["window_size"])' 2>/dev/null || echo "$ww $wh")
+    [[ "$new_place" != "$ww $wh" ]] && break
+    sleep 0.05
+done
 snap window_02_resized
 after_dims=$(identify -format '%wx%h' "$SHOT_DIR/window_02_resized.png")
 [[ "$before_dims" != "$after_dims" ]] || fail "resize did not change screenshot dimensions ($before_dims -> $after_dims)"
-new_place=$(niri msg --json focused-window 2>/dev/null | python3 -c 'import json,sys; print(*json.load(sys.stdin)["layout"]["window_size"])' 2>/dev/null)
 [[ "$new_place" != "$ww $wh" ]] || fail "resize did not change window geometry"
 note "RESIZE ${before_dims} -> ${after_dims}; niri window ${ww}x${wh} -> ${new_place// /x}"
 note "[PASS] Window placement/resize: geometry and screenshot dimensions verified"
@@ -603,4 +602,4 @@ echo "[PASS] UI REAL-INPUT HARNESS COMPLETE"
 echo "SCREENSHOTS=$SHOT_COUNT DIR=$SHOT_DIR"
 echo "WPTYPE_KEYS=$KEY_COUNT"
 echo "REAL_WTYPE_COVERAGE=repl-VISUAL-modeline-badge,gallery-VISUAL-modeline-badge"
-exit 0
+exit "$FAILED"

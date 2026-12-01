@@ -273,13 +273,16 @@ echo "[PASS] Encrypted PDF :needs-password, failed/succeeded unlock & zero passw
 
 # 8. Verify Debounced File Auto-Reload preserves (page, zoom) & survives corrupt writes
 cp "$FIXTURES/sample.pdf" "$TMP_ROOT/live_reload.pdf"
-"$BIN" --client --socket "$SOCK" -e "(do
+RBID=$("$BIN" --client --socket "$SOCK" -e "(do
   (log/clear)
   (def rbid (verso/open-path \"$TMP_ROOT/live_reload.pdf\")) (doc/navigation/goto rbid 2) (doc/zoom/set rbid 1.5)
-  true)" >/dev/null
-sleep 0.15
+  rbid)")
+wait_ipc_true "(not (nil? (get storage/file-watches $RBID)))" 80
 echo "corrupt-half-written-pdf" > "$TMP_ROOT/live_reload.pdf"
-sleep 0.5
+if ! wait_ipc_true '(not (nil? (string/find "Reload skipped:" (log/get-text))))' 80; then
+    echo "FAIL: corrupt file write did not emit Reload skipped warning" >&2
+    exit 1
+fi
 cp "$FIXTURES/sample.pdf" "$TMP_ROOT/live_reload.pdf"
 
 RELOAD_OK=""
@@ -358,7 +361,7 @@ AUDIT_RES=$("$BIN" --client --socket "$SOCK" -e "(do
   # is reconstructed from name strings. Once destructive commands are marked
   # via defcmd-meta with :flags = {:destructive true}, replace unsafe-cmd?
   # with a registry :flags lookup. Keep these exclusions intact until then.
-  (def skip-exact @{\"ipc/daemon/quit\" true \"file/open-portal\" true \"yomitan/import-file\" true}) (def skip-prefixes @[\"ipc/daemon/\" \"tts/bake\" \"tts/clear\" \"tts/recast\" \"tts/export\"])
+  (def skip-exact @{\"ipc/daemon/quit\" true \"file/open-portal\" true \"yomitan/import-file\" true}) (def skip-prefixes @[\"ipc/daemon/\" \"tts/bake\" \"tts/rebake\" \"tts/inspect\" \"tts/status\" \"tts/library\" \"tts/doctor\" \"tts/clear\" \"tts/recast\" \"tts/export\"])
   (def skip-fragments @[\"zip/\" \"portal/backend\" \"ocr/image\" \"fuzzy/\"]) (defn- unsafe-cmd? [name] (or (get skip-exact name) (some |(string/has-prefix? $ name) skip-prefixes)
   (some |(string/find $ name) skip-fragments)
   (string/find \"quit\" name) (string/find \"clear-all\" name))) (var cmd-count 0) (def sorted-cmds (sort (keys commands/registry))) (def listed-cmds (commands/list))
@@ -559,6 +562,7 @@ TTS_PREP=$("$BIN" --client --socket "$SOCK" -e "(do
   (def dh (storage/doc-hash bid))
   (db/sql/exec \"INSERT OR REPLACE INTO tts_cast (doc_hash, speaker, aliases_json, voice_id, speed, color_hex, locked) VALUES (?1, 'Alice', '[]', 'custom-locked', 1.0, '#00afaf', 1);\"
   @[dh])
+  (assert (nil? (tts/state :bake-proc-id)))
   (set-opt :tts/baker-cmd \"$TMP_ROOT/mock-baker.sh\") (tts/bake-chapter)
   true)")
 test "$TTS_PREP" = "true"
