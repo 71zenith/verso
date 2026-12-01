@@ -343,5 +343,160 @@ check "priority ordering (insert > visual/caret > minor > document), tie breakin
     (and (true? (a-ins :consumed))
          (= (a-ins :insert) \"a\"))))"
 
+# ---------- M2-T4: Mode serialization and session restore ----------
+
+check "mode/serialize-buffer and mode/restore-buffer round-trip JSON, skip transient/unknown modes, and enable ascending" "(do
+  (def restore-order @[])
+  (def seen-slots @{})
+  (def en-counts @{:doc 0 :minor 0})
+  (defmode :test/ser-doc
+    {:priority 300
+     :slots @{:rtl false :spread :single :zoom 1.0 :tmp \"transient\"}
+     :serialize (fn [inst] @{:rtl (inst :rtl) :spread (inst :spread) :zoom (inst :zoom)})
+     :on-enable (fn [_bid inst]
+                  (put en-counts :doc (+ (en-counts :doc) 1))
+                  (array/push restore-order :doc)
+                  (put seen-slots :doc (table/clone inst)))})
+  (defmode :test/ser-minor
+    {:priority 400
+     :slots @{:level 1 :ephemeral 0}
+     :serialize (fn [inst] @{:level (inst :level)})
+     :on-enable (fn [_bid inst]
+                  (put en-counts :minor (+ (en-counts :minor) 1))
+                  (array/push restore-order :minor)
+                  (put seen-slots :minor (table/clone inst)))})
+  (defmode :test/ser-nil
+    {:priority 350
+     :slots @{:a 1}
+     :serialize (fn [_inst] nil)})
+  (defmode :test/ser-none
+    {:priority 360
+     :slots @{:b 2}})
+  (defer (do
+           (each m [:test/ser-doc :test/ser-minor :test/ser-nil :test/ser-none]
+             (when (mode/active? $B1 m) (mode/disable $B1 m))
+             (put modes/registry m nil)))
+    (mode/enable $B1 :test/ser-doc)
+    (mode/enable $B1 :test/ser-minor)
+    (mode/enable $B1 :test/ser-nil)
+    (mode/enable $B1 :test/ser-none)
+    (mode/set-slot $B1 :test/ser-doc :rtl true)
+    (mode/set-slot $B1 :test/ser-doc :spread :double)
+    (mode/set-slot $B1 :test/ser-doc :zoom 1.75)
+    (mode/set-slot $B1 :test/ser-doc :tmp \"dirty\")
+    (mode/set-slot $B1 :test/ser-minor :level 5)
+    (def ser (mode/serialize-buffer $B1))
+    # Only :test/ser-minor (400) and :test/ser-doc (300) serialize, in descending priority order
+    (assert (= (length ser) 2))
+    (assert (= ((ser 0) :mode) :test/ser-minor))
+    (assert (= ((ser 1) :mode) :test/ser-doc))
+    (assert (nil? (get-in ser [1 :slots :tmp])))
+    # Round-trip through JSON and inject an unknown mode into versioned payload
+    (def json-str (json/value/encode @{:v 1 :modes ser}))
+    (def decoded (json/value/decode json-str))
+    (array/push (decoded :modes) @{:v 1 :mode \"test/nonexistent-mode\" :slots @{:foo 1}})
+    # Reset buffer state
+    (each m [:test/ser-doc :test/ser-minor :test/ser-nil :test/ser-none]
+      (mode/disable $B1 m))
+    (array/clear restore-order)
+    (put en-counts :doc 0)
+    (put en-counts :minor 0)
+    (def warns-before (length errors/warnings-log))
+    (mode/restore-buffer $B1 decoded)
+    (def new-warns (array/slice errors/warnings-log warns-before))
+    (assert (some |(not (nil? (string/find \"test/nonexistent-mode\" $))) new-warns))
+    # Ascending priority order: doc (300) before minor (400), on-enable called once each after slots restored
+    (assert (deep= restore-order @[:doc :minor]))
+    (assert (= (en-counts :doc) 1))
+    (assert (= (en-counts :minor) 1))
+    (assert (true? (get-in seen-slots [:doc :rtl])))
+    (assert (= (get-in seen-slots [:doc :spread]) :double))
+    (assert (= (get-in seen-slots [:doc :zoom]) 1.75))
+    (assert (= (get-in seen-slots [:doc :tmp]) \"transient\"))
+    (assert (= (get-in seen-slots [:minor :level]) 5))
+    (assert (not (mode/active? $B1 :test/ser-nil)))
+    (assert (not (mode/active? $B1 :test/ser-none)))
+    (and (true? (mode/slot $B1 :test/ser-doc :rtl))
+         (= (mode/slot $B1 :test/ser-doc :spread) :double)
+         (= (mode/slot $B1 :test/ser-doc :zoom) 1.75)
+         (= (mode/slot $B1 :test/ser-doc :tmp) \"transient\")
+         (= (mode/slot $B1 :test/ser-minor :level) 5))))"
+
+check "session/save and session/restore persist leaf :modes and run :on-enable after doc open and vars restore" "(do
+  (defvar test/mode-sess-var \"unset\" \"session mode ordering var\" {:type :string :session true})
+  (var sess-en-count 0)
+  (var seen-doc-info nil)
+  (var seen-sess-var nil)
+  (defmode :test/sess-doc
+    {:priority 310
+     :slots @{:rtl false :spread :single :zoom 1.0 :scratch \"clean\"}
+     :serialize (fn [inst] @{:rtl (inst :rtl) :spread (inst :spread) :zoom (inst :zoom)})
+     :on-enable (fn [bid _inst]
+                  (++ sess-en-count)
+                  (set seen-doc-info (doc/state/info bid))
+                  (set seen-sess-var (var/get 'test/mode-sess-var {:buffer bid})))})
+  (defer (do
+           (each b (buf/lifecycle/list)
+             (when (mode/active? b :test/sess-doc) (mode/disable b :test/sess-doc)))
+           (put modes/registry :test/sess-doc nil))
+    (def p1 (frame/focus/pane $FID))
+    (def dbid (doc/lifecycle/open \"$DOC\"))
+    (pane/buffer/set p1 dbid)
+    (var/set-local 'test/mode-sess-var \"from-session\" {:buffer dbid})
+    (mode/enable dbid :test/sess-doc)
+    (mode/set-slot dbid :test/sess-doc :rtl true)
+    (mode/set-slot dbid :test/sess-doc :spread :double)
+    (mode/set-slot dbid :test/sess-doc :zoom 2.25)
+    (mode/set-slot dbid :test/sess-doc :scratch \"transient\")
+    (session/save true)
+    (def rows (db/sql/query \"SELECT payload FROM workspace_sessions WHERE name = 'default';\"))
+    (assert (> (length rows) 0))
+    (assert (not (nil? (string/find \"test/sess-doc\" ((rows 0) :payload)))))
+    # Close doc buffer and restore session
+    (pane/buffer/set p1 $B1)
+    (buf/lifecycle/destroy dbid)
+    (set sess-en-count 0)
+    (set seen-doc-info nil)
+    (set seen-sess-var nil)
+    (assert (true? (session/restore true)))
+    (def rp (frame/focus/pane $FID))
+    (def rbid (pane/buffer/get rp))
+    (assert (and (number? rbid) (not= rbid $B1) (= (buf/state/type rbid) :document)))
+    (assert (= sess-en-count 1))
+    (assert (not (nil? seen-doc-info)))
+    (assert (= seen-sess-var \"from-session\"))
+    (assert (true? (mode/active? rbid :test/sess-doc)))
+    (and (true? (mode/slot rbid :test/sess-doc :rtl))
+         (= (mode/slot rbid :test/sess-doc :spread) :double)
+         (= (mode/slot rbid :test/sess-doc :zoom) 2.25)
+         (= (mode/slot rbid :test/sess-doc :scratch) \"clean\"))))"
+
+check "old session payloads without :modes still restore cleanly" "(do
+  (defn strip-modes [node]
+    (when (table? node)
+      (put node :modes nil)
+      (strip-modes (get node :first))
+      (strip-modes (get node :second))))
+  (def rows (db/sql/query \"SELECT payload FROM workspace_sessions WHERE name = 'default';\"))
+  (assert (> (length rows) 0))
+  (def snap (json/value/decode ((rows 0) :payload)))
+  (each f (get snap :frames @[])
+    (strip-modes (get f :tree)))
+  (db/sql/exec \"UPDATE workspace_sessions SET payload = ?1 WHERE name = 'default';\"
+               @[(json/value/encode snap)])
+  (def rp0 (frame/focus/pane $FID))
+  (def old-doc (pane/buffer/get rp0))
+  (pane/buffer/set rp0 $B1)
+  (when (and old-doc (not= old-doc $B1) (= (buf/state/type old-doc) :document))
+    (buf/lifecycle/destroy old-doc))
+  (def err-before (length errors/history))
+  (assert (true? (session/restore true)))
+  (def rp1 (frame/focus/pane $FID))
+  (def rbid (pane/buffer/get rp1))
+  (and (number? rbid)
+       (= (buf/state/type rbid) :document)
+       (= (var/get 'test/mode-sess-var {:buffer rbid}) \"from-session\")
+       (= (length errors/history) err-before)))"
+
 assert_alive "final"
 exit "$FAILED"

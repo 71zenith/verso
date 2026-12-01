@@ -509,6 +509,119 @@
   [bid]
   (mode/active-sorted bid))
 
+(defn- invoke-mode-serialize [ser-fn bid inst]
+  (def min-a
+    (if (function? ser-fn)
+      (or (try (disasm ser-fn :min-arity) ([_ _] nil)) 1)
+      1))
+  (if (>= min-a 2)
+    (ser-fn bid inst)
+    (ser-fn inst)))
+
+(defn- coerce-restored-slots [inst saved-slots]
+  (def out @{})
+  (when (or (table? saved-slots) (struct? saved-slots))
+    (eachp [k v] saved-slots
+      (def kk (if (keyword? k) k (keyword k)))
+      (def coerced
+        (if (and inst (has-key? inst kk) (keyword? (get inst kk)) (string? v))
+          (keyword v)
+          v))
+      (put out kk coerced)))
+  out)
+
+(defn mode/serialize-buffer
+  "Serialize active modes on BID in priority order as `@[{:v 1 :mode kw :slots table} ...]`.
+   Skips modes without `:serialize` or whose `:serialize` returns nil/false."
+  [bid]
+  (def out @[])
+  (when bid
+    (each mkw (mode/active-sorted bid)
+      (when-let [spec (get modes/registry mkw)
+                 ser-fn (get spec :serialize)
+                 inst (mode/instance bid mkw)]
+        (def res
+          (context/with-buffer bid
+            (errors/guard {:phase :mode-serialize :mode mkw :buf bid}
+                          invoke-mode-serialize ser-fn bid inst)))
+        (when (res :ok)
+          (def sval (res :value))
+          (cond
+            (or (nil? sval) (false? sval)) nil
+            (or (table? sval) (struct? sval))
+            (array/push out @{:v 1 :mode mkw :slots (clone-table-or-empty sval true)})
+            (errors/warn (string "mode/serialize-buffer: expected table/struct or nil from :" mkw) :modes))))))
+  out)
+
+(defn mode/restore-buffer
+  "Restore saved mode DATA (`@{:v 1 :modes @[...]}` or `@[{:v 1 :mode kw :slots ...}]`) onto BID.
+   Enables modes in ascending priority order with `{:defer-on-enable true}`, restores slots,
+   then runs `:on-enable` once per mode. Unknown modes are skipped with a warning."
+  [bid data]
+  (def restored @[])
+  (when (and bid data)
+    (def raw-entries
+      (cond
+        (indexed? data) data
+        (or (table? data) (struct? data))
+        (let [ver (get data :v 1)]
+          (if (not= ver 1)
+            (do
+              (errors/warn (string "mode/restore-buffer: unsupported payload version " ver) :modes)
+              @[])
+            (let [ms (get data :modes)]
+              (if (indexed? ms) ms @[]))))
+        (do
+          (errors/warn "mode/restore-buffer: invalid mode payload" :modes)
+          @[])))
+    (def items @[])
+    (for idx 0 (length raw-entries)
+      (def entry (raw-entries idx))
+      (if (not (or (table? entry) (struct? entry)))
+        (errors/warn "mode/restore-buffer: skipping malformed mode entry" :modes)
+        (let [ever (get entry :v 1)
+              raw-mode (get entry :mode)]
+          (cond
+            (not= ever 1)
+            (errors/warn (string "mode/restore-buffer: skipping unsupported entry version " ever) :modes)
+            (or (nil? raw-mode) (empty? (string raw-mode)))
+            (errors/warn "mode/restore-buffer: skipping entry missing :mode" :modes)
+            true
+            (let [mkw (keyword raw-mode)
+                  spec (get modes/registry mkw)]
+              (if (nil? spec)
+                (errors/warn (string "mode/restore-buffer: skipping unknown mode :" mkw) :modes)
+                (array/push items @{:mode mkw
+                                    :spec spec
+                                    :slots (get entry :slots)
+                                    :priority (or (mode/priority mkw) modes/default-priority)
+                                    :idx idx})))))))
+    # Sort ascending by priority; on ties restore older-enabled (higher idx from descending
+    # serialized order) first so the original enable order and tie-breaking are preserved.
+    (sort items
+      (fn [a b]
+        (if (not= (a :priority) (b :priority))
+          (< (a :priority) (b :priority))
+          (> (a :idx) (b :idx)))))
+    (each item items
+      (def mkw (item :mode))
+      (def spec (item :spec))
+      (def was-active? (mode/active? bid mkw))
+      (when (or was-active? (mode/enable bid mkw {:defer-on-enable true}))
+        (def inst (mode/instance bid mkw))
+        (when inst
+          (def coerced (coerce-restored-slots inst (item :slots)))
+          (if-let [rest-fn (get spec :restore)]
+            (when (or (function? rest-fn) (cfunction? rest-fn))
+              (context/with-buffer bid
+                (errors/guard {:phase :mode-restore :mode mkw :buf bid}
+                              rest-fn inst coerced)))
+            (merge-into inst coerced)))
+        (unless was-active?
+          (modes/run-on-enable bid mkw))
+        (array/push restored mkw))))
+  restored)
+
 (defn- insert-nested-key [root keys action]
   (var cur root)
   (for i 0 (- (length keys) 1)

@@ -3,6 +3,7 @@
 (import hooks :prefix "")
 (import scope :prefix "")
 (import vars :prefix "")
+(import modes :prefix "")
 (import commands :prefix "")
 (import config :prefix "")
 (import storage :prefix "")
@@ -25,12 +26,15 @@
       (when-let [pid (get node :pane-id)
                  bid (try (pane/buffer/get pid) ([_ _] nil))]
         (def bvars (vars/serialize-buffer bid))
+        (def bmodes (mode/serialize-buffer bid))
         (def dh (when (= (keyword (get node :buf-type :text)) :document)
                   (storage/doc-hash bid)))
         (when dh (put node :doc-hash dh))
         (when (> (length bvars) 0)
           (put node :vars bvars)
-          (when dh (put doc-vars dh bvars))))
+          (when dh (put doc-vars dh bvars)))
+        (when (> (length bmodes) 0)
+          (put node :modes @{:v 1 :modes bmodes})))
       (do
         (attach-leaf-vars (get node :first) doc-vars)
         (attach-leaf-vars (get node :second) doc-vars)))))
@@ -75,7 +79,9 @@
         (when (string/has-prefix? "option/" ks)
           (def opt-k (keyword (string/slice ks (length "option/"))))
           (when (get config/options opt-k)
-            (set-opt-local opt-k vval {:buffer bid})))))))
+            (set-opt-local opt-k vval {:buffer bid})))))
+    (when-let [saved-modes (get node :modes)]
+      (mode/restore-buffer bid saved-modes))))
 
 (defn- apply-leaf-state [pid node doc-cache &opt doc-vars]
   (def btype (get node :buf-type "text"))
