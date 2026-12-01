@@ -2,6 +2,7 @@
 # Ownership: global daemon service (features/registry, load order, duplicate paths, loading stack).
 # Public API: config/load-path, config/ensure-load-path-dirs,
 #             feature/provide, feature/require, feature/loaded?, feature/list, feature/path,
+#             after-load, with-eval-after-load, after-load/run, after-load/clear-file,
 #             features/set-env, features/set-file-loader-fn.
 
 (import context :prefix "")
@@ -14,11 +15,13 @@
 (def features/load-order @[])       # ordered list of loaded feature keywords
 (def features/loading-stack @[])    # active require chain for circularity detection
 (def features/duplicate-paths @{})  # keyword -> @[distinct non-nil paths seen]
+(def features/after-load-hooks @{}) # keyword -> @[pending after-load entries]
 
 (var features/eval-env nil)
 (var features/file-loader-fn nil)
 (var features/after-load-run-fn nil)
 (var features/seq 0)
+(var features/after-load-seq 0)
 
 (defn features/set-env
   "Register the Janet environment table used when evaluating required feature files."
@@ -187,3 +190,89 @@
               (dofile found-path)))))
       (feature/provide kw found-path)
       kw)))
+
+# ---------- Deferred configuration hooks (M4-T2) ----------
+
+(defn after-load/clear-file
+  "Cancel and remove pending `after-load` entries whose `:owner-file` equals PATH."
+  [path]
+  (when (string? path)
+    (def remove-feats @[])
+    (eachp [kw entries] features/after-load-hooks
+      (def kept @[])
+      (each e entries
+        (if (and (not (e :fired)) (= (e :owner-file) path))
+          (put e :cancelled true)
+          (array/push kept e)))
+      (if (empty? kept)
+        (array/push remove-feats kw)
+        (put features/after-load-hooks kw kept)))
+    (each kw remove-feats
+      (put features/after-load-hooks kw nil)))
+  nil)
+
+(defn after-load/run
+  "Execute and clear all pending `after-load` entries queued for FEATURE."
+  [feature]
+  (def kw (normalize-feature-name feature))
+  (when-let [entries (get features/after-load-hooks kw)]
+    (put features/after-load-hooks kw nil)
+    (each e entries
+      (when (and (not (e :cancelled))
+                 (not (e :fired))
+                 (scope/alive? (e :scope)))
+        (put e :fired true)
+        (with-context (e :context)
+          (errors/guard {:phase :after-load :feature kw :id (e :id)} (e :fn))))))
+  nil)
+
+(set features/after-load-run-fn after-load/run)
+
+(defn after-load
+  "Run F when FEATURE is loaded (on the next main-loop turn if already loaded).
+   Optional OPTS accepts `:scope` (defaults to `(scope/current)`)."
+  [feature f &opt opts]
+  (unless (or (function? f) (cfunction? f))
+    (errors/raise :features "after-load callback must be callable" {:feature feature :fn f}))
+  (def kw (normalize-feature-name feature))
+  (def sid (or (when (or (table? opts) (struct? opts)) (get opts :scope))
+               (scope/current)))
+  (when (scope/alive? sid)
+    (def snap (context/snapshot))
+    (def entry @{:id (++ features/after-load-seq)
+                 :feature kw
+                 :fn f
+                 :scope sid
+                 :owner-file (dyn :verso/loading-file)
+                 :fired false
+                 :cancelled false
+                 :context snap})
+    (if (feature/loaded? kw)
+      (effect/now
+        (fn []
+          (when (and (not (entry :cancelled))
+                     (not (entry :fired))
+                     (scope/alive? sid))
+            (put entry :fired true)
+            (with-context snap
+              (errors/guard {:phase :after-load :feature kw :id (entry :id)} f))))
+        sid)
+      (do
+        (def list (or (get features/after-load-hooks kw) @[]))
+        (array/push list entry)
+        (put features/after-load-hooks kw list)
+        (when (not= sid :global)
+          (scope/on-close sid
+            (fn [_]
+              (put entry :cancelled true)
+              (when-let [cur (get features/after-load-hooks kw)]
+                (def kept (filter |(not= $ entry) cur))
+                (if (empty? kept)
+                  (put features/after-load-hooks kw nil)
+                  (put features/after-load-hooks kw kept))))))))
+    entry))
+
+(defmacro with-eval-after-load
+  "Evaluate BODY once FEATURE is loaded (on the next main-loop turn if already loaded)."
+  [feature & body]
+  ~(after-load ,feature (fn [] ,;body)))

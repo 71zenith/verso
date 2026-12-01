@@ -117,5 +117,45 @@ check "M4-T1: circular require reports chain, missing feature names tried paths,
   (assert (= (feature/path :verso/tts) :builtin))
   true)"
 
+# ---------- M4-T2: after-load / with-eval-after-load ----------
+
+check "M4-T2: after-load queues before load, contains errors, and drops dead buffer-scoped entries" "(do
+  (def lisp-dir \"$XDG_CONFIG_HOME/verso/lisp\")
+  (def trace @[])
+  (def scoped-b (buf/lifecycle/create :text {:title \"M4T2-SCOPED\" :content \"s\"}))
+  (after-load :m4t2/deferred (fn [] (array/push trace :first)))
+  (after-load :m4t2/deferred (fn [] (error \"boom in after-load\")))
+  (after-load :m4t2/deferred (fn [] (array/push trace :dropped-on-close)) {:scope scoped-b})
+  (with-eval-after-load :m4t2/deferred
+    (array/push trace :third-macro-a)
+    (array/push trace :third-macro-b))
+  # Destroy scoped buffer before feature loads -> entry must be dropped
+  (buf/lifecycle/destroy scoped-b)
+  (assert (empty? trace))
+  (sys/binding/set \"m4t2/load-trace\" trace {:allow-new true})
+  (try (os/mkdir (string lisp-dir \"/m4t2\")) ([_ _] nil))
+  (spit (string lisp-dir \"/m4t2/deferred.janet\")
+    \"(array/push (sys/binding/get \\\"m4t2/load-trace\\\") :file-body)\\n(feature/provide :m4t2/deferred)\\n\")
+  (feature/require :m4t2/deferred)
+  (assert (deep= trace @[:file-body :first :third-macro-a :third-macro-b]))
+  (assert (nil? (get features/after-load-hooks :m4t2/deferred)))
+  true)"
+
+check "M4-T2: after-load on an already-loaded feature does not run synchronously during registration" "(do
+  (sys/binding/set \"m4t2/async-ran\" false {:allow-new true})
+  (sys/binding/set \"m4t2/async-order\" @[] {:allow-new true})
+  (after-load :m4t2/deferred
+    (fn []
+      (sys/binding/set \"m4t2/async-ran\" true {:allow-new true})
+      (array/push (sys/binding/get \"m4t2/async-order\") :async-1)))
+  (with-eval-after-load :m4t2/deferred
+    (array/push (sys/binding/get \"m4t2/async-order\") :async-2))
+  # Must not have fired synchronously inside after-load
+  (assert (false? (sys/binding/get \"m4t2/async-ran\")))
+  true)"
+
+wait_check "M4-T2: already-loaded after-load callbacks execute on next main-loop turn" \
+  '(deep= (sys/binding/get "m4t2/async-order") @[:async-1 :async-2])'
+
 assert_alive "final"
 exit "$FAILED"
