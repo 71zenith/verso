@@ -277,6 +277,7 @@
     wid))
 
 # Root global scope + automatic lifecycle scopes for frames, panes, and buffers.
+(hooks/set-scope-fns scope/alive? scope/register scope/unregister)
 (scope/open :global :global)
 
 (hook/add :on-buffer-create :scope-open-buffer
