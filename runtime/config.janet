@@ -10,6 +10,7 @@
 (import vars :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
+(import features :prefix "")
 (import util :prefix "")
 
 (def config/options @{})
@@ -28,7 +29,8 @@
 (defn config/set-env
   "Register the Janet environment table used when evaluating user `init.janet`."
   [env]
-  (set config/user-env env))
+  (set config/user-env env)
+  (features/set-env env))
 
 (defn config/set-post-reload-fn
   "Register a callback invoked at the end of `config/reload` after option callbacks apply."

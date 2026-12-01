@@ -17,8 +17,9 @@
 (import input :prefix "")
 (import overlay :prefix "")
 (import decorations :prefix "")
-(import config :prefix "")
+(import features :prefix "")
 (import open :prefix "")
+(import config :prefix "")
 (import clipboard :prefix "")
 (import selection :prefix "")
 (import repl :prefix "")
@@ -41,6 +42,20 @@
 (import ui :prefix "")
 (import help :prefix "")
 (import vim :prefix "")
+
+# Register built-in runtime modules as provided features so `(feature/require :verso/tts)`
+# and `with-eval-after-load` work consistently without mutating frozen plugins.
+(each bkw
+  [:verso/context :verso/hooks :verso/vars :verso/errors :verso/scope
+   :verso/effect :verso/schema :verso/history :verso/prompt :verso/log
+   :verso/commands :verso/advice :verso/modes :verso/keymaps :verso/input
+   :verso/overlay :verso/decorations :verso/features :verso/open :verso/config
+   :verso/clipboard :verso/selection :verso/repl :verso/storage :verso/session
+   :verso/analytics :verso/dialogue :verso/completion :verso/footnote
+   :verso/yomitan :verso/ocr :verso/magnifier :verso/calibre :verso/comix
+   :verso/discord :verso/tts :verso/image-viewer :verso/welcome :verso/library
+   :verso/ui :verso/help :verso/vim]
+  (feature/provide bkw :builtin))
 
 # Initialize the unified *Log* buffer and install policy error handlers.
 (log/init)
@@ -126,6 +141,7 @@
     (def user-init (if using-custom? custom-init (config/user-init-path)))
     (config/set-active-init-path user-init)
     (when (not using-custom?)
+      (config/ensure-load-path-dirs)
       (config/ensure-default-init))
     (when (= :file ((or (os/stat user-init) {}) :mode))
       # A broken user config must not prevent the daemon from starting.
