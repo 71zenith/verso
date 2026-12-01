@@ -20,6 +20,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace lr::jhelp {
@@ -1672,6 +1673,80 @@ extern "C" Janet cfun_sys_cli_opts(int32_t argc, Janet * /*argv*/) { janet_fixar
     });
 }
 
+namespace {
+std::thread::id g_main_thread_id;
+
+JanetSymbol parse_binding_symbol(Janet arg, const char *fn_name, std::string &out_name) {
+    if (janet_checktype(arg, JANET_STRING)) {
+        out_name = jhelp::to_std_string(arg);
+    } else if (janet_checktype(arg, JANET_SYMBOL)) {
+        out_name = jhelp::to_std_string(arg);
+    } else {
+        janet_panicf("%s expects string or symbol binding name", fn_name);
+    }
+    if (out_name.empty()) {
+        janet_panicf("%s: empty binding name", fn_name);
+    }
+    return janet_csymbol(out_name.c_str());
+}
+} // namespace
+
+extern "C" Janet cfun_sys_main_thread_p(int32_t argc, Janet * /*argv*/) {
+    janet_fixarity(argc, 0);
+    return janet_wrap_boolean(std::this_thread::get_id() == g_main_thread_id ? 1 : 0);
+}
+
+extern "C" Janet cfun_sys_binding_get(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (std::this_thread::get_id() != g_main_thread_id) {
+        janet_panic("sys/binding/get must be called on the main thread");
+    }
+    std::string name;
+    JanetSymbol sym = parse_binding_symbol(argv[0], "sys/binding/get", name);
+    JanetTable *env = JanetVm::instance().env();
+    if (!env) return janet_wrap_nil();
+    Janet out = janet_wrap_nil();
+    if (janet_resolve(env, sym, &out) == JANET_BINDING_NONE) {
+        return janet_wrap_nil();
+    }
+    return out;
+}
+
+extern "C" Janet cfun_sys_binding_set(int32_t argc, Janet *argv) {
+    janet_arity(argc, 2, 3);
+    if (std::this_thread::get_id() != g_main_thread_id) {
+        janet_panic("sys/binding/set must be called on the main thread");
+    }
+    std::string name;
+    JanetSymbol sym = parse_binding_symbol(argv[0], "sys/binding/set", name);
+    bool allow_new = false;
+    if (argc >= 3 && !janet_checktype(argv[2], JANET_NIL)) {
+        allow_new = jhelp::opt_bool_field(argv[2], "allow-new").value_or(false);
+    }
+    JanetTable *env = JanetVm::instance().env();
+    if (!env) janet_panic("sys/binding/set: Janet VM not initialized");
+
+    Janet existing = janet_wrap_nil();
+    JanetBindingType btype = janet_resolve(env, sym, &existing);
+    if (btype == JANET_BINDING_NONE && !allow_new) {
+        janet_panicf("sys/binding/set: '%s' is not bound (pass {:allow-new true} to define)", name.c_str());
+    }
+
+    Janet entry = janet_table_get(env, janet_wrap_symbol(sym));
+    if (janet_checktype(entry, JANET_TABLE)) {
+        JanetTable *et = janet_unwrap_table(entry);
+        Janet ref = janet_table_get(et, janet_ckeywordv("ref"));
+        if (janet_checktype(ref, JANET_ARRAY) && janet_unwrap_array(ref)->count > 0) {
+            janet_unwrap_array(ref)->data[0] = argv[1];
+        } else {
+            janet_table_put(et, janet_ckeywordv("value"), argv[1]);
+        }
+    } else {
+        janet_def(env, name.c_str(), argv[1], nullptr);
+    }
+    return argv[1];
+}
+
 extern "C" Janet cfun_sys_dir_scan(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
     const char *path_c = janet_getcstring(argv, 0); Janet cb_val = janet_wrap_function(janet_getfunction(argv, 1));
     return jhelp::safe_cfun([&]() -> Janet { std::string path = path_c ? path_c : "";
@@ -2093,7 +2168,11 @@ const JanetReg sys_cfuns[] = {
     {"dir/scan", cfun_sys_dir_scan, "(sys/dir/scan path callback)"},
     {"timer/set", cfun_sys_timer, "(sys/timer/set ms callback)"},
     {"timer/cancel", cfun_sys_timer_cancel, "(sys/timer/cancel timer-id)"},
-    {"cli/opts", cfun_sys_cli_opts, "(sys/cli/opts)"}, {nullptr, nullptr, nullptr},
+    {"cli/opts", cfun_sys_cli_opts, "(sys/cli/opts)"},
+    {"main-thread?", cfun_sys_main_thread_p, "(sys/main-thread?)"},
+    {"binding/get", cfun_sys_binding_get, "(sys/binding/get name)"},
+    {"binding/set", cfun_sys_binding_set, "(sys/binding/set name val &opt {:allow-new false})"},
+    {nullptr, nullptr, nullptr},
 };
 
 const JanetReg daemon_cfuns[] = { {"daemon/quit", cfun_daemon_quit, "(ipc/daemon/quit)"},
@@ -2317,7 +2396,9 @@ const JanetReg sim_cfuns[] = {
 
 } // namespace
 
-void register_janet_bindings(JanetTable *env) { janet_cfuns_prefix(env, "frame", frame_cfuns);
+void register_janet_bindings(JanetTable *env) {
+    g_main_thread_id = std::this_thread::get_id();
+    janet_cfuns_prefix(env, "frame", frame_cfuns);
     janet_cfuns_prefix(env, "pane", pane_cfuns); janet_cfuns_prefix(env, "buf", buf_cfuns);
     janet_cfuns_prefix(env, "text", text_cfuns); janet_cfuns_prefix(env, "doc", doc_cfuns);
     janet_cfuns_prefix(env, "canvas", canvas_cfuns); janet_cfuns_prefix(env, "list", list_cfuns);

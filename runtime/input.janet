@@ -317,4 +317,5 @@
             :capture? (= :capture (input/mode))
             :overlay? (and ov-open? (not= :key-hints ov-mode))
             :overlay-mode ov-mode})
-  (truthy ((input/handle ctx) :consumed)))
+  (def handler (or (try (sys/binding/get "input/handle") ([_ _] nil)) input/handle))
+  (truthy ((handler ctx) :consumed)))

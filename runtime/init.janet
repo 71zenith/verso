@@ -11,6 +11,7 @@
 (import prompt :prefix "")
 (import log :prefix "")
 (import commands :prefix "")
+(import advice :prefix "")
 (import modes :prefix "")
 (import input :prefix "")
 (import overlay :prefix "")
@@ -156,3 +157,4 @@
   (theme/load (get-opt :theme/name :dark) true))
 
 (init-user-config)
+(advice/install)

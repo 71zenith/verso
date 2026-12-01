@@ -3,6 +3,12 @@
 (import context :prefix "")
 
 (def hook/table @{})
+(var hooks/advice-apply-fn nil)
+
+(defn hooks/set-advice-fn
+  "Register an advice applicator `(fn [hook-name base-fn args] ...)`."
+  [f]
+  (set hooks/advice-apply-fn f))
 
 (defn hook/add
   "Register a hook handler under `name` with unique `id`.
@@ -56,17 +62,21 @@
 (defn- log-hook-error [msg] (if-let [log-fn (dyn :verso/log-fn)] (log-fn :error msg) (eprintf "%s" msg)))
 
 (defn hook/run "Run all matching normal hooks for `name` in ascending priority order." [name & args]
-  (def entries (matching-entries name args))
-  (def ctx-buf (hook/context-buf-id args))
-  (defn run-all []
-    (each entry entries
-      (try ((entry :fn) ;args)
-           ([err _fib]
-            (log-hook-error (string/format "hook %v (%v) error: %v" name (entry :id) err))))))
-  (if ctx-buf
-    (context/with-buffer ctx-buf (run-all))
-    (run-all))
-  nil)
+  (defn runner [& run-args]
+    (def entries (matching-entries name run-args))
+    (def ctx-buf (hook/context-buf-id run-args))
+    (defn run-all []
+      (each entry entries
+        (try ((entry :fn) ;run-args)
+             ([err _fib]
+              (log-hook-error (string/format "hook %v (%v) error: %v" name (entry :id) err))))))
+    (if ctx-buf
+      (context/with-buffer ctx-buf (run-all))
+      (run-all))
+    nil)
+  (if (and hooks/advice-apply-fn (not= name :on-error))
+    (hooks/advice-apply-fn name runner args)
+    (runner ;args)))
 
 (defn- hook/acc-snapshot
   "Shallow snapshot of a table accumulator so a filter that mutates it in place
@@ -77,17 +87,21 @@
    A filter that throws is skipped (the error is logged) and the accumulator is
    restored to the last good value, so one broken filter cannot discard or corrupt
    earlier results." [name value & args]
-  (var acc value)
-  (def entries (matching-entries name args))
-  (def ctx-buf (hook/context-buf-id args))
-  (defn run-all []
-    (each entry entries
-      (def before (hook/acc-snapshot acc))
-      (try (set acc ((entry :fn) acc ;args))
-           ([err _fib]
-            (set acc before)
-            (log-hook-error (string/format "filter hook %v (%v) error: %v" name (entry :id) err))))))
-  (if ctx-buf
-    (context/with-buffer ctx-buf (run-all))
-    (run-all))
-  acc)
+  (defn runner [init-val & run-args]
+    (var acc init-val)
+    (def entries (matching-entries name run-args))
+    (def ctx-buf (hook/context-buf-id run-args))
+    (defn run-all []
+      (each entry entries
+        (def before (hook/acc-snapshot acc))
+        (try (set acc ((entry :fn) acc ;run-args))
+             ([err _fib]
+              (set acc before)
+              (log-hook-error (string/format "filter hook %v (%v) error: %v" name (entry :id) err))))))
+    (if ctx-buf
+      (context/with-buffer ctx-buf (run-all))
+      (run-all))
+    acc)
+  (if hooks/advice-apply-fn
+    (hooks/advice-apply-fn name runner @[value ;args])
+    (runner value ;args)))

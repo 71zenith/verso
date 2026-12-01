@@ -258,3 +258,10 @@ set_tests_properties(verso_policy_commands_test PROPERTIES
   LABELS "policy"
   TIMEOUT 60
   SKIP_RETURN_CODE 77)
+add_test(NAME verso_policy_advice_test
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_advice.sh
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_policy_advice_test PROPERTIES
+  LABELS "policy"
+  TIMEOUT 60
+  SKIP_RETURN_CODE 77)
