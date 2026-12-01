@@ -808,6 +808,75 @@ with `config/reload` (`SPC f R`) after editing.
 - **Policy validation (`config/check`, `config/format-check`):** `config/check` validates init/syntax errors, unknown options, out-of-range/invalid option values, keymap references to missing commands, keymap priority conflicts, differing mode redefinitions, missing advice targets, undocumented hooks, missing rule/profile targets (when `auto-rule/registry` is present), and shadowed feature paths. Passing `{:path file}` performs an isolated dry-run evaluation and rolls back cleanly via `config/restore`. `config/format-check` formats results as `:text` or single-line `:json` (matching `--check-config` / `--json`).
 - **Deferred scope (v2):** Interactive `customize` (`M4-T4`, `runtime/customize.janet`, `*Customize*`, `custom.janet`), named profiles, and per-folder policy files are explicitly deferred from v1.
 
+### Auto-rules and document activation (M5)
+
+Document major modes and per-document option defaults are selected declaratively through
+`runtime/auto-mode.janet` (`:on-doc-open` hook `:auto-mode-doc-open` at priority `20`,
+running right after `:attach-doc-visual` at priority `15` and skipping encrypted buffers with
+`:needs-password`).
+
+- **Defining rules (`auto-rule/define`):** `(auto-rule/define name spec)` registers or replaces
+  rule `name` (`auto-rule/registry`, included in `config/snapshot`/`config/restore`).
+  Supported `spec` keys:
+  - `:doc` — human-readable description string.
+  - `:priority` — numeric priority (user default `0`; built-in rules use `-100`).
+  - `:match` — `(fn [ctx] ...)` predicate receiving `@{:buf :path :kind :title :reflowable :metadata :info}`
+    (`:reflowable` normalizes to `:kind :epub`; missing doc info falls back to file extension
+    and never throws).
+  - `:apply` — `(fn [buf-id ctx] ...)` returning `nil` or a table `@{:modes @[...] :options @{...} :replace-modes bool}`.
+  - `:scope` — defaults to `:global` (kept for future v2 scoping).
+- **Precedence, buffer-local scoping & containment:**
+  - Rules evaluate from highest `:priority` to lowest (`:order` breaks ties) under
+    `errors/guard`, so a throwing `:match` or `:apply` logs once and never blocks later rules.
+  - Matching `:modes` and `:options` merge from lowest priority to highest priority (with
+    later-registered rules winning equal-priority ties): higher-priority `:options` override
+    lower-priority ones, and `:replace-modes true` clears accumulated lower-priority modes.
+  - Matched modes are enabled idempotently via `mode/enable buf-id mode-kw` in returned order;
+    options are applied strictly **buffer-locally** via `set-opt-local k v {:buffer buf-id}`
+    (never globally) so multiple open documents remain isolated.
+  - Unknown mode keywords or unknown option keys log a warning once per `(rule, key)` and are
+    skipped without crashing.
+  - Management & dry-run API: `auto-rule/remove`, `auto-rule/list`, `auto-rule/describe`,
+    `auto-rule/context`, `auto-rule/run`, and non-mutating `auto-rule/explain` (which sets
+    `:explain? true` in `ctx` and skips side effects).
+
+#### Built-in rules (`-100` priority)
+
+| Rule | Priority | Match | Effect |
+|---|---|---|---|
+| `:builtin/pdf` | `-100` | `:kind :pdf` (and not `:reflowable`) | Enables `:pdf-mode` |
+| `:builtin/epub` | `-100` | `:kind :epub` or `:reflowable` | Calls `config/apply-epub-layout buf-id` (skipped during `auto-rule/explain`) and enables `:epub-mode` |
+| `:builtin/comic` | `-100` | `:kind :comic` | Enables `:comic-mode` |
+
+`:attach-doc-visual` in `runtime/vim.janet` installs only VISUAL/CARET handlers; image buffers
+keep owning `:gallery-mode`/`:image-mode` in `runtime/plugins/image_viewer.janet`.
+
+#### Overriding a built-in rule in `init.janet`
+
+Because user rules default to priority `0` (higher than built-ins at `-100`), a user rule can
+either add modes/buffer-local options on top of a built-in or replace the built-in mode list:
+
+```janet
+# Add a custom mode and buffer-local option while keeping :pdf-mode:
+(auto-rule/define :user/papers-pdf
+  {:doc "Tweak search debounce and attach custom mode for papers/"
+   :match (fn [ctx] (and (= (ctx :kind) :pdf)
+                         (not (nil? (string/find "papers/" (ctx :path))))))
+   :apply (fn [_bid _ctx]
+            {:modes @[:my-notes-mode]
+             :options @{:search/debounce-ms 350}})})
+
+# Or replace the built-in mode list completely with :replace-modes true:
+(auto-rule/define :user/plain-pdf
+  {:match (fn [ctx] (= (ctx :kind) :pdf))
+   :apply (fn [_bid _ctx] {:modes @[:my-pdf-mode] :replace-modes true})})
+```
+
+- **Deferred scope (v2):** Named profiles (`M5-T3`, `runtime/profile.janet`), per-folder /
+  per-document `.verso.janet` policy and trust prompts (`M5-T4`, `runtime/policy.janet`), and
+  policy introspection (`policy/export`, `policy/import`, `policy/explain`, `policy/why`,
+  `M5-T5`) are deferred to v2.
+
 ### Module conventions, logging, and error containment
 
 Every new runtime module starts with a 3-line header stating its purpose, state ownership scope, and public API:
@@ -1466,6 +1535,7 @@ M1 substrate additions in `src/janet/bindings.cpp` expose `sys/main-thread?`, `s
 | `runtime/context.janet` | `context/locate-buffer`, `context/normalize`, `context/bind`, `with-context`, `context/current`, `context/snapshot`, `context/buffer`, `context/frame`, `context/pane`, `context/view`, `context/command`, `context/with-buffer`, `context/assert-main-thread` |
 | `runtime/vars.janet` & `runtime/config.janet` | `vars/defs`, `vars/scope-alive?`, `var/define`, `defvar`, `var/default`, `var/resolve`, `var/get`, `var/set-local`, `var/set`, `var/unset-local`, `var/with`, `var/buffer-table`, `var/describe`, `var/list`, `vars/serialize-buffer`, `vars/restore-buffer`, `get-opt-local`, `set-opt-local`, `config/set-env`, `config/set-post-reload-fn`, `config/set-active-init-path`, `config/snapshot`, `config/restore`, `config/finalize`, `config/load-file`, `config/reload-file`, `config/reload-all`, `config/watch`, `config/unwatch`, `config/scan-load-path`, `config/check`, `config/format-check`, `config/debug-init`, `config/init-error` |
 | `runtime/features.janet` | `config/load-path`, `config/ensure-load-path-dirs`, `feature/provide`, `feature/require`, `feature/loaded?`, `feature/list`, `feature/path`, `after-load`, `with-eval-after-load`, `after-load/run`, `after-load/clear-file`, `features/current-file`, `features/push-file!`, `features/pop-file!`, `features/set-env`, `features/set-file-loader-fn` |
+| `runtime/auto-mode.janet` | `auto-rule/registry`, `auto-rule/define`, `auto-rule/remove`, `auto-rule/list`, `auto-rule/describe`, `auto-rule/context`, `auto-rule/run`, `auto-rule/explain` |
 | `runtime/scope.janet` | `scope/alive?`, `scope/open`, `scope/ensure`, `scope/current`, `scope/register`, `scope/unregister`, `scope/on-close`, `scope/close`, `scope/with`, `scope/list`, `scope/describe`, `scope/timer`, `scope/watch` |
 | `runtime/effect.janet` | `effect/after`, `effect/now`, `effect/cancel`, `effect/queue` |
 | `runtime/prompt.janet` & `runtime/history.janet` | `prompt/active?`, `prompt/current`, `prompt/queue`, `prompt/key-capture-active?`, `prompt/history-move`, `prompt/handle-key`, `prompt/read`, `prompt/read-string`, `prompt/read-number`, `prompt/read-choice`, `prompt/read-file`, `prompt/read-key`, `prompt/y-or-n-p`, `prompt/yes-or-no-p`, `prompt/close`, `history/register-domain` |
