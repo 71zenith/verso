@@ -338,7 +338,7 @@
   "Open a prompt described by SPEC and invoke continuation K with the parsed value or nil on cancel.
    Captures the caller context snapshot and binds lifetime to SPEC :scope (or active buffer scope)."
   [spec k]
-  (def sp (table/clone (or spec {})))
+  (def sp (merge @{} (or spec {})))
   (def snap (context/snapshot))
   (def sid (resolve-prompt-scope sp snap))
   (def id (++ prompt/seq))
@@ -372,50 +372,50 @@
 
 (defn prompt/read-string
   "Prompt for a string value."
-  [prompt &opt default-or-k k]
+  [label &opt default-or-k k]
   (def [has-d dflt cont] (split-opt-default-k default-or-k k))
-  (def sp @{:prompt prompt :type :string :history :prompt-string})
+  (def sp @{:prompt label :type :string :history :prompt-string})
   (when has-d (put sp :default dflt))
   (prompt/read sp cont))
 
 (defn prompt/read-number
   "Prompt for a numeric value."
-  [prompt &opt default-or-k k]
+  [label &opt default-or-k k]
   (def [has-d dflt cont] (split-opt-default-k default-or-k k))
-  (def sp @{:prompt prompt :type :number :history :prompt-number})
+  (def sp @{:prompt label :type :number :history :prompt-number})
   (when has-d (put sp :default dflt))
   (prompt/read sp cont))
 
 (defn prompt/read-choice
   "Prompt to select an option from CHOICES (array of `{:value :label}` or values)."
-  [prompt choices &opt default-or-k k]
+  [label choices &opt default-or-k k]
   (def [has-d dflt cont] (split-opt-default-k default-or-k k))
-  (def sp @{:prompt prompt :type :choice :choices choices :history :prompt-choice})
+  (def sp @{:prompt label :type :choice :choices choices :history :prompt-choice})
   (when has-d (put sp :default dflt))
   (prompt/read sp cont))
 
 (defn prompt/read-file
   "Prompt for a file path starting at optional START-DIR."
-  [prompt &opt start-dir-or-k k]
+  [label &opt start-dir-or-k k]
   (def [has-d dflt cont] (split-opt-default-k start-dir-or-k k))
-  (def sp @{:prompt prompt :type :file :history :prompt-file})
+  (def sp @{:prompt label :type :file :history :prompt-file})
   (when has-d (put sp :default dflt))
   (prompt/read sp cont))
 
 (defn prompt/read-key
   "Prompt to capture a single key press."
-  [prompt k]
-  (prompt/read @{:prompt prompt :type :key} k))
+  [label k]
+  (prompt/read @{:prompt label :type :key} k))
 
 (defn prompt/y-or-n-p
   "Prompt for a yes/no boolean accepting y/yes/n/no."
-  [prompt k]
-  (prompt/read @{:prompt prompt :type :boolean :strict-yes-no false :history :prompt-bool} k))
+  [label k]
+  (prompt/read @{:prompt label :type :boolean :strict-yes-no false :history :prompt-bool} k))
 
 (defn prompt/yes-or-no-p
   "Prompt for a strict yes/no boolean requiring full 'yes' or 'no'."
-  [prompt k]
-  (prompt/read @{:prompt prompt :type :boolean :strict-yes-no true :history :prompt-bool} k))
+  [label k]
+  (prompt/read @{:prompt label :type :boolean :strict-yes-no true :history :prompt-bool} k))
 
 (defn prompt/close
   "Cancel any active prompt and drain all queued prompts with nil in FIFO order."

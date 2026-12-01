@@ -44,7 +44,8 @@ wait_ipc_true "scheduled effect/now and effect/after execute without running can
 
 check "prompt/read-string accepts input via overlay and pushes history" "(do
   (put test/ep-state :str-val :pending)
-  (prompt/read-string \"Tag:\" \"dft\" (fn [v] (put test/ep-state :str-val v)))
+  (prompt/read {:prompt \"Tag:\" :type :string :default \"dft\" :history :prompt-string}
+               (fn [v] (put test/ep-state :str-val v)))
   (assert (prompt/active?))
   (assert (= (get (overlay/state/get) :mode) :prompt))
   (overlay/entry/text-set \"custom-tag\")
