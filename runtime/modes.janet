@@ -15,11 +15,22 @@
 # (counts, prefixes, hint timers) is owned by input.janet.
 (var modes/describe-key-active false)
 (var modes/describe-prefix-keys @[])
+(var modes/describe-key-fn nil)
 (var modes/key-hints-delay-ms 280)
 (var modes/reset-input nil)
+
+(defn modes/set-describe-key-fn
+  "Register callback `(fn [path res] ...)` run when one-shot key description resolves."
+  [f]
+  (set modes/describe-key-fn f))
 (defn modes/register [name spec]
   (put modes/registry name
        {:name name
+        :doc (or (spec :doc) "")
+        :priority (spec :priority)
+        :slots (spec :slots)
+        :local-vars (spec :local-vars)
+        :hooks (spec :hooks)
         :keymap (or (spec :keymap) @{})
         :on-enable (spec :on-enable)
         :on-disable (spec :on-disable)
@@ -297,6 +308,16 @@
     "analytics/open" "analytics"
     "help/describe-key" "key help"
     "help/bindings" "bindings"
+    "describe/function" "describe fn"
+    "describe/command" "describe cmd"
+    "describe/variable" "describe var"
+    "describe/option" "describe opt"
+    "describe/mode" "describe mode"
+    "describe/hook" "describe hook"
+    "describe/buffer" "describe buf"
+    "describe/errors" "errors"
+    "where-is" "where is"
+    "apropos" "apropos"
     "session/save" "save"
     "session/restore" "restore"
     "doc/goto-top" "first page"

@@ -915,7 +915,21 @@
 (bind-global "C-0" "doc/zoom-reset")
 (bind-global "C-c" "copy")
 (bind-global "F11" "ui/toggle-zen")
-(bind-global "C-h" "pane/focus-left")
+# C-h is the help prefix (pane-focus-left moved exclusively to C-w h and SPC w h).
+(bind-global "C-h"
+  @{"f" "describe/function"
+    "c" "describe/command"
+    "v" "describe/variable"
+    "o" "describe/option"
+    "m" "describe/mode"
+    "h" "describe/hook"
+    "B" "describe/buffer"
+    "k" "help/describe-key"
+    "b" "help/bindings"
+    "w" "where-is"
+    "a" "apropos"
+    "e" "describe/errors"
+    :_label "+help"})
 (bind-global "C-j" "pane/focus-down")
 (bind-global "C-k" "pane/focus-up")
 (bind-global "C-l" "pane/focus-right")

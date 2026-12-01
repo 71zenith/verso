@@ -1154,10 +1154,16 @@ PANE_KEYS=$("$BIN" --client --socket "$SOCK" -e '(do
   (assert (= (length panes) 2))
   (def pr (frame/focus/pane fid))
   (def pl (first panes))
-  # C-h / C-l switch splits directly.
-  (assert (test/input/key fid "C-h"))
+  # C-h is the help prefix (no longer focuses left); C-w h/l switches splits directly.
+  (assert (test/input/key fid "C-w"))
+  (assert (test/input/key fid "h"))
   (assert (= (frame/focus/pane fid) pl))
   (assert (test/input/key fid "C-l"))
+  (assert (= (frame/focus/pane fid) pr))
+  # C-h starts the +help prefix and does not switch pane focus.
+  (assert (test/input/key fid "C-h"))
+  (assert (= (length input/pending-prefix-keys) 1))
+  (assert (test/input/key fid "ESC"))
   (assert (= (frame/focus/pane fid) pr))
   # SPC w h reaches the same command through the leader tree.
   (assert (test/input/key fid "SPC"))
@@ -1212,7 +1218,7 @@ REPL_VISUAL_COPY=$("$BIN" --client --socket "$SOCK" -e '(do
   (repl/toggle fid)
   true)')
 test "$REPL_VISUAL_COPY" = "true"
-echo "[PASS] normal-mode keys: 2J/2j counts, ESC+C-g cancellation, describe-key, SPC hints, C-h/C-l/SPC w h, doc vim & REPL visual copy"
+echo "[PASS] normal-mode keys: 2J/2j counts, ESC+C-g cancellation, describe-key, SPC hints, C-w h/C-l/C-h help/SPC w h, doc vim & REPL visual copy"
 
 # 12. Verify script error handling + buf/lifecycle/destroy fallback to *Library* + clean exit
 KILL_CHECKS=$("$BIN" --client --socket "$SOCK" -e "(do

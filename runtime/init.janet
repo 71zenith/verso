@@ -37,6 +37,7 @@
 (import welcome :prefix "")
 (import library :prefix "")
 (import ui :prefix "")
+(import help :prefix "")
 (import vim :prefix "")
 
 # Initialize the unified *Log* buffer. Every module now registers its SQLite

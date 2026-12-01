@@ -215,6 +215,8 @@
                      :else (string action))]
           (set modes/describe-key-active false)
           (array/clear modes/describe-prefix-keys)
+          (when modes/describe-key-fn
+            (try (modes/describe-key-fn path res) ([_ _] nil)))
           (ui/notification/send :info (string "Key `" (string/join path " ") "` [" (res :source) "]: " text)
                                 {:timeout-ms 4500})
           (input/result true))))))
