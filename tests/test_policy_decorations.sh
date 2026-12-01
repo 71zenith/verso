@@ -265,5 +265,44 @@ check "hints: real hint/activate populates slots, computes :hints ops, and ESC c
   (assert (not (mode/active? $D1 :hint-mode)))
   (deep= (get (decorations/compute $D1 1) :hints) @[]))"
 
+# ---------- M2-T6.5: Dialogue migration ----------
+
+if grep -q "overlay/layer/draw" "$ROOT_DIR/runtime/plugins/dialogue.janet"; then
+    bad "runtime/plugins/dialogue.janet still calls overlay/layer/draw directly" "found direct overlay/layer/draw"
+else
+    pass "runtime/plugins/dialogue.janet has no direct overlay/layer/draw calls"
+fi
+
+check "dialogue: enable, refresh, compute :dialogue ops, toggle dim-narration, isolate buffers, disable clears" "(do
+  (def prov (get decorations/registry :dialogue-highlight))
+  (assert (not (nil? prov)))
+  (assert (= (get decorations/layers :dialogue) :dialogue-highlight))
+  (assert (true? ((prov :invalidate) nil {:event :opt-change :key :dialogue/dim-narration})))
+  (assert (true? ((prov :invalidate) nil {:event :opt-change :key :dialogue/quote-pairs})))
+  (assert (false? ((prov :invalidate) nil {:event :opt-change :key :ui/chrome/overlay-width})))
+  (def orig-dim (get-opt :dialogue/dim-narration false))
+  (defer (do
+           (set-opt :dialogue/dim-narration orig-dim)
+           (when (mode/active? $D1 :dialogue-highlight-mode)
+             (mode/disable $D1 :dialogue-highlight-mode)))
+    (set-opt :dialogue/dim-narration false)
+    (mode/enable $D1 :dialogue-highlight-mode)
+    (def span-cnt (dialogue/refresh $D1 1))
+    (assert (and (number? span-cnt) (>= span-cnt 2)))
+    (assert (= (mode/slot $D1 :dialogue-highlight-mode :page) 1))
+    (assert (= (length (mode/slot $D1 :dialogue-highlight-mode :spans)) span-cnt))
+    (def ops-plain (get (decorations/compute $D1 1) :dialogue))
+    (assert (> (length ops-plain) 0))
+    # D2 does not have :dialogue-highlight-mode active
+    (assert (deep= (get (decorations/compute $D2 1) :dialogue) @[]))
+    # Enabling narration dimming adds dimming rects
+    (set-opt :dialogue/dim-narration true)
+    (def ops-dim (get (decorations/compute $D1 1) :dialogue))
+    (assert (> (length ops-dim) (length ops-plain)))
+    (assert (true? (mode/slot $D1 :dialogue-highlight-mode :dim-narration)))
+    # Disable clears :dialogue ops
+    (mode/disable $D1 :dialogue-highlight-mode)
+    (deep= (get (decorations/compute $D1 1) :dialogue) @[])))"
+
 assert_alive "final"
 exit "$FAILED"
