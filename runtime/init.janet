@@ -13,6 +13,7 @@
 (import commands :prefix "")
 (import advice :prefix "")
 (import modes :prefix "")
+(import keymaps :prefix "")
 (import input :prefix "")
 (import overlay :prefix "")
 (import decorations :prefix "")
