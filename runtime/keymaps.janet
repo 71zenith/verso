@@ -667,4 +667,150 @@
     :evictions (get keymaps/stats-state :evictions 0)
     :global-version keymaps/global-version})
 
+# ---------- Reverse lookup, description, and conflict detection (M3-T4) ----------
+
+(defn keymap/binding
+  "Resolve PATH in CTX and return {:action :source :chain}, or nil if unbound."
+  [ctx path]
+  (keymaps/resolve ctx path))
+
+(defn- collect-layer-entries [maps]
+  (def seen @{})
+  (def out @[])
+  (each km maps
+    (each e (keymap/bindings km true)
+      (unless (get seen (e :key))
+        (put seen (e :key) true)
+        (array/push out e))))
+  out)
+
+(defn- precedence-layers [bid]
+  (def layers @[])
+  (array/push layers @{:source "overlay" :priority 10000 :maps @[modes/overlay-map]})
+  (when (and bid (keymap/local? bid))
+    (array/push layers @{:source "local" :priority 9000 :maps @[(get keymaps/locals bid)]}))
+  (when bid
+    (each mode-kw (mode/active-sorted bid)
+      (when-let [spec (get modes/registry mode-kw)]
+        (def mmaps @[])
+        (when-let [km (spec :keymap)] (array/push mmaps km))
+        (each pkw (mode/parents mode-kw)
+          (when-let [psp (get modes/registry pkw)
+                     pkm (psp :keymap)]
+            (array/push mmaps pkm)))
+        (unless (empty? mmaps)
+          (array/push layers @{:source (string mode-kw)
+                               :priority (mode/priority mode-kw)
+                               :maps mmaps})))))
+  (array/push layers @{:source "global" :priority 0 :maps @[modes/global-map]})
+  layers)
+
+(defn- action-matches-command? [act cmd-val cmd-str]
+  (or (and (or (string? act) (symbol? act) (keyword? act))
+           (= (string act) cmd-str))
+      (= act cmd-val)))
+
+(defn keymap/where-is
+  "Scan overlay, local, active modes (with parents), and global for COMMAND in optional BID (default context/buffer). Returns sorted @{:key :source :priority :shadowed? :shadowed-by} entries."
+  [command &opt bid]
+  (def target-bid (if (nil? bid) (context/buffer) bid))
+  (def cmd-str (string command))
+  (def winners @{})
+  (def hits @[])
+  (each layer (precedence-layers target-bid)
+    (def src (layer :source))
+    (def prio (layer :priority))
+    (each e (collect-layer-entries (layer :maps))
+      (def kseq (e :key))
+      (def prior (get winners kseq))
+      (unless prior
+        (put winners kseq @{:source src :action (e :action) :priority prio}))
+      (when (action-matches-command? (e :action) command cmd-str)
+        (array/push hits @{:key kseq
+                           :source src
+                           :priority prio
+                           :shadowed? (not (nil? prior))
+                           :shadowed-by (when prior (prior :source))}))))
+  (sort hits (fn [a b]
+               (cond
+                 (not= (a :key) (b :key)) (< (a :key) (b :key))
+                 (not= (a :priority) (b :priority)) (> (a :priority) (b :priority))
+                 (< (a :source) (b :source)))))
+  hits)
+
+(defn- default-action-formatter [act]
+  (cond
+    (or (string? act) (symbol? act) (keyword? act)) (string act)
+    (or (function? act) (cfunction? act)) "<fn>"
+    (or (table? act) (struct? act)) "+prefix"
+    (string act)))
+
+(defn keymap/describe
+  "Return a deterministic formatted string describing MAP-OR-NAME (keymap table, registered name, or mode name). Optional ACTION-FORMATTER customizes action labels."
+  [map-or-name &opt action-formatter]
+  (def fmt (or action-formatter default-action-formatter))
+  (def km-label
+    (cond
+      (or (table? map-or-name) (struct? map-or-name))
+      (or (when-let [nm (get-in map-or-name [:_meta :name])] (string nm)) "(anonymous keymap)")
+      (or (keyword? map-or-name) (string? map-or-name) (symbol? map-or-name))
+      (let [s (string/trim (string map-or-name))]
+        (if (string/has-prefix? ":" s) (string/slice s 1) s))
+      (string map-or-name)))
+  (def resolved
+    (cond
+      (or (table? map-or-name) (struct? map-or-name)) map-or-name
+      (or (keyword? map-or-name) (string? map-or-name) (symbol? map-or-name))
+      (when (not (empty? km-label))
+        (let [kw (normalize-kw km-label)]
+          (or (keymap/get kw) (get-in modes/registry [kw :keymap]))))
+      nil))
+  (if (nil? resolved)
+    (string "=== Unknown keymap: " km-label " ===")
+    (let [lines @[ (string "=== Keymap: " km-label " ===") ]]
+      (when-let [pkm (keymap/parent resolved)]
+        (def plabel (or (when-let [nm (get-in pkm [:_meta :name])] (string nm)) "(anonymous keymap)"))
+        (array/push lines (string "Parent: " plabel)))
+      (array/push lines "")
+      (def entries (keymap/bindings resolved true))
+      (if (empty? entries)
+        (array/push lines "  (empty)")
+        (each e entries
+          (array/push lines (string "  " (e :key) " -> " (fmt (e :action))))))
+      (string/join lines "\n"))))
+
+(defn- action-identity [act]
+  (if (or (string? act) (symbol? act) (keyword? act))
+    [:name (string act)]
+    [:val act]))
+
+(defn keymap/conflicts
+  "Report duplicate key bindings across precedence layers for optional BID where a lower-precedence layer binds a different action."
+  [&opt bid]
+  (def target-bid (if (nil? bid) (context/buffer) bid))
+  (def by-seq @{})
+  (each layer (precedence-layers target-bid)
+    (def src (layer :source))
+    (def prio (layer :priority))
+    (each e (collect-layer-entries (layer :maps))
+      (def kseq (e :key))
+      (unless (get by-seq kseq)
+        (put by-seq kseq @[]))
+      (array/push (get by-seq kseq)
+                  @{:source src :action (e :action) :priority prio})))
+  (def out @[])
+  (eachp [kseq entries] by-seq
+    (when (> (length entries) 1)
+      (def winner (entries 0))
+      (def win-id (action-identity (winner :action)))
+      (def differing (filter |(not= (action-identity ($ :action)) win-id)
+                             (array/slice entries 1)))
+      (unless (empty? differing)
+        (array/push out @{:key kseq
+                          :winner winner
+                          :shadowed differing}))))
+  (sort out (fn [a b] (< (a :key) (b :key))))
+  out)
+
+
 

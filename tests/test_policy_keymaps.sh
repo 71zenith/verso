@@ -325,5 +325,85 @@ check "M3-T3: input/handle dispatches local/mode/global through keymaps/resolve-
     (assert (< dt 1.0)))
   true)"
 
+# ---------- M3-T4: Reverse lookup, describe, conflicts, and help integration ----------
+
+check "M3-T4: keymap/binding, keymap/where-is (including shadowed), keymap/conflicts, and keymap/describe" "(do
+  (defmode :test/m3t4-mode
+    {:priority 550
+     :keymap @{\"y\" \"test/shared-cmd\"
+               \"F11\" \"test/same-cmd\"
+               \"F10\" \"test/mode-f10\"}})
+  (bind-global \"F12\" \"test/shared-cmd\")
+  (bind-global \"F11\" \"test/same-cmd\")
+  (bind-global \"F10\" \"test/global-f10\")
+  (keymap/clear-local $B1)
+  (defer (do
+           (keymap/unbind (keymap/global) \"F12\")
+           (keymap/unbind (keymap/global) \"F11\")
+           (keymap/unbind (keymap/global) \"F10\")
+           (keymap/clear-local $B1)
+           (when (mode/active? $B1 :test/m3t4-mode) (mode/disable $B1 :test/m3t4-mode)))
+    (mode/enable $B1 :test/m3t4-mode)
+    # Local shadows global F12 with a different command, and binds custom key F9
+    (keymap/bind-local $B1 \"F12\" \"test/override-cmd\")
+    (keymap/bind-local $B1 \"F9\" \"test/shared-cmd\")
+    # keymap/binding exposes full precedence chain
+    (def kb (keymap/binding {:buf $B1} [\"F12\"]))
+    (assert (= (kb :action) \"test/override-cmd\"))
+    (assert (= (kb :source) \"local\"))
+    (assert (= (length (kb :chain)) 2))
+    # keymap/where-is finds local (F9), mode (y), and shadowed global (F12)
+    (def wh (keymap/where-is \"test/shared-cmd\" $B1))
+    (assert (deep= (map |($ :key) wh) @[\"F12\" \"F9\" \"y\"]))
+    (def f12-hit (find |(= ($ :key) \"F12\") wh))
+    (def f9-hit (find |(= ($ :key) \"F9\") wh))
+    (def y-hit (find |(= ($ :key) \"y\") wh))
+    (assert (true? (f12-hit :shadowed?)))
+    (assert (= (f12-hit :shadowed-by) \"local\"))
+    (assert (false? (f9-hit :shadowed?)))
+    (assert (false? (y-hit :shadowed?)))
+    # keymap/conflicts flags F12 and F10 (differing actions) but NOT F11 (same command name)
+    (def cs (keymap/conflicts $B1))
+    (def cf12 (find |(= ($ :key) \"F12\") cs))
+    (def cf10 (find |(= ($ :key) \"F10\") cs))
+    (def cf11 (find |(= ($ :key) \"F11\") cs))
+    (assert (not (nil? cf12)))
+    (assert (= (get-in cf12 [:winner :source]) \"local\"))
+    (assert (not (nil? cf10)))
+    (assert (= (get-in cf10 [:winner :source]) \"test/m3t4-mode\"))
+    (assert (nil? cf11))
+    # keymap/describe formats parented, named, mode, and unknown keymaps deterministically
+    (def dp (keymap/define :test/desc-parent {:bindings {\"a\" \"cmd-a\"}}))
+    (def dc (keymap/define :test/desc-child {:parent dp :bindings {\"b\" \"cmd-b\"}}))
+    (def dtxt (keymap/describe :test/desc-child))
+    (assert (= dtxt (keymap/describe dc)))
+    (assert (not (nil? (string/find \"=== Keymap: test/desc-child ===\" dtxt))))
+    (assert (not (nil? (string/find \"Parent: test/desc-parent\" dtxt))))
+    (assert (not (nil? (string/find \"  a -> cmd-a\" dtxt))))
+    (assert (not (nil? (string/find \"  b -> cmd-b\" dtxt))))
+    (assert (not (nil? (string/find \"=== Unknown keymap: test/no-such-map ===\" (keymap/describe :test/no-such-map)))))
+    (assert (not (nil? (string/find \"  y -> test/shared-cmd\" (keymap/describe :test/m3t4-mode))))))
+  true)"
+
+check "M3-T4: help.janet where-is, describe/keymap, and describe/key use keymaps module" "(do
+  (defcmd test/m3t4-help-cmd \"Help keymap integration test cmd\" [] nil)
+  (bind-global \"F12\" \"test/m3t4-help-cmd\")
+  (keymap/bind-local $B1 \"F12\" \"doc/next-page\")
+  (pane/focus/id $P1)
+  (pane/buffer/set $P1 $B1)
+  (defer (do
+           (keymap/unbind (keymap/global) \"F12\")
+           (keymap/clear-local $B1)
+           (pane/buffer/set $P1 $B1))
+    (def w (where-is \"test/m3t4-help-cmd\"))
+    (assert (not (nil? (string/find \"shadowed by local\" w))))
+    (def dkey (describe/key \"F12\"))
+    (assert (not (nil? (string/find \"Winner Source: local\" dkey))))
+    (assert (not (nil? (string/find \"test/m3t4-help-cmd\" dkey))))
+    (def dk-global (describe/keymap \"global\"))
+    (assert (not (nil? (string/find \"=== Keymap: global ===\" dk-global))))
+    (assert (not (nil? (string/find \"C-h f -> [[cmd:describe/function]]\" dk-global)))))
+  true)"
+
 assert_alive "final"
 exit "$FAILED"

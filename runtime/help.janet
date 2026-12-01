@@ -12,6 +12,7 @@
 (import commands :prefix "")
 (import advice :prefix "")
 (import modes :prefix "")
+(import keymaps :prefix "")
 (import input :prefix "")
 (import config :prefix "")
 (import prompt :prefix "")
@@ -259,14 +260,15 @@
 (defn- find-command-bindings [cmd-str]
   (def hits @[])
   (defn scan-map [kmap source &opt kind]
-    (def entries @[])
-    (collect-map-entries kmap "" entries)
-    (each e entries
+    (each e (keymap/bindings kmap true)
       (def act (e :action))
       (when (and (or (string? act) (symbol? act) (keyword? act))
                  (= (string act) cmd-str))
-        (array/push hits @{:key (e :seq) :source source :kind (or kind :keymap)}))))
+        (array/push hits @{:key (e :key) :source source :kind (or kind :keymap)}))))
   (scan-map modes/overlay-map "overlay" :keymap)
+  (when-let [bid (context/buffer)]
+    (when (keymap/local? bid)
+      (scan-map (keymap/local bid) "local" :keymap)))
   (each mkw (sort (keys modes/registry) |(< (string $0) (string $1)))
     (when-let [spec (get modes/registry mkw)]
       (scan-map (spec :keymap) (string mkw) :mode)))
@@ -344,12 +346,19 @@
             :choices (fn [] (map |{:label ($ :id) :value ($ :id) :sub ($ :desc)} (commands/list)))}]}
   [command]
   (def cmd-str (string command))
-  (def hits (find-command-bindings cmd-str))
+  (def live-hits (keymap/where-is cmd-str (context/buffer)))
+  (def hits (if (empty? live-hits) (find-command-bindings cmd-str) live-hits))
   (def text
     (if (empty? hits)
       (string cmd-str " is not bound to any key.")
       (string cmd-str " is bound to: "
-              (string/join (map (fn [h] (string (h :key) " [" (h :source) "]")) hits) ", "))))
+              (string/join
+                (map (fn [h]
+                       (if (get h :shadowed?)
+                         (string (h :key) " [" (h :source) " (shadowed by " (h :shadowed-by) ")]")
+                         (string (h :key) " [" (h :source) "]")))
+                     hits)
+                ", "))))
   (try (ui/notification/send :info text {:timeout-ms 3500}) ([_ _] nil))
   text)
 
@@ -652,33 +661,33 @@
   (help/open (string/join lines "\n") (string "*Help: hook :" (string hkw) "*")))
 
 (defcommand describe/keymap
-  {:doc "Inspect bindings in a keymap (`global`, `overlay`, mode name, or table)."
+  {:doc "Inspect bindings in a keymap (`global`, `overlay`, mode name, registered keymap, or table)."
    :module "help"
    :args @[{:name :keymap :type :choice :prompt "Describe keymap"
             :choices (fn []
+                       (def seen @{"global" true "overlay" true})
                        (def out @[ @{:label "global" :value "global" :sub "Global keymap"}
                                    @{:label "overlay" :value "overlay" :sub "Overlay override keymap"} ])
                        (each mkw (sort (keys modes/registry) |(< (string $0) (string $1)))
-                         (array/push out @{:label (string mkw)
-                                           :value (string mkw)
-                                           :sub (string "Mode keymap :" (string mkw))}))
+                         (def name-str (string mkw))
+                         (put seen name-str true)
+                         (array/push out @{:label name-str
+                                           :value name-str
+                                           :sub (string "Mode keymap :" name-str)}))
+                       (each kkw (sort (keys keymaps/registry) |(< (string $0) (string $1)))
+                         (def name-str (string kkw))
+                         (unless (get seen name-str)
+                           (put seen name-str true)
+                           (array/push out @{:label name-str
+                                             :value name-str
+                                             :sub (string "Registered keymap :" name-str)})))
                        out)}]}
   [map-or-name]
   (def km-label (cond
-                  (or (table? map-or-name) (struct? map-or-name)) "(anonymous keymap)"
+                  (or (table? map-or-name) (struct? map-or-name))
+                  (or (when-let [nm (get-in map-or-name [:_meta :name])] (string nm)) "(anonymous keymap)")
                   (string (normalize-str-name map-or-name))))
-  (def resolved
-    (cond
-      (or (table? map-or-name) (struct? map-or-name)) map-or-name
-      (= km-label "global") modes/global-map
-      (= km-label "overlay") modes/overlay-map
-      (get-in modes/registry [(normalize-kw km-label) :keymap])))
-  (def text
-    (if (nil? resolved)
-      (string "=== Unknown keymap: " km-label " ===")
-      (let [lines @[ (string "=== Keymap: " km-label " ===") "" ]]
-        (format-keymap-section resolved lines)
-        (string/join lines "\n"))))
+  (def text (keymap/describe map-or-name format-action-label))
   (help/open text (string "*Help: keymap " km-label "*")))
 
 (defcommand describe/buffer
@@ -738,21 +747,8 @@
   (def path (split-key-seq key-seq))
   (def path-str (string/join path " "))
   (def target-bid (or bid (context/buffer)))
-  (def candidates @[])
-  (when-let [act (lookup-path-in-map modes/overlay-map path)]
-    (array/push candidates @{:source "overlay" :action act}))
-  (when target-bid
-    (each mode-kw (modes/sorted-active target-bid)
-      (when-let [spec (get modes/registry mode-kw)]
-        (if-let [act (lookup-path-in-map (spec :keymap) path)]
-          (array/push candidates @{:source (string mode-kw) :action act})
-          (each pkw (mode/parents mode-kw)
-            (when-let [psp (get modes/registry pkw)
-                       act (lookup-path-in-map (psp :keymap) path)]
-              (array/push candidates @{:source (string mode-kw) :action act})
-              (break)))))))
-  (when-let [act (lookup-path-in-map modes/global-map path)]
-    (array/push candidates @{:source "global" :action act}))
+  (def resolved (keymap/binding {:buf target-bid} path))
+  (def candidates (or (when resolved (resolved :chain)) @[]))
   (def lines @[])
   (array/push lines (string "=== Key: " path-str " ==="))
   (if (empty? candidates)

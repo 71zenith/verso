@@ -127,7 +127,7 @@
       (input/result true))
     :else
     (let [path @[;modes/describe-prefix-keys key-str]
-          res (keymaps/resolve ctx path)]
+          res (keymap/binding ctx path)]
       (cond
         (nil? res)
         (do
