@@ -1,8 +1,9 @@
 # runtime/context.janet — Dynamic execution context (frame, pane, buffer, view, command).
 # Ownership: ephemeral fiber-local dynamic binding (:verso/context); never cached across turns.
-# Public API: context/bind, with-context, context/current, context/buffer, context/frame,
-#             context/pane, context/view, context/command, context/locate-buffer,
-#             context/with-buffer, context/assert-main-thread.
+# Public API: context/bind, with-context, context/current, context/snapshot,
+#             context/buffer, context/frame, context/pane, context/view,
+#             context/command, context/locate-buffer, context/with-buffer,
+#             context/assert-main-thread.
 
 (defn- safe-buf-type [bid]
   (when bid (try (buf/state/type bid) ([_ _] nil))))
@@ -113,6 +114,14 @@
   "Return the current dynamic context table, or derive the live focused context."
   []
   (or (dyn :verso/context) (derive-focused)))
+
+(defn context/snapshot
+  "Return a shallow snapshot table of the current execution context for async restoration."
+  [&opt override]
+  (def base (table/clone (context/current)))
+  (when (or (table? override) (struct? override))
+    (eachp [k v] override (put base k v)))
+  base)
 
 (defn context/buffer
   "Return the active buffer id for the current dynamic or focused context."

@@ -287,6 +287,7 @@ void App::on_frame_destroyed(FrameId fid) {
             }
         }
     }
+    if (JanetVm::instance().env()) call_hook_safe("on-frame-close", {jhelp::make_id(fid)});
 }
 
 Frame *App::get_frame(FrameId fid) {
@@ -340,6 +341,7 @@ PaneId App::split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id, double
     }
     f->set_focused_pane(new_pid);
     FrameId fid = f->id();
+    call_hook_safe("on-pane-new", {jhelp::make_id(new_pid), jhelp::make_id(fid)});
     WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return new_pid;
 }
@@ -360,6 +362,7 @@ bool App::close_pane(PaneId pane_id) {
         if (chosen == 0) chosen = structural;
         f->set_focused_pane(chosen);
     }
+    call_hook_safe("on-pane-close", {jhelp::make_id(pane_id)});
     FrameId fid = f->id();
     WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return true;
@@ -368,8 +371,13 @@ bool App::close_pane(PaneId pane_id) {
 bool App::close_other_panes(PaneId pane_id) {
     Frame *f = nullptr;
     if (!find_pane(pane_id, &f) || !f) return false;
+    std::vector<PaneId> before_panes;
+    f->panes().collect_panes(before_panes);
     if (!f->panes().close_others(pane_id)) return false;
     sync_frame_panes(f->id());
+    for (PaneId old_pid : before_panes) {
+        if (old_pid != pane_id) call_hook_safe("on-pane-close", {jhelp::make_id(old_pid)});
+    }
     f->set_focused_pane(pane_id);
     FrameId fid = f->id();
     WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
@@ -475,6 +483,7 @@ BufId App::create_buffer(BufType type, const std::string &title, bool is_interna
     else if (type == BufType::Text) buf->text_buffer = gtk_text_buffer_new(nullptr);
     buffers_.emplace(id, buf);
     buffer_order_.push_back(id);
+    call_hook_safe("on-buffer-create", {jhelp::make_id(id)});
     return id;
 }
 
@@ -504,6 +513,7 @@ BufId App::open_document_buffer(const std::string &path, std::string &err_out) {
 
     buffers_.emplace(id, buf);
     buffer_order_.push_back(id);
+    call_hook_safe("on-buffer-create", {jhelp::make_id(id)});
     if (!buf->doc->needs_password()) call_hook_safe("on-doc-open", {jhelp::make_id(id), jhelp::make_str(canon)});
     return id;
 }

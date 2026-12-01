@@ -1,5 +1,6 @@
 # runtime/plugins/discord.janet — Native Discord Rich Presence Integration
 (import hooks :prefix "")
+(import scope :prefix "")
 (import commands :prefix "")
 (import config :prefix "")
 (import ui :prefix "")
@@ -48,9 +49,14 @@ chap (when show-chap? (ui/find-active-chapter (doc/content/toc bid) page pages))
 (set discord/connected? true) (set discord/last-activity-key nil)
 (log-rpc :rpc "Discord Rich Presence connected") (discord/sync-now true)) (do (set discord/connected? false)
 (log-rpc :warn (string "Discord RPC connect failed: " (or err "socket unavailable")))))))))))))))
-(defn discord/schedule-sync [&opt delay-ms force] (when discord/timer
-(try (sys/timer/cancel discord/timer) ([_ _] nil)) (set discord/timer nil)) (set discord/timer
-(sys/timer/set (max 10 (or delay-ms 1500)) (fn [] (set discord/timer nil) (discord/sync-now force)))))
+(defn discord/schedule-sync [&opt delay-ms force]
+  (when discord/timer
+    (scope/unregister :global discord/timer)
+    (try (sys/timer/cancel discord/timer) ([_ _] nil))
+    (set discord/timer nil))
+  (set discord/timer
+       (scope/timer :global (max 10 (or delay-ms 1500))
+         (fn [] (set discord/timer nil) (discord/sync-now force)))))
 (defcmd discord/toggle "Toggle Discord Rich Presence on or off" []
 (def nxt (not (true? (get-opt :discord/rpc-enabled false)))) (set-opt :discord/rpc-enabled nxt)
 (if nxt (if (empty? (string/trim (string (or (get-opt :discord/client-id) ""))))
@@ -70,6 +76,7 @@ chap (when show-chap? (ui/find-active-chapter (doc/content/toc bid) page pages))
 (when (true? (get-opt :discord/rpc-enabled false)) (discord/schedule-sync 1500))))
 (hook/add :on-discord-opt-change :discord-opt (fn [_k _v] (discord/schedule-sync 150 true)))
 (hook/add :on-daemon-quit :discord-quit (fn [] (when discord/timer
+(scope/unregister :global discord/timer)
 (try (sys/timer/cancel discord/timer) ([_ _] nil)) (set discord/timer nil))
 (try (discord/activity/clear) ([_ _] nil)) (try (discord/session/disconnect) ([_ _] nil))
 (set discord/connected? false)))

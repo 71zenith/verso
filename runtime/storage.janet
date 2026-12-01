@@ -1,6 +1,7 @@
 # runtime/storage.janet — SQLite WAL Persistence, Bookmarks & Debounced Auto-Reload
 
 (import hooks :prefix "")
+(import scope :prefix "")
 (import commands :prefix "")
 (import config :prefix "")
 (import util :prefix "")
@@ -233,11 +234,14 @@
 
 (defn- schedule-debounced-reload [buf-id]
   (when-let [old (get storage/reload-timers buf-id)]
-    (sys/timer/cancel old) (put storage/reload-timers buf-id nil))
+    (scope/unregister buf-id old)
+    (try (sys/timer/cancel old) ([_ _] nil))
+    (put storage/reload-timers buf-id nil))
   (when (true? (get-opt :file/auto-reload true))
     (def delay-ms (max 50 (or (get-opt :file/auto-reload-debounce-ms) 300)))
+    (def sid (scope/ensure :buffer buf-id :global))
     (put storage/reload-timers buf-id
-         (sys/timer/set delay-ms
+         (scope/timer sid delay-ms
            (fn []
              (put storage/reload-timers buf-id nil)
              (storage/reload-buffer buf-id))))))
@@ -245,6 +249,7 @@
 (def storage/pending-page-saves @{})
 (defn- cancel-pending-page-save [buf-id]
   (when-let [tid (get storage/pending-page-saves buf-id)]
+    (scope/unregister buf-id tid)
     (try (sys/timer/cancel tid) ([_ _] nil))
     (put storage/pending-page-saves buf-id nil)))
 
@@ -261,7 +266,8 @@
       (doc/view/fit buf-id fmode)
       (theme/apply-to-buffer buf-id))
     (try
-      (let [wid (fs/watch/set path
+      (let [sid (scope/ensure :buffer buf-id :global)
+            wid (scope/watch sid path
                   (fn [_p ev]
                     (when (or (= ev :changed) (= ev :created) (= ev :renamed))
                       (schedule-debounced-reload buf-id))))]
@@ -272,8 +278,9 @@
 (hook/add :on-page-turn :storage-page-save
   (fn [buf-id _page]
     (cancel-pending-page-save buf-id)
+    (def sid (scope/ensure :buffer buf-id :global))
     (put storage/pending-page-saves buf-id
-         (sys/timer/set 300
+         (scope/timer sid 300
            (fn []
              (put storage/pending-page-saves buf-id nil)
              (when (doc/state/info buf-id) (storage/save-session buf-id))))))
@@ -285,9 +292,11 @@
     (storage/save-session buf-id)
     (put storage/doc-hashes buf-id nil)
     (when-let [tid (get storage/reload-timers buf-id)]
-      (sys/timer/cancel tid)
+      (scope/unregister buf-id tid)
+      (try (sys/timer/cancel tid) ([_ _] nil))
       (put storage/reload-timers buf-id nil))
     (when-let [wid (get storage/file-watches buf-id)]
-      (fs/watch/cancel wid)
+      (scope/unregister buf-id wid)
+      (try (fs/watch/cancel wid) ([_ _] nil))
       (put storage/file-watches buf-id nil)))
   {:priority 80})

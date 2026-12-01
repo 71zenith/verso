@@ -2,8 +2,9 @@
 
 (import context :prefix "")
 (import hooks :prefix "")
-(import errors :prefix "")
 (import vars :prefix "")
+(import errors :prefix "")
+(import scope :prefix "")
 (import log :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
@@ -103,7 +104,7 @@
     # combined query, but COUNT(*) on a large dictionary table still costs
     # I/O. The bounded one-shot timer keeps startup non-blocking; no dead
     # sys/job/spawn is involved.
-    (sys/timer/set 800
+    (scope/timer :global 800
       (fn []
         (yomitan/preload)
         (yomitan/ensure-default-dicts false))))
@@ -130,14 +131,15 @@
           (eprintf "verso: ignoring invalid user config %s: %v\n" user-init err)))
       (do
         (try
-          (fs/watch/set user-init
+          (scope/watch :global user-init
             (fn [_p ev]
               (when (or (= ev :changed) (= ev :created) (= ev :renamed))
                 (when user-init-reload-timer
+                  (scope/unregister :global user-init-reload-timer)
                   (sys/timer/cancel user-init-reload-timer)
                   (set user-init-reload-timer nil))
                 (set user-init-reload-timer
-                  (sys/timer/set 180
+                  (scope/timer :global 180
                     (fn []
                       (set user-init-reload-timer nil)
                       (config/reload)))))))

@@ -67,13 +67,23 @@
     :frame vars/frame
     nil))
 
+(hook/add :on-scope-close :vars-drop-scope
+  (fn [kind id]
+    (case kind
+      :buffer (put vars/buffer id nil)
+      :pane (put vars/pane id nil)
+      :frame (put vars/frame id nil)))
+  {:priority 25})
+
+# Run after `:scope-close-buffer` (priority 90) so scope `on-close` and resource
+# release callbacks still see buffer-local vars before teardown completes.
 (hook/add :on-buf-close :vars-drop-buffer
   (fn [bid] (put vars/buffer bid nil))
-  {:priority 25})
+  {:priority 95})
 
 (hook/add :on-doc-close :vars-drop-doc
   (fn [bid _path] (put vars/buffer bid nil))
-  {:priority 25})
+  {:priority 95})
 
 (defn var/define
   "Register variable NAME with default VALUE and optional OPTS ({:doc :type :scope-set :session}).

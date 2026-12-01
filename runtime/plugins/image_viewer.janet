@@ -2,6 +2,7 @@
 # Two buffers: gallery is :grid (native list_store + async thumbnails), viewer
 # is :canvas. All policy (order, counts, strings, cache, keys) lives in Janet.
 (import hooks :prefix "")
+(import scope :prefix "")
 (import commands :prefix "")
 (import config :prefix "")
 (import modes :prefix "")
@@ -132,11 +133,22 @@
     (mode/enable image-viewer/gallery-bid :gallery-mode)
     # Register the two-stage CARET handlers with the freshly created buffer so
     # 'v' (bound to selection/caret-toggle) can stage CARET on the first press.
-    (image/gallery-caret-register))
+    (image/gallery-caret-register)
+    (let [bid image-viewer/gallery-bid]
+      (scope/on-close (scope/ensure :buffer bid :global)
+                      (fn [_] (selection/clear :gallery bid) (set image-viewer/gallery-bid nil))
+                      40)))
   image-viewer/gallery-bid)
 (defn- image-viewer/ensure-image [] (unless (util/buf-alive? image-viewer/image-bid)
     (set image-viewer/image-bid (buf/lifecycle/create :canvas {:title "*Image*" :internal true}))
-    (image/image-caret-register))
+    (image/image-caret-register)
+    (let [iid image-viewer/image-bid]
+      (scope/on-close (scope/ensure :buffer iid :global)
+                      (fn [_]
+                        (image-viewer/reset-cache)
+                        (selection/clear :image iid)
+                        (set image-viewer/image-bid nil))
+                      40)))
   image-viewer/image-bid)
 # ---- render -----------------------------------------------------------------
 (defn image-viewer/draw [&opt bid] (def target (or bid image-viewer/image-bid))

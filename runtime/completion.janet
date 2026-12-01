@@ -1,6 +1,7 @@
 # runtime/completion.janet — Completion Picker, Out-of-Order Matching & Debounced Chapter-Grouped Search
 
 (import hooks :prefix "")
+(import scope :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
 (import config :prefix "")
@@ -14,6 +15,7 @@
 
 (def completion/search-state @{})
 (var completion/search-timer nil)
+(var completion/search-timer-scope nil)
 (defn- cur-buf []
   (when-let [fid (frame/window/current)
              pid (frame/focus/pane fid)]
@@ -323,7 +325,12 @@
   (when-let [bid (cur-buf)] (completion/clear-search-quiet bid)))
 
 (defn- cancel-search-timer []
-  (when completion/search-timer (sys/timer/cancel completion/search-timer) (set completion/search-timer nil)))
+  (when completion/search-timer
+    (when completion/search-timer-scope
+      (scope/unregister completion/search-timer-scope completion/search-timer))
+    (try (sys/timer/cancel completion/search-timer) ([_ _] nil))
+    (set completion/search-timer nil)
+    (set completion/search-timer-scope nil)))
 (defcmd completion/open-search "Live debounced chapter-grouped search with preview" []
   (prompt :done
     (def bid (cur-buf))
@@ -353,11 +360,14 @@
                         (hook/run :on-header-refresh))
                       (let [delay-ms (max 0 (or (get-opt :search/debounce-ms) 200))
                             opts @{:case-mode (keyword (get-opt :search/case-mode :smart))
-                                   :regex (true? (get-opt :search/regex))}]
+                                   :regex (true? (get-opt :search/regex))}
+                            sid (scope/ensure :buffer bid :global)]
+                        (set completion/search-timer-scope sid)
                         (set completion/search-timer
-                             (sys/timer/set delay-ms
+                             (scope/timer sid delay-ms
                                (fn []
                                  (set completion/search-timer nil)
+                                 (set completion/search-timer-scope nil)
                                  (doc/search/run bid query opts
                                    (fn [hits]
                                      (when (= my-seq seq-id)

@@ -14,6 +14,7 @@
 
 (import context :prefix "")
 (import hooks :prefix "")
+(import scope :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
 (import overlay :prefix "")
@@ -21,6 +22,7 @@
 (var input/key-count-str "")
 (var input/pending-prefix-keys @[])
 (var input/key-hints-timer nil)
+(var input/key-hints-scope nil)
 # Context that *started* the pending count/prefix. See sync-key-state-ctx.
 (var input/state-ctx-id nil)
 (defn- truthy [v] (not (or (nil? v) (false? v))))
@@ -41,8 +43,10 @@
 
 (defn- cancel-key-hints []
   (when input/key-hints-timer
-    (sys/timer/cancel input/key-hints-timer)
-    (set input/key-hints-timer nil))
+    (when input/key-hints-scope (scope/unregister input/key-hints-scope input/key-hints-timer))
+    (try (sys/timer/cancel input/key-hints-timer) ([_ _] nil))
+    (set input/key-hints-timer nil)
+    (set input/key-hints-scope nil))
   (when (and (overlay/state/open?) (= :key-hints (get (overlay/state/get) :mode))) (overlay/session/close)))
 
 (defn- reset-key-state []
@@ -257,11 +261,14 @@
         (def snap-path @[;path])
         # One-shot timer: a 0ms delay is honoured without a busy loop (it fires
         # on the next event-loop tick); the floor only rejects negative values.
-        (set input/key-hints-timer
-             (sys/timer/set (max 0 modes/key-hints-delay-ms)
-                            (fn []
-                              (set input/key-hints-timer nil)
-                              (show-key-hints ctx snap-path))))
+        (let [sid (scope/current)]
+          (set input/key-hints-scope sid)
+          (set input/key-hints-timer
+               (scope/timer sid (max 0 modes/key-hints-delay-ms)
+                 (fn []
+                   (set input/key-hints-timer nil)
+                   (set input/key-hints-scope nil)
+                   (show-key-hints ctx snap-path)))))
         (input/result true))
       :else
       (let [has-count? (> (length input/key-count-str) 0)

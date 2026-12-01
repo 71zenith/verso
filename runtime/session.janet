@@ -1,6 +1,7 @@
 # runtime/session.janet — Workspace Session Persistence (Frames, Splits, Docs & View State)
 
 (import hooks :prefix "")
+(import scope :prefix "")
 (import vars :prefix "")
 (import commands :prefix "")
 (import config :prefix "")
@@ -167,12 +168,16 @@
 
 (defn session/schedule-save []
   (unless session/restoring
-    (when session/save-timer (sys/timer/cancel session/save-timer) (set session/save-timer nil))
+    (when session/save-timer
+      (scope/unregister :global session/save-timer)
+      (try (sys/timer/cancel session/save-timer) ([_ _] nil))
+      (set session/save-timer nil))
     (def ms (max 250 (or (get-opt :session/save-debounce-ms) 1500)))
     (set session/save-timer
-         (sys/timer/set ms (fn []
-                         (set session/save-timer nil)
-                         (session/save true))))))
+         (scope/timer :global ms
+           (fn []
+             (set session/save-timer nil)
+             (session/save true))))))
 
 (hook/add :on-page-turn :session-debounce (fn [_ _] (session/schedule-save)) {:priority 95})
 (hook/add :on-doc-open :session-debounce (fn [_ _] (session/schedule-save)) {:priority 95})
@@ -181,7 +186,8 @@
 (hook/add :on-daemon-quit :session-flush
   (fn []
     (when session/save-timer
-      (sys/timer/cancel session/save-timer)
+      (scope/unregister :global session/save-timer)
+      (try (sys/timer/cancel session/save-timer) ([_ _] nil))
       (set session/save-timer nil))
     (session/save true))
   {:priority 10})

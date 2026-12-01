@@ -1,5 +1,6 @@
 # runtime/plugins/tts.janet — Offline Bake-and-Play Multi-Voice TTS Read-Along & Mini Player
 (import hooks :prefix "")
+(import scope :prefix "")
 (import commands :prefix "")
 (import modes :prefix "")
 (import config :prefix "")
@@ -181,12 +182,23 @@ start-page end-page audio-path dur-ms engine now]) (db/sql/exec
 (put tts/state :last-ops @[]) (overlay/layer/draw bid :tts @[])))) (def now (os/clock))
 (when (or bar-dirty? (>= (- now (tts/state :last-bar-sync)) 0.20))
 (put tts/state :last-bar-sync now) (sync-audio-bar-frames)))
-(defn- cancel-tick-timer [] (when-let [tid (tts/state :tick-timer)]
-(try (sys/timer/cancel tid) ([_ _] nil)) (put tts/state :tick-timer nil)))
+(defn- cancel-tick-timer []
+  (when-let [tid (tts/state :tick-timer)]
+    (scope/unregister :global tid)
+    (try (sys/timer/cancel tid) ([_ _] nil))
+    (put tts/state :tick-timer nil)))
 (var schedule-tick-timer nil)
-(set schedule-tick-timer (fn [] (cancel-tick-timer) (when (= (tts/state :status) :playing)
-(put tts/state :tick-timer (sys/timer/set 30 (fn [] (put tts/state :tick-timer nil)
-(when (= (tts/state :status) :playing) (tts/sync-highlight false) (schedule-tick-timer))))))))
+(set schedule-tick-timer
+  (fn []
+    (cancel-tick-timer)
+    (when (= (tts/state :status) :playing)
+      (put tts/state :tick-timer
+           (scope/timer :global 30
+             (fn []
+               (put tts/state :tick-timer nil)
+               (when (= (tts/state :status) :playing)
+                 (tts/sync-highlight false)
+                 (schedule-tick-timer))))))))
 (defn- resolve-start-ms-for-buf [bid dh ch-row] (def cidx (ch-row :chapter_idx))
 (def cstate (dyn :verso/caret-state)) (def sstate (dyn :verso/selection-state))
 (var target-page nil) (var target-bbox nil) (var fallback-ms nil) (cond
@@ -365,13 +377,16 @@ tp (get ev :type)] (cond (= tp "progress") (let [f (min 1.0 (max 0.0 (or (get ev
 (def m (or (get ev :msg) "TTS bake error")) (log/append :error (string "[TTS] " m))
 (ui/notification/send :error (string "TTS bake failed: " m) {:timeout-ms 4000})))) ([err _fib]
 (log/append :warn (string "[TTS] Unparsed baker output: " trimmed " (" err ")"))))))
-:on-done (fn [exit-code stderr-str] (put tts/state :bake-proc-id nil)
+:on-done (fn [exit-code stderr-str]
+          (when-let [old (tts/state :bake-proc-id)] (scope/unregister :global old))
+          (put tts/state :bake-proc-id nil)
 (tts/bake-progress-colors false) (ui/refresh-chrome)
 (when (and (not= exit-code 0) (not err-emitted)) (def tail (let [t (string/trim (or stderr-str ""))]
 (if (> (length t) 220) (string/slice t (- (length t) 220)) t)))
 (log/append :error (string "[TTS] Baker exited " exit-code ": " tail))
 (ui/notification/send :error (string "TTS baker failed (exit " exit-code ")") {:timeout-ms 3500}))
 (when on-complete (on-complete (and (= exit-code 0) done-emitted) stderr-str)))}))
+(scope/register :global :proc pid (fn [p] (try (proc/process/kill p) ([_ _] nil))))
 (put tts/state :bake-proc-id pid) pid)))
 (defcmd tts/bake-chapter "Bake current chapter audio & word alignment asynchronously" []
 (when-let [bid (cur-buf)] (if (not= (buf/state/type bid) :document)
@@ -434,7 +449,7 @@ baked-set @{}] (each r baked-rows (put baked-set (math/round (r :chapter_idx)) t
 @{:id "unlock" :title "Unlock voice" :sub (if (c :locked) "locked" "unlocked")}])
 (overlay/session/open {:mode :picker :preset :default :placeholder (string "Edit " speaker)
 :items actions :on-select (fn [sel] (def act (if (string? sel) sel (get sel :id))) (cond
-(= act "voice") (sys/timer/set 10 (fn [] (open-voice-assign-overlay dh speaker (c :voice_id))))
+(= act "voice") (scope/timer (scope/current) 10 (fn [] (open-voice-assign-overlay dh speaker (c :voice_id))))
 (= act "speed") (tts/cast-prompt (string "Speed for " speaker) (fn [v] (try
 (when-let [n (scan-number v)] (do (def s (max 0.5 (min 3.0 n)))
 (db/sql/exec "UPDATE tts_cast SET speed = ?, locked = 1 WHERE doc_hash = ? AND speaker = ?" @[s dh speaker])
@@ -465,7 +480,7 @@ baked-set @{}] (each r baked-rows (put baked-set (math/round (r :chapter_idx)) t
 :on-change (tts/rank-on-change "tts-cast" items (fn [r _q]
 (string (length r) " / " (length items)))) :on-select (fn [sel]
 (when-let [c (get sel :cast)] (completion/record-usage "tts-cast" (c :speaker))
-(sys/timer/set 10 (fn [] (tts/cast-actions dh c)))))})))))))
+(scope/timer (scope/current) 10 (fn [] (tts/cast-actions dh c)))))})))))))
 (defcmd tts/chapter-picker "Jump to and play a baked chapter (SPC a j)" [] (when-let [bid (cur-buf)]
 (if (not= (buf/state/type bid) :document)
 (ui/notification/send :info "Open a document first" {:timeout-ms 1400})
@@ -509,11 +524,12 @@ nil) (if (tts/state :bake-proc-id)
 (def argv (array/concat (tts/baker-base-argv) args)) (def pid (proc/lines/spawn argv
 {:on-line (fn [line] (def trimmed (string/trim line)) (unless (empty? trimmed)
 (log/append :info (string "[TTS] " trimmed)))) :on-done (fn [exit-code stderr-str]
+(when-let [old (tts/state :bake-proc-id)] (scope/unregister :global old))
 (put tts/state :bake-proc-id nil) (tts/bake-progress-colors false) (ui/refresh-chrome)
 (when (not= exit-code 0) (def tail (string/trim (or stderr-str "")))
 (log/append :error (string "[TTS] Baker exited " exit-code ": " tail))
 (ui/notification/send :error (string "TTS baker failed (exit " exit-code ")") {:timeout-ms 3500}))
-(when on-done (on-done exit-code)))})) (put tts/state :bake-proc-id pid) pid))))
+(when on-done (on-done exit-code)))})) (scope/register :global :proc pid (fn [p] (try (proc/process/kill p) ([_ _] nil)))) (put tts/state :bake-proc-id pid) pid))))
 (defcmd tts/rebake "Force rebake the current chapter with the baker CLI" []
 (when-let [path (tts/doc-file-path)]
 (def argv @["rebake" path "--chapters" (string (or (tts/current-chapter-idx) 0))])
@@ -582,6 +598,12 @@ cur-right (or (get segs :right) "")] (if (true? (get segs :markup true))
 mk (string "<span foreground=\"" (util/pango-escape scol) "\">" (util/pango-escape raw-seg) "</span>")]
 (put segs :right (if (empty? cur-right) mk (string mk sep cur-right))))
 (put segs :right (if (empty? cur-right) raw-seg (string raw-seg " · " cur-right)))) segs) segs)))
-(hook/add :on-daemon-quit :tts-cleanup (fn [] (cancel-tick-timer) (audio/playback/stop)
-(when-let [pid (tts/state :bake-proc-id)] (proc/process/kill pid)
-(put tts/state :bake-proc-id nil))) {:priority 20})
+(defn- tts/cleanup-all []
+  (cancel-tick-timer)
+  (try (audio/playback/stop) ([_ _] nil))
+  (when-let [pid (tts/state :bake-proc-id)]
+    (scope/unregister :global pid)
+    (try (proc/process/kill pid) ([_ _] nil))
+    (put tts/state :bake-proc-id nil)))
+(scope/on-close :global (fn [_] (tts/cleanup-all)) 25)
+(hook/add :on-daemon-quit :tts-cleanup (fn [] (tts/cleanup-all)) {:priority 20})
