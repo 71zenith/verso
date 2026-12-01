@@ -188,5 +188,81 @@ check "one-argument :on-enable and :on-disable callbacks keep working (custom an
     (assert (true? (mode/disable dbid :dialogue-highlight-mode)))
     (not (mode/active? dbid :dialogue-highlight-mode))))"
 
+# ---------- M2-T2: Inheritance and derived modes ----------
+
+check "derived mode inherits parent slots, local vars, keymap, priority, and mode/parents chain" "(do
+  (def trace @[])
+  (defvar test/drv-var-a :global-a \"drv a\" {:type :keyword})
+  (defvar test/drv-var-b :global-b \"drv b\" {:type :keyword})
+  (defmode :test/drv-base
+    {:doc \"Base mode\"
+     :priority 350
+     :slots @{:rtl false :spread :single :zoom 1.0}
+     :local-vars @{\"test/drv-var-a\" :base-a \"test/drv-var-b\" :base-b}
+     :keymap @{\"a\" (fn [_ _] (array/push trace :base-a) true)
+               \"b\" (fn [_ _] (array/push trace :base-b) true)
+               \"g\" @{\"g\" (fn [_ _] (array/push trace :base-gg) true)
+                     \"x\" (fn [_ _] (array/push trace :base-gx) true)
+                     :_label \"+goto\"}}
+     :on-enable (fn [_bid inst] (put inst :base-enabled true))})
+  (define-derived-mode :test/drv-mid :test/drv-base \"Middle mode\"
+    {:slots @{:rtl true}
+     :local-vars @{\"test/drv-var-b\" :mid-b}
+     :keymap @{\"b\" (fn [_ _] (array/push trace :mid-b) true)
+               \"g\" @{\"x\" (fn [_ _] (array/push trace :mid-gx) true)}}})
+  (define-derived-mode :test/drv-leaf :test/drv-mid \"Leaf mode\"
+    {:slots @{:spread :double :leaf-only 42}
+     :modeline \"LEAF\"}
+    (parent)
+    (put inst :leaf-body-ran true))
+  (defer (do
+           (mode/disable $B1 :test/drv-leaf)
+           (put modes/registry :test/drv-leaf nil)
+           (put modes/registry :test/drv-mid nil)
+           (put modes/registry :test/drv-base nil))
+    (assert (deep= (mode/parents :test/drv-base) @[]))
+    (assert (deep= (mode/parents :test/drv-mid) @[:test/drv-base]))
+    (assert (deep= (mode/parents :test/drv-leaf) @[:test/drv-mid :test/drv-base]))
+    (assert (= (mode/priority :test/drv-leaf) 350))
+    (mode/enable $B1 :test/drv-leaf)
+    # Parent slots visible; child overrides win
+    (assert (true? (mode/slot $B1 :test/drv-leaf :rtl)))
+    (assert (= (mode/slot $B1 :test/drv-leaf :spread) :double))
+    (assert (= (mode/slot $B1 :test/drv-leaf :zoom) 1.0))
+    (assert (= (mode/slot $B1 :test/drv-leaf :leaf-only) 42))
+    # Body ran as :on-enable and (parent) invoked parent's :on-enable
+    (assert (true? (mode/slot $B1 :test/drv-leaf :base-enabled)))
+    (assert (true? (mode/slot $B1 :test/drv-leaf :leaf-body-ran)))
+    # Local vars inherited & child override wins
+    (assert (= (context/with-buffer $B1 (var/get 'test/drv-var-a)) :base-a))
+    (assert (= (context/with-buffer $B1 (var/get 'test/drv-var-b)) :mid-b))
+    # Parent keymap bindings (including nested prefix) visible; child overrides win
+    (assert (true? ((input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"a\" :capture? true}) :consumed)))
+    (assert (true? ((input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"b\" :capture? true}) :consumed)))
+    (assert (true? ((input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"g\" :capture? true}) :consumed)))
+    (assert (true? ((input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"g\" :capture? true}) :consumed)))
+    (assert (true? ((input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"g\" :capture? true}) :consumed)))
+    (assert (true? ((input/handle {:frame $FID :pane $P1 :buf $B1 :view :text :key \"x\" :capture? true}) :consumed)))
+    (deep= trace @[:base-a :mid-b :base-gg :mid-gx])))"
+
+check "derived mode hook rule: inherit unoverridden hooks, replace same-named hooks, override priority" "(do
+  (def hook-trace @[])
+  (defmode :test/hk-parent
+    {:priority 310
+     :hooks @{:on-page-turn (fn [_bid pg] (array/push hook-trace [:parent-page pg]))
+              :on-buf-switch (fn [_bid] (array/push hook-trace :parent-switch))}})
+  (define-derived-mode :test/hk-child :test/hk-parent \"Derived hook override\"
+    {:priority 450
+     :hooks @{:on-page-turn (fn [_bid pg] (array/push hook-trace [:child-page pg]))}})
+  (defer (do
+           (mode/disable $B1 :test/hk-child)
+           (put modes/registry :test/hk-child nil)
+           (put modes/registry :test/hk-parent nil))
+    (assert (= (mode/priority :test/hk-child) 450))
+    (mode/enable $B1 :test/hk-child)
+    (hook/run :on-page-turn $B1 9)
+    (hook/run :on-buf-switch $B1)
+    (deep= hook-trace @[[:child-page 9] :parent-switch])))"
+
 assert_alive "final"
 exit "$FAILED"

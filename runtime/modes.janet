@@ -65,16 +65,55 @@
       (put out k (if deep? (clone-slot-val val) val))))
   out)
 
-(defn- mode-lineage [mode-kw]
-  (def chain @[])
-  (def seen @{})
-  (var cur (keyword mode-kw))
+(defn mode/parents
+  "Return the parent chain @[:parent :grandparent ...] for MODE-KW (cycle-guarded)."
+  [mode-kw]
+  (def out @[])
+  (def start (keyword mode-kw))
+  (def seen @{start true})
+  (var cur (when-let [sp (get modes/registry start)
+                      p (get sp :parent)]
+             (keyword p)))
   (while (and cur (not (get seen cur)))
     (put seen cur true)
-    (array/push chain cur)
-    (def sp (get modes/registry cur))
-    (set cur (when-let [p (when sp (get sp :parent))] (keyword p))))
-  (reverse chain))
+    (array/push out cur)
+    (set cur (when-let [sp (get modes/registry cur)
+                        p (get sp :parent)]
+               (keyword p))))
+  out)
+
+(defn- mode-lineage [mode-kw]
+  (def mkw (keyword mode-kw))
+  @[;(reverse (mode/parents mkw)) mkw])
+
+(defn- merge-keymaps
+  "Recursively merge OVERRIDE keymap on top of BASE keymap into a fresh mutable table.
+   Child bindings (including nested prefix submaps) win without mutating either input."
+  [base override]
+  (def out @{})
+  (when (or (table? base) (struct? base))
+    (eachp [k v] base
+      (put out k (if (or (table? v) (struct? v))
+                   (merge-keymaps v nil)
+                   v))))
+  (when (or (table? override) (struct? override))
+    (eachp [k v] override
+      (def prev (get out k))
+      (if (and (or (table? prev) (struct? prev))
+               (or (table? v) (struct? v)))
+        (put out k (merge-keymaps prev v))
+        (put out k (if (or (table? v) (struct? v))
+                     (merge-keymaps v nil)
+                     v)))))
+  out)
+
+(defn- find-lineage-prop [lineage key]
+  (var found nil)
+  (each mkw lineage
+    (when-let [sp (get modes/registry mkw)
+               v (get sp key)]
+      (set found v)))
+  found)
 
 (defn- collect-lineage-slots [lineage]
   (def inst @{})
@@ -198,6 +237,81 @@
   "Define a composable mode with :keymap, :on-enable, :on-disable, :modeline."
   [name spec]
   ~(modes/register ,name ,spec))
+
+(defn modes/call-parent-on-enable
+  "Invoke PARENT-KW's `:on-enable` callback (if any) on buffer BID and instance INST."
+  [parent-kw bid inst]
+  (when-let [pk (when parent-kw (keyword parent-kw))
+             psp (get modes/registry pk)
+             on-en (get psp :on-enable)]
+    (invoke-mode-cb on-en bid inst)))
+
+(defn modes/register-derived
+  "Register derived mode NAME inheriting from PARENT-KW with DOC, SPEC, and optional BODY-ON-ENABLE.
+   Merges `:slots`, `:local-vars`, `:hooks`, and `:keymap` across the parent chain (child wins).
+   Hook inheritance rule: parent hooks are inherited only when the child does not define a hook
+   with the same name."
+  [name parent-kw doc spec &opt body-on-enable]
+  (def mkw (keyword name))
+  (def pk (when parent-kw (keyword parent-kw)))
+  (def sp (or spec @{}))
+  (def psp (when pk (get modes/registry pk)))
+  (def lineage (if psp (mode-lineage pk) @[]))
+  (def merged-slots (collect-lineage-slots lineage))
+  (when-let [cslots (get sp :slots)]
+    (when (or (table? cslots) (struct? cslots))
+      (eachp [k v] cslots (put merged-slots k (clone-slot-val v)))))
+  (def merged-lvars (collect-lineage-table lineage :local-vars))
+  (when-let [clvars (get sp :local-vars)]
+    (when (or (table? clvars) (struct? clvars))
+      (eachp [k v] clvars (put merged-lvars k v))))
+  # Hook inheritance rule: parent hooks are inherited only when the child does not
+  # define a hook with the same name.
+  (def merged-hooks (collect-lineage-table lineage :hooks))
+  (when-let [chooks (get sp :hooks)]
+    (when (or (table? chooks) (struct? chooks))
+      (eachp [k v] chooks (put merged-hooks k v))))
+  (var merged-km @{})
+  (each anc lineage
+    (when-let [asp (get modes/registry anc)]
+      (set merged-km (merge-keymaps merged-km (get asp :keymap)))))
+  (set merged-km (merge-keymaps merged-km (get sp :keymap)))
+  (def merged-prio
+    (if (number? (get sp :priority))
+      (get sp :priority)
+      (when pk (mode/priority pk))))
+  (def resolved-on-en (or body-on-enable (get sp :on-enable) (find-lineage-prop lineage :on-enable)))
+  (def resolved-on-dis (or (get sp :on-disable) (find-lineage-prop lineage :on-disable)))
+  (def resolved-ser (or (get sp :serialize) (find-lineage-prop lineage :serialize)))
+  (def resolved-rest (or (get sp :restore) (find-lineage-prop lineage :restore)))
+  (def resolved-pred (or (get sp :predicate) (find-lineage-prop lineage :predicate)))
+  (modes/register mkw
+                  @{:parent pk
+                    :doc (or doc (get sp :doc) (when psp (get psp :doc)) "")
+                    :priority merged-prio
+                    :slots merged-slots
+                    :local-vars merged-lvars
+                    :hooks merged-hooks
+                    :keymap merged-km
+                    :modeline (or (get sp :modeline) (string mkw))
+                    :on-enable resolved-on-en
+                    :on-disable resolved-on-dis
+                    :serialize resolved-ser
+                    :restore resolved-rest
+                    :predicate resolved-pred}))
+
+(defmacro define-derived-mode
+  "Define derived mode NAME from PARENT with DOC, optional SPEC, and optional BODY as `:on-enable`."
+  [name parent-expr doc &opt spec & body]
+  (with-syms [$p]
+    ~(let [,$p ,parent-expr]
+       (modes/register-derived ,name ,$p ,doc ,spec
+         ,(when (> (length body) 0)
+            ~(fn [bid inst]
+               (def parent
+                 (fn [&opt b i]
+                   (modes/call-parent-on-enable ,$p (or b bid) (or i inst))))
+               ,;body))))))
 
 (defn mode/list [buf-id] (or (get modes/buffer-modes buf-id) @[]))
 (defn mode/active? [buf-id mode-kw]
