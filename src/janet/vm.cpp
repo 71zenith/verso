@@ -2,8 +2,10 @@
 #include "janet/helpers.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 namespace lr {
 
@@ -20,6 +22,9 @@ bool JanetVm::init() {
     }
     env_ = janet_core_env(nullptr);
     env_root_.reset(janet_wrap_table(env_));
+    main_thread_id_ = std::this_thread::get_id();
+    hook_dispatch_count_.store(0, std::memory_order_relaxed);
+    in_hook_error_ = false;
     initialized_ = true;
 
     const char *helper_src =
@@ -39,9 +44,11 @@ bool JanetVm::init() {
 void JanetVm::shutdown() {
     if (!initialized_) return;
     error_sink_ = nullptr;
+    in_hook_error_ = false;
     format_error_fn_.reset();
     env_root_.reset();
     env_ = nullptr;
+    main_thread_id_ = {};
     janet_deinit();
     initialized_ = false;
 }
@@ -106,6 +113,87 @@ bool JanetVm::call_global(const char *name, int32_t argc, const Janet *argv,
         return false;
     }
     return pcall(janet_unwrap_function(binding), argc, argv, out, err_out);
+}
+
+bool JanetVm::call_hook_global(const char *name, int argc, const Janet *argv) {
+    if (!is_ready() || !is_main_thread() || !name || !*name || argc < 0) {
+        return false;
+    }
+    if (argc > 0 && !argv) {
+        return false;
+    }
+    const char *event_name = (name[0] == ':') ? (name + 1) : name;
+    if (!*event_name) {
+        return false;
+    }
+
+    Janet binding = janet_wrap_nil();
+    if (janet_resolve(env_, janet_csymbol("hook/run"), &binding) == JANET_BINDING_NONE ||
+        !janet_checktype(binding, JANET_FUNCTION)) {
+        return false;
+    }
+
+    hook_dispatch_count_.fetch_add(1, std::memory_order_relaxed);
+
+    Janet stack_buf[16];
+    std::vector<Janet> heap_buf;
+    Janet *full = stack_buf;
+    const int total = argc + 1;
+    if (total > 16) {
+        heap_buf.resize(static_cast<size_t>(total));
+        full = heap_buf.data();
+    }
+    full[0] = janet_ckeywordv(event_name);
+    for (int i = 0; i < argc; ++i) {
+        full[i + 1] = argv[i];
+    }
+
+    const bool is_on_error = (std::strcmp(event_name, "on-error") == 0);
+    auto emit_hook_failure = [&](const std::string &failure_msg) {
+        std::fprintf(stderr, "verso [hook %s]: %s\n", event_name, failure_msg.c_str());
+        if (is_on_error || in_hook_error_) {
+            return;
+        }
+        struct HookErrGuard {
+            bool &flag;
+            explicit HookErrGuard(bool &f) : flag(f) { flag = true; }
+            ~HookErrGuard() { flag = false; }
+        } err_guard(in_hook_error_);
+        if (error_sink_) {
+            error_sink_(failure_msg);
+        } else {
+            JanetTable *et = janet_table(3);
+            janet_table_put(et, janet_ckeywordv("source"), janet_ckeywordv("hook"));
+            Janet where_s = janet_cstringv(event_name);
+            Janet msg_s = janet_stringv(
+                reinterpret_cast<const uint8_t *>(failure_msg.data()),
+                static_cast<int32_t>(failure_msg.size()));
+            janet_table_put(et, janet_ckeywordv("where"), where_s);
+            janet_table_put(et, janet_ckeywordv("error"), msg_s);
+            Janet err_val = janet_wrap_table(et);
+            call_hook_global("on-error", 1, &err_val);
+        }
+    };
+
+    try {
+        Janet ret = janet_wrap_nil();
+        JanetFiber *fiber = nullptr;
+        JanetSignal sig = janet_pcall(janet_unwrap_function(binding),
+                                      static_cast<int32_t>(total), full, &ret, &fiber);
+        if (sig != JANET_SIGNAL_OK && sig != JANET_SIGNAL_EVENT) {
+            std::string failure_msg = format_fiber_error(fiber, ret);
+            if (failure_msg.empty()) failure_msg = format_value(ret);
+            emit_hook_failure(failure_msg);
+            return false;
+        }
+        return true;
+    } catch (const std::exception &e) {
+        emit_hook_failure(e.what());
+        return false;
+    } catch (...) {
+        emit_hook_failure("unknown C++ exception");
+        return false;
+    }
 }
 
 bool JanetVm::eval_string(const std::string &code, const std::string &source_name, Janet *out, std::string *err_out, bool report) {

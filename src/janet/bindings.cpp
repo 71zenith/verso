@@ -1954,6 +1954,35 @@ extern "C" Janet cfun_sim_pointer(int32_t argc, Janet *argv) { janet_fixarity(ar
     });
 }
 
+extern "C" Janet cfun_hook_dispatch_count(int32_t argc, Janet *argv) {
+    (void)argv;
+    janet_fixarity(argc, 0);
+    return janet_wrap_number(static_cast<double>(JanetVm::instance().hook_dispatch_count()));
+}
+
+extern "C" Janet cfun_test_hook_pre_init_ignored(int32_t argc, Janet *argv) {
+    (void)argv;
+    janet_fixarity(argc, 0);
+    return janet_wrap_boolean(App::instance().pre_init_hook_ignored() ? 1 : 0);
+}
+
+extern "C" Janet cfun_test_hook_fire(int32_t argc, Janet *argv) {
+    janet_arity(argc, 1, -1);
+    std::string name = jhelp::to_std_string(argv[0]);
+    if (name.empty()) janet_panic("test/hook/fire: hook name required");
+    return jhelp::safe_cfun([&]() -> Janet {
+        App::ScopedCallContext call_ctx(name.c_str());
+        bool ok = JanetVm::instance().call_hook_global(
+            name.c_str(), argc - 1, argc > 1 ? (argv + 1) : nullptr);
+        return janet_wrap_boolean(ok ? 1 : 0);
+    });
+}
+
+const JanetReg hook_cfuns[] = {
+    {"dispatch-count", cfun_hook_dispatch_count, "(hook/dispatch-count)"},
+    {nullptr, nullptr, nullptr},
+};
+
 const JanetReg frame_cfuns[] = {
     {"window/new", cfun_frame_new, "(frame/window/new &opt {:title str :width int :height int :buf buf-id})"},
     {"window/close", cfun_frame_close, "(frame/window/close frame-id)"},
@@ -1970,6 +1999,8 @@ const JanetReg frame_cfuns[] = {
 
 const JanetReg frame_test_cfuns[] = {
     {"frame/screenshot", cfun_frame_screenshot, "(test/frame/screenshot frame-id path) or (test/frame/screenshot path)"},
+    {"hook/pre-init-ignored?", cfun_test_hook_pre_init_ignored, "(test/hook/pre-init-ignored?)"},
+    {"hook/fire", cfun_test_hook_fire, "(test/hook/fire hook-name & args)"},
     {nullptr, nullptr, nullptr},
 };
 
@@ -2418,6 +2449,7 @@ void register_janet_bindings(JanetTable *env) {
     janet_cfuns_prefix(env, "completion", completion_cfuns); janet_cfuns_prefix(env, "editor", editor_cfuns);
     janet_cfuns_prefix(env, "input", input_cfuns); janet_cfuns_prefix(env, "sys", sys_cfuns);
     janet_cfuns_prefix(env, "db", db_cfuns); janet_cfuns_prefix(env, "ipc", daemon_cfuns);
+    janet_cfuns_prefix(env, "hook", hook_cfuns);
     if (std::getenv("VERSO_TEST_MODE")) { janet_cfuns_prefix(env, "test", frame_test_cfuns);
         janet_cfuns_prefix(env, "test", sim_cfuns);
     }

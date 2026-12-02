@@ -89,14 +89,8 @@ int bounded_bucket(double v, int lo, int hi) {
 }
 
 void call_janet_cmd(const char *cmd_name) {
-    auto &vm = JanetVm::instance();
-    if (!vm.env()) return;
-    Janet binding = janet_wrap_nil();
-    if (janet_resolve(vm.env(), janet_csymbol("commands/run"), &binding) != JANET_BINDING_NONE &&
-        janet_checktype(binding, JANET_FUNCTION)) {
-        Janet arg = jhelp::make_str(cmd_name);
-        vm.pcall(janet_unwrap_function(binding), 1, &arg);
-    }
+    if (!cmd_name || !*cmd_name || !JanetVm::instance().is_ready()) return;
+    call_vm_global("commands/run", nullptr, jhelp::make_str(cmd_name));
 }
 
 std::shared_ptr<BufferModel> get_buf(DocViewImpl *impl) {
@@ -193,15 +187,7 @@ void update_current_page_from_scroll(DocViewImpl *impl, const BufferModel *buf) 
         BufId bid = impl->buf_id;
         impl->last_reported_page = p;
         WorkerPool::post_main([bid, p]() {
-            auto &vm = JanetVm::instance();
-            if (!vm.env()) return;
-            Janet binding = janet_wrap_nil();
-            if (janet_resolve(vm.env(), janet_csymbol("hook/run"), &binding) != JANET_BINDING_NONE &&
-                janet_checktype(binding, JANET_FUNCTION)) {
-                Janet argv[3] = { janet_ckeywordv("on-page-turn"), jhelp::make_id(bid),
-                    janet_wrap_number(static_cast<double>(p)), };
-                vm.pcall(janet_unwrap_function(binding), 3, argv);
-            }
+            App::instance().fire_hook("on-page-turn", jhelp::make_id(bid), p);
         });
     }
 }
@@ -268,18 +254,12 @@ void apply_selection_range(DocViewImpl *impl, BufferModel *buf, int page, int s,
     buf->page_layers["selection"] = std::move(ops);
     App::instance().redraw_buffer_panes(buf->id);
 
-    if (fire_hook && !range.text.empty()) {
-        auto &vm = JanetVm::instance();
-        Janet binding = janet_wrap_nil();
-        if (vm.env() && janet_resolve(vm.env(), janet_csymbol("hook/run"), &binding) != JANET_BINDING_NONE &&
-            janet_checktype(binding, JANET_FUNCTION)) {
-            JanetTable *r = janet_table(2);
-            janet_table_put(r, janet_ckeywordv("start"), janet_wrap_number(s));
-            janet_table_put(r, janet_ckeywordv("end"), janet_wrap_number(e));
-            Janet argv[5] = { janet_ckeywordv("on-selection"), jhelp::make_id(impl->buf_id),
-                jhelp::make_str(range.text), janet_wrap_number(page), janet_wrap_table(r), };
-            vm.pcall(janet_unwrap_function(binding), 5, argv);
-        }
+    if (fire_hook && !range.text.empty() && JanetVm::instance().is_ready()) {
+        JanetTable *r = janet_table(2);
+        janet_table_put(r, janet_ckeywordv("start"), janet_wrap_number(s));
+        janet_table_put(r, janet_ckeywordv("end"), janet_wrap_number(e));
+        App::instance().fire_hook("on-selection", jhelp::make_id(impl->buf_id), range.text, page,
+                                  janet_wrap_table(r));
     }
 }
 
@@ -682,13 +662,7 @@ void clear_selection_layer(BufferModel *buf) {
     if (!buf) return;
     if (buf->page_layers.erase("selection") > 0) {
         App::instance().redraw_buffer_panes(buf->id);
-        auto &vm = JanetVm::instance();
-        Janet binding = janet_wrap_nil();
-        if (vm.env() && janet_resolve(vm.env(), janet_csymbol("hook/run"), &binding) != JANET_BINDING_NONE &&
-            janet_checktype(binding, JANET_FUNCTION)) {
-            Janet argv[2] = {janet_ckeywordv("on-selection-clear"), jhelp::make_id(buf->id)};
-            vm.pcall(janet_unwrap_function(binding), 2, argv);
-        }
+        App::instance().fire_hook("on-selection-clear", jhelp::make_id(buf->id));
     }
 }
 
@@ -721,13 +695,8 @@ Janet make_link_table(const DocLink &l, int page) {
 }
 
 void fire_link_hook(const char *hook_name, BufId bid, const DocLink &l, int src_page) {
-    Janet binding = janet_wrap_nil();
-    auto &vm = JanetVm::instance();
-    if (vm.env() && janet_resolve(vm.env(), janet_csymbol("hook/run"), &binding) != JANET_BINDING_NONE &&
-        janet_checktype(binding, JANET_FUNCTION)) {
-        Janet argv[3] = { janet_ckeywordv(hook_name), jhelp::make_id(bid), make_link_table(l, src_page), };
-        vm.pcall(janet_unwrap_function(binding), 3, argv);
-    }
+    if (!JanetVm::instance().is_ready()) return;
+    App::instance().fire_hook(hook_name, jhelp::make_id(bid), make_link_table(l, src_page));
 }
 
 void handle_click_internal(DocViewImpl *impl, int button, int n_press, double x, double y) {
@@ -1064,15 +1033,11 @@ gboolean hover_timeout_cb(gpointer user_data) {
     auto hit = buf->doc->stext_hit_test(page, px, py);
     if (hit.valid && !hit.word.empty() && hit.word != impl->last_hover_word) {
         impl->last_hover_word = hit.word;
-        auto &vm = JanetVm::instance();
-        Janet binding = janet_wrap_nil();
-        if (vm.env() && janet_resolve(vm.env(), janet_csymbol("hook/run"), &binding) != JANET_BINDING_NONE &&
-            janet_checktype(binding, JANET_FUNCTION)) {
+        if (JanetVm::instance().is_ready()) {
             Janet bbox[4] = { janet_wrap_number(hit.word_bbox.x0), janet_wrap_number(hit.word_bbox.y0),
                 janet_wrap_number(hit.word_bbox.x1), janet_wrap_number(hit.word_bbox.y1), };
-            Janet argv[4] = { janet_ckeywordv("on-word-hover"), jhelp::make_id(impl->buf_id), jhelp::make_str(hit.word),
-                janet_wrap_tuple(janet_tuple_n(bbox, 4)), };
-            vm.pcall(janet_unwrap_function(binding), 4, argv);
+            App::instance().fire_hook("on-word-hover", jhelp::make_id(impl->buf_id), hit.word,
+                                      janet_wrap_tuple(janet_tuple_n(bbox, 4)));
         }
     }
     return G_SOURCE_REMOVE;

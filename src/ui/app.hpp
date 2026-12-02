@@ -3,6 +3,7 @@
 #include "core/ipc.hpp"
 #include "core/types.hpp"
 #include "core/worker_pool.hpp"
+#include "janet/helpers.hpp"
 #include "janet/vm.hpp"
 #include "ui/buffer.hpp"
 #include "ui/frame.hpp"
@@ -18,6 +19,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace lr {
@@ -176,6 +178,27 @@ public:
     };
     void report_policy_error(const std::string &err, const char *ctx = nullptr);
 
+    template <typename... Args>
+    void fire_hook(const char *name, Args &&...args) {
+        auto &vm = JanetVm::instance();
+        if (!vm.is_ready() || !vm.is_main_thread() || !name || !*name) return;
+        ScopedCallContext call_ctx(name);
+        try {
+            if constexpr (sizeof...(Args) == 0) {
+                vm.call_hook_global(name, 0, nullptr);
+            } else {
+                Janet argv[sizeof...(Args)] = {jhelp::to_janet(std::forward<Args>(args))...};
+                vm.call_hook_global(name, static_cast<int>(sizeof...(Args)), argv);
+            }
+        } catch (const std::exception &e) {
+            report_policy_error(e.what(), name);
+        } catch (...) {
+            report_policy_error("unknown C++ exception", name);
+        }
+    }
+    void call_hook_safe(const char *hook_name, const std::vector<Janet> &args);
+    bool pre_init_hook_ignored() const { return pre_init_hook_ignored_; }
+
 private:
     App() = default;
     ~App() = default;
@@ -185,7 +208,6 @@ private:
                           const AppLaunchOpts &opts);
     static void on_app_activate(GtkApplication *gtk_app, gpointer user_data);
     void init_css();
-    void call_hook_safe(const char *hook_name, const std::vector<Janet> &args);
     // Ask a Janet policy function for an id; returns 0 when absent/failed/invalid.
     uint64_t ask_janet_id(const char *fn_name, Janet arg, const std::vector<uint64_t> &valid);
 
@@ -222,6 +244,7 @@ private:
     RgbaColor ocr_border_color_{1.0f, 0.6863f, 0.0f, 0.95f};
     bool notifying_ = false;
     bool reporting_error_ = false;
+    bool pre_init_hook_ignored_ = false;
     const char *active_call_ctx_ = nullptr;
     std::string activation_token_;
 

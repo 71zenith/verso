@@ -85,14 +85,10 @@ void App::report_policy_error(const std::string &err, const char *ctx) {
 
 void App::call_hook_safe(const char *hook_name, const std::vector<Janet> &args) {
     auto &vm = JanetVm::instance();
-    if (!vm.env()) return;
-    ScopedCallContext call_ctx(hook_name ? hook_name : "hook/run");
-    std::vector<Janet> full;
-    full.reserve(args.size() + 1);
-    full.push_back(janet_ckeywordv(hook_name));
-    full.insert(full.end(), args.begin(), args.end());
+    if (!vm.is_ready() || !vm.is_main_thread() || !hook_name || !*hook_name) return;
+    ScopedCallContext call_ctx(hook_name);
     try {
-        vm.call_global("hook/run", static_cast<int32_t>(full.size()), full.data());
+        vm.call_hook_global(hook_name, static_cast<int>(args.size()), args.empty() ? nullptr : args.data());
     } catch (const std::exception &e) {
         report_policy_error(e.what(), hook_name);
     } catch (...) {
@@ -130,6 +126,12 @@ void App::on_app_activate(GtkApplication *gtk_app, gpointer user_data) {
     Database::instance().open();
 
     auto &vm = JanetVm::instance();
+    {
+        // Startup sentinel: verify hook dispatch before VM init is an ignored no-op.
+        const uint64_t pre_count = vm.hook_dispatch_count();
+        self->fire_hook("on-pre-vm-init", "sentinel", 1);
+        self->pre_init_hook_ignored_ = (vm.hook_dispatch_count() == pre_count);
+    }
     if (!vm.init()) {
         self->exit_code_ = 1;
         self->quit();
@@ -586,20 +588,11 @@ bool App::destroy_buffer(BufId bid) {
         BufId replacement = static_cast<BufId>(ask_janet_id("buf/replacement", jhelp::make_id(bid), candidates));
         // buf/replacement is a no-op; buf/on-last-closed materializes *Library* when no buffers remain.
         if (replacement == 0 && candidates.empty()) {
-            auto &vm = JanetVm::instance();
-            ScopedCallContext call_ctx("buf/on-last-closed");
             Janet out = janet_wrap_nil();
-            Janet arg = jhelp::make_id(bid);
-            try {
-                if (vm.call_global("buf/on-last-closed", 1, &arg, &out) &&
-                    janet_checktype(out, JANET_NUMBER)) {
-                    BufId hook_bid = static_cast<BufId>(janet_unwrap_number(out));
-                    if (hook_bid > 0 && get_buffer(hook_bid)) replacement = hook_bid;
-                }
-            } catch (const std::exception &e) {
-                report_policy_error(e.what(), "buf/on-last-closed");
-            } catch (...) {
-                report_policy_error("unknown C++ exception", "buf/on-last-closed");
+            if (call_vm_global("buf/on-last-closed", &out, jhelp::make_id(bid)) &&
+                janet_checktype(out, JANET_NUMBER)) {
+                BufId hook_bid = static_cast<BufId>(janet_unwrap_number(out));
+                if (hook_bid > 0 && get_buffer(hook_bid)) replacement = hook_bid;
             }
         }
         // Reuse an existing buffer rather than creating an empty one.
@@ -672,21 +665,8 @@ void App::redraw_buffer_panes(BufId bid) {
 }
 
 uint64_t App::ask_janet_id(const char *fn_name, Janet arg, const std::vector<uint64_t> &valid) {
-    auto &vm = JanetVm::instance();
-    if (!vm.env()) return 0;
-    ScopedCallContext call_ctx(fn_name);
     Janet out = janet_wrap_nil();
-    bool ok = false;
-    try {
-        ok = vm.call_global(fn_name, 1, &arg, &out);
-    } catch (const std::exception &e) {
-        report_policy_error(e.what(), fn_name);
-        return 0;
-    } catch (...) {
-        report_policy_error("unknown C++ exception", fn_name);
-        return 0;
-    }
-    if (!ok || !janet_checktype(out, JANET_NUMBER)) return 0;
+    if (!call_vm_global(fn_name, &out, arg) || !janet_checktype(out, JANET_NUMBER)) return 0;
     double n = janet_unwrap_number(out);
     if (!std::isfinite(n) || n < 0 || n > (double)std::numeric_limits<uint64_t>::max()) return 0;
     uint64_t id = static_cast<uint64_t>(n);

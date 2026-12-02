@@ -229,8 +229,7 @@ static void lr_canvas_view_size_allocate(GtkWidget *widget, int width, int heigh
         if (changed && width > 10 && height > 10) {
             lr::BufId bid = buf->id;
             lr::WorkerPool::post_main([bid, width, height]() {
-                lr::call_vm_global("hook/run", nullptr, janet_ckeywordv("on-canvas-resize"), lr::jhelp::make_id(bid),
-                                   janet_wrap_number(width), janet_wrap_number(height));
+                lr::App::instance().fire_hook("on-canvas-resize", lr::jhelp::make_id(bid), width, height);
             });
         }
     }

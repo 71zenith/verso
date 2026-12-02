@@ -2,10 +2,12 @@
 
 #include <janet.h>
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <thread>
 
 namespace lr {
 
@@ -87,6 +89,10 @@ public:
     bool init();
     void shutdown();
 
+    bool is_ready() const { return initialized_ && env_ != nullptr; }
+    bool is_main_thread() const { return initialized_ && std::this_thread::get_id() == main_thread_id_; }
+    uint64_t hook_dispatch_count() const { return hook_dispatch_count_.load(std::memory_order_relaxed); }
+
     JanetTable *env() const { return env_; }
     void set_error_sink(ErrorSink sink) { error_sink_ = std::move(sink); }
     void report_error(const std::string &err);
@@ -96,6 +102,9 @@ public:
     // binding is absent or not a function; used to collapse repeated hook-dispatch boilerplate.
     bool call_global(const char *name, int32_t argc, const Janet *argv,
                      Janet *out = nullptr, std::string *err_out = nullptr);
+    // Single isolated hook dispatcher for C++ callers: main-thread & VM-ready guarded,
+    // pcall-isolated, reports uncaught hook-runner errors once without :on-error recursion.
+    bool call_hook_global(const char *name, int argc, const Janet *argv);
     bool eval_string(const std::string &code,
                      const std::string &source_name,
                      Janet *out = nullptr,
@@ -116,6 +125,9 @@ private:
     JanetRoot env_root_;
     JanetRoot format_error_fn_;
     ErrorSink error_sink_;
+    std::thread::id main_thread_id_{};
+    std::atomic<uint64_t> hook_dispatch_count_{0};
+    bool in_hook_error_ = false;
 };
 
 } // namespace lr

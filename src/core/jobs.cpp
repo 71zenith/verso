@@ -1,6 +1,7 @@
 #include "core/jobs.hpp"
 #include "core/worker_pool.hpp"
 #include "janet/helpers.hpp"
+#include "ui/app.hpp"
 
 #include <algorithm>
 
@@ -54,14 +55,7 @@ void JobRegistry::update_progress(JobId id, double progress) {
 }
 
 void JobRegistry::fire_hook(const char *hook_name, JobId id, Janet payload) {
-    auto &vm = JanetVm::instance();
-    Janet binding = janet_wrap_nil();
-    if (!vm.env()) return;
-    if (janet_resolve(vm.env(), janet_csymbol("hook/run"), &binding) != JANET_BINDING_NONE &&
-        janet_checktype(binding, JANET_FUNCTION)) {
-        Janet argv[3] = {janet_ckeywordv(hook_name), jhelp::make_id(id), payload};
-        vm.pcall(janet_unwrap_function(binding), 3, argv);
-    }
+    App::instance().fire_hook(hook_name, jhelp::make_id(id), payload);
 }
 
 void JobRegistry::complete(JobId id, Janet result) {

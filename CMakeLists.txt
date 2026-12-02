@@ -182,20 +182,16 @@ if(VERSO_SANITIZERS)
 endif()
 add_test(NAME verso_core_tests COMMAND verso-tests)
 set_tests_properties(verso_core_tests PROPERTIES TIMEOUT 60)
-# Guard the compaction claim: buffer.cpp and vm.cpp were pure layout reflow in
+# Guard the compaction claim: buffer.cpp was pure layout reflow in
 # the trim commit and must stay token-identical to the pre-trim baseline.
-# bindings.cpp was also token-identical at trim time, but later intentional
-# helper consolidation changed it, so it is no longer a valid guard target.
+# bindings.cpp and vm.cpp were also token-identical at trim time, but later
+# intentional refactors (helper consolidation and M6-T1 hook dispatch) changed them,
+# so they are no longer valid pre-trim guard targets.
 add_test(NAME verso_token_stability_buffer
   COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check_token_stability.sh
           src/ui/buffer.cpp f9ba265^
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 set_tests_properties(verso_token_stability_buffer PROPERTIES TIMEOUT 30)
-add_test(NAME verso_token_stability_vm
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check_token_stability.sh
-          src/janet/vm.cpp f9ba265^
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_token_stability_vm PROPERTIES TIMEOUT 30)
 # Portable IPC suites (no compositor needed) so `ctest` catches command-level
 # regressions, not just core/token stability. The wtype harnesses need niri and
 # are intentionally excluded; they are run by the full battery script.
@@ -330,4 +326,12 @@ add_test(NAME verso_policy_auto_rules_test
 set_tests_properties(verso_policy_auto_rules_test PROPERTIES
   LABELS "policy"
   TIMEOUT 60
+  SKIP_RETURN_CODE 77)
+
+add_test(NAME verso_policy_events_test
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_events.sh
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_policy_events_test PROPERTIES
+  LABELS "policy"
+  TIMEOUT 90
   SKIP_RETURN_CODE 77)

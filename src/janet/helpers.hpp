@@ -111,6 +111,18 @@ inline Janet make_id(uint64_t id) {
     return id == 0 ? janet_wrap_nil() : janet_wrap_number(static_cast<double>(id));
 }
 
+inline Janet to_janet(Janet v) { return v; }
+inline Janet to_janet(bool v) { return janet_wrap_boolean(v ? 1 : 0); }
+inline Janet to_janet(int32_t v) { return janet_wrap_number(static_cast<double>(v)); }
+inline Janet to_janet(uint32_t v) { return janet_wrap_number(static_cast<double>(v)); }
+inline Janet to_janet(int64_t v) { return janet_wrap_number(static_cast<double>(v)); }
+inline Janet to_janet(uint64_t v) { return janet_wrap_number(static_cast<double>(v)); }
+inline Janet to_janet(double v) { return janet_wrap_number(v); }
+inline Janet to_janet(float v) { return janet_wrap_number(static_cast<double>(v)); }
+inline Janet to_janet(std::string_view sv) { return make_str(sv); }
+inline Janet to_janet(const std::string &s) { return make_str(s); }
+inline Janet to_janet(const char *s) { return s ? make_str(s) : janet_wrap_nil(); }
+
 // Resolve the optional frame id of a `(cmd &opt frame-id)` cfun. The id lives at
 // `idx` and is the last argument; an absent or nil id means the current frame.
 // Declared here (defined in janet/bindings.cpp) so this header stays free of the

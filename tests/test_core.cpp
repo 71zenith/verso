@@ -233,6 +233,10 @@ void shutdown_all() {
 
 void test_janet_vm_gc_and_pcall() {
     auto &vm = lr::JanetVm::instance();
+    CHECK(!vm.is_ready());
+    CHECK(!vm.call_hook_global("on-pre-init", 0, nullptr));
+    lr::App::instance().fire_hook("on-pre-init", "sentinel", 1);
+    CHECK(vm.hook_dispatch_count() == 0);
     CHECK(vm.init());
     lr::register_janet_bindings(vm.env());
 
