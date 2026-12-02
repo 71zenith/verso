@@ -135,7 +135,7 @@ public:
     BufId create_buffer(BufType type, const std::string &title = "", bool is_internal = false);
     BufId open_document_buffer(const std::string &path, std::string &err_out);
     void notify_doc_unlocked(BufId bid);
-    bool destroy_buffer(BufId bid);
+    bool destroy_buffer(BufId bid, const char *reason = "user");
     std::shared_ptr<BufferModel> get_buffer(BufId bid);
     std::vector<BufId> list_buffers() const;
     void attach_pane_to_buffer(PaneId pid, BufId bid);
@@ -255,6 +255,7 @@ private:
 
     std::unordered_map<BufId, std::shared_ptr<BufferModel>> buffers_;
     std::vector<BufId> buffer_order_;
+    std::unordered_set<BufId> closing_buffers_;
     // Coalesces tile/texture redraw requests; guarded because workers also post.
     std::mutex redraw_mu_;
     std::unordered_set<BufId> pending_redraws_;

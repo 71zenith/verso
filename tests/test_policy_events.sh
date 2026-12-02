@@ -264,3 +264,103 @@ check "M6-T2: pane focus/layout, frame focus, observational :on-key-raw, and :on
     (def miss-errs (filter |(and (= ($ 0) :on-command-error) (= ($ 1) "test/m6-missing-cmd")) events))
     (assert (= (length miss-errs) 1) (string "expected 1 unknown-cmd error event, got " (length miss-errs)))
     true))'
+
+check "M6-T3: MRU replacement, last-buffer library fallback, and :ui/close/keep-empty" '(do
+  (each bid (buf/lifecycle/list)
+    (when (not (buf/state/internal? bid)) (buf/lifecycle/destroy bid)))
+  (def fid (frame/window/current))
+  (def pid (frame/focus/pane fid))
+  (def orig-buf (pane/buffer/get pid))
+  (def orig-keep (get-opt :ui/close/keep-empty false))
+  (set-opt :ui/close/keep-empty false)
+
+  (def b-old (buf/lifecycle/create :text {:title "M6-MRU-OLD"}))
+  (def b-mid (buf/lifecycle/create :text {:title "M6-MRU-MID"}))
+  (def b-cur (buf/lifecycle/create :text {:title "M6-MRU-CUR"}))
+  (def b-bg  (buf/lifecycle/create :text {:title "M6-BG"}))
+  (defer (do
+           (set-opt :ui/close/keep-empty orig-keep)
+           (each bid @[b-old b-mid b-cur b-bg]
+             (when (find |(= $ bid) (buf/lifecycle/list))
+               (try (buf/lifecycle/destroy bid) ([_ _] nil))))
+           (when (find |(= $ orig-buf) (buf/lifecycle/list))
+             (pane/buffer/set pid orig-buf)))
+    (pane/buffer/set pid b-old)
+    (pane/buffer/set pid b-mid)
+    (pane/buffer/set pid b-cur)
+    # Closing b-cur replaces with b-mid (most recently used in same pane), not b-old or b-bg
+    (assert (true? (buf/lifecycle/destroy b-cur)))
+    (assert (= (pane/buffer/get pid) b-mid) "expected MRU replacement b-mid")
+
+    # Direct buf/replacement wrapper returns next MRU candidate b-old
+    (assert (= (buf/replacement b-mid) b-old) "expected buf/replacement wrapper to return b-old")
+
+    # Remove remaining non-internal buffers until closing the last one -> *Library*
+    (buf/lifecycle/destroy b-old)
+    (buf/lifecycle/destroy b-bg)
+    (assert (true? (buf/lifecycle/destroy b-mid)))
+    (def lib-bid (pane/buffer/get pid))
+    (assert (number? lib-bid) "last buffer close should populate pane with *Library*")
+    (assert (= (buf/state/title lib-bid) "*Library*"))
+
+    # With :ui/close/keep-empty true, closing last non-internal buffer leaves pane empty
+    (set-opt :ui/close/keep-empty true)
+    (def b-last (buf/lifecycle/create :text {:title "M6-EMPTY"}))
+    (pane/buffer/set pid b-last)
+    (assert (true? (buf/lifecycle/destroy b-last)))
+    (assert (nil? (pane/buffer/get pid)) "expected empty pane when :ui/close/keep-empty is true")
+    true))'
+
+check "M6-T3: close policy :cancel, :hide, self-replacement guard, and throwing policy isolation" '(do
+  (def fid (frame/window/current))
+  (def pid (frame/focus/pane fid))
+  (def orig-buf (pane/buffer/get pid))
+  (def orig-pol (get (curenv) (quote buffer/close-policy)))
+  (def b1 (buf/lifecycle/create :text {:title "M6-POL-1"}))
+  (var closed-events @[])
+  (var seen-reasons @[])
+  (var err-cnt 0)
+  (hook/add :on-buf-close :m6-t3-close (fn [bid] (array/push closed-events bid)))
+  (hook/add :on-error :m6-t3-err (fn [& _] (+= err-cnt 1)) {:priority 90})
+  (pane/buffer/set pid b1)
+  (defer (do
+           (put (curenv) (quote buffer/close-policy) orig-pol)
+           (hook/remove :on-buf-close :m6-t3-close)
+           (hook/remove :on-error :m6-t3-err)
+           (when (find |(= $ b1) (buf/lifecycle/list))
+             (try (buf/lifecycle/destroy b1) ([_ _] nil)))
+           (when (find |(= $ orig-buf) (buf/lifecycle/list))
+             (pane/buffer/set pid orig-buf)))
+    # 1. :cancel keeps buffer open and forwards reason
+    (put (curenv) (quote buffer/close-policy)
+         @{:value (fn [bid reason] (array/push seen-reasons [bid reason]) @{:action :cancel})})
+    (assert (false? (buf/lifecycle/destroy b1 :replace)))
+    (assert (find |(= $ b1) (buf/lifecycle/list)) "canceled close must keep buffer alive")
+    (assert (= (pane/buffer/get pid) b1) "canceled close must stay in pane")
+    (assert (empty? (filter |(= $ b1) closed-events)) "canceled close must not fire :on-buf-close")
+    (assert (deep= seen-reasons @[[b1 :replace]]))
+
+    # 2. :hide detaches buffer from pane while keeping buffer alive
+    (put (curenv) (quote buffer/close-policy)
+         @{:value (fn [_bid _reason] @{:action :hide})})
+    (assert (false? (buf/lifecycle/destroy b1)))
+    (assert (nil? (pane/buffer/get pid)) ":hide must detach buffer from pane")
+    (assert (find |(= $ b1) (buf/lifecycle/list)) ":hide must keep buffer alive")
+
+    # 3. Self-replacement is rejected cleanly -> degrades to :close
+    (pane/buffer/set pid b1)
+    (put (curenv) (quote buffer/close-policy)
+         @{:value (fn [bid _reason] @{:action :replace :replacement bid})})
+    (assert (true? (buf/lifecycle/destroy b1)))
+    (assert (nil? (find |(= $ b1) (buf/lifecycle/list))) "self-replacement must close cleanly")
+    (assert (nil? (pane/buffer/get pid)))
+
+    # 4. Throwing policy reports error once and still closes cleanly
+    (def b2 (buf/lifecycle/create :text {:title "M6-POL-THROW"}))
+    (pane/buffer/set pid b2)
+    (put (curenv) (quote buffer/close-policy)
+         @{:value (fn [_bid _reason] (error "m6-close-policy-boom"))})
+    (assert (true? (buf/lifecycle/destroy b2)))
+    (assert (nil? (find |(= $ b2) (buf/lifecycle/list))) "throwing policy must still close buffer")
+    (assert (= err-cnt 1) (string "expected 1 policy error reported, got " err-cnt))
+    true))'

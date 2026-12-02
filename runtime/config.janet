@@ -822,6 +822,12 @@
     :zen-fullscreen {:default true :type :bool
                      :doc "Toggle OS window fullscreen when entering zen-mode"}}})
 
+(config/defgroup :ui/close
+  {:doc "Buffer closing and replacement policy options."
+   :options
+   {:keep-empty {:default false :type :bool
+                 :doc "When true, closing the last buffer leaves the pane empty instead of opening *Library*."}}})
+
 (config/defgroup :keys
   {:doc "Key-hint popup timing."
    :options

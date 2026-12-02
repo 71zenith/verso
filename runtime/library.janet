@@ -334,8 +334,12 @@
     (pane/buffer/set pid bid))
   bid)
 
-# C++ destroy_buffer fallback when no non-internal buffer remains open
-(defn buf/on-last-closed [&opt _closing-bid]
-  (def bid (library/ensure-buffer))
-  (library/rebuild-items)
-  bid)
+# Fallback policy helper when no non-internal buffer remains open
+(defn buf/on-last-closed [&opt closing-bid]
+  (if (and closing-bid (= closing-bid library/buf-id))
+    nil
+    (do
+      (def bid (library/ensure-buffer))
+      (when (not= bid closing-bid)
+        (library/rebuild-items)
+        bid))))

@@ -347,9 +347,11 @@ extern "C" Janet cfun_buf_create(int32_t argc, Janet *argv) { janet_arity(argc, 
     });
 }
 
-extern "C" Janet cfun_buf_destroy(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    BufId bid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        return janet_wrap_boolean(App::instance().destroy_buffer(bid) ? 1 : 0);
+extern "C" Janet cfun_buf_destroy(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
+    BufId bid = janet_getuinteger64(argv, 0);
+    std::string reason = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) ? jhelp::to_std_string(argv[1]) : "user";
+    return jhelp::safe_cfun([&]() -> Janet {
+        return janet_wrap_boolean(App::instance().destroy_buffer(bid, reason.empty() ? "user" : reason.c_str()) ? 1 : 0);
     });
 }
 
@@ -2077,7 +2079,7 @@ const JanetReg pane_cfuns[] = {
 
 const JanetReg buf_cfuns[] = {
     {"lifecycle/create", cfun_buf_create, "(buf/lifecycle/create :document|:canvas|:list|:grid|:text|:repl &opt opts)"},
-    {"lifecycle/destroy", cfun_buf_destroy, "(buf/lifecycle/destroy buf-id)"},
+    {"lifecycle/destroy", cfun_buf_destroy, "(buf/lifecycle/destroy buf-id &opt reason)"},
     {"lifecycle/list", cfun_buf_list, "(buf/lifecycle/list)"},
     {"state/internal?", cfun_buf_is_internal, "(buf/state/internal? buf-id)"},
     {"state/type", cfun_buf_type, "(buf/state/type buf-id)"},

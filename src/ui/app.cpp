@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <csignal>
 #include <cstdio>
+#include <limits>
 #include <memory>
 
 namespace lr {
@@ -626,31 +627,51 @@ void App::notify_doc_unlocked(BufId bid) {
     }
 }
 
-bool App::destroy_buffer(BufId bid) {
-    if (!buffers_.contains(bid)) return false;
+bool App::destroy_buffer(BufId bid, const char *reason) {
+    if (!buffers_.contains(bid) || closing_buffers_.contains(bid)) return false;
+    closing_buffers_.insert(bid);
+    struct ClosingGuard {
+        std::unordered_set<BufId> &set;
+        BufId id;
+        ~ClosingGuard() { set.erase(id); }
+    } closing_guard{closing_buffers_, bid};
+
     fire_hook("on-before-buffer-close", jhelp::make_id(bid));
     auto it = buffers_.find(bid);
     if (it == buffers_.end()) return false;
+
+    const char *raw_reason = (reason && *reason) ? reason : "user";
+    const char *reason_kw = (raw_reason[0] == ':') ? (raw_reason + 1) : raw_reason;
+    if (!*reason_kw) reason_kw = "user";
+
+    Janet decision = janet_wrap_nil();
+    const bool ok = JanetVm::instance().is_ready() &&
+                    call_vm_global("buffer/close-policy", &decision,
+                                   jhelp::make_id(bid), janet_ckeywordv(reason_kw));
+
+    std::string action = ok ? jhelp::opt_string_field(decision, "action").value_or("close") : "close";
+    if (action == "cancel") return false;
+
+    it = buffers_.find(bid);
+    if (it == buffers_.end()) return false;
     auto owned = it->second;
     std::vector<PaneId> affected_panes = owned->attached_panes;
-    if (!affected_panes.empty()) {
-        std::vector<uint64_t> candidates;
-        candidates.reserve(buffer_order_.size());
-        for (BufId cand : buffer_order_) {
-            if (cand != bid) candidates.push_back(cand);
-        }
-        BufId replacement = static_cast<BufId>(ask_janet_id("buf/replacement", jhelp::make_id(bid), candidates));
-        // buf/replacement is a no-op; buf/on-last-closed materializes *Library* when no buffers remain.
-        if (replacement == 0 && candidates.empty()) {
-            Janet out = janet_wrap_nil();
-            if (call_vm_global("buf/on-last-closed", &out, jhelp::make_id(bid)) &&
-                janet_checktype(out, JANET_NUMBER)) {
-                BufId hook_bid = static_cast<BufId>(janet_unwrap_number(out));
-                if (hook_bid > 0 && hook_bid != bid && get_buffer(hook_bid)) replacement = hook_bid;
+
+    BufId replacement = 0;
+    if (action == "replace" || action == "hide") {
+        if (auto rep_num = jhelp::opt_number_field(decision, "replacement")) {
+            double n = *rep_num;
+            if (std::isfinite(n) && n > 0 && n <= static_cast<double>(std::numeric_limits<BufId>::max())) {
+                BufId cand = static_cast<BufId>(n);
+                if (cand != bid && get_buffer(cand)) replacement = cand;
             }
         }
-        // Reuse an existing buffer rather than creating an empty one.
-        if (replacement == 0 && !candidates.empty()) replacement = static_cast<BufId>(candidates.front());
+        if (action == "replace" && replacement == 0) action = "close";
+    } else if (action != "close") {
+        action = "close";
+    }
+
+    if (!affected_panes.empty()) {
         for (PaneId pid : affected_panes) {
             Frame *f = nullptr;
             if (!find_pane(pid, &f) || !f) continue;
@@ -662,6 +683,9 @@ bool App::destroy_buffer(BufId bid) {
             call_hook_safe("on-buf-switch", {jhelp::make_id(replacement)});
         }
     }
+
+    if (action == "hide") return false;
+
     buffers_.erase(bid);
     std::erase(buffer_order_, bid);
 
