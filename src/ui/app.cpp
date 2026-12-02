@@ -287,10 +287,13 @@ FrameId App::create_frame(const std::string &title, int width, int height, BufId
         frame->present_with_token(activation_token_);
         activation_token_.clear();
     }
+    FrameId prev_fid = current_frame_id_;
     frames_.emplace(fid, std::move(frame));
     current_frame_id_ = fid;
 
     call_hook_safe("on-frame-new", {jhelp::make_id(fid)});
+    if (prev_fid != fid) fire_hook("on-frame-focus", jhelp::make_id(fid));
+    notify_pane_focused(pid);
     call_hook_safe("on-buf-switch", {jhelp::make_id(buf_id)});
     return fid;
 }
@@ -304,11 +307,19 @@ bool App::close_frame(FrameId fid) {
     frame->close_window();
     if (current_frame_id_ == fid) {
         current_frame_id_ = 0;
+        FrameId next_fid = 0;
+        PaneId next_pid = 0;
         for (const auto &[other_fid, other] : frames_) {
             if (other_fid != fid && other && !other->is_closing()) {
                 current_frame_id_ = other_fid;
+                next_fid = other_fid;
+                next_pid = other->focused_pane();
                 break;
             }
+        }
+        if (next_fid != 0) {
+            fire_hook("on-frame-focus", jhelp::make_id(next_fid));
+            notify_pane_focused(next_pid);
         }
     }
     // Deferred destroy notification performs teardown exactly once.
@@ -322,6 +333,7 @@ void App::on_frame_destroyed(FrameId fid) {
     std::vector<PaneId> pids;
     it->second->panes().collect_panes(pids);
     for (PaneId pid : pids) {
+        if (pid == last_focused_pane_id_) last_focused_pane_id_ = 0;
         if (auto *pn = it->second->panes().find_pane(pid)) detach_pane_from_buffer(pid, pn->buf_id);
         pane_to_frame_.erase(pid);
     }
@@ -330,11 +342,19 @@ void App::on_frame_destroyed(FrameId fid) {
     frames_.erase(it);
     if (current_frame_id_ == fid) {
         current_frame_id_ = 0;
+        FrameId next_fid = 0;
+        PaneId next_pid = 0;
         for (const auto &[other_fid, other] : frames_) {
             if (other && !other->is_closing()) {
                 current_frame_id_ = other_fid;
+                next_fid = other_fid;
+                next_pid = other->focused_pane();
                 break;
             }
+        }
+        if (next_fid != 0) {
+            fire_hook("on-frame-focus", jhelp::make_id(next_fid));
+            notify_pane_focused(next_pid);
         }
     }
     if (JanetVm::instance().env()) call_hook_safe("on-frame-close", {jhelp::make_id(fid)});
@@ -353,7 +373,17 @@ Frame *App::current_frame() {
 }
 
 void App::set_current_frame(FrameId fid) {
-    if (frames_.contains(fid)) current_frame_id_ = fid;
+    Frame *f = get_frame(fid);
+    if (!f || f->is_closing() || current_frame_id_ == fid) return;
+    current_frame_id_ = fid;
+    fire_hook("on-frame-focus", jhelp::make_id(fid));
+    if (f->focused_pane() != 0) notify_pane_focused(f->focused_pane());
+}
+
+void App::notify_pane_focused(PaneId pid) {
+    if (pid == 0 || pid == last_focused_pane_id_) return;
+    last_focused_pane_id_ = pid;
+    fire_hook("on-pane-focus", jhelp::make_id(pid));
 }
 
 PaneNode *App::find_pane(PaneId pane_id, Frame **out_frame) {
@@ -392,6 +422,7 @@ PaneId App::split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id, double
     f->set_focused_pane(new_pid);
     FrameId fid = f->id();
     call_hook_safe("on-pane-new", {jhelp::make_id(new_pid), jhelp::make_id(fid)});
+    fire_hook("on-pane-layout", jhelp::make_id(fid));
     WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return new_pid;
 }
@@ -402,6 +433,7 @@ bool App::close_pane(PaneId pane_id) {
     PaneId structural = 0;
     if (!f->panes().close_pane(pane_id, structural)) return false;
     pane_to_frame_.erase(pane_id);
+    if (last_focused_pane_id_ == pane_id) last_focused_pane_id_ = 0;
     if (f->focused_pane() == pane_id) {
         std::vector<PaneId> remaining;
         f->panes().collect_panes(remaining);
@@ -414,6 +446,7 @@ bool App::close_pane(PaneId pane_id) {
     }
     call_hook_safe("on-pane-close", {jhelp::make_id(pane_id)});
     FrameId fid = f->id();
+    fire_hook("on-pane-layout", jhelp::make_id(fid));
     WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return true;
 }
@@ -426,10 +459,14 @@ bool App::close_other_panes(PaneId pane_id) {
     if (!f->panes().close_others(pane_id)) return false;
     sync_frame_panes(f->id());
     for (PaneId old_pid : before_panes) {
-        if (old_pid != pane_id) call_hook_safe("on-pane-close", {jhelp::make_id(old_pid)});
+        if (old_pid != pane_id) {
+            if (last_focused_pane_id_ == old_pid) last_focused_pane_id_ = 0;
+            call_hook_safe("on-pane-close", {jhelp::make_id(old_pid)});
+        }
     }
     f->set_focused_pane(pane_id);
     FrameId fid = f->id();
+    fire_hook("on-pane-layout", jhelp::make_id(fid));
     WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return true;
 }
@@ -437,6 +474,7 @@ bool App::close_other_panes(PaneId pane_id) {
 void App::balance_panes(FrameId fid) {
     if (Frame *f = get_frame(fid)) {
         f->panes().balance();
+        fire_hook("on-pane-layout", jhelp::make_id(fid));
         redraw_frame_panes(fid);
     }
 }
@@ -446,6 +484,7 @@ bool App::resize_pane_dir(PaneId pane_id, const std::string &dir, int delta_px) 
     if (!find_pane(pane_id, &f) || !f) return false;
     if (!f->panes().resize_pane(pane_id, dir, delta_px)) return false;
     FrameId fid = f->id();
+    fire_hook("on-pane-layout", jhelp::make_id(fid));
     WorkerPool::post_main([this, fid]() {
         redraw_frame_panes(fid);
         call_hook_safe("on-header-refresh", {});
@@ -476,6 +515,7 @@ bool App::swap_pane_dir(FrameId fid, const std::string &dir) {
     if (target == 0) return false;
     if (!f->panes().swap_panes(cur, target)) return false;
     f->set_focused_pane(target);
+    fire_hook("on-pane-layout", jhelp::make_id(fid));
     return true;
 }
 
@@ -486,6 +526,7 @@ bool App::undo_pane_layout(FrameId fid) {
     if (!f->panes().undo(focus)) return false;
     sync_frame_panes(fid);
     if (focus != 0) f->set_focused_pane(focus);
+    fire_hook("on-pane-layout", jhelp::make_id(fid));
     WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return true;
 }
@@ -497,6 +538,7 @@ bool App::redo_pane_layout(FrameId fid) {
     if (!f->panes().redo(focus)) return false;
     sync_frame_panes(fid);
     if (focus != 0) f->set_focused_pane(focus);
+    fire_hook("on-pane-layout", jhelp::make_id(fid));
     WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
     return true;
 }
@@ -551,7 +593,11 @@ BufId App::open_document_buffer(const std::string &path, std::string &err_out) {
     }
 
     auto doc = open_document_backend(canon, err_out);
-    if (!doc) return 0;
+    if (!doc) {
+        log_to_janet("error", "doc load failed (" + canon + "): " + err_out);
+        fire_hook("on-doc-load-error", janet_wrap_nil(), canon, err_out);
+        return 0;
+    }
 
     BufId id = next_handle_id();
     auto buf = std::make_shared<BufferModel>();
@@ -564,7 +610,10 @@ BufId App::open_document_buffer(const std::string &path, std::string &err_out) {
     buffers_.emplace(id, buf);
     buffer_order_.push_back(id);
     call_hook_safe("on-buffer-create", {jhelp::make_id(id)});
-    if (!buf->doc->needs_password()) call_hook_safe("on-doc-open", {jhelp::make_id(id), jhelp::make_str(canon)});
+    if (!buf->doc->needs_password()) {
+        call_hook_safe("on-doc-open", {jhelp::make_id(id), jhelp::make_str(canon)});
+        fire_hook("on-doc-load", jhelp::make_id(id), canon);
+    }
     return id;
 }
 
@@ -573,18 +622,23 @@ void App::notify_doc_unlocked(BufId bid) {
         buf->title = buf->doc->title();
         redraw_buffer_panes(bid);
         call_hook_safe("on-doc-open", {jhelp::make_id(bid), jhelp::make_str(buf->canonical_path)});
+        fire_hook("on-doc-load", jhelp::make_id(bid), buf->canonical_path);
     }
 }
 
 bool App::destroy_buffer(BufId bid) {
+    if (!buffers_.contains(bid)) return false;
+    fire_hook("on-before-buffer-close", jhelp::make_id(bid));
     auto it = buffers_.find(bid);
     if (it == buffers_.end()) return false;
     auto owned = it->second;
     std::vector<PaneId> affected_panes = owned->attached_panes;
-    buffers_.erase(it);
-    std::erase(buffer_order_, bid);
     if (!affected_panes.empty()) {
-        std::vector<uint64_t> candidates(buffer_order_.begin(), buffer_order_.end());
+        std::vector<uint64_t> candidates;
+        candidates.reserve(buffer_order_.size());
+        for (BufId cand : buffer_order_) {
+            if (cand != bid) candidates.push_back(cand);
+        }
         BufId replacement = static_cast<BufId>(ask_janet_id("buf/replacement", jhelp::make_id(bid), candidates));
         // buf/replacement is a no-op; buf/on-last-closed materializes *Library* when no buffers remain.
         if (replacement == 0 && candidates.empty()) {
@@ -592,22 +646,24 @@ bool App::destroy_buffer(BufId bid) {
             if (call_vm_global("buf/on-last-closed", &out, jhelp::make_id(bid)) &&
                 janet_checktype(out, JANET_NUMBER)) {
                 BufId hook_bid = static_cast<BufId>(janet_unwrap_number(out));
-                if (hook_bid > 0 && get_buffer(hook_bid)) replacement = hook_bid;
+                if (hook_bid > 0 && hook_bid != bid && get_buffer(hook_bid)) replacement = hook_bid;
             }
         }
         // Reuse an existing buffer rather than creating an empty one.
         if (replacement == 0 && !candidates.empty()) replacement = static_cast<BufId>(candidates.front());
+        for (PaneId pid : affected_panes) {
+            Frame *f = nullptr;
+            if (!find_pane(pid, &f) || !f) continue;
+            f->panes().set_pane_buffer(pid, replacement);
+            if (replacement != 0 && f->focused_pane() == pid) f->set_focused_pane(pid);
+        }
         if (replacement != 0) {
-            for (PaneId pid : affected_panes) {
-                Frame *f = nullptr;
-                if (!find_pane(pid, &f) || !f) continue;
-                f->panes().set_pane_buffer(pid, replacement);
-                if (f->focused_pane() == pid) f->set_focused_pane(pid);
-            }
             // One switch notification for the whole replacement, not one per pane.
             call_hook_safe("on-buf-switch", {jhelp::make_id(replacement)});
         }
     }
+    buffers_.erase(bid);
+    std::erase(buffer_order_, bid);
 
     // Every buffer (documents, REPL, library/gallery, image, log) fires this
     // generic hook so subscribers can drop per-id state before the id is
@@ -631,12 +687,17 @@ void App::attach_pane_to_buffer(PaneId pid, BufId bid) {
     if (auto buf = get_buffer(bid)) {
         if (std::find(buf->attached_panes.begin(), buf->attached_panes.end(), pid) == buf->attached_panes.end()) {
             buf->attached_panes.push_back(pid);
+            fire_hook("on-buffer-attach", jhelp::make_id(bid), jhelp::make_id(pid));
         }
     }
 }
 
 void App::detach_pane_from_buffer(PaneId pid, BufId bid) {
-    if (auto buf = get_buffer(bid)) std::erase(buf->attached_panes, pid);
+    if (auto buf = get_buffer(bid)) {
+        if (std::erase(buf->attached_panes, pid) > 0) {
+            fire_hook("on-buffer-detach", jhelp::make_id(bid), jhelp::make_id(pid));
+        }
+    }
 }
 
 void App::redraw_all_windows() {

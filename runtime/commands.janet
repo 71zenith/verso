@@ -141,6 +141,11 @@
   (when (has-key? spec :strict-yes-no) (put out :strict-yes-no (get spec :strict-yes-no)))
   out)
 
+(defn- fire-command-error [name err]
+  (try
+    (hook/run :on-command-error (string name) (string err))
+    ([_ _] nil)))
+
 (defn commands/collect-args
   "Collect arguments described by ENTRY `:arg-spec`, using SUPPLIED first and prompting
    via `prompt/read` for missing interactive args, then invoke `(k args)`."
@@ -170,6 +175,7 @@
                   (let [msg (string "Missing required argument " (get spec :name i)
                                     " for internal command " (entry :name))]
                     (errors/report msg {:phase :command-args :command (entry :name)} nil :command-args)
+                    (fire-command-error (entry :name) msg)
                     (error msg)))
                 (cond
                   (and (true? (get spec :optional)) (nil? (get spec :prompt)))
@@ -203,6 +209,10 @@
         (when (> (length commands/history-ring) commands/max-history)
           (array/remove commands/history-ring 0 (- (length commands/history-ring) commands/max-history)))
         (try (history/push :command cname rec) ([_ _] nil)))
+      (unless (guarded :ok)
+        (let [rec (get guarded :error)
+              emsg (if (or (table? rec) (struct? rec)) (get rec :message) rec)]
+          (fire-command-error cname (or emsg "command error"))))
       (def result (when (guarded :ok) (guarded :value)))
       (hook/run :after-command cname args result)
       result)))
@@ -216,6 +226,7 @@
   (unless entry
     (def msg (string "Unknown command: " k))
     (errors/report msg {:phase :command :command k} nil :command)
+    (fire-command-error k msg)
     (error msg))
   (def arg-spec (or (get entry :arg-spec) @[]))
   (if (empty? arg-spec)
@@ -230,6 +241,7 @@
             (when (and (nil? v) (not (true? (get spec :optional))))
               (def msg (string "Missing required argument " (get spec :name i) " for command " k))
               (errors/report msg {:phase :command-args :command k} nil :command-args)
+              (fire-command-error k msg)
               (error msg))
             (array/push final-args v))
           (cond
@@ -237,6 +249,7 @@
             (true? (get spec :optional)) (array/push final-args nil)
             (let [msg (string "Missing required argument " (get spec :name i) " for command " k)]
               (errors/report msg {:phase :command-args :command k} nil :command-args)
+              (fire-command-error k msg)
               (error msg)))))
       (when (> (length args) n)
         (for j n (length args)
@@ -252,8 +265,10 @@
   (def entry (get commands/registry k))
   (if (nil? entry)
     (do
-      (try (ui/notification/send :warn (string "Unknown command: " k)) ([_ _] nil))
-      (errors/report (string "Unknown command: " k) {:phase :command :command k} nil :command)
+      (def msg (string "Unknown command: " k))
+      (try (ui/notification/send :warn msg) ([_ _] nil))
+      (errors/report msg {:phase :command :command k} nil :command)
+      (fire-command-error k msg)
       nil)
     (let [o (or opts {})
           interactive? (if (has-key? o :interactive) (not (or (nil? (get o :interactive)) (false? (get o :interactive)))) true)

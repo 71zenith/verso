@@ -52,6 +52,9 @@ struct DocViewImpl {
     double hover_y = 0.0;
     guint hover_timer_id = 0;
     std::string last_hover_word;
+    guint scroll_hook_idle_id = 0;
+    double last_scroll_hook_x = 0.0;
+    double last_scroll_hook_y = 0.0;
     bool magnifier_active = false;
     bool has_pointer = false;
     double pointer_x = 0.0;
@@ -166,6 +169,25 @@ void clamp_scroll(DocViewImpl *impl, const BufferModel *buf) {
     impl->target_x = doc_finite_clamp(impl->target_x, 0.0, max_x);
 }
 
+void schedule_scroll_hook(DocViewImpl *impl) {
+    if (!impl) return;
+    if (std::abs(impl->scroll_x - impl->last_scroll_hook_x) <= 0.5 &&
+        std::abs(impl->scroll_y - impl->last_scroll_hook_y) <= 0.5) {
+        return;
+    }
+    if (impl->scroll_hook_idle_id != 0) return;
+    impl->scroll_hook_idle_id = g_idle_add(
+        [](gpointer data) -> gboolean {
+            auto *dv = static_cast<DocViewImpl *>(data);
+            dv->scroll_hook_idle_id = 0;
+            dv->last_scroll_hook_x = dv->scroll_x;
+            dv->last_scroll_hook_y = dv->scroll_y;
+            App::instance().fire_hook("on-scroll", jhelp::make_id(dv->buf_id), dv->scroll_x, dv->scroll_y);
+            return G_SOURCE_REMOVE;
+        },
+        impl);
+}
+
 void update_current_page_from_scroll(DocViewImpl *impl, const BufferModel *buf) {
     if (!buf || !buf->doc) return;
     int n = buf->doc->page_count();
@@ -181,6 +203,8 @@ void update_current_page_from_scroll(DocViewImpl *impl, const BufferModel *buf) 
         impl->current_page = std::clamp(impl->current_page, 1, n);
     }
     const_cast<BufferModel *>(buf)->default_page = impl->current_page;
+
+    schedule_scroll_hook(impl);
 
     if (impl->current_page != impl->last_reported_page) {
         int p = impl->current_page;
@@ -1141,6 +1165,10 @@ static void lr_doc_view_finalize(GObject *obj) {
             g_source_remove(self->impl->hover_timer_id);
             self->impl->hover_timer_id = 0;
         }
+        if (self->impl->scroll_hook_idle_id != 0) {
+            g_source_remove(self->impl->scroll_hook_idle_id);
+            self->impl->scroll_hook_idle_id = 0;
+        }
         delete self->impl;
         self->impl = nullptr;
     }
@@ -1357,10 +1385,14 @@ void lr_doc_view_set_zoom_anchored(LispReadDocView *view, double zoom, double an
     clamp_scroll(impl, buf.get());
     update_current_page_from_scroll(impl, buf.get());
     gtk_widget_queue_draw(GTK_WIDGET(view));
+    if (std::abs(new_zoom - old_zoom) > 1e-6) {
+        App::instance().fire_hook("on-zoom", jhelp::make_id(impl->buf_id), new_zoom);
+    }
 }
 
 static void apply_fit_for_size(DocViewImpl *impl, BufferModel *buf, FitMode mode, int vw, int vh) {
     if (!impl || !buf || !buf->doc || buf->doc->page_count() <= 0) return;
+    double old_zoom = impl->zoom;
     rebuild_layout_if_needed(impl, buf);
     RectF pr = buf->doc->page_rect(impl->current_page);
     double pw = std::max(1.0, static_cast<double>(pr.x1 - pr.x0));
@@ -1411,6 +1443,9 @@ static void apply_fit_for_size(DocViewImpl *impl, BufferModel *buf, FitMode mode
     impl->scroll_x = impl->target_x = target_scroll_x;
     clamp_scroll(impl, buf);
     update_current_page_from_scroll(impl, buf);
+    if (std::abs(impl->zoom - old_zoom) > 1e-6) {
+        App::instance().fire_hook("on-zoom", jhelp::make_id(impl->buf_id), impl->zoom);
+    }
 }
 
 void lr_doc_view_fit(LispReadDocView *view, FitMode mode) {

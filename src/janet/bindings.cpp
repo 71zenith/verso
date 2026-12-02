@@ -706,9 +706,12 @@ extern "C" Janet cfun_doc_set_zoom(int32_t argc, Janet *argv) { janet_fixarity(a
         if (!buf) return janet_wrap_nil();
         if (!std::isfinite(factor)) { throw std::runtime_error("doc/zoom/set: factor must be finite");
         }
+        double prev_zoom = buf->default_zoom;
         buf->default_zoom = std::clamp(factor, App::instance().zoom_min(), App::instance().zoom_max());
         if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
             lr_doc_view_set_zoom(LR_DOC_VIEW(pn->view_widget), buf->default_zoom);
+        } else if (std::abs(buf->default_zoom - prev_zoom) > 1e-6) {
+            App::instance().fire_hook("on-zoom", jhelp::make_id(bid), buf->default_zoom);
         }
         return janet_wrap_nil();
     });
@@ -981,14 +984,26 @@ extern "C" Janet cfun_doc_reload(int32_t argc, Janet *argv) { janet_arity(argc, 
 
         if (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) {
             uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-            buf->doc->reload_async(App::instance().worker_pool(), [bid, cb_id](bool ok, std::string err) { if (ok) {
-                    if (auto b = App::instance().get_buffer(bid)) { for (PaneId pid : b->attached_panes) {
-                            if (PaneNode *pn = App::instance().find_pane(pid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
+            std::string doc_path = buf->canonical_path;
+            buf->doc->reload_async(App::instance().worker_pool(), [bid, cb_id, doc_path](bool ok, std::string err) {
+                std::string resolved_path = doc_path;
+                if (auto b = App::instance().get_buffer(bid)) {
+                    resolved_path = b->canonical_path;
+                    if (ok) {
+                        for (PaneId pid : b->attached_panes) {
+                            if (PaneNode *pn = App::instance().find_pane(pid);
+                                pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
                                 lr_doc_view_on_reloaded(LR_DOC_VIEW(pn->view_widget));
                             }
                         }
                     }
+                }
+                if (ok) {
                     App::instance().redraw_buffer_panes(bid);
+                    App::instance().fire_hook("on-doc-load", jhelp::make_id(bid), resolved_path);
+                } else {
+                    App::instance().log_to_janet("error", "doc reload failed (" + resolved_path + "): " + err);
+                    App::instance().fire_hook("on-doc-load-error", jhelp::make_id(bid), resolved_path, err);
                 }
                 JanetRoot cb = MainCallbackStore::instance().take(cb_id); if (JanetFunction *fn = cb.as_function()) {
                     Janet args[2] = {janet_wrap_boolean(ok ? 1 : 0),
@@ -998,14 +1013,19 @@ extern "C" Janet cfun_doc_reload(int32_t argc, Janet *argv) { janet_arity(argc, 
             }); return janet_wrap_true();
         }
 
-        std::string err; if (!buf->doc->reload(err)) { throw std::runtime_error("doc/lifecycle/reload: " + err);
+        std::string err; if (!buf->doc->reload(err)) {
+            App::instance().log_to_janet("error", "doc reload failed (" + buf->canonical_path + "): " + err);
+            App::instance().fire_hook("on-doc-load-error", jhelp::make_id(bid), buf->canonical_path, err);
+            throw std::runtime_error("doc/lifecycle/reload: " + err);
         }
         for (PaneId pid : buf->attached_panes) {
             if (PaneNode *pn = App::instance().find_pane(pid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
                 lr_doc_view_on_reloaded(LR_DOC_VIEW(pn->view_widget));
             }
         }
-        App::instance().redraw_buffer_panes(bid); return janet_wrap_true();
+        App::instance().redraw_buffer_panes(bid);
+        App::instance().fire_hook("on-doc-load", jhelp::make_id(bid), buf->canonical_path);
+        return janet_wrap_true();
     });
 }
 
@@ -1808,6 +1828,39 @@ extern "C" Janet cfun_frame_screenshot(int32_t argc, Janet *argv) { janet_arity(
     });
 }
 
+extern "C" Janet cfun_test_frame_resize(int32_t argc, Janet *argv) {
+    janet_arity(argc, 2, 3);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = (argc == 3 && !janet_checktype(argv[0], JANET_NIL))
+                       ? App::instance().get_frame(janet_getuinteger64(argv, 0))
+                       : App::instance().current_frame();
+        if (!f || !f->gtk_window()) return janet_wrap_false();
+        int w = std::max(100, janet_getinteger(argv, argc - 2));
+        int h = std::max(100, janet_getinteger(argv, argc - 1));
+        gtk_window_set_default_size(f->gtk_window(), w, h);
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_test_events_drain(int32_t argc, Janet *argv) {
+    (void)argv;
+    janet_fixarity(argc, 0);
+    static bool draining = false;
+    if (draining) return janet_wrap_false();
+    draining = true;
+    struct DrainReset {
+        bool &flag;
+        explicit DrainReset(bool &f) : flag(f) {}
+        ~DrainReset() { flag = false; }
+    } reset(draining);
+    int count = 0;
+    while (count < 64 && g_main_context_pending(nullptr)) {
+        g_main_context_iteration(nullptr, FALSE);
+        ++count;
+    }
+    return janet_wrap_integer(count);
+}
+
 extern "C" Janet cfun_doc_screen_point(int32_t argc, Janet *argv) { janet_fixarity(argc, 3);
     BufId bid = janet_getuinteger64(argv, 0); int page = janet_getinteger(argv, 1);
     Janet bbox_val = argv[2]; return jhelp::safe_cfun([&]() -> Janet {
@@ -1999,6 +2052,8 @@ const JanetReg frame_cfuns[] = {
 
 const JanetReg frame_test_cfuns[] = {
     {"frame/screenshot", cfun_frame_screenshot, "(test/frame/screenshot frame-id path) or (test/frame/screenshot path)"},
+    {"frame/resize", cfun_test_frame_resize, "(test/frame/resize [frame-id] width height)"},
+    {"events/drain", cfun_test_events_drain, "(test/events/drain)"},
     {"hook/pre-init-ignored?", cfun_test_hook_pre_init_ignored, "(test/hook/pre-init-ignored?)"},
     {"hook/fire", cfun_test_hook_fire, "(test/hook/fire hook-name & args)"},
     {nullptr, nullptr, nullptr},

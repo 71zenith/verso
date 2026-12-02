@@ -214,6 +214,8 @@ private:
     guint destroy_idle_id_ = 0;
     // Coalesces the paired default-width/default-height notifications.
     guint size_notify_idle_id_ = 0;
+    int last_reported_w_ = 0;
+    int last_reported_h_ = 0;
     bool topbar_visible_ = true;
     bool modeline_visible_ = true;
     bool fullscreen_ = false;

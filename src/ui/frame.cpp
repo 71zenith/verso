@@ -551,6 +551,7 @@ void Frame::set_focused_pane(PaneId pid) {
       App::instance().set_capture_mode(true);
       if (pn->view_type != BufType::Repl && pn->view_widget) { gtk_widget_grab_focus(pn->view_widget); }
     }
+    App::instance().notify_pane_focused(pid);
   }
 }
 
@@ -558,6 +559,7 @@ void Frame::set_focused_pane_from_entry(PaneId pid) {
   if (pid == 0 || pid == focused_pane_ || !panes_.find_pane(pid)) return;
   focused_pane_ = pid;
   panes_.update_focus_styles(pid);
+  App::instance().notify_pane_focused(pid);
 }
 
 void Frame::set_title(const std::string &title) {
@@ -1372,6 +1374,17 @@ void Frame::on_window_size_notify(GObject * /*obj*/, GParamSpec * /*pspec*/, gpo
         if (frame->root_overlay_) gtk_widget_queue_allocate(frame->root_overlay_);
         if (frame->main_vbox_) gtk_widget_queue_allocate(frame->main_vbox_);
         frame->panes_.redraw_all();
+        int w = 0, h = 0;
+        if (frame->window_) {
+          gtk_window_get_default_size(GTK_WINDOW(frame->window_), &w, &h);
+          if (w <= 0) w = gtk_widget_get_width(frame->window_);
+          if (h <= 0) h = gtk_widget_get_height(frame->window_);
+        }
+        if (w > 0 && h > 0 && (w != frame->last_reported_w_ || h != frame->last_reported_h_)) {
+          frame->last_reported_w_ = w;
+          frame->last_reported_h_ = h;
+          App::instance().fire_hook("on-frame-resize", jhelp::make_id(frame->id_), w, h);
+        }
         return G_SOURCE_REMOVE;
       }, self);
 }
@@ -1391,6 +1404,9 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
                                   ? normalize_overlay_key_event(keyval, state)
                                   : normalize_key_event(keyval, state);
   if (key_str.empty()) return FALSE;
+
+  // Observational only: observers cannot consume or alter key dispatch.
+  App::instance().fire_hook("on-key-raw", jhelp::make_id(self->id_), key_str);
 
   PaneId pid = self->focused_pane_;
   BufId bid = 0;

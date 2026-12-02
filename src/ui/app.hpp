@@ -129,6 +129,7 @@ public:
     void sync_frame_panes(FrameId fid);
     bool set_pane_buf(PaneId pane_id, BufId buf_id);
     bool focus_pane_by_id(PaneId pane_id);
+    void notify_pane_focused(PaneId pid);
     PaneNode *find_pane(PaneId pane_id, Frame **out_frame = nullptr);
 
     BufId create_buffer(BufType type, const std::string &title = "", bool is_internal = false);
@@ -250,6 +251,7 @@ private:
 
     std::unordered_map<FrameId, std::unique_ptr<Frame>> frames_;
     FrameId current_frame_id_ = 0;
+    PaneId last_focused_pane_id_ = 0;
 
     std::unordered_map<BufId, std::shared_ptr<BufferModel>> buffers_;
     std::vector<BufId> buffer_order_;
