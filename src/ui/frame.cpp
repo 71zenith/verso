@@ -2368,8 +2368,10 @@ bool Frame::open_float(NodeId id, const UiPlacement &placement) {
   const bool was_in_float =
       (node->region == UiRegion::Float && gtk_widget_get_parent(node->widget) == root_overlay_);
   const bool z_changed = (!was_in_float || !node->has_placement || node->placement.z != placement.z);
+  const bool is_builtin_overlay = (node->builtin && overlay_ && node->widget == overlay_->widget());
+  const bool track_modal = placement.modal && !is_builtin_overlay;
 
-  if (placement.modal) {
+  if (track_modal) {
     auto mit = std::find_if(modal_stack_.begin(), modal_stack_.end(),
                             [id](const ModalEntry &e) { return e.node_id == id; });
     if (mit == modal_stack_.end()) {
@@ -2427,7 +2429,7 @@ bool Frame::open_float(NodeId id, const UiPlacement &placement) {
   if (z_changed) reorder_float_siblings();
   refresh_node_placement_rect(*node);
   gtk_widget_queue_allocate(root_overlay_);
-  if (placement.modal) {
+  if (track_modal) {
     if (UiNode *modal_node = reg.get(id)) focus_into_modal(*modal_node);
   }
   return true;

@@ -4,8 +4,8 @@
   (def fid (frame/window/current))
   (testing/assert (number? fid) "expected active frame")
 
-  (def [ok-key? _] (protect (ui/node/on (ui/frame/node fid :modeline) :key (fn [_] nil))))
-  (testing/assert (not ok-key?) "ui/node/on :key must raise an error")
+  (def [ok-key? _] (protect (native/ui/node/watch (ui/frame/node fid :modeline) [:key])))
+  (testing/assert (not ok-key?) "native/ui/node/watch :key must reject in C++")
 
   (def trace @[])
   (var stop-in-child? false)

@@ -27,6 +27,11 @@
 (var input/key-hints-scope nil)
 # Context that *started* the pending count/prefix. See sync-key-state-ctx.
 (var input/state-ctx-id nil)
+(var input/node-key-dispatch nil)
+(defn input/set-node-key-dispatch
+  "Register Janet node/modal key dispatcher (called by runtime/ui_nodes)."
+  [f]
+  (set input/node-key-dispatch f))
 (defn- truthy [v] (not (or (nil? v) (false? v))))
 (defn input/result "Build the canonical dispatcher result table." [&opt consumed insert forward]
   @{:consumed (truthy consumed)
@@ -65,7 +70,8 @@
 (defn- ctx-state-id [ctx]
   (def ov-mode (get ctx :overlay-mode))
   (def ov-id (when (and (get ctx :overlay?) (not= :key-hints ov-mode)) ov-mode))
-  (string (get ctx :frame) "\0" (get ctx :pane) "\0" (ctx-bid ctx) "\0" ov-id))
+  (string (get ctx :frame) "\0" (get ctx :pane) "\0" (ctx-bid ctx) "\0" ov-id
+          "\0" (get ctx :modal) "\0" (get ctx :node)))
 
 (defn- sync-key-state-ctx [ctx]
   (def id (ctx-state-id ctx))
@@ -234,11 +240,18 @@
       # Context change must be detected for overlay-routed keys too, and before
       # any action runs, so clear stale count/prefix state at dispatcher entry.
       (sync-key-state-ctx ctx)
-      # The key-hints overlay is informational, not an input context: keys typed
-      # while it is visible must continue through the normal keymap pipeline.
-      (if (and (get ctx :overlay?) (not= :key-hints (get ctx :overlay-mode)))
-        (input/overlay-handler ctx)
-        (normal-handle ctx)))))
+      # Route modal/focused retained nodes through the same single router before
+      # falling through to overlay or normal mode keymaps. Legacy OverlayPanel
+      # keeps precedence when no modal UiNode float is active.
+      (if-let [modal-node (get ctx :modal)
+               node-res (when input/node-key-dispatch (input/node-key-dispatch ctx))]
+        node-res
+        (if (and (get ctx :overlay?) (not= :key-hints (get ctx :overlay-mode)))
+          (input/overlay-handler ctx)
+          (if-let [node-res (when (and input/node-key-dispatch (get ctx :node))
+                              (input/node-key-dispatch ctx))]
+            node-res
+            (normal-handle ctx)))))))
 
 (defn input/reset "Clear pending counts/prefixes and dismiss any key-hints overlay." []
   (reset-key-state)
@@ -253,6 +266,20 @@
   (def bid (when pid (pane/buffer/get pid)))
   (def ov-open? (and (overlay/state/open?) true))
   (def ov-mode (when ov-open? (get (overlay/state/get) :mode)))
+  (def modal-node (when frame-id (try (native/ui/frame/modal-node frame-id) ([_ _] nil))))
+  (def foc-node (when frame-id (try (native/ui/frame/focused-node frame-id) ([_ _] nil))))
+  (def node-path @[])
+  (when foc-node
+    (var cur foc-node)
+    (var d 0)
+    (while (and cur (< d 256))
+      (array/push node-path cur)
+      (set cur (try (native/ui/node/parent cur) ([_ _] nil)))
+      (+= d 1)))
+  (when (and modal-node (nil? (find |(= $ modal-node) node-path)))
+    (array/clear node-path)
+    (array/push node-path modal-node))
+  (def eff-node (if (and modal-node (not= foc-node (first node-path))) modal-node foc-node))
   (def ctx {:frame frame-id
             :pane pid
             :buf bid
@@ -260,6 +287,10 @@
             :key key-str
             :capture? (= :capture (input/mode))
             :overlay? (and ov-open? (not= :key-hints ov-mode))
-            :overlay-mode ov-mode})
+            :overlay-mode ov-mode
+            :node (or eff-node modal-node)
+            :node-path node-path
+            :modal modal-node
+            :mods @{:ctrl false :shift false :alt false :super false}})
   (def handler (or (try (sys/binding/get "input/handle") ([_ _] nil)) input/handle))
   (truthy ((handler ctx) :consumed)))

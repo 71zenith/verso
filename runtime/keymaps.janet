@@ -499,6 +499,12 @@
           (set cur (keymap/parent cur)))
         hit))))
 
+(defn keymap/resolve-in
+  "Resolve PATH inside a single MAP-OR-NAME (including its :parent chain and :any)."
+  [map-or-name path]
+  (when-let [km (keymap/get map-or-name)]
+    (lookup-with-parents km (normalize-path path))))
+
 (defn- lookup-in-mode [mode-kw path]
   (prompt :found
     (when-let [spec (get modes/registry mode-kw)]

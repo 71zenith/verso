@@ -99,3 +99,5 @@ paned > separator { background-color: var(--base02); min-width: 1px; min-height:
 .lr-ui-flow-box flowboxchild { background-color: transparent; padding: 0px; margin: 0px; }
 .lr-ui-flow-btn { background-color: var(--base00); background-image: none; border: 1px solid var(--base02); box-shadow: none; color: var(--base05); font-family: var(--font-sans); font-size: var(--fs-meta); padding: var(--sp-5) var(--sp-8); min-height: 26px; }
 .lr-ui-flow-btn:hover { background-color: var(--base02); border-color: var(--base03); color: var(--base06); }
+.lr-ui-flow-btn-selected { background-color: var(--base02); background-image: none; border: 1px solid var(--base03); border-left: 2px solid var(--base06); box-shadow: none; color: var(--base06); font-family: var(--font-sans); font-size: var(--fs-meta); padding: var(--sp-5) var(--sp-8); min-height: 26px; }
+.lr-ui-modal-status { font-family: var(--font-mono); font-size: var(--fs-hint); color: var(--base04); }

@@ -4,6 +4,8 @@
 (import scope :prefix "")
 (import errors :prefix "")
 (import commands :prefix "")
+(import input :prefix "")
+(import keymaps :prefix "")
 
 # Ownership: tracks each user-created retained node's owning scope id.
 (def- node-owners @{})
@@ -21,8 +23,6 @@
     id))
 
 (defn- assert-event-type! [who ev-type]
-  (when (= ev-type :key)
-    (error (string who ": :key events use input/handle, not node events")))
   (unless (keyword? ev-type)
     (error (string who ": event-type must be a keyword"))))
 
@@ -32,7 +32,7 @@
           active @[]]
       (when ev-map
         (eachp [ev-type hids] ev-map
-          (when (and (array? hids) (not (empty? hids)))
+          (when (and (not= ev-type :key) (array? hids) (not (empty? hids)))
             (array/push active ev-type))))
       (native/ui/node/watch node active))))
 
@@ -335,15 +335,45 @@
   [fid region]
   (native/ui/region/get fid (keyword region)))
 
+(def- float-close-callbacks @{})
+
+(defn ui/node/focus!
+  "Move keyboard focus to retained NODE within its frame."
+  [node]
+  (if (nil? node)
+    false
+    (native/ui/node/focus! node)))
+
+(defn ui/node/focused
+  "Return the currently focused retained NodeId on frame FID (or current frame), or nil."
+  [&opt fid]
+  (when-let [f (or fid (frame/window/current))]
+    (native/ui/frame/focused-node f)))
+
+(defn ui/float/modal
+  "Return the active modal float NodeId on frame FID (or current frame), or nil."
+  [&opt fid]
+  (when-let [f (or fid (frame/window/current))]
+    (native/ui/frame/modal-node f)))
+
 (defn ui/float/open
   "Show NODE as a float in frame FID using PLACEMENT."
   [fid node placement]
+  (when-let [cb (get placement :on-close)]
+    (put float-close-callbacks node cb))
+  (unless (get placement :on-close)
+    (put float-close-callbacks node nil))
   (native/ui/float/open fid node placement))
 
 (defn ui/float/close
   "Close float NODE (hiding built-in floats or detaching user floats)."
   [node]
-  (native/ui/float/close node))
+  (let [res (native/ui/float/close node)]
+    (when-let [cb (get float-close-callbacks node)]
+      (put float-close-callbacks node nil)
+      (when (function? cb)
+        (errors/guard {:phase :ui-float-on-close :node node} cb node)))
+    res))
 
 # ---------- overlay presets & placement resolver ----------
 
@@ -683,6 +713,17 @@
     (ui/node/append! scroll flow)
     (ui/node/append! root scroll)
     (put slot :quick @{:root root :scroll scroll :flow flow})
+    (ui/node/on scroll :key
+      (fn [ev]
+        (case (get ev :key)
+          "j" (let [y (or (ui/node/get scroll :scroll-y) 0)]
+                (ui/node/set! scroll {:scroll-y (+ y 48)})
+                true)
+          "k" (let [y (or (ui/node/get scroll :scroll-y) 0)]
+                (ui/node/set! scroll {:scroll-y (max 0 (- y 48))})
+                true)
+          "ESC" (do (ui/quick-panel/close fid) true)
+          false)))
     (let [hdr-node (ui/frame/node fid :header)
           btn-rect (when (and topbar-btn (ui/node/alive? topbar-btn))
                      (ui/node/rect topbar-btn))
@@ -711,6 +752,7 @@
                         :pointer-events :auto
                         :modal false})]
       (ui/float/open fid root placement))
+    (ui/node/focus! scroll)
     root))
 
 (defn ui/quick-panel/toggle
@@ -787,6 +829,313 @@
   [fid]
   (get frame-chrome-nodes fid))
 
+# ---------- Focused-node key routing (single router via input/handle) ----------
+
+(defn- printable-key? [k]
+  (or (= k "SPC")
+      (and (string? k) (= (length k) 1) (>= (k 0) 32))))
+
+(defn- entry-edit-key? [k]
+  (or (= k "BS") (= k "DEL") (= k "RET")
+      (= k "Left") (= k "Right") (= k "Home") (= k "End")))
+
+(defn- editable-entry-node? [nid]
+  (and (number? nid)
+       (ui/node/alive? nid)
+       (= (ui/node/get nid :kind) :entry)
+       (not (false? (ui/node/get nid :editable)))))
+
+(defn- normalize-node-key-result [val ev]
+  (cond
+    (or (true? val) (= val :consumed))
+    (input/result true)
+
+    (or (table? val) (struct? val))
+    (cond
+      (string? (get val :insert))
+      (input/result true (get val :insert) false)
+
+      (get val :command)
+      (do
+        (commands/invoke (string (get val :command)) (or (get val :args) @[]) {:interactive true})
+        (input/result true))
+
+      (or (has-key? val :consumed) (has-key? val :forward))
+      (input/result (get val :consumed) (get val :insert) (get val :forward))
+
+      :else
+      (input/result true))
+
+    (or (false? val) (nil? val))
+    (when (get ev :stopped) (input/result true))
+
+    :else
+    (input/result true)))
+
+(defn ui/node/dispatch-key
+  "Dispatch a single normalized key CTX against modal/focused retained nodes.
+   Returns an input/result table to consume/insert/forward, or nil to bubble to
+   frame/mode/global keymaps."
+  [ctx]
+  (let [k (or (get ctx :key) "")
+        fid (get ctx :frame)
+        modal-id (get ctx :modal)
+        raw-path (get ctx :node-path)
+        node-id (get ctx :node)
+        path (cond
+               (and (indexed? raw-path) (not (empty? raw-path)))
+               (filter number? raw-path)
+               (number? node-id) @[node-id]
+               (number? modal-id) @[modal-id]
+               @[])
+        eff-path (if (and modal-id (nil? (find |(= $ modal-id) path)))
+                   @[modal-id]
+                   path)]
+    (when (empty? eff-path)
+      (if modal-id
+        (do
+          (when (= k "ESC") (ui/float/close modal-id))
+          (break (input/result true)))
+        (break nil)))
+    (let [target (first eff-path)
+          ev @{:type :key
+               :key k
+               :node target
+               :target target
+               :current target
+               :current-target target
+               :node-path (tuple ;eff-path)
+               :frame fid
+               :modal modal-id
+               :mods (or (get ctx :mods) @{:ctrl false :shift false :alt false :super false})
+               :phase :press
+               :stopped false}]
+      (var handled nil)
+      (each cur eff-path
+        (when-let [ev-map (get node-handlers cur)
+                   hids (get ev-map :key)]
+          (put ev :current cur)
+          (put ev :current-target cur)
+          (each hid (array ;hids)
+            (when-let [entry (get handler-entries hid)]
+              (let [res (errors/guard {:phase :ui-key :key k :target cur} (entry :fn) ev)]
+                (when (res :ok)
+                  (when-let [norm (normalize-node-key-result (res :value) ev)]
+                    (set handled norm)
+                    (break)))))
+            (when (or handled (get ev :stopped)) (break)))
+          (when (and (nil? handled) (get ev :stopped))
+            (set handled (input/result true))))
+        (when (nil? handled)
+          (when-let [km (ui/node/get cur :keymap)
+                     act (keymap/resolve-in km [k])]
+            (cond
+              (or (function? act) (cfunction? act))
+              (let [res (errors/guard {:phase :ui-node-keymap :key k :target cur} act ev)]
+                (when (res :ok)
+                  (set handled (or (normalize-node-key-result (res :value) ev)
+                                   (input/result true)))))
+
+              (or (string? act) (keyword? act) (symbol? act))
+              (do
+                (commands/invoke (string act) @[] {:interactive true})
+                (set handled (input/result true))))))
+        (when (or handled (and modal-id (= cur modal-id))) (break)))
+      (or handled
+          (if modal-id
+            (cond
+              (= k "ESC")
+              (do (ui/float/close modal-id) (input/result true))
+
+              (editable-entry-node? target)
+              (cond
+                (printable-key? k) (input/result true (if (= k "SPC") " " k) false)
+                (entry-edit-key? k) (input/result false nil true)
+                (input/result true))
+
+              (input/result true))
+            (when (editable-entry-node? target)
+              (cond
+                (printable-key? k) (input/result true (if (= k "SPC") " " k) false)
+                (entry-edit-key? k) (input/result false nil true)
+                nil)))))))
+
+(input/set-node-key-dispatch ui/node/dispatch-key)
+
+# ---------- Proof surface: modal picker debug float ----------
+
+(def- default-modal-picker-items
+  @[@{:id :alpha :label "Alpha"}
+    @{:id :beta :label "Beta"}
+    @{:id :gamma :label "Gamma"}
+    @{:id :delta :label "Delta"}
+    @{:id :epsilon :label "Epsilon"}
+    @{:id :zeta :label "Zeta"}])
+
+(defn ui/modal-picker/open?
+  "Return true if the U1b modal picker proof float is open on frame FID."
+  [fid]
+  (if-let [slot (get frame-popups fid)
+           mp (get slot :modal-picker)
+           root (get mp :root)]
+    (ui/node/alive? root)
+    false))
+
+(defn ui/modal-picker/state
+  "Return the active modal picker state table on frame FID, or nil."
+  [fid]
+  (when-let [slot (get frame-popups fid)
+             mp (get slot :modal-picker)
+             root (get mp :root)]
+    (when (ui/node/alive? root) mp)))
+
+(defn ui/modal-picker/close
+  "Close the modal picker proof float on frame FID if open."
+  [fid]
+  (when-let [slot (get frame-popups fid)
+             mp (get slot :modal-picker)]
+    (put slot :modal-picker nil)
+    (when-let [root (get mp :root)]
+      (put float-close-callbacks root nil)
+      (when (ui/node/alive? root)
+        (ui/float/close root)
+        (ui/node/destroy! root)))
+    true))
+
+(defn ui/modal-picker/open
+  "Open a modal picker proof float on frame FID (`:modal true`)."
+  [fid &opt opts]
+  (unless (number? fid) (break nil))
+  (ui/context-menu/close fid)
+  (ui/quick-panel/close fid)
+  (ui/modal-picker/close fid)
+  (let [o (or opts @{})
+        raw-items (or (get o :items) default-modal-picker-items)
+        items (map (fn [it]
+                     (if (string? it)
+                       @{:id it :label it}
+                       @{:id (or (get it :id) (get it :label)) :label (string (or (get it :label) (get it :id) ""))}))
+                   raw-items)
+        on-select (get o :on-select)
+        root (ui/node/new :box @{:frame fid :orientation :vertical :spacing 6 :css-class "lr-ui-flow-panel"})
+        hdr (ui/node/new :label @{:frame fid :text (or (get o :title) "MODAL PICKER") :css-class "lr-ui-flow-header"})
+        entry (ui/node/new :entry @{:frame fid
+                                    :placeholder "Filter (C-n/C-p move, C-u clear, RET select, ESC close)..."
+                                    :css-class "lr-overlay-entry-no-counter"})
+        scroll (ui/node/new :scroll @{:frame fid
+                                      :hexpand true
+                                      :vexpand true
+                                      :hpolicy :never
+                                      :vpolicy :automatic
+                                      :propagate-natural-width true
+                                      :propagate-natural-height true
+                                      :min-content-height 120
+                                      :max-content-height 210
+                                      :css-class "lr-ui-flow-scroll"})
+        flow (ui/node/new :flow @{:frame fid
+                                  :min-children-per-line 1
+                                  :max-children-per-line 1
+                                  :row-spacing 4
+                                  :homogeneous false
+                                  :selection :none
+                                  :css-class "lr-ui-flow-box"})
+        status (ui/node/new :label @{:frame fid :text "" :halign :start :css-class "lr-ui-modal-status"})
+        rows @[]
+        state @{:root root :entry entry :scroll scroll :flow flow :status status
+                :items items :filtered @[] :selected 0 :chosen nil}
+        slot (ensure-popup-slot fid)]
+    (defn- sync-status! []
+      (let [vis (state :filtered)
+            cnt (length vis)
+            idx (state :selected)
+            cur-lbl (if (and (>= idx 0) (< idx cnt)) (get-in vis [idx :item :label] "") "none")
+            q (or (ui/node/get entry :text) "")]
+        (ui/node/set! status {:text (string (if (> cnt 0) (+ idx 1) 0) "/" cnt " · " cur-lbl
+                                            (if (empty? q) "" (string " · filter=" q)))})))
+    (defn- apply-selection! [new-idx]
+      (let [vis (state :filtered)
+            cnt (length vis)]
+        (if (= cnt 0)
+          (put state :selected -1)
+          (put state :selected (mod (max 0 new-idx) cnt)))
+        (for i 0 (length rows)
+          (ui/node/set! ((rows i) :btn) {:css-class "lr-ui-flow-btn"}))
+        (when (and (>= (state :selected) 0) (< (state :selected) cnt))
+          (ui/node/set! ((vis (state :selected)) :btn) {:css-class "lr-ui-flow-btn-selected"}))
+        (sync-status!)))
+    (defn- refresh-filter! [q]
+      (let [ql (string/ascii-lower (or q ""))
+            kept @[]]
+        (each row rows
+          (let [match? (or (empty? ql)
+                           (not (nil? (string/find ql (string/ascii-lower (get-in row [:item :label]))))))]
+            (ui/node/set! (row :btn) {:visible match?})
+            (when match? (array/push kept row))))
+        (put state :filtered kept)
+        (apply-selection! 0)))
+    (defn- confirm-current! []
+      (let [vis (state :filtered)
+            idx (state :selected)
+            sel (when (and (>= idx 0) (< idx (length vis))) ((vis idx) :item))]
+        (put state :chosen sel)
+        (ui/modal-picker/close fid)
+        (when (and sel (function? on-select))
+          (errors/guard {:phase :ui-modal-select} on-select sel))
+        sel))
+    (each it items
+      (let [btn (ui/node/new :button @{:frame fid
+                                       :text (it :label)
+                                       :focusable false
+                                       :halign :fill
+                                       :css-class "lr-ui-flow-btn"})
+            row @{:item it :btn btn}]
+        (ui/node/on btn :click
+          (fn [_ev]
+            (ui/modal-picker/close fid)
+            (when (function? on-select)
+              (errors/guard {:phase :ui-modal-select} on-select it))))
+        (ui/node/append! flow btn)
+        (array/push rows row)))
+    (ui/node/on entry :change (fn [ev] (refresh-filter! (or (get ev :text) (ui/node/get entry :text)))))
+    (ui/node/on root :key
+      (fn [ev]
+        (case (get ev :key)
+          "C-n" (do (apply-selection! (+ (state :selected) 1)) true)
+          "C-p" (let [cnt (length (state :filtered))]
+                  (apply-selection! (if (> cnt 0) (mod (+ (state :selected) (- cnt 1)) cnt) 0))
+                  true)
+          "C-u" (do (ui/node/set! entry {:text ""}) (refresh-filter! "") true)
+          "RET" (do (confirm-current!) true)
+          false)))
+    (ui/node/append! scroll flow)
+    (ui/node/append! root hdr)
+    (ui/node/append! root entry)
+    (ui/node/append! root scroll)
+    (ui/node/append! root status)
+    (refresh-filter! "")
+    (put slot :modal-picker state)
+    (ui/float/open fid root
+      @{:anchor :top
+        :offset [0 64]
+        :width 420
+        :max-height 320
+        :margin 12
+        :z 260
+        :pointer-events :auto
+        :modal true
+        :on-close (fn [_nid]
+                    (when-let [s (get frame-popups fid)
+                               cur (get s :modal-picker)]
+                      (when (= (cur :root) root)
+                        (put s :modal-picker nil)))
+                    (when (ui/node/alive? root)
+                      (ui/node/destroy! root)))})
+    root))
+
+(defcmd ui/debug-modal-picker "Open U1b modal picker debug float" []
+  (when-let [fid (frame/window/current)]
+    (ui/modal-picker/open fid)))
+
 (hook/add :on-frame-new :ui-nodes-init-floats
   (fn [fid]
     (when (number? fid)
@@ -798,7 +1147,11 @@
   (fn [fid key]
     (when (and (number? fid) (or (= key "ESC") (= key "C-g")))
       (ui/context-menu/close fid)
-      (ui/quick-panel/close fid)))
+      (let [qp (ui/quick-panel/nodes fid)
+            foc (ui/node/focused fid)
+            qp-foc? (and qp foc (or (= foc (qp :scroll)) (= foc (qp :root)) (= foc (qp :flow))))]
+        (unless (and (= key "ESC") qp-foc?)
+          (ui/quick-panel/close fid)))))
   {:priority 20})
 
 (hook/add :on-buf-switch :ui-nodes-dismiss-floats-buf
@@ -812,8 +1165,12 @@
   (fn [fid]
     (ui/context-menu/close fid)
     (ui/quick-panel/close fid)
+    (ui/modal-picker/close fid)
     (put frame-popups fid nil)
     (put frame-chrome-nodes fid nil)
+    (each nid (keys float-close-callbacks)
+      (unless (native/ui/node/alive? nid)
+        (put float-close-callbacks nid nil)))
     (when-let [ev-map (get frame-handlers fid)]
       (each hids (values ev-map)
         (each hid hids
