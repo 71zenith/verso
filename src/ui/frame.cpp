@@ -180,6 +180,8 @@ Frame::~Frame() {
     window_ = nullptr;
   }
   UiNodeRegistry::instance().destroy_frame_nodes(id_);
+  modal_stack_.clear();
+  focused_node_ = 0;
   region_nodes_.clear();
   named_nodes_.clear();
 }
@@ -460,6 +462,7 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   g_signal_connect(window_, "close-request", G_CALLBACK(on_close_request), this);
   g_signal_connect(window_, "destroy", G_CALLBACK(on_window_destroy), this);
   g_signal_connect(window_, "notify::is-active", G_CALLBACK(on_is_active_notify), this);
+  g_signal_connect(window_, "notify::focus-widget", G_CALLBACK(on_focus_widget_notify), this);
   g_signal_connect(window_, "notify::default-width", G_CALLBACK(on_window_size_notify), this);
   g_signal_connect(window_, "notify::default-height", G_CALLBACK(on_window_size_notify), this);
 
@@ -793,6 +796,7 @@ gboolean Frame::get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widge
 void Frame::set_focused_pane(PaneId pid) {
   if (PaneNode *pn = panes_.find_pane(pid)) {
     focused_pane_ = pid;
+    focused_node_ = 0;
     panes_.update_focus_styles(pid);
     if (pn->view_type == BufType::Repl && pn->view_widget) {
       // Focus the history view, not the entry, so global vim/SPC keymaps keep
@@ -1639,6 +1643,13 @@ void Frame::on_is_active_notify(GObject *obj, GParamSpec * /*pspec*/, gpointer u
   if (gtk_window_is_active(GTK_WINDOW(obj))) { App::instance().set_current_frame(self->id_); }
 }
 
+void Frame::on_focus_widget_notify(GObject * /*obj*/, GParamSpec * /*pspec*/, gpointer user_data) {
+  auto *self = static_cast<Frame *>(user_data);
+  if (!self || self->is_closing() || !self->window_) return;
+  GtkWidget *fw = gtk_window_get_focus(GTK_WINDOW(self->window_));
+  self->focused_node_ = self->node_from_focus_widget(fw);
+}
+
 void Frame::on_window_size_notify(GObject * /*obj*/, GParamSpec * /*pspec*/, gpointer user_data) {
   auto *self = static_cast<Frame *>(user_data);
   if (!self || self->closing_ || self->size_notify_idle_id_ != 0) return;
@@ -1701,7 +1712,23 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
   }
 
   const bool overlay_open = overlay_for_key;
-  JanetTable *ctx = janet_table(8);
+  NodeId modal_id = self->active_modal_node();
+  NodeId fnid = self->focused_node_id();
+  std::vector<NodeId> node_path = self->focused_node_path();
+  if (modal_id != 0 && std::find(node_path.begin(), node_path.end(), modal_id) == node_path.end()) {
+    fnid = modal_id;
+    node_path.clear();
+    node_path.push_back(modal_id);
+  }
+  const uint32_t gdk_mods = static_cast<uint32_t>(state);
+  JanetTable *mods_tbl = janet_table(4);
+  janet_table_put(mods_tbl, janet_ckeywordv("ctrl"), janet_wrap_boolean((gdk_mods & GDK_CONTROL_MASK) != 0));
+  janet_table_put(mods_tbl, janet_ckeywordv("shift"), janet_wrap_boolean((gdk_mods & GDK_SHIFT_MASK) != 0));
+  janet_table_put(mods_tbl, janet_ckeywordv("alt"), janet_wrap_boolean((gdk_mods & GDK_ALT_MASK) != 0));
+  janet_table_put(mods_tbl, janet_ckeywordv("super"),
+                  janet_wrap_boolean((gdk_mods & (GDK_SUPER_MASK | GDK_META_MASK)) != 0));
+
+  JanetTable *ctx = janet_table(14);
   janet_table_put(ctx, janet_ckeywordv("frame"), jhelp::make_id(self->id_));
   janet_table_put(ctx, janet_ckeywordv("pane"), jhelp::make_id(pid));
   janet_table_put(ctx, janet_ckeywordv("buf"), jhelp::make_id(bid));
@@ -1711,6 +1738,10 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
   janet_table_put(ctx, janet_ckeywordv("overlay?"), janet_wrap_boolean(overlay_open ? 1 : 0));
   janet_table_put(ctx, janet_ckeywordv("overlay-mode"), overlay_open ? janet_ckeywordv(self->overlay_->mode_keyword())
                                : janet_wrap_nil());
+  janet_table_put(ctx, janet_ckeywordv("node"), fnid != 0 ? jhelp::make_id(fnid) : janet_wrap_nil());
+  janet_table_put(ctx, janet_ckeywordv("node-path"), jhelp::make_id_array(node_path));
+  janet_table_put(ctx, janet_ckeywordv("modal"), modal_id != 0 ? jhelp::make_id(modal_id) : janet_wrap_nil());
+  janet_table_put(ctx, janet_ckeywordv("mods"), janet_wrap_table(mods_tbl));
 
   Janet result = janet_wrap_nil();
   if (!call_vm_global("input/handle", &result, janet_wrap_table(ctx))) return FALSE;
@@ -1736,6 +1767,16 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
 
 bool Frame::insert_into_focused_input(const std::string &text) {
   if (text.empty()) return false;
+  if (NodeId fnid = focused_node_id(); fnid != 0) {
+    UiNode *fn = UiNodeRegistry::instance().get(fnid);
+    if (fn && !fn->builtin && fn->widget && GTK_IS_EDITABLE(fn->widget) &&
+        gtk_editable_get_editable(GTK_EDITABLE(fn->widget))) {
+      int pos = gtk_editable_get_position(GTK_EDITABLE(fn->widget));
+      gtk_editable_insert_text(GTK_EDITABLE(fn->widget), text.data(), static_cast<int>(text.size()), &pos);
+      gtk_editable_set_position(GTK_EDITABLE(fn->widget), pos);
+      return true;
+    }
+  }
   if (overlay_ && overlay_->is_open()) {
     EditorModel &ed = overlay_->editor();
     ed.insert(text);
@@ -1966,6 +2007,7 @@ void Frame::exit_repl_input() {
 bool Frame::focus_repl_input() {
   GtkWidget *ew = active_repl_entry_widget();
   if (!ew || !gtk_widget_get_visible(ew)) return false;
+  focused_node_ = 0;
   App::instance().set_capture_mode(false);
   gtk_widget_grab_focus(ew);
   return true;
@@ -2026,6 +2068,14 @@ std::vector<NodeId> Frame::region_get(UiRegion r) const {
 }
 
 void Frame::detach_from_region(NodeId id) {
+  pop_modal_if_present(id);
+  for (NodeId cur = focused_node_; cur != 0;) {
+    if (cur == id) {
+      focused_node_ = 0;
+      break;
+    }
+    cur = UiNodeRegistry::instance().parent_of(cur);
+  }
   for (auto &[reg_key, vec] : region_nodes_) {
     (void)reg_key;
     vec.erase(std::remove(vec.begin(), vec.end(), id), vec.end());
@@ -2168,6 +2218,145 @@ bool Frame::place_node(NodeId id, const UiPlacement &placement) {
   return true;
 }
 
+namespace {
+
+GtkWidget *find_editable_in_subtree(GtkWidget *root, bool skip_self) {
+  if (!root || !gtk_widget_get_visible(root) || !gtk_widget_get_sensitive(root)) return nullptr;
+  if (!skip_self && GTK_IS_ENTRY(root)) return root;
+  for (GtkWidget *child = gtk_widget_get_first_child(root); child != nullptr;
+       child = gtk_widget_get_next_sibling(child)) {
+    if (GtkWidget *found = find_editable_in_subtree(child, false)) return found;
+  }
+  return nullptr;
+}
+
+GtkWidget *find_focusable_in_subtree(GtkWidget *root, bool skip_self) {
+  if (!root || !gtk_widget_get_visible(root) || !gtk_widget_get_sensitive(root)) return nullptr;
+  if (!skip_self && gtk_widget_get_focusable(root)) return root;
+  for (GtkWidget *child = gtk_widget_get_first_child(root); child != nullptr;
+       child = gtk_widget_get_next_sibling(child)) {
+    if (GtkWidget *found = find_focusable_in_subtree(child, false)) return found;
+  }
+  return nullptr;
+}
+
+GtkWidget *pick_modal_focus_target(GtkWidget *root) {
+  if (GtkWidget *ed = find_editable_in_subtree(root, false)) return ed;
+  if (GtkWidget *fc = find_focusable_in_subtree(root, true)) return fc;
+  return find_focusable_in_subtree(root, false);
+}
+
+} // namespace
+
+NodeId Frame::node_from_focus_widget(GtkWidget *fw) const {
+  if (!fw) return 0;
+  auto &reg = UiNodeRegistry::instance();
+  for (GtkWidget *cur = fw; cur != nullptr; cur = gtk_widget_get_parent(cur)) {
+    if (UiNode *n = reg.find_by_widget(cur)) {
+      if (n->alive && n->frame_id == id_) {
+        if (!n->builtin || cur == fw) return n->id;
+        return 0;
+      }
+    }
+  }
+  return 0;
+}
+
+bool Frame::focus_node(NodeId id) {
+  if (is_closing() || !window_) return false;
+  UiNode *n = UiNodeRegistry::instance().get(id);
+  if (!n || !n->alive || !n->widget || n->frame_id != id_) return false;
+  if (!gtk_widget_get_focusable(n->widget)) {
+    gtk_widget_set_focusable(n->widget, TRUE);
+  }
+  gtk_widget_grab_focus(n->widget);
+  focused_node_ = id;
+  return true;
+}
+
+NodeId Frame::focused_node_id() const {
+  if (window_) {
+    if (GtkWidget *fw = gtk_window_get_focus(GTK_WINDOW(window_))) {
+      if (NodeId live = node_from_focus_widget(fw); live != 0) return live;
+    }
+  }
+  if (focused_node_ != 0 && UiNodeRegistry::instance().alive(focused_node_)) {
+    return focused_node_;
+  }
+  return 0;
+}
+
+std::vector<NodeId> Frame::focused_node_path() const {
+  std::vector<NodeId> out;
+  auto &reg = UiNodeRegistry::instance();
+  NodeId cur = focused_node_id();
+  int depth = 0;
+  while (cur != 0 && depth < 256) {
+    out.push_back(cur);
+    cur = reg.parent_of(cur);
+    ++depth;
+  }
+  return out;
+}
+
+NodeId Frame::active_modal_node() {
+  auto &reg = UiNodeRegistry::instance();
+  while (!modal_stack_.empty()) {
+    UiNode *n = reg.get(modal_stack_.back().node_id);
+    if (n && n->alive && n->widget && gtk_widget_get_visible(n->widget)) {
+      return n->id;
+    }
+    modal_stack_.pop_back();
+  }
+  return 0;
+}
+
+void Frame::focus_into_modal(UiNode &node) {
+  if (!node.widget) return;
+  if (GtkWidget *target_w = pick_modal_focus_target(node.widget)) {
+    NodeId target_nid = node_from_focus_widget(target_w);
+    if (target_nid == 0) target_nid = node.id;
+    gtk_widget_grab_focus(target_w);
+    focused_node_ = target_nid;
+  } else {
+    focus_node(node.id);
+  }
+}
+
+void Frame::pop_modal_if_present(NodeId id) {
+  auto it = std::find_if(modal_stack_.begin(), modal_stack_.end(),
+                         [id](const ModalEntry &e) { return e.node_id == id; });
+  if (it == modal_stack_.end()) return;
+  const bool was_top = (std::next(it) == modal_stack_.end());
+  WeakWidgetRef prev_w = std::move(it->prev_focus_widget);
+  NodeId prev_node = it->prev_focus_node;
+  modal_stack_.erase(it);
+  if (!was_top || is_closing()) return;
+
+  if (!modal_stack_.empty()) {
+    if (UiNode *top_modal = UiNodeRegistry::instance().get(modal_stack_.back().node_id)) {
+      focus_into_modal(*top_modal);
+    }
+    return;
+  }
+  if (prev_node != 0 && UiNodeRegistry::instance().alive(prev_node)) {
+    focus_node(prev_node);
+    return;
+  }
+  if (GtkWidget *pw = prev_w.lock()) {
+    bool restored = false;
+    if (window_ && gtk_widget_get_visible(pw) && gtk_widget_get_root(pw) == GTK_ROOT(window_)) {
+      gtk_widget_grab_focus(pw);
+      focused_node_ = node_from_focus_widget(pw);
+      restored = true;
+    }
+    g_object_unref(pw);
+    if (restored) return;
+  }
+  focused_node_ = 0;
+  if (focused_pane_ != 0) set_focused_pane(focused_pane_);
+}
+
 bool Frame::open_float(NodeId id, const UiPlacement &placement) {
   if (is_closing() || !root_overlay_ || !GTK_IS_OVERLAY(root_overlay_)) return false;
   auto &reg = UiNodeRegistry::instance();
@@ -2179,6 +2368,28 @@ bool Frame::open_float(NodeId id, const UiPlacement &placement) {
   const bool was_in_float =
       (node->region == UiRegion::Float && gtk_widget_get_parent(node->widget) == root_overlay_);
   const bool z_changed = (!was_in_float || !node->has_placement || node->placement.z != placement.z);
+
+  if (placement.modal) {
+    auto mit = std::find_if(modal_stack_.begin(), modal_stack_.end(),
+                            [id](const ModalEntry &e) { return e.node_id == id; });
+    if (mit == modal_stack_.end()) {
+      ModalEntry entry;
+      entry.node_id = id;
+      entry.prev_focus_node = focused_node_id();
+      if (window_) {
+        if (GtkWidget *fw = gtk_window_get_focus(GTK_WINDOW(window_))) {
+          entry.prev_focus_widget.set(fw);
+        }
+      }
+      modal_stack_.push_back(std::move(entry));
+    } else if (std::next(mit) != modal_stack_.end()) {
+      ModalEntry moved = std::move(*mit);
+      modal_stack_.erase(mit);
+      modal_stack_.push_back(std::move(moved));
+    }
+  } else {
+    pop_modal_if_present(id);
+  }
 
   if (!was_in_float) {
     if (node->parent != 0) {
@@ -2216,6 +2427,9 @@ bool Frame::open_float(NodeId id, const UiPlacement &placement) {
   if (z_changed) reorder_float_siblings();
   refresh_node_placement_rect(*node);
   gtk_widget_queue_allocate(root_overlay_);
+  if (placement.modal) {
+    if (UiNode *modal_node = reg.get(id)) focus_into_modal(*modal_node);
+  }
   return true;
 }
 
@@ -2233,6 +2447,8 @@ bool Frame::close_float(NodeId id) {
   if (!node->builtin && node->region == UiRegion::Float) {
     detach_from_region(id);
     detach_widget_from_gtk_parent(node->widget);
+  } else {
+    pop_modal_if_present(id);
   }
   if (root_overlay_) gtk_widget_queue_allocate(root_overlay_);
   return true;

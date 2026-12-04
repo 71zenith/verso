@@ -173,6 +173,11 @@ public:
     bool close_float(NodeId id);
     void reorder_float_siblings();
 
+    bool focus_node(NodeId id);
+    NodeId focused_node_id() const;
+    std::vector<NodeId> focused_node_path() const;
+    NodeId active_modal_node();
+
 private:
     void build_ui(GtkApplication *app, const std::string &title, int width, int height,
                   BufId initial_buf, PaneId initial_pane);
@@ -205,6 +210,10 @@ private:
                                                GdkRectangle *alloc, gpointer user_data);
     bool compute_float_placement(UiNode &node, int ow, int oh, GdkRectangle *alloc, int depth);
     void refresh_node_placement_rect(UiNode &node);
+    NodeId node_from_focus_widget(GtkWidget *fw) const;
+    void focus_into_modal(UiNode &node);
+    void pop_modal_if_present(NodeId id);
+    static void on_focus_widget_notify(GObject *obj, GParamSpec *pspec, gpointer user_data);
     static gboolean on_close_request(GtkWindow *win, gpointer user_data);
     static void on_window_destroy(GtkWidget *widget, gpointer user_data);
     static void on_is_active_notify(GObject *obj, GParamSpec *pspec, gpointer user_data);
@@ -299,8 +308,16 @@ private:
     std::unique_ptr<AnchoredPopover> popover_;
     GtkWidget *toast_box_ = nullptr;
 
+    struct ModalEntry {
+        NodeId node_id = 0;
+        WeakWidgetRef prev_focus_widget;
+        NodeId prev_focus_node = 0;
+    };
+
     std::unordered_map<UiRegion, std::vector<NodeId>> region_nodes_;
     std::unordered_map<std::string, NodeId> named_nodes_;
+    std::vector<ModalEntry> modal_stack_;
+    NodeId focused_node_ = 0;
 };
 
 } // namespace lr

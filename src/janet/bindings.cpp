@@ -2953,6 +2953,38 @@ extern "C" Janet cfun_native_ui_frame_node(int32_t argc, Janet *argv) {
     });
 }
 
+extern "C" Janet cfun_native_ui_node_focus(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_false();
+    NodeId nid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        UiNode *n = UiNodeRegistry::instance().get(nid);
+        if (!n) return janet_wrap_false();
+        Frame *f = App::instance().get_frame(n->frame_id);
+        return janet_wrap_boolean(f && f->focus_node(nid) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_frame_focused_node(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        NodeId nid = f ? f->focused_node_id() : 0;
+        return nid != 0 ? jhelp::make_id(nid) : janet_wrap_nil();
+    });
+}
+
+extern "C" Janet cfun_native_ui_frame_modal_node(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        NodeId nid = f ? f->active_modal_node() : 0;
+        return nid != 0 ? jhelp::make_id(nid) : janet_wrap_nil();
+    });
+}
+
 extern "C" Janet cfun_native_ui_node_parent(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
     if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_nil();
@@ -3002,11 +3034,14 @@ const JanetReg native_ui_cfuns[] = {
     {"node/place", cfun_native_ui_node_place, "(native/ui/node/place node placement)"},
     {"node/parent", cfun_native_ui_node_parent, "(native/ui/node/parent node)"},
     {"node/watch", cfun_native_ui_node_watch, "(native/ui/node/watch node event-types)"},
+    {"node/focus!", cfun_native_ui_node_focus, "(native/ui/node/focus! node)"},
     {"region/set", cfun_native_ui_region_set, "(native/ui/region/set fid region nodes)"},
     {"region/get", cfun_native_ui_region_get, "(native/ui/region/get fid region)"},
     {"float/open", cfun_native_ui_float_open, "(native/ui/float/open fid node placement)"},
     {"float/close", cfun_native_ui_float_close, "(native/ui/float/close node)"},
     {"frame/node", cfun_native_ui_frame_node, "(native/ui/frame/node fid name)"},
+    {"frame/focused-node", cfun_native_ui_frame_focused_node, "(native/ui/frame/focused-node fid)"},
+    {"frame/modal-node", cfun_native_ui_frame_modal_node, "(native/ui/frame/modal-node fid)"},
     {nullptr, nullptr, nullptr},
 };
 
