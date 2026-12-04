@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "ui/node.hpp"
 #include "ui/overlay.hpp"
 #include "ui/pane.hpp"
 #include "ui/popover.hpp"
@@ -9,6 +10,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lr {
@@ -161,6 +163,13 @@ public:
 
     bool is_closing() const { return closing_ || destroying_; }
 
+    GtkWidget *region_container(UiRegion r) const;
+    NodeId named_node(const std::string &name) const;
+    std::vector<NodeId> region_get(UiRegion r) const;
+    bool region_set(UiRegion r, const std::vector<NodeId> &nodes);
+    void detach_from_region(NodeId id);
+    void reorder_float_siblings();
+
 private:
     void build_ui(GtkApplication *app, const std::string &title, int width, int height,
                   BufId initial_buf, PaneId initial_pane);
@@ -224,6 +233,7 @@ private:
     GtkWidget *root_overlay_ = nullptr;
     GtkWidget *main_vbox_ = nullptr;
 
+    GtkWidget *top_box_ = nullptr;
     GtkWidget *header_wrap_ = nullptr;
     GtkWidget *topbar_ = nullptr;
     GtkWidget *topbar_title_ = nullptr;
@@ -237,6 +247,10 @@ private:
     RgbaColor prog_tick_{0.0f, 0.6863f, 0.6863f, 1.0f};    // #00afaf base07
 
     GtkWidget *center_hbox_ = nullptr;
+    GtkWidget *left_box_ = nullptr;
+    GtkWidget *center_box_ = nullptr;
+    GtkWidget *right_box_ = nullptr;
+    GtkWidget *bottom_box_ = nullptr;
     GtkWidget *sidebar_box_ = nullptr;
     GtkWidget *sidebar_header_ = nullptr;
     GtkWidget *sidebar_scroll_ = nullptr;
@@ -281,6 +295,9 @@ private:
     std::unique_ptr<OverlayPanel> overlay_;
     std::unique_ptr<AnchoredPopover> popover_;
     GtkWidget *toast_box_ = nullptr;
+
+    std::unordered_map<UiRegion, std::vector<NodeId>> region_nodes_;
+    std::unordered_map<std::string, NodeId> named_nodes_;
 };
 
 } // namespace lr

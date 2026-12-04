@@ -14,6 +14,8 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <stdexcept>
+#include <unordered_set>
 
 namespace lr {
 
@@ -187,6 +189,9 @@ Frame::~Frame() {
     gtk_window_destroy(GTK_WINDOW(window_));
     window_ = nullptr;
   }
+  UiNodeRegistry::instance().destroy_frame_nodes(id_);
+  region_nodes_.clear();
+  named_nodes_.clear();
 }
 
 void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
@@ -204,6 +209,9 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
 
   main_vbox_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_overlay_set_child(GTK_OVERLAY(root_overlay_), main_vbox_);
+
+  top_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_append(GTK_BOX(main_vbox_), top_box_);
 
   header_wrap_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(header_wrap_, "lr-header-wrap");
@@ -229,15 +237,19 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(progress_bar_), draw_progress_bar, this, nullptr);
   gtk_box_append(GTK_BOX(header_wrap_), progress_bar_);
 
-  gtk_box_append(GTK_BOX(main_vbox_), header_wrap_);
+  gtk_box_append(GTK_BOX(top_box_), header_wrap_);
 
   center_hbox_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_set_hexpand(center_hbox_, TRUE);
   gtk_widget_set_vexpand(center_hbox_, TRUE);
   gtk_box_append(GTK_BOX(main_vbox_), center_hbox_);
 
+  left_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_append(GTK_BOX(center_hbox_), left_box_);
+
   sidebar_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(sidebar_box_, "lr-sidebar");
+  gtk_widget_set_vexpand(sidebar_box_, TRUE);
   gtk_widget_set_size_request(sidebar_box_, sidebar_width_, -1);
   gtk_widget_set_visible(sidebar_box_, FALSE);
 
@@ -253,12 +265,20 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sidebar_scroll_), sidebar_list_);
   gtk_box_append(GTK_BOX(sidebar_box_), sidebar_scroll_);
 
-  gtk_box_append(GTK_BOX(center_hbox_), sidebar_box_);
+  gtk_box_append(GTK_BOX(left_box_), sidebar_box_);
+
+  center_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_hexpand(center_box_, TRUE);
+  gtk_widget_set_vexpand(center_box_, TRUE);
+  gtk_box_append(GTK_BOX(center_hbox_), center_box_);
 
   workspace_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_set_hexpand(workspace_box_, TRUE);
   gtk_widget_set_vexpand(workspace_box_, TRUE);
-  gtk_box_append(GTK_BOX(center_hbox_), workspace_box_);
+  gtk_box_append(GTK_BOX(center_box_), workspace_box_);
+
+  right_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_append(GTK_BOX(center_hbox_), right_box_);
 
   panes_.init_root(workspace_box_, id_, initial_pane, initial_buf);
   panes_.update_focus_styles(focused_pane_);
@@ -326,6 +346,9 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   gtk_box_append(GTK_BOX(audio_bar_), audio_right);
   gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), audio_bar_);
 
+  bottom_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_append(GTK_BOX(main_vbox_), bottom_box_);
+
   modeline_box_ = gtk_center_box_new();
   gtk_widget_add_css_class(modeline_box_, "lr-modeline");
   modeline_left_ = gtk_label_new("");
@@ -337,7 +360,7 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   gtk_center_box_set_start_widget(GTK_CENTER_BOX(modeline_box_), modeline_left_);
   gtk_center_box_set_center_widget(GTK_CENTER_BOX(modeline_box_), modeline_center_);
   gtk_center_box_set_end_widget(GTK_CENTER_BOX(modeline_box_), modeline_right_);
-  gtk_box_append(GTK_BOX(main_vbox_), modeline_box_);
+  gtk_box_append(GTK_BOX(bottom_box_), modeline_box_);
 
   completion_popup_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(completion_popup_, "lr-completion-popup");
@@ -404,6 +427,37 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   gtk_widget_set_margin_end(toast_box_, 16);
   gtk_widget_set_can_target(toast_box_, FALSE);
   gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), toast_box_);
+
+  for (GtkWidget *fw : {audio_bar_, completion_popup_, completion_doc_popup_, overlay_->widget(), toast_box_}) {
+    if (fw) gtk_overlay_set_measure_overlay(GTK_OVERLAY(root_overlay_), fw, FALSE);
+  }
+
+  auto &reg = UiNodeRegistry::instance();
+  auto reg_region_node = [&](const char *name, GtkWidget *w, UiRegion r) {
+    NodeId nid = reg.register_native(id_, w, name, /*builtin=*/true);
+    if (UiNode *n = reg.get(nid)) {
+      n->region = r;
+      if (r == UiRegion::Float) {
+        n->float_order = reg.next_float_order();
+      }
+    }
+    named_nodes_.emplace(name, nid);
+    if (r != UiRegion::None) {
+      region_nodes_[r].push_back(nid);
+    }
+    return nid;
+  };
+
+  reg_region_node("header", header_wrap_, UiRegion::Top);
+  reg_region_node("sidebar", sidebar_box_, UiRegion::Left);
+  reg_region_node("workspace", workspace_box_, UiRegion::Center);
+  reg_region_node("modeline", modeline_box_, UiRegion::Bottom);
+  reg_region_node("bottom-region", bottom_box_, UiRegion::None);
+  reg_region_node("audio-bar", audio_bar_, UiRegion::Float);
+  reg_region_node("completion", completion_popup_, UiRegion::Float);
+  reg_region_node("completion-doc", completion_doc_popup_, UiRegion::Float);
+  reg_region_node("overlay", overlay_->widget(), UiRegion::Float);
+  reg_region_node("toast", toast_box_, UiRegion::Float);
 
   g_signal_connect(window_, "close-request", G_CALLBACK(on_close_request), this);
   g_signal_connect(window_, "destroy", G_CALLBACK(on_window_destroy), this);
@@ -1709,6 +1763,153 @@ int Frame::repl_cursor_len() const {
 std::string Frame::repl_entry_text() const {
   auto buf = const_cast<Frame *>(this)->focused_repl_buffer();
   return buf ? buf->editor.text() : std::string();
+}
+
+GtkWidget *Frame::region_container(UiRegion r) const {
+  switch (r) {
+  case UiRegion::Top: return top_box_;
+  case UiRegion::Bottom: return bottom_box_;
+  case UiRegion::Left: return left_box_;
+  case UiRegion::Right: return right_box_;
+  case UiRegion::Center: return center_box_;
+  case UiRegion::Float: return root_overlay_;
+  case UiRegion::None: return nullptr;
+  }
+  return nullptr;
+}
+
+NodeId Frame::named_node(const std::string &name) const {
+  auto it = named_nodes_.find(name);
+  return it == named_nodes_.end() ? 0 : it->second;
+}
+
+std::vector<NodeId> Frame::region_get(UiRegion r) const {
+  auto it = region_nodes_.find(r);
+  if (it == region_nodes_.end()) return {};
+  std::vector<NodeId> out;
+  out.reserve(it->second.size());
+  const auto &reg = UiNodeRegistry::instance();
+  for (NodeId nid : it->second) {
+    if (reg.alive(nid)) out.push_back(nid);
+  }
+  return out;
+}
+
+void Frame::detach_from_region(NodeId id) {
+  for (auto &[reg_key, vec] : region_nodes_) {
+    (void)reg_key;
+    vec.erase(std::remove(vec.begin(), vec.end(), id), vec.end());
+  }
+  if (UiNode *n = UiNodeRegistry::instance().get(id)) {
+    n->region = UiRegion::None;
+  }
+}
+
+void Frame::reorder_float_siblings() {
+  if (is_closing() || !root_overlay_ || !GTK_IS_OVERLAY(root_overlay_)) return;
+  auto it = region_nodes_.find(UiRegion::Float);
+  if (it == region_nodes_.end() || it->second.empty()) return;
+
+  auto &reg = UiNodeRegistry::instance();
+  std::vector<NodeId> sorted;
+  sorted.reserve(it->second.size());
+  for (NodeId nid : it->second) {
+    UiNode *n = reg.get(nid);
+    if (n && n->widget && gtk_widget_get_parent(n->widget) == root_overlay_) {
+      sorted.push_back(nid);
+    }
+  }
+  std::stable_sort(sorted.begin(), sorted.end(), [&](NodeId a, NodeId b) {
+    const UiNode *na = reg.get(a);
+    const UiNode *nb = reg.get(b);
+    int za = na ? na->placement.z : 0;
+    int zb = nb ? nb->placement.z : 0;
+    if (za != zb) return za < zb;
+    uint64_t oa = na ? na->float_order : 0;
+    uint64_t ob = nb ? nb->float_order : 0;
+    return oa < ob;
+  });
+
+  GtkWidget *after = main_vbox_;
+  for (NodeId nid : sorted) {
+    UiNode *n = reg.get(nid);
+    if (!n || !n->widget || gtk_widget_get_parent(n->widget) != root_overlay_) continue;
+    if (gtk_widget_get_prev_sibling(n->widget) != after) {
+      gtk_widget_insert_after(n->widget, root_overlay_, after);
+    }
+    after = n->widget;
+  }
+  it->second = std::move(sorted);
+}
+
+bool Frame::region_set(UiRegion r, const std::vector<NodeId> &nodes) {
+  if (is_closing() || r == UiRegion::None) return false;
+  auto &reg = UiNodeRegistry::instance();
+
+  std::unordered_set<NodeId> seen;
+  for (NodeId nid : nodes) {
+    UiNode *n = reg.get(nid);
+    if (!n || !n->alive || !n->widget) {
+      throw std::runtime_error("ui/region/set: node is not alive");
+    }
+    if (n->frame_id != id_) {
+      throw std::runtime_error("ui/region/set: cross-frame node rejected");
+    }
+    if (!seen.insert(nid).second) {
+      throw std::runtime_error("ui/region/set: duplicate node in region");
+    }
+  }
+
+  GtkWidget *container = region_container(r);
+  if (r != UiRegion::Float && (!container || !GTK_IS_BOX(container))) return false;
+  if (r == UiRegion::Float && (!root_overlay_ || !GTK_IS_OVERLAY(root_overlay_))) return false;
+
+  std::vector<NodeId> old_nodes = region_nodes_[r];
+  region_nodes_[r].clear();
+  for (NodeId old_id : old_nodes) {
+    if (UiNode *on = reg.get(old_id)) {
+      on->region = UiRegion::None;
+      detach_widget_from_gtk_parent(on->widget);
+    }
+  }
+
+  for (NodeId nid : nodes) {
+    UiNode *n = reg.get(nid);
+    if (!n || !n->widget) continue;
+    if (n->parent != 0) {
+      reg.remove(nid);
+    } else if (n->region != UiRegion::None) {
+      detach_from_region(nid);
+    } else {
+      detach_widget_from_gtk_parent(n->widget);
+    }
+
+    if (r != UiRegion::Float) {
+      gtk_box_append(GTK_BOX(container), n->widget);
+    } else {
+      gtk_widget_set_halign(n->widget, GTK_ALIGN_FILL);
+      gtk_widget_set_valign(n->widget, GTK_ALIGN_FILL);
+      gtk_widget_set_margin_top(n->widget, 0);
+      gtk_widget_set_margin_bottom(n->widget, 0);
+      gtk_widget_set_margin_start(n->widget, 0);
+      gtk_widget_set_margin_end(n->widget, 0);
+      gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), n->widget);
+      gtk_overlay_set_measure_overlay(GTK_OVERLAY(root_overlay_), n->widget, FALSE);
+      if (n->float_order == 0) {
+        n->float_order = reg.next_float_order();
+      }
+    }
+    n->region = r;
+    n->parent = 0;
+    region_nodes_[r].push_back(nid);
+  }
+
+  if (r == UiRegion::Float) {
+    reorder_float_siblings();
+  }
+  if (main_vbox_) gtk_widget_queue_allocate(main_vbox_);
+  if (root_overlay_) gtk_widget_queue_allocate(root_overlay_);
+  return true;
 }
 
 } // namespace lr

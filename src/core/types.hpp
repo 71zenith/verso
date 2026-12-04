@@ -11,6 +11,7 @@ namespace lr {
 using FrameId = uint64_t;
 using PaneId  = uint64_t;
 using BufId   = uint64_t;
+using NodeId  = uint64_t;
 using JobId   = uint64_t;
 using TexId   = uint64_t;
 using TimerId = uint64_t;
