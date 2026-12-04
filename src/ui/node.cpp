@@ -46,6 +46,55 @@ bool parse_bool_prop(const UiPropValue &v) {
     return true;
 }
 
+GtkAlign parse_align_prop(const UiPropValue &v) {
+    if (auto sv = prop_as_string(v)) {
+        if (*sv == "start") return GTK_ALIGN_START;
+        if (*sv == "center") return GTK_ALIGN_CENTER;
+        if (*sv == "end") return GTK_ALIGN_END;
+    }
+    return GTK_ALIGN_FILL;
+}
+
+const char *align_prop_name(GtkAlign a) {
+    switch (a) {
+    case GTK_ALIGN_START: return "start";
+    case GTK_ALIGN_CENTER: return "center";
+    case GTK_ALIGN_END: return "end";
+    case GTK_ALIGN_FILL:
+    case GTK_ALIGN_BASELINE_FILL:
+    case GTK_ALIGN_BASELINE_CENTER:
+        break;
+    }
+    return "fill";
+}
+
+GtkPolicyType parse_policy_prop(const UiPropValue &v) {
+    if (auto sv = prop_as_string(v)) {
+        if (*sv == "never") return GTK_POLICY_NEVER;
+        if (*sv == "always") return GTK_POLICY_ALWAYS;
+        if (*sv == "external") return GTK_POLICY_EXTERNAL;
+    }
+    return GTK_POLICY_AUTOMATIC;
+}
+
+GtkSelectionMode parse_selection_prop(const UiPropValue &v) {
+    if (auto sv = prop_as_string(v)) {
+        if (*sv == "single") return GTK_SELECTION_SINGLE;
+        if (*sv == "browse") return GTK_SELECTION_BROWSE;
+        if (*sv == "multiple") return GTK_SELECTION_MULTIPLE;
+    }
+    return GTK_SELECTION_NONE;
+}
+
+GtkContentFit parse_content_fit_prop(const UiPropValue &v) {
+    if (auto sv = prop_as_string(v)) {
+        if (*sv == "cover") return GTK_CONTENT_FIT_COVER;
+        if (*sv == "fill") return GTK_CONTENT_FIT_FILL;
+        if (*sv == "scale-down") return GTK_CONTENT_FIT_SCALE_DOWN;
+    }
+    return GTK_CONTENT_FIT_CONTAIN;
+}
+
 } // namespace
 
 std::optional<UiRegion> ui_region_from_name(std::string_view name) {
@@ -76,6 +125,12 @@ std::optional<UiNodeKind> ui_node_kind_from_name(std::string_view name) {
     if (name == "box") return UiNodeKind::Box;
     if (name == "label") return UiNodeKind::Label;
     if (name == "spacer") return UiNodeKind::Spacer;
+    if (name == "entry") return UiNodeKind::Entry;
+    if (name == "button") return UiNodeKind::Button;
+    if (name == "scroll") return UiNodeKind::Scroll;
+    if (name == "split") return UiNodeKind::Split;
+    if (name == "flow") return UiNodeKind::Flow;
+    if (name == "image") return UiNodeKind::Image;
     return std::nullopt;
 }
 
@@ -85,6 +140,12 @@ const char *ui_node_kind_name(UiNodeKind k) {
     case UiNodeKind::Box: return "box";
     case UiNodeKind::Label: return "label";
     case UiNodeKind::Spacer: return "spacer";
+    case UiNodeKind::Entry: return "entry";
+    case UiNodeKind::Button: return "button";
+    case UiNodeKind::Scroll: return "scroll";
+    case UiNodeKind::Split: return "split";
+    case UiNodeKind::Flow: return "flow";
+    case UiNodeKind::Image: return "image";
     }
     return "native";
 }
@@ -131,6 +192,26 @@ void detach_widget_from_gtk_parent(GtkWidget *w) {
     } else if (GTK_IS_OVERLAY(parent)) {
         if (gtk_overlay_get_child(GTK_OVERLAY(parent)) != w) {
             gtk_overlay_remove_overlay(GTK_OVERLAY(parent), w);
+        }
+    } else if (GTK_IS_VIEWPORT(parent)) {
+        GtkWidget *gp = gtk_widget_get_parent(parent);
+        gtk_viewport_set_child(GTK_VIEWPORT(parent), nullptr);
+        if (gp && GTK_IS_SCROLLED_WINDOW(gp)) {
+            gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(gp), nullptr);
+        }
+    } else if (GTK_IS_SCROLLED_WINDOW(parent)) {
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(parent), nullptr);
+    } else if (GTK_IS_PANED(parent)) {
+        if (gtk_paned_get_start_child(GTK_PANED(parent)) == w) {
+            gtk_paned_set_start_child(GTK_PANED(parent), nullptr);
+        } else if (gtk_paned_get_end_child(GTK_PANED(parent)) == w) {
+            gtk_paned_set_end_child(GTK_PANED(parent), nullptr);
+        }
+    } else if (GTK_IS_FLOW_BOX_CHILD(parent)) {
+        GtkWidget *fb = gtk_widget_get_parent(parent);
+        gtk_flow_box_child_set_child(GTK_FLOW_BOX_CHILD(parent), nullptr);
+        if (fb && GTK_IS_FLOW_BOX(fb)) {
+            gtk_flow_box_remove(GTK_FLOW_BOX(fb), parent);
         }
     } else {
         gtk_widget_unparent(w);
@@ -217,6 +298,40 @@ NodeId UiNodeRegistry::create(FrameId fid, UiNodeKind kind,
         widget = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
         gtk_widget_set_hexpand(widget, TRUE);
         break;
+    case UiNodeKind::Entry:
+        widget = gtk_entry_new();
+        break;
+    case UiNodeKind::Button:
+        widget = gtk_button_new();
+        break;
+    case UiNodeKind::Scroll: {
+        widget = gtk_scrolled_window_new();
+        GtkScrolledWindow *sw = GTK_SCROLLED_WINDOW(widget);
+        gtk_scrolled_window_set_policy(sw, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+        gtk_scrolled_window_set_propagate_natural_width(sw, TRUE);
+        gtk_scrolled_window_set_propagate_natural_height(sw, TRUE);
+        break;
+    }
+    case UiNodeKind::Split: {
+        GtkOrientation orient = GTK_ORIENTATION_HORIZONTAL;
+        if (auto it = initial_props.find("orientation"); it != initial_props.end()) {
+            orient = parse_orientation_prop(it->second);
+        }
+        widget = gtk_paned_new(orient);
+        break;
+    }
+    case UiNodeKind::Flow: {
+        widget = gtk_flow_box_new();
+        GtkFlowBox *fb = GTK_FLOW_BOX(widget);
+        gtk_flow_box_set_selection_mode(fb, GTK_SELECTION_NONE);
+        gtk_flow_box_set_activate_on_single_click(fb, TRUE);
+        break;
+    }
+    case UiNodeKind::Image:
+        widget = gtk_picture_new();
+        gtk_picture_set_can_shrink(GTK_PICTURE(widget), TRUE);
+        gtk_picture_set_content_fit(GTK_PICTURE(widget), GTK_CONTENT_FIT_CONTAIN);
+        break;
     case UiNodeKind::Native:
         break;
     }
@@ -245,6 +360,9 @@ NodeId UiNodeRegistry::create(FrameId fid, UiNodeKind kind,
     for (const auto &[k, v] : initial_props) {
         if (k == "frame" || k == "owner") continue;
         set_prop(id, k, v);
+    }
+    if (UiNode *created = get(id)) {
+        connect_default_widget_signals(*created);
     }
     return id;
 }
@@ -381,8 +499,11 @@ bool UiNodeRegistry::insert(NodeId parent_id, NodeId child_id, int index) {
         const UiNode *anc = get(cur);
         cur = anc ? anc->parent : 0;
     }
-    if (!parent->widget || !GTK_IS_BOX(parent->widget)) {
-        throw std::runtime_error("ui/node/insert!: parent node is not a container box");
+    bool is_container = parent->widget &&
+                        (GTK_IS_BOX(parent->widget) || GTK_IS_SCROLLED_WINDOW(parent->widget) ||
+                         GTK_IS_PANED(parent->widget) || GTK_IS_FLOW_BOX(parent->widget));
+    if (!is_container) {
+        throw std::runtime_error("ui/node/insert!: parent node is not a container widget");
     }
     if (!child->widget) {
         throw std::runtime_error("ui/node/insert!: child node has no widget");
@@ -403,22 +524,63 @@ bool UiNodeRegistry::insert(NodeId parent_id, NodeId child_id, int index) {
     }
     detach_widget_from_gtk_parent(child->widget);
 
-    int count = static_cast<int>(parent->children.size());
-    int pos = (index < 0 || index >= count) ? count : index;
+    if (GTK_IS_BOX(parent->widget)) {
+        int count = static_cast<int>(parent->children.size());
+        int pos = (index < 0 || index >= count) ? count : index;
 
-    if (pos >= count) {
-        gtk_box_append(GTK_BOX(parent->widget), child->widget);
-        parent->children.push_back(child_id);
-    } else if (pos == 0) {
-        gtk_box_prepend(GTK_BOX(parent->widget), child->widget);
-        parent->children.insert(parent->children.begin(), child_id);
-    } else {
-        UiNode *sibling = get(parent->children[static_cast<size_t>(pos - 1)]);
-        if (sibling && sibling->widget) {
-            gtk_box_insert_child_after(GTK_BOX(parent->widget), child->widget, sibling->widget);
-        } else {
+        if (pos >= count) {
             gtk_box_append(GTK_BOX(parent->widget), child->widget);
+            parent->children.push_back(child_id);
+        } else if (pos == 0) {
+            gtk_box_prepend(GTK_BOX(parent->widget), child->widget);
+            parent->children.insert(parent->children.begin(), child_id);
+        } else {
+            UiNode *sibling = get(parent->children[static_cast<size_t>(pos - 1)]);
+            if (sibling && sibling->widget) {
+                gtk_box_insert_child_after(GTK_BOX(parent->widget), child->widget, sibling->widget);
+            } else {
+                gtk_box_append(GTK_BOX(parent->widget), child->widget);
+            }
+            parent->children.insert(parent->children.begin() + pos, child_id);
         }
+    } else if (GTK_IS_SCROLLED_WINDOW(parent->widget)) {
+        std::vector<NodeId> prev_kids = parent->children;
+        for (NodeId okid : prev_kids) {
+            if (UiNode *old_n = get(okid)) {
+                old_n->parent = 0;
+                if (old_n->widget) detach_widget_from_gtk_parent(old_n->widget);
+            }
+        }
+        parent->children.clear();
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(parent->widget), child->widget);
+        parent->children.push_back(child_id);
+    } else if (GTK_IS_PANED(parent->widget)) {
+        GtkPaned *paned = GTK_PANED(parent->widget);
+        bool use_start = (index == 0) || (index < 0 && gtk_paned_get_start_child(paned) == nullptr);
+        GtkWidget *old_slot = use_start ? gtk_paned_get_start_child(paned) : gtk_paned_get_end_child(paned);
+        if (old_slot) {
+            if (UiNode *old_n = find_by_widget(old_slot)) {
+                old_n->parent = 0;
+                auto &pc = parent->children;
+                pc.erase(std::remove(pc.begin(), pc.end(), old_n->id), pc.end());
+            }
+        }
+        if (use_start) {
+            gtk_paned_set_start_child(paned, child->widget);
+        } else {
+            gtk_paned_set_end_child(paned, child->widget);
+        }
+        parent->children.clear();
+        if (UiNode *sn = find_by_widget(gtk_paned_get_start_child(paned))) {
+            parent->children.push_back(sn->id);
+        }
+        if (UiNode *en = find_by_widget(gtk_paned_get_end_child(paned))) {
+            parent->children.push_back(en->id);
+        }
+    } else if (GTK_IS_FLOW_BOX(parent->widget)) {
+        int count = static_cast<int>(parent->children.size());
+        int pos = (index < 0 || index >= count) ? count : index;
+        gtk_flow_box_insert(GTK_FLOW_BOX(parent->widget), child->widget, pos >= count ? -1 : pos);
         parent->children.insert(parent->children.begin() + pos, child_id);
     }
 
@@ -466,6 +628,86 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
         node->props[key] = vis;
         return true;
     }
+    if (key == "enabled" || key == "sensitive") {
+        bool en = parse_bool_prop(val);
+        gtk_widget_set_sensitive(node->widget, en ? TRUE : FALSE);
+        node->props[key] = en;
+        return true;
+    }
+    if (key == "focusable") {
+        bool foc = parse_bool_prop(val);
+        gtk_widget_set_focusable(node->widget, foc ? TRUE : FALSE);
+        node->props[key] = foc;
+        return true;
+    }
+    if (key == "tooltip") {
+        if (auto sv = prop_as_string(val); sv && !sv->empty()) {
+            std::string tip(*sv);
+            gtk_widget_set_tooltip_text(node->widget, tip.c_str());
+            node->props[key] = tip;
+        } else {
+            gtk_widget_set_tooltip_text(node->widget, nullptr);
+            node->props.erase(key);
+        }
+        return true;
+    }
+    if (key == "width" || key == "height") {
+        int req_w = -1, req_h = -1;
+        gtk_widget_get_size_request(node->widget, &req_w, &req_h);
+        int v = parse_int_prop(val, -1);
+        if (v < -1) v = -1;
+        if (key == "width") req_w = v;
+        else req_h = v;
+        gtk_widget_set_size_request(node->widget, req_w, req_h);
+        if (v >= 0) node->props[key] = static_cast<double>(v);
+        else node->props.erase(key);
+        return true;
+    }
+    if (key == "margin") {
+        int m = std::max(0, parse_int_prop(val, 0));
+        gtk_widget_set_margin_top(node->widget, m);
+        gtk_widget_set_margin_bottom(node->widget, m);
+        gtk_widget_set_margin_start(node->widget, m);
+        gtk_widget_set_margin_end(node->widget, m);
+        node->props[key] = static_cast<double>(m);
+        return true;
+    }
+    if (key == "margin-top") {
+        int m = std::max(0, parse_int_prop(val, 0));
+        gtk_widget_set_margin_top(node->widget, m);
+        node->props[key] = static_cast<double>(m);
+        return true;
+    }
+    if (key == "margin-bottom") {
+        int m = std::max(0, parse_int_prop(val, 0));
+        gtk_widget_set_margin_bottom(node->widget, m);
+        node->props[key] = static_cast<double>(m);
+        return true;
+    }
+    if (key == "margin-left" || key == "margin-start") {
+        int m = std::max(0, parse_int_prop(val, 0));
+        gtk_widget_set_margin_start(node->widget, m);
+        node->props[key] = static_cast<double>(m);
+        return true;
+    }
+    if (key == "margin-right" || key == "margin-end") {
+        int m = std::max(0, parse_int_prop(val, 0));
+        gtk_widget_set_margin_end(node->widget, m);
+        node->props[key] = static_cast<double>(m);
+        return true;
+    }
+    if (key == "halign") {
+        GtkAlign al = parse_align_prop(val);
+        gtk_widget_set_halign(node->widget, al);
+        node->props[key] = UiKeyword{align_prop_name(al)};
+        return true;
+    }
+    if (key == "valign") {
+        GtkAlign al = parse_align_prop(val);
+        gtk_widget_set_valign(node->widget, al);
+        node->props[key] = UiKeyword{align_prop_name(al)};
+        return true;
+    }
     if (key == "css-class") {
         if (auto old_it = node->props.find(key); old_it != node->props.end()) {
             if (auto old_cls = prop_as_string(old_it->second); old_cls && !old_cls->empty()) {
@@ -482,15 +724,61 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
         }
         return true;
     }
-    if (key == "text") {
+    if (key == "text" || key == "label") {
+        std::string txt;
+        if (auto sv = prop_as_string(val)) txt.assign(*sv);
         if (GTK_IS_LABEL(node->widget)) {
-            std::string txt;
-            if (auto sv = prop_as_string(val)) txt.assign(*sv);
             gtk_label_set_text(GTK_LABEL(node->widget), txt.c_str());
+            node->props["text"] = txt;
+            return true;
+        }
+        if (GTK_IS_BUTTON(node->widget)) {
+            gtk_button_set_label(GTK_BUTTON(node->widget), txt.c_str());
             node->props[key] = txt;
             return true;
         }
+        if (GTK_IS_EDITABLE(node->widget)) {
+            gtk_editable_set_text(GTK_EDITABLE(node->widget), txt.c_str());
+            node->props["text"] = txt;
+            return true;
+        }
         return false;
+    }
+    if ((key == "icon" || key == "icon-name") && GTK_IS_BUTTON(node->widget)) {
+        if (auto sv = prop_as_string(val); sv && !sv->empty()) {
+            std::string ic(*sv);
+            gtk_button_set_icon_name(GTK_BUTTON(node->widget), ic.c_str());
+            node->props[key] = ic;
+        } else {
+            gtk_button_set_icon_name(GTK_BUTTON(node->widget), nullptr);
+            node->props.erase(key);
+        }
+        return true;
+    }
+    if (key == "editable" && GTK_IS_EDITABLE(node->widget)) {
+        bool ed = parse_bool_prop(val);
+        gtk_editable_set_editable(GTK_EDITABLE(node->widget), ed ? TRUE : FALSE);
+        node->props[key] = ed;
+        return true;
+    }
+    if (key == "wrap" && GTK_IS_LABEL(node->widget)) {
+        bool wr = parse_bool_prop(val);
+        gtk_label_set_wrap(GTK_LABEL(node->widget), wr ? TRUE : FALSE);
+        node->props[key] = wr;
+        return true;
+    }
+    if (key == "placeholder" && GTK_IS_ENTRY(node->widget)) {
+        std::string ph;
+        if (auto sv = prop_as_string(val)) ph.assign(*sv);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(node->widget), ph.empty() ? nullptr : ph.c_str());
+        node->props[key] = ph;
+        return true;
+    }
+    if (key == "password" && GTK_IS_ENTRY(node->widget)) {
+        bool pw = parse_bool_prop(val);
+        gtk_entry_set_visibility(GTK_ENTRY(node->widget), pw ? FALSE : TRUE);
+        node->props[key] = pw;
+        return true;
     }
     if (key == "orientation") {
         if (GTK_IS_ORIENTABLE(node->widget)) {
@@ -508,7 +796,239 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
             node->props[key] = static_cast<double>(sp);
             return true;
         }
+        if (GTK_IS_FLOW_BOX(node->widget)) {
+            guint sp = static_cast<guint>(std::max(0, parse_int_prop(val, 0)));
+            gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(node->widget), sp);
+            gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(node->widget), sp);
+            node->props[key] = static_cast<double>(sp);
+            return true;
+        }
         return false;
+    }
+    if (GTK_IS_FLOW_BOX(node->widget)) {
+        GtkFlowBox *fb = GTK_FLOW_BOX(node->widget);
+        if (key == "row-spacing") {
+            guint sp = static_cast<guint>(std::max(0, parse_int_prop(val, 0)));
+            gtk_flow_box_set_row_spacing(fb, sp);
+            node->props[key] = static_cast<double>(sp);
+            return true;
+        }
+        if (key == "column-spacing") {
+            guint sp = static_cast<guint>(std::max(0, parse_int_prop(val, 0)));
+            gtk_flow_box_set_column_spacing(fb, sp);
+            node->props[key] = static_cast<double>(sp);
+            return true;
+        }
+        if (key == "min-children-per-line") {
+            guint mc = static_cast<guint>(std::max(0, parse_int_prop(val, 0)));
+            gtk_flow_box_set_min_children_per_line(fb, mc);
+            node->props[key] = static_cast<double>(mc);
+            return true;
+        }
+        if (key == "max-children-per-line") {
+            guint mc = static_cast<guint>(std::max(1, parse_int_prop(val, 7)));
+            gtk_flow_box_set_max_children_per_line(fb, mc);
+            node->props[key] = static_cast<double>(mc);
+            return true;
+        }
+        if (key == "homogeneous") {
+            bool hm = parse_bool_prop(val);
+            gtk_flow_box_set_homogeneous(fb, hm ? TRUE : FALSE);
+            node->props[key] = hm;
+            return true;
+        }
+        if (key == "selection") {
+            gtk_flow_box_set_selection_mode(fb, parse_selection_prop(val));
+            node->props[key] = val;
+            return true;
+        }
+    }
+    if (GTK_IS_SCROLLED_WINDOW(node->widget)) {
+        GtkScrolledWindow *sw = GTK_SCROLLED_WINDOW(node->widget);
+        if (key == "scroll-y" || key == "offset") {
+            double y = 0.0;
+            if (const auto *num = std::get_if<double>(&val)) y = std::max(0.0, *num);
+            if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(sw)) {
+                gtk_adjustment_set_value(vadj, y);
+            }
+            node->props["scroll-y"] = y;
+            return true;
+        }
+        if (key == "scroll-x") {
+            double x = 0.0;
+            if (const auto *num = std::get_if<double>(&val)) x = std::max(0.0, *num);
+            if (GtkAdjustment *hadj = gtk_scrolled_window_get_hadjustment(sw)) {
+                gtk_adjustment_set_value(hadj, x);
+            }
+            node->props["scroll-x"] = x;
+            return true;
+        }
+        if (key == "hpolicy" || key == "vpolicy") {
+            GtkPolicyType hp = GTK_POLICY_NEVER;
+            GtkPolicyType vp = GTK_POLICY_AUTOMATIC;
+            gtk_scrolled_window_get_policy(sw, &hp, &vp);
+            if (key == "hpolicy") hp = parse_policy_prop(val);
+            else vp = parse_policy_prop(val);
+            gtk_scrolled_window_set_policy(sw, hp, vp);
+            node->props[key] = val;
+            return true;
+        }
+        if (key == "min-content-width") {
+            int cw = parse_int_prop(val, -1);
+            gtk_scrolled_window_set_min_content_width(sw, cw);
+            node->props[key] = static_cast<double>(cw);
+            return true;
+        }
+        if (key == "min-content-height") {
+            int ch = parse_int_prop(val, -1);
+            gtk_scrolled_window_set_min_content_height(sw, ch);
+            node->props[key] = static_cast<double>(ch);
+            return true;
+        }
+        if (key == "max-content-width") {
+            int cw = parse_int_prop(val, -1);
+            gtk_scrolled_window_set_max_content_width(sw, cw);
+            node->props[key] = static_cast<double>(cw);
+            return true;
+        }
+        if (key == "max-content-height") {
+            int ch = parse_int_prop(val, -1);
+            gtk_scrolled_window_set_max_content_height(sw, ch);
+            node->props[key] = static_cast<double>(ch);
+            return true;
+        }
+        if (key == "propagate-natural-width") {
+            bool pr = parse_bool_prop(val);
+            gtk_scrolled_window_set_propagate_natural_width(sw, pr ? TRUE : FALSE);
+            node->props[key] = pr;
+            return true;
+        }
+        if (key == "propagate-natural-height") {
+            bool pr = parse_bool_prop(val);
+            gtk_scrolled_window_set_propagate_natural_height(sw, pr ? TRUE : FALSE);
+            node->props[key] = pr;
+            return true;
+        }
+    }
+    if (GTK_IS_PANED(node->widget)) {
+        GtkPaned *pn = GTK_PANED(node->widget);
+        if (key == "position") {
+            int pos = std::max(0, parse_int_prop(val, 0));
+            gtk_paned_set_position(pn, pos);
+            node->props[key] = static_cast<double>(pos);
+            return true;
+        }
+        if (key == "resize-start") {
+            bool b = parse_bool_prop(val);
+            gtk_paned_set_resize_start_child(pn, b ? TRUE : FALSE);
+            node->props[key] = b;
+            return true;
+        }
+        if (key == "resize-end") {
+            bool b = parse_bool_prop(val);
+            gtk_paned_set_resize_end_child(pn, b ? TRUE : FALSE);
+            node->props[key] = b;
+            return true;
+        }
+        if (key == "shrink-start") {
+            bool b = parse_bool_prop(val);
+            gtk_paned_set_shrink_start_child(pn, b ? TRUE : FALSE);
+            node->props[key] = b;
+            return true;
+        }
+        if (key == "shrink-end") {
+            bool b = parse_bool_prop(val);
+            gtk_paned_set_shrink_end_child(pn, b ? TRUE : FALSE);
+            node->props[key] = b;
+            return true;
+        }
+        if (key == "resizable") {
+            bool b = parse_bool_prop(val);
+            gtk_paned_set_resize_start_child(pn, b ? TRUE : FALSE);
+            gtk_paned_set_resize_end_child(pn, b ? TRUE : FALSE);
+            node->props[key] = b;
+            return true;
+        }
+        if (key == "ratio") {
+            double ratio = 0.5;
+            if (const auto *num = std::get_if<double>(&val)) {
+                if (std::isfinite(*num)) ratio = std::clamp(*num, 0.0, 1.0);
+            }
+            node->props[key] = ratio;
+            GtkOrientation orient = gtk_orientable_get_orientation(GTK_ORIENTABLE(pn));
+            int dim = (orient == GTK_ORIENTATION_HORIZONTAL)
+                          ? gtk_widget_get_width(node->widget)
+                          : gtk_widget_get_height(node->widget);
+            if (dim > 0) {
+                gtk_paned_set_position(pn, static_cast<int>(std::lround(ratio * dim)));
+            }
+            return true;
+        }
+    }
+    if (GTK_IS_PICTURE(node->widget)) {
+        GtkPicture *pic = GTK_PICTURE(node->widget);
+        if (key == "icon-name" || key == "icon") {
+            if (auto sv = prop_as_string(val); sv && !sv->empty()) {
+                std::string name(*sv);
+                int px = 24;
+                if (auto pit = node->props.find("pixel-size"); pit != node->props.end()) {
+                    px = std::max(1, parse_int_prop(pit->second, 24));
+                }
+                GdkDisplay *disp = gtk_widget_get_display(node->widget);
+                if (!disp) disp = gdk_display_get_default();
+                GtkIconTheme *theme = disp ? gtk_icon_theme_get_for_display(disp) : nullptr;
+                GtkIconPaintable *ip = theme
+                    ? gtk_icon_theme_lookup_icon(theme, name.c_str(), nullptr, px, 1,
+                                                 GTK_TEXT_DIR_NONE, static_cast<GtkIconLookupFlags>(0))
+                    : nullptr;
+                gtk_picture_set_paintable(pic, ip ? GDK_PAINTABLE(ip) : nullptr);
+                if (ip) g_object_unref(ip);
+                node->props["icon-name"] = name;
+            } else {
+                gtk_picture_set_paintable(pic, nullptr);
+                node->props.erase("icon-name");
+            }
+            return true;
+        }
+        if (key == "path") {
+            if (auto sv = prop_as_string(val); sv && !sv->empty()) {
+                std::string path(*sv);
+                gtk_picture_set_filename(pic, path.c_str());
+                node->props[key] = path;
+            } else {
+                gtk_picture_set_paintable(pic, nullptr);
+                node->props.erase(key);
+            }
+            return true;
+        }
+        if (key == "texture") {
+            int tid_raw = parse_int_prop(val, 0);
+            TexId tid = tid_raw > 0 ? static_cast<TexId>(tid_raw) : 0;
+            if (GdkTexture *tex = (tid != 0 ? App::instance().get_texture(tid) : nullptr)) {
+                gtk_picture_set_paintable(pic, GDK_PAINTABLE(tex));
+                node->props[key] = static_cast<double>(tid);
+            } else {
+                gtk_picture_set_paintable(pic, nullptr);
+                node->props.erase(key);
+            }
+            return true;
+        }
+        if (key == "fit") {
+            gtk_picture_set_content_fit(pic, parse_content_fit_prop(val));
+            node->props[key] = val;
+            return true;
+        }
+        if (key == "can-shrink") {
+            bool cs = parse_bool_prop(val);
+            gtk_picture_set_can_shrink(pic, cs ? TRUE : FALSE);
+            node->props[key] = cs;
+            return true;
+        }
+        if (key == "pixel-size") {
+            int px = std::max(1, parse_int_prop(val, 24));
+            node->props[key] = static_cast<double>(px);
+            return true;
+        }
     }
     if (key == "expand") {
         bool ex = parse_bool_prop(val);
@@ -555,6 +1075,46 @@ std::optional<UiPropValue> UiNodeRegistry::get_prop(NodeId id, const std::string
 
     if (key == "visible" && node->widget) {
         return UiPropValue{gtk_widget_get_visible(node->widget) != 0};
+    }
+    if (key == "enabled" || key == "sensitive") {
+        if (node->widget) return UiPropValue{gtk_widget_get_sensitive(node->widget) != 0};
+    }
+    if ((key == "text" || key == "label") && node->widget) {
+        if (GTK_IS_LABEL(node->widget)) {
+            const char *t = gtk_label_get_text(GTK_LABEL(node->widget));
+            return UiPropValue{std::string(t ? t : "")};
+        }
+        if (GTK_IS_BUTTON(node->widget)) {
+            const char *t = gtk_button_get_label(GTK_BUTTON(node->widget));
+            return UiPropValue{std::string(t ? t : "")};
+        }
+        if (GTK_IS_EDITABLE(node->widget)) {
+            const char *t = gtk_editable_get_text(GTK_EDITABLE(node->widget));
+            return UiPropValue{std::string(t ? t : "")};
+        }
+    }
+    if (key == "editable" && node->widget && GTK_IS_EDITABLE(node->widget)) {
+        return UiPropValue{gtk_editable_get_editable(GTK_EDITABLE(node->widget)) != 0};
+    }
+    if (key == "position" && node->widget && GTK_IS_PANED(node->widget)) {
+        return UiPropValue{static_cast<double>(gtk_paned_get_position(GTK_PANED(node->widget)))};
+    }
+    if (key == "ratio" && node->widget && GTK_IS_PANED(node->widget)) {
+        GtkOrientable *ori = GTK_ORIENTABLE(node->widget);
+        int dim = (gtk_orientable_get_orientation(ori) == GTK_ORIENTATION_HORIZONTAL)
+                      ? gtk_widget_get_width(node->widget)
+                      : gtk_widget_get_height(node->widget);
+        if (dim > 0) {
+            return UiPropValue{static_cast<double>(gtk_paned_get_position(GTK_PANED(node->widget))) / dim};
+        }
+    }
+    if ((key == "scroll-y" || key == "offset") && node->widget && GTK_IS_SCROLLED_WINDOW(node->widget)) {
+        GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(node->widget));
+        return UiPropValue{vadj ? gtk_adjustment_get_value(vadj) : 0.0};
+    }
+    if (key == "scroll-x" && node->widget && GTK_IS_SCROLLED_WINDOW(node->widget)) {
+        GtkAdjustment *hadj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(node->widget));
+        return UiPropValue{hadj ? gtk_adjustment_get_value(hadj) : 0.0};
     }
     if (key == "kind") {
         return UiPropValue{UiKeyword{ui_node_kind_name(node->kind)}};
@@ -1118,6 +1678,24 @@ void UiNodeRegistry::sync_node_controllers(UiNode &n) {
     }
 }
 
+void UiNodeRegistry::connect_default_widget_signals(UiNode &n) {
+    if (!n.widget) return;
+    gpointer ud = encode_node_id(n.id);
+    if (n.kind == UiNodeKind::Button && GTK_IS_BUTTON(n.widget) && n.clicked_sig == 0) {
+        n.clicked_sig = g_signal_connect(n.widget, "clicked", G_CALLBACK(on_button_clicked), ud);
+    } else if (n.kind == UiNodeKind::Entry) {
+        if (GTK_IS_EDITABLE(n.widget) && n.changed_sig == 0) {
+            n.changed_sig = g_signal_connect(n.widget, "changed", G_CALLBACK(on_editable_changed), ud);
+        }
+        if (GTK_IS_ENTRY(n.widget) && n.activate_sig == 0) {
+            n.activate_sig = g_signal_connect(n.widget, "activate", G_CALLBACK(on_entry_activate), ud);
+        }
+    } else if (n.kind == UiNodeKind::Flow && GTK_IS_FLOW_BOX(n.widget) && n.child_activated_sig == 0) {
+        n.child_activated_sig = g_signal_connect(n.widget, "child-activated",
+                                                 G_CALLBACK(on_flow_child_activated), ud);
+    }
+}
+
 bool UiNodeRegistry::set_event_watch(NodeId id, uint32_t mask) {
     assert_main_thread();
     UiNode *n = get(id);
@@ -1168,11 +1746,14 @@ void UiNodeRegistry::dispatch_event_to_janet(const UiEvent &ev) {
     if (!JanetVm::instance().is_ready()) return;
     if (ev.target != 0 && !alive(ev.target)) return;
 
-    JanetTable *t = janet_table(16);
+    JanetTable *t = janet_table(20);
     janet_table_put(t, janet_ckeywordv("type"), janet_ckeywordv(ui_event_bit_name(ev.bit)));
     if (ev.target != 0) {
-        janet_table_put(t, janet_ckeywordv("target"), jhelp::make_id(ev.target));
-        janet_table_put(t, janet_ckeywordv("current-target"), jhelp::make_id(ev.target));
+        Janet nid_v = jhelp::make_id(ev.target);
+        janet_table_put(t, janet_ckeywordv("node"), nid_v);
+        janet_table_put(t, janet_ckeywordv("target"), nid_v);
+        janet_table_put(t, janet_ckeywordv("current"), nid_v);
+        janet_table_put(t, janet_ckeywordv("current-target"), nid_v);
     }
     if (ev.frame_id != 0) {
         janet_table_put(t, janet_ckeywordv("frame"), jhelp::make_id(ev.frame_id));
@@ -1193,9 +1774,17 @@ void UiNodeRegistry::dispatch_event_to_janet(const UiEvent &ev) {
         janet_table_put(t, janet_ckeywordv("button"), janet_wrap_integer(ev.button));
     }
     if (ev.n_press != 0) {
+        janet_table_put(t, janet_ckeywordv("clicks"), janet_wrap_integer(ev.n_press));
         janet_table_put(t, janet_ckeywordv("n-press"), janet_wrap_integer(ev.n_press));
     }
-    janet_table_put(t, janet_ckeywordv("modifiers"), make_modifiers_table(ev.modifiers));
+    if (ev.bit == UI_EV_PRESS || ev.bit == UI_EV_CONTEXT_MENU) {
+        janet_table_put(t, janet_ckeywordv("phase"), janet_ckeywordv("press"));
+    } else if (ev.bit == UI_EV_RELEASE || ev.bit == UI_EV_CLICK || ev.bit == UI_EV_DOUBLE_CLICK) {
+        janet_table_put(t, janet_ckeywordv("phase"), janet_ckeywordv("release"));
+    }
+    Janet mods_v = make_modifiers_table(ev.modifiers);
+    janet_table_put(t, janet_ckeywordv("mods"), mods_v);
+    janet_table_put(t, janet_ckeywordv("modifiers"), mods_v);
     if (!ev.text.empty() || ev.bit == UI_EV_CHANGE || ev.bit == UI_EV_ACTIVATE) {
         janet_table_put(t, janet_ckeywordv("text"), jhelp::make_str(ev.text));
     }

@@ -87,3 +87,15 @@ paned > separator { background-color: var(--base02); min-width: 1px; min-height:
 .lr-audio-speed:hover { background-color: var(--audio-hover); color: var(--audio-hover-fg); }
 .vr-hide-scrollbars scrollbar { min-width: 0px; min-height: 0px; opacity: 0; margin: 0px; padding: 0px; }
 .vr-hide-scrollbars scrollbar slider { min-width: 0px; min-height: 0px; }
+.lr-topbar-btn { background-color: transparent; background-image: none; border: 1px solid transparent; box-shadow: none; color: var(--base04); font-family: var(--font-mono); font-size: var(--fs-text); min-width: 22px; min-height: 20px; padding: 0px var(--sp-6); margin-left: var(--sp-8); }
+.lr-topbar-btn:hover { background-color: var(--base02); border-color: var(--base03); color: var(--base06); }
+.lr-ui-menu { background-color: var(--base01); border: 1px solid var(--base03); box-shadow: 0 10px 26px var(--shadow-panel); padding: var(--sp-4); }
+.lr-ui-menu-btn { background-color: transparent; background-image: none; border: none; box-shadow: none; color: var(--base05); font-family: var(--font-sans); font-size: var(--fs-meta); padding: var(--sp-4) var(--sp-10); min-height: 24px; }
+.lr-ui-menu-btn:hover { background-color: var(--base02); color: var(--base06); }
+.lr-ui-flow-panel { background-color: var(--base01); border: 1px solid var(--base03); box-shadow: 0 12px 32px var(--shadow-panel); padding: var(--sp-8) var(--sp-10); }
+.lr-ui-flow-header { font-family: var(--font-sans); font-size: var(--fs-hint); font-weight: 600; letter-spacing: 0.06em; color: var(--base04); }
+.lr-ui-flow-scroll, .lr-ui-flow-scroll viewport { background-color: var(--base01); }
+.lr-ui-flow-box { background-color: transparent; }
+.lr-ui-flow-box flowboxchild { background-color: transparent; padding: 0px; margin: 0px; }
+.lr-ui-flow-btn { background-color: var(--base00); background-image: none; border: 1px solid var(--base02); box-shadow: none; color: var(--base05); font-family: var(--font-sans); font-size: var(--fs-meta); padding: var(--sp-5) var(--sp-8); min-height: 26px; }
+.lr-ui-flow-btn:hover { background-color: var(--base02); border-color: var(--base03); color: var(--base06); }

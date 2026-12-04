@@ -3,6 +3,7 @@
 (import hooks :prefix "")
 (import scope :prefix "")
 (import errors :prefix "")
+(import commands :prefix "")
 
 # Ownership: tracks each user-created retained node's owning scope id.
 (def- node-owners @{})
@@ -57,7 +58,12 @@
         (each hids (values ev-map)
           (each hid hids
             (put handler-entries hid nil))))
-      (put node-handlers nid nil))))
+      (put node-handlers nid nil)))
+  (each nid (keys node-owners)
+    (unless (native/ui/node/alive? nid)
+      (when-let [owner (get node-owners nid)]
+        (put node-owners nid nil)
+        (scope/unregister owner nid)))))
 
 (defn ui/node/on
   "Subscribe HANDLER to EVENT-TYPE on retained NODE. Returns handler id."
@@ -78,17 +84,29 @@
     hid))
 
 (defn ui/node/off
-  "Unsubscribe HANDLER-OR-ID (or all handlers for EVENT-TYPE when omitted) from NODE."
-  [node event-type &opt handler-or-id]
-  (assert-event-type! "ui/node/off" event-type)
-  (drop-handler-id-from-map!
-    node-handlers node event-type
-    (fn [entry]
-      (or (nil? handler-or-id)
-          (= (entry :id) handler-or-id)
-          (= (entry :fn) handler-or-id))))
-  (sync-node-watch! node)
-  true)
+  "Unsubscribe by subscription token SUB, or HANDLER-OR-ID for EVENT-TYPE, on NODE."
+  [node event-or-sub &opt handler-or-id]
+  (if (and (number? event-or-sub) (nil? handler-or-id))
+    (if-let [entry (get handler-entries event-or-sub)]
+      (if (and (= (entry :kind) :node) (= (entry :target) node))
+        (do
+          (drop-handler-id-from-map!
+            node-handlers node (entry :type)
+            |(= ($ :id) event-or-sub))
+          (sync-node-watch! node)
+          true)
+        false)
+      false)
+    (do
+      (assert-event-type! "ui/node/off" event-or-sub)
+      (drop-handler-id-from-map!
+        node-handlers node event-or-sub
+        (fn [entry]
+          (or (nil? handler-or-id)
+              (= (entry :id) handler-or-id)
+              (= (entry :fn) handler-or-id))))
+      (sync-node-watch! node)
+      true)))
 
 (defn ui/event/on
   "Subscribe HANDLER to EVENT-TYPE on TARGET (:global, frame-id, or node-id)."
@@ -182,6 +200,7 @@
 
 (defn- run-handler-bucket! [hids current-target ev ev-type]
   (when (and hids (not (empty? hids)))
+    (put ev :current current-target)
     (put ev :current-target current-target)
     (each hid (array ;hids)
       (when (get ev :stopped) (break))
@@ -255,7 +274,7 @@
         res))))
 
 (defn ui/node/new
-  "Create a retained UI node of KIND (`:box`, `:label`, `:spacer`) with optional PROPS."
+  "Create a retained UI node of KIND (`:box`, `:label`, `:spacer`, `:entry`, `:button`, `:scroll`, `:split`, `:flow`, `:image`) with optional PROPS."
   [kind &opt props]
   (def p (or props @{}))
   (def fid (or (get p :frame) (frame/window/current)))
@@ -490,19 +509,311 @@
         :pointer-events :none
         :modal false})))
 
+# Interactive proof surfaces: context menu, topbar action button & scrollable flow panel.
+(def- frame-popups @{})
+(def- frame-chrome-nodes @{})
+
+(defn- ensure-popup-slot [fid]
+  (or (get frame-popups fid)
+      (let [slot @{:menu nil :quick nil}]
+        (put frame-popups fid slot)
+        slot)))
+
+(defn ui/context-menu/close
+  "Close the retained context-menu float on frame FID if open."
+  [fid]
+  (when-let [slot (get frame-popups fid)
+             nid (get slot :menu)]
+    (put slot :menu nil)
+    (when (ui/node/alive? nid)
+      (ui/float/close nid)
+      (ui/node/destroy! nid))
+    true))
+
+(defn ui/context-menu/open?
+  "Return true if a retained context menu is currently open on frame FID."
+  [fid]
+  (if-let [slot (get frame-popups fid)
+           nid (get slot :menu)]
+    (ui/node/alive? nid)
+    false))
+
+(defn ui/quick-panel/close
+  "Close the topbar quick-actions flow panel on frame FID if open."
+  [fid]
+  (when-let [slot (get frame-popups fid)
+             qp (get slot :quick)]
+    (put slot :quick nil)
+    (when-let [root (get qp :root)]
+      (when (ui/node/alive? root)
+        (ui/float/close root)
+        (ui/node/destroy! root)))
+    true))
+
+(defn ui/context-menu/open
+  "Open a floating context menu at root coords (X, Y) on frame FID with ITEMS."
+  [fid x y items]
+  (unless (number? fid) (break nil))
+  (ui/context-menu/close fid)
+  (ui/quick-panel/close fid)
+  (let [root (ui/node/new :box @{:frame fid
+                                 :orientation :vertical
+                                 :spacing 2
+                                 :css-class "lr-ui-menu"})
+        slot (ensure-popup-slot fid)]
+    (each item items
+      (let [lbl (or (get item :label) "")
+            act (get item :action)
+            btn (ui/node/new :button @{:frame fid
+                                       :text lbl
+                                       :halign :fill
+                                       :focusable false
+                                       :css-class "lr-ui-menu-btn"})]
+        (ui/node/on btn :click
+          (fn [_ev]
+            (ui/context-menu/close fid)
+            (when (function? act)
+              (errors/guard {:phase :ui-context-menu :label lbl} act))))
+        (ui/node/append! root btn)))
+    (put slot :menu root)
+    (ui/float/open fid root
+      @{:anchor :point
+        :x (or x 16)
+        :y (or y 16)
+        :edge :bottom
+        :align :start
+        :flip true
+        :margin 8
+        :min-width 190
+        :z 160
+        :pointer-events :auto
+        :modal false})
+    root))
+
+(def- quick-panel-actions
+  @[@{:label "Command Prompt" :cmd "command-prompt"}
+    @{:label "Switch Buffer" :cmd "completion/open-unified-switcher"}
+    @{:label "Open File" :cmd "file/picker"}
+    @{:label "Library" :cmd "library/open"}
+    @{:label "Recents" :cmd "completion/open-recents"}
+    @{:label "Bookmarks" :cmd "completion/open-bookmarks"}
+    @{:label "Search Doc" :cmd "completion/open-search"}
+    @{:label "REPL Popup" :cmd "repl/popup"}
+    @{:label "Logs" :cmd "log/open"}
+    @{:label "Keybindings" :cmd "help/bindings"}
+    @{:label "Select Theme" :cmd "theme/select"}
+    @{:label "Zen Mode" :cmd "ui/toggle-zen"}
+    @{:label "Split Vertical" :cmd "pane/split-vertical"}
+    @{:label "Split Horizontal" :cmd "pane/split-horizontal"}
+    @{:label "Reload Config" :cmd "config/reload"}])
+
+(defn ui/quick-panel/open?
+  "Return true if the topbar quick-actions flow panel is open on frame FID."
+  [fid]
+  (if-let [slot (get frame-popups fid)
+           qp (get slot :quick)
+           root (get qp :root)]
+    (ui/node/alive? root)
+    false))
+
+(defn ui/quick-panel/nodes
+  "Return the active quick-panel handles @{:root :scroll :flow} on frame FID, or nil."
+  [fid]
+  (when-let [slot (get frame-popups fid)
+             qp (get slot :quick)
+             root (get qp :root)]
+    (when (ui/node/alive? root) qp)))
+
+(defn ui/quick-panel/open
+  "Open the scrollable :flow quick-actions panel anchored to frame FID's topbar button."
+  [fid]
+  (unless (number? fid) (break nil))
+  (ui/context-menu/close fid)
+  (ui/quick-panel/close fid)
+  (let [root (ui/node/new :box @{:frame fid
+                                 :orientation :vertical
+                                 :spacing 6
+                                 :css-class "lr-ui-flow-panel"})
+        hdr (ui/node/new :box @{:frame fid :orientation :horizontal :spacing 6})
+        title (ui/node/new :label @{:frame fid :text "QUICK ACTIONS" :css-class "lr-ui-flow-header"})
+        sp (ui/node/new :spacer @{:frame fid})
+        close-btn (ui/node/new :button @{:frame fid
+                                         :text "×"
+                                         :tooltip "Close Quick Actions"
+                                         :focusable false
+                                         :css-class "lr-topbar-btn"})
+        scroll (ui/node/new :scroll @{:frame fid
+                                      :hexpand true
+                                      :vexpand true
+                                      :hpolicy :never
+                                      :vpolicy :automatic
+                                      :propagate-natural-width true
+                                      :propagate-natural-height true
+                                      :min-content-height 140
+                                      :max-content-height 210
+                                      :css-class "lr-ui-flow-scroll"})
+        flow (ui/node/new :flow @{:frame fid
+                                  :min-children-per-line 2
+                                  :max-children-per-line 2
+                                  :row-spacing 6
+                                  :column-spacing 6
+                                  :homogeneous true
+                                  :selection :none
+                                  :css-class "lr-ui-flow-box"})
+        slot (ensure-popup-slot fid)
+        topbar-btn (get-in frame-chrome-nodes [fid :topbar-btn])]
+    (ui/node/append! hdr title)
+    (ui/node/append! hdr sp)
+    (ui/node/append! hdr close-btn)
+    (ui/node/on close-btn :click (fn [_ev] (ui/quick-panel/close fid)))
+    (ui/node/append! root hdr)
+    (each item quick-panel-actions
+      (let [cmd (item :cmd)
+            btn (ui/node/new :button @{:frame fid
+                                       :text (item :label)
+                                       :tooltip cmd
+                                       :focusable false
+                                       :css-class "lr-ui-flow-btn"})]
+        (ui/node/on btn :click
+          (fn [_ev]
+            (ui/quick-panel/close fid)
+            (frame/window/focus fid)
+            (commands/invoke cmd @[] {:interactive true})))
+        (ui/node/append! flow btn)))
+    (ui/node/append! scroll flow)
+    (ui/node/append! root scroll)
+    (put slot :quick @{:root root :scroll scroll :flow flow})
+    (let [placement (if (and topbar-btn (ui/node/alive? topbar-btn))
+                      @{:anchor @{:node topbar-btn :edge :bottom}
+                        :align :end
+                        :offset [0 6]
+                        :width 310
+                        :max-height 260
+                        :margin 10
+                        :flip true
+                        :z 150
+                        :pointer-events :auto
+                        :modal false}
+                      @{:anchor :top-right
+                        :offset [-10 38]
+                        :width 310
+                        :max-height 260
+                        :margin 10
+                        :z 150
+                        :pointer-events :auto
+                        :modal false})]
+      (ui/float/open fid root placement))
+    root))
+
+(defn ui/quick-panel/toggle
+  "Toggle the topbar quick-actions flow panel on frame FID."
+  [fid]
+  (if (ui/quick-panel/open? fid)
+    (do (ui/quick-panel/close fid) false)
+    (do (ui/quick-panel/open fid) true)))
+
+(defn- modeline-in-top-region? [fid]
+  (let [ml-nid (ui/frame/node fid :modeline)]
+    (if (and ml-nid (some |(= $ ml-nid) (ui/region/get fid :top))) true false)))
+
+(defn- toggle-modeline-region! [fid]
+  (let [hdr-nid (ui/frame/node fid :header)
+        ml-nid (ui/frame/node fid :modeline)]
+    (when (and hdr-nid ml-nid)
+      (if (modeline-in-top-region? fid)
+        (ui/region/set fid :bottom @[ml-nid])
+        (ui/region/set fid :top @[hdr-nid ml-nid])))))
+
+(defn ui/init-frame-interactive
+  "Attach U1a interactive node proof surfaces to existing frame FID (idempotent)."
+  [fid]
+  (when (and (number? fid) (nil? (get frame-chrome-nodes fid)))
+    (let [ml-right (ui/frame/node fid :modeline-right)
+          ml-box (ui/frame/node fid :modeline)
+          topbar (ui/frame/node fid :topbar)
+          state @{:fid fid}]
+      (when (and ml-right (ui/node/alive? ml-right))
+        (ui/node/on ml-right :click
+          (fn [_ev]
+            (ui/context-menu/close fid)
+            (ui/quick-panel/close fid)
+            (frame/window/focus fid)
+            (commands/invoke "command-prompt" @[] {:interactive true}))))
+      (when (and ml-box (ui/node/alive? ml-box))
+        (ui/node/on ml-box :context-menu
+          (fn [ev]
+            (let [rx (or (get ev :root-x) 40)
+                  ry (or (get ev :root-y) 40)
+                  move-label (if (modeline-in-top-region? fid)
+                               "Move Modeline to Bottom"
+                               "Move Modeline to Top")
+                  items @[@{:label move-label
+                            :action (fn [] (toggle-modeline-region! fid))}
+                          @{:label "Quick Actions"
+                            :action (fn [] (ui/quick-panel/open fid))}
+                          @{:label "Command Prompt (M-x)"
+                            :action (fn []
+                                      (frame/window/focus fid)
+                                      (commands/invoke "command-prompt" @[] {:interactive true}))}
+                          @{:label "Switch Buffer"
+                            :action (fn []
+                                      (frame/window/focus fid)
+                                      (commands/invoke "completion/open-unified-switcher" @[] {:interactive true}))}]]
+              (ui/context-menu/open fid rx ry items)))))
+      (when (and topbar (ui/node/alive? topbar))
+        (let [btn (ui/node/new :button @{:frame fid
+                                         :text "⋮"
+                                         :tooltip "Quick Actions"
+                                         :focusable false
+                                         :css-class "lr-topbar-btn"})]
+          (ui/node/append! topbar btn)
+          (ui/node/on btn :click
+            (fn [_ev]
+              (ui/quick-panel/toggle fid)))
+          (put state :topbar-btn btn)))
+      (put frame-chrome-nodes fid state)
+      state)))
+
+(defn ui/frame/chrome-nodes
+  "Return interactive chrome handles (e.g. :topbar-btn) for frame FID."
+  [fid]
+  (get frame-chrome-nodes fid))
+
 (hook/add :on-frame-new :ui-nodes-init-floats
-  (fn [fid] (when (number? fid) (ui/init-frame-floats fid)))
+  (fn [fid]
+    (when (number? fid)
+      (ui/init-frame-floats fid)
+      (ui/init-frame-interactive fid)))
   {:priority 10})
+
+(hook/add :on-key-raw :ui-nodes-dismiss-floats
+  (fn [fid key]
+    (when (and (number? fid) (or (= key "ESC") (= key "C-g")))
+      (ui/context-menu/close fid)
+      (ui/quick-panel/close fid)))
+  {:priority 20})
+
+(hook/add :on-buf-switch :ui-nodes-dismiss-floats-buf
+  (fn [_bid]
+    (when-let [fid (frame/window/current)]
+      (ui/context-menu/close fid)
+      (ui/quick-panel/close fid)))
+  {:priority 20})
 
 (hook/add :on-frame-close :ui-nodes-cleanup-events
   (fn [fid]
+    (ui/context-menu/close fid)
+    (ui/quick-panel/close fid)
+    (put frame-popups fid nil)
+    (put frame-chrome-nodes fid nil)
     (when-let [ev-map (get frame-handlers fid)]
       (each hids (values ev-map)
         (each hid hids
           (put handler-entries hid nil)))
       (put frame-handlers fid nil))
     (cleanup-dead-node-handlers!))
-  {:priority 95})
+  {:priority 85})
 
 (each fid (frame/window/list)
-  (ui/init-frame-floats fid))
+  (ui/init-frame-floats fid)
+  (ui/init-frame-interactive fid))

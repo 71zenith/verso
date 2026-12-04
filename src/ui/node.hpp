@@ -32,6 +32,12 @@ enum class UiNodeKind {
     Box,
     Label,
     Spacer,
+    Entry,
+    Button,
+    Scroll,
+    Split,
+    Flow,
+    Image,
 };
 
 std::optional<UiNodeKind> ui_node_kind_from_name(std::string_view name);
@@ -286,6 +292,7 @@ private:
     ~UiNodeRegistry() = default;
 
     void sync_node_controllers(UiNode &n);
+    void connect_default_widget_signals(UiNode &n);
     void dispatch_event_to_janet(const UiEvent &ev);
 
     struct CoalesceKey {
