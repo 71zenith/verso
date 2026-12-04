@@ -168,6 +168,9 @@ public:
     std::vector<NodeId> region_get(UiRegion r) const;
     bool region_set(UiRegion r, const std::vector<NodeId> &nodes);
     void detach_from_region(NodeId id);
+    bool place_node(NodeId id, const UiPlacement &placement);
+    bool open_float(NodeId id, const UiPlacement &placement);
+    bool close_float(NodeId id);
     void reorder_float_siblings();
 
 private:
@@ -200,8 +203,8 @@ private:
     static void on_audio_btn_clicked(GtkButton *btn, gpointer user_data);
     static gboolean get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widget,
                                                GdkRectangle *alloc, gpointer user_data);
-    struct OverlayRect { int x = 0, y = 0, w = 0, h = 0; };
-    static OverlayRect completion_anchor_rect(GtkWidget *overlay, GtkWidget *popup, GtkWidget *entry);
+    bool compute_float_placement(UiNode &node, int ow, int oh, GdkRectangle *alloc, int depth);
+    void refresh_node_placement_rect(UiNode &node);
     static gboolean on_close_request(GtkWindow *win, gpointer user_data);
     static void on_window_destroy(GtkWidget *widget, gpointer user_data);
     static void on_is_active_notify(GObject *obj, GParamSpec *pspec, gpointer user_data);

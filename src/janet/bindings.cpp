@@ -12,6 +12,7 @@
 #include "ui/editor.hpp"
 #include "ui/frame.hpp"
 #include "ui/list_view.hpp"
+#include "ui/node.hpp"
 #include "ui/ui_helpers.hpp"
 
 #include <algorithm>
@@ -1308,10 +1309,201 @@ extern "C" Janet cfun_list_jump_section(int32_t argc, Janet *argv) { janet_fixar
 
 // ---------- overlay/* ----------
 
+namespace {
+
+int clamp_placement_int(Janet v, int lo, int hi, int fallback) {
+    if (!janet_checktype(v, JANET_NUMBER)) return fallback;
+    return static_cast<int>(std::llround(jhelp::bounded_number(janet_unwrap_number(v), lo, hi, fallback)));
+}
+
+int parse_opt_size_field(Janet tbl, const char *k1, const char *k2) {
+    Janet v = jhelp::opt_field(tbl, k1);
+    if (janet_checktype(v, JANET_NIL) && k2) v = jhelp::opt_field(tbl, k2);
+    if (janet_checktype(v, JANET_NIL)) return -1;
+    if (janet_checktype(v, JANET_KEYWORD) || janet_checktype(v, JANET_STRING)) {
+        if (jhelp::to_std_string(v) == "auto") return -1;
+    }
+    if (janet_checktype(v, JANET_NUMBER)) {
+        return clamp_placement_int(v, 0, 16384, -1);
+    }
+    return -1;
+}
+
+UiEdge parse_placement_edge(std::string_view s) {
+    if (s == "top") return UiEdge::Top;
+    if (s == "bottom") return UiEdge::Bottom;
+    if (s == "left") return UiEdge::Left;
+    if (s == "right") return UiEdge::Right;
+    if (s == "center") return UiEdge::Center;
+    throw std::runtime_error("unknown placement :edge");
+}
+
+UiAlign parse_placement_align(std::string_view s) {
+    if (s == "start") return UiAlign::Start;
+    if (s == "center") return UiAlign::Center;
+    if (s == "end") return UiAlign::End;
+    throw std::runtime_error("unknown placement :align");
+}
+
+UiAnchorKind parse_placement_anchor_kw(std::string_view s) {
+    if (s == "top") return UiAnchorKind::Top;
+    if (s == "bottom") return UiAnchorKind::Bottom;
+    if (s == "left") return UiAnchorKind::Left;
+    if (s == "right") return UiAnchorKind::Right;
+    if (s == "center") return UiAnchorKind::Center;
+    if (s == "top-left") return UiAnchorKind::TopLeft;
+    if (s == "top-right") return UiAnchorKind::TopRight;
+    if (s == "bottom-left") return UiAnchorKind::BottomLeft;
+    if (s == "bottom-right") return UiAnchorKind::BottomRight;
+    if (s == "cursor") return UiAnchorKind::Cursor;
+    if (s == "point") return UiAnchorKind::Point;
+    throw std::runtime_error("unknown placement :anchor");
+}
+
+UiPlacement parse_ui_placement(Janet v) {
+    UiPlacement p;
+    if (!janet_checktype(v, JANET_TABLE) && !janet_checktype(v, JANET_STRUCT)) {
+        return p;
+    }
+
+    Janet anc = jhelp::opt_field(v, "anchor");
+    if (janet_checktype(anc, JANET_KEYWORD) || janet_checktype(anc, JANET_STRING)) {
+        p.anchor = parse_placement_anchor_kw(jhelp::to_std_string(anc));
+    } else if (janet_checktype(anc, JANET_TABLE) || janet_checktype(anc, JANET_STRUCT)) {
+        p.anchor = UiAnchorKind::Node;
+        if (auto nid = jhelp::opt_number_field(anc, "node")) {
+            p.anchor_node = static_cast<NodeId>(jhelp::bounded_number(*nid, 0.0, 1e15, 0.0));
+        }
+        if (auto ed = jhelp::opt_string_field(anc, "edge")) {
+            p.edge = parse_placement_edge(*ed);
+            p.has_edge = true;
+        }
+        if (auto al = jhelp::opt_string_field(anc, "align")) {
+            p.align = parse_placement_align(*al);
+        }
+    } else if (!janet_checktype(anc, JANET_NIL)) {
+        throw std::runtime_error("invalid placement :anchor");
+    }
+
+    if (auto ed = jhelp::opt_string_field(v, "edge")) {
+        p.edge = parse_placement_edge(*ed);
+        p.has_edge = true;
+    }
+    if (auto al = jhelp::opt_string_field(v, "align")) {
+        p.align = parse_placement_align(*al);
+    }
+
+    const Janet *arr = nullptr;
+    int32_t len = 0;
+    Janet off = jhelp::opt_field(v, "offset");
+    if (janet_indexed_view(off, &arr, &len)) {
+        if (len >= 1) p.offset_x = clamp_placement_int(arr[0], -16384, 16384, 0);
+        if (len >= 2) p.offset_y = clamp_placement_int(arr[1], -16384, 16384, 0);
+    }
+
+    if (auto xv = jhelp::opt_number_field(v, "x")) {
+        p.has_x = true;
+        p.x = static_cast<int>(std::llround(jhelp::bounded_number(*xv, -16384, 16384, 0)));
+    }
+    if (auto yv = jhelp::opt_number_field(v, "y")) {
+        p.has_y = true;
+        p.y = static_cast<int>(std::llround(jhelp::bounded_number(*yv, -16384, 16384, 0)));
+    }
+
+    p.width = parse_opt_size_field(v, "width", "w");
+    p.height = parse_opt_size_field(v, "height", "h");
+    p.min_width = parse_opt_size_field(v, "min-width", nullptr);
+    p.max_width = parse_opt_size_field(v, "max-width", nullptr);
+    p.min_height = parse_opt_size_field(v, "min-height", nullptr);
+    p.max_height = parse_opt_size_field(v, "max-height", nullptr);
+    if (auto ew = jhelp::opt_number_field(v, "extra-width")) {
+        p.extra_width = static_cast<int>(std::llround(jhelp::bounded_number(*ew, -4096, 4096, 0)));
+    }
+
+    Janet mv = jhelp::opt_field(v, "margin");
+    if (janet_checktype(mv, JANET_NUMBER)) {
+        int m = clamp_placement_int(mv, 0, 4096, 0);
+        p.margin_top = p.margin_right = p.margin_bottom = p.margin_left = m;
+    } else if (janet_indexed_view(mv, &arr, &len)) {
+        if (len == 2) {
+            int mx = clamp_placement_int(arr[0], 0, 4096, 0);
+            int my = clamp_placement_int(arr[1], 0, 4096, 0);
+            p.margin_left = p.margin_right = mx;
+            p.margin_top = p.margin_bottom = my;
+        } else if (len >= 4) {
+            p.margin_top = clamp_placement_int(arr[0], 0, 4096, 0);
+            p.margin_right = clamp_placement_int(arr[1], 0, 4096, 0);
+            p.margin_bottom = clamp_placement_int(arr[2], 0, 4096, 0);
+            p.margin_left = clamp_placement_int(arr[3], 0, 4096, 0);
+        }
+    }
+
+    if (auto fx = jhelp::opt_number_field(v, "fallback-x")) {
+        p.has_fallback = true;
+        p.fallback_x = static_cast<int>(std::llround(jhelp::bounded_number(*fx, -16384, 16384, 0)));
+    }
+    if (auto fy = jhelp::opt_number_field(v, "fallback-y-from-bottom")) {
+        p.has_fallback = true;
+        p.fallback_y_from_bottom = static_cast<int>(std::llround(jhelp::bounded_number(*fy, -16384, 16384, 0)));
+    }
+    if (auto fl = jhelp::opt_bool_field(v, "flip")) p.flip = *fl;
+    if (auto zv = jhelp::opt_number_field(v, "z")) {
+        p.z = static_cast<int>(std::llround(jhelp::bounded_number(*zv, -100000, 100000, 0)));
+    }
+    Janet pe = jhelp::opt_field(v, "pointer-events");
+    if (janet_checktype(pe, JANET_KEYWORD) || janet_checktype(pe, JANET_STRING)) {
+        p.pointer_events = (jhelp::to_std_string(pe) != "none");
+    } else if (janet_checktype(pe, JANET_BOOLEAN)) {
+        p.pointer_events = (janet_truthy(pe) != 0);
+    }
+    if (auto mo = jhelp::opt_bool_field(v, "modal")) p.modal = *mo;
+    return p;
+}
+
+UiPropValue janet_to_ui_prop(Janet v) {
+    switch (janet_type(v)) {
+    case JANET_NIL: return std::monostate{};
+    case JANET_BOOLEAN: return janet_truthy(v) != 0;
+    case JANET_NUMBER: return janet_unwrap_number(v);
+    case JANET_KEYWORD: return UiKeyword{jhelp::to_std_string(v)};
+    case JANET_STRING:
+    case JANET_SYMBOL:
+    case JANET_BUFFER: return jhelp::to_std_string(v);
+    default: throw std::runtime_error("ui/node: unsupported prop value type");
+    }
+}
+
+Janet ui_prop_to_janet(const UiPropValue &v) {
+    if (std::holds_alternative<std::monostate>(v)) return janet_wrap_nil();
+    if (const auto *b = std::get_if<bool>(&v)) return janet_wrap_boolean(*b ? 1 : 0);
+    if (const auto *d = std::get_if<double>(&v)) return janet_wrap_number(*d);
+    if (const auto *s = std::get_if<std::string>(&v)) return jhelp::make_str(*s);
+    if (const auto *kw = std::get_if<UiKeyword>(&v)) {
+        return janet_keywordv(reinterpret_cast<const uint8_t *>(kw->name.data()),
+                              static_cast<int32_t>(kw->name.size()));
+    }
+    return janet_wrap_nil();
+}
+
+} // namespace
+
 extern "C" Janet cfun_overlay_open(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     Janet opts = argv[0]; return jhelp::safe_cfun([&]() -> Janet {
         Frame *f = App::instance().current_frame(); if (!f) return janet_wrap_false();
-        f->overlay().open(f->id(), opts); return janet_wrap_true();
+        f->overlay().open(f->id(), opts);
+        Janet placement_val = jhelp::opt_field(opts, "placement");
+        if (janet_checktype(placement_val, JANET_NIL)) {
+            Janet args[2] = {opts, janet_wrap_number(static_cast<double>(f->overlay().default_width()))};
+            Janet out = janet_wrap_nil();
+            if (JanetVm::instance().call_global("ui/overlay/placement", 2, args, &out)) {
+                placement_val = out;
+            }
+        }
+        UiPlacement placement = parse_ui_placement(placement_val);
+        if (NodeId ov_node = f->named_node("overlay")) {
+            f->open_float(ov_node, placement);
+        }
+        return janet_wrap_true();
     });
 }
 
@@ -2494,6 +2686,235 @@ const JanetReg sim_cfuns[] = {
     {nullptr, nullptr, nullptr},
 };
 
+extern "C" Janet cfun_native_ui_node_create(int32_t argc, Janet *argv) {
+    janet_arity(argc, 2, 4);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    const char *kind_kw = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
+    Janet props_val = argc >= 3 ? argv[2] : janet_wrap_nil();
+    std::string owner = (argc >= 4 && !janet_checktype(argv[3], JANET_NIL))
+                            ? jhelp::to_std_string(argv[3])
+                            : std::string{};
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto kind = ui_node_kind_from_name(kind_kw ? kind_kw : "");
+        if (!kind) throw std::runtime_error("native/ui/node/create: unknown node kind");
+        std::unordered_map<std::string, UiPropValue> props_map;
+        if (janet_checktype(props_val, JANET_TABLE) || janet_checktype(props_val, JANET_STRUCT)) {
+            const JanetKV *kvs = nullptr;
+            int32_t len = 0, cap = 0;
+            janet_dictionary_view(props_val, &kvs, &len, &cap);
+            for (int32_t i = 0; i < cap; ++i) {
+                if (janet_checktype(kvs[i].key, JANET_NIL)) continue;
+                std::string k = jhelp::to_std_string(kvs[i].key);
+                if (!k.empty()) props_map.emplace(std::move(k), janet_to_ui_prop(kvs[i].value));
+            }
+        }
+        NodeId nid = UiNodeRegistry::instance().create(fid, *kind, props_map, owner);
+        return jhelp::make_id(nid);
+    });
+}
+
+extern "C" Janet cfun_native_ui_node_destroy(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_false();
+    NodeId nid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        return janet_wrap_boolean(UiNodeRegistry::instance().destroy(nid, false) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_node_alive(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_false();
+    NodeId nid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        return janet_wrap_boolean(UiNodeRegistry::instance().alive(nid) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_node_append(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    NodeId pid = janet_getuinteger64(argv, 0);
+    NodeId cid = janet_getuinteger64(argv, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        return janet_wrap_boolean(UiNodeRegistry::instance().append(pid, cid) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_node_insert(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 3);
+    NodeId pid = janet_getuinteger64(argv, 0);
+    NodeId cid = janet_getuinteger64(argv, 1);
+    int idx = janet_getinteger(argv, 2);
+    return jhelp::safe_cfun([&]() -> Janet {
+        return janet_wrap_boolean(UiNodeRegistry::instance().insert(pid, cid, idx) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_node_remove(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    NodeId cid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        return janet_wrap_boolean(UiNodeRegistry::instance().remove(cid) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_node_set(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    NodeId nid = janet_getuinteger64(argv, 0);
+    Janet props_val = argv[1];
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto &reg = UiNodeRegistry::instance();
+        if (!reg.alive(nid)) return janet_wrap_false();
+        if (!janet_checktype(props_val, JANET_TABLE) && !janet_checktype(props_val, JANET_STRUCT)) {
+            return janet_wrap_false();
+        }
+        const JanetKV *kvs = nullptr;
+        int32_t len = 0, cap = 0;
+        janet_dictionary_view(props_val, &kvs, &len, &cap);
+        for (int32_t i = 0; i < cap; ++i) {
+            if (janet_checktype(kvs[i].key, JANET_NIL)) continue;
+            std::string k = jhelp::to_std_string(kvs[i].key);
+            if (!k.empty()) reg.set_prop(nid, k, janet_to_ui_prop(kvs[i].value));
+        }
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_node_get(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    NodeId nid = janet_getuinteger64(argv, 0);
+    std::string key = jhelp::to_std_string(argv[1]);
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto val = UiNodeRegistry::instance().get_prop(nid, key);
+        return val ? ui_prop_to_janet(*val) : janet_wrap_nil();
+    });
+}
+
+extern "C" Janet cfun_native_ui_node_rect(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    NodeId nid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto r = UiNodeRegistry::instance().rect(nid);
+        if (!r) return janet_wrap_nil();
+        JanetTable *t = janet_table(4);
+        janet_table_put(t, janet_ckeywordv("x"), janet_wrap_integer(r->x));
+        janet_table_put(t, janet_ckeywordv("y"), janet_wrap_integer(r->y));
+        janet_table_put(t, janet_ckeywordv("w"), janet_wrap_integer(r->w));
+        janet_table_put(t, janet_ckeywordv("h"), janet_wrap_integer(r->h));
+        return janet_wrap_table(t);
+    });
+}
+
+extern "C" Janet cfun_native_ui_node_place(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    NodeId nid = janet_getuinteger64(argv, 0);
+    Janet pl_val = argv[1];
+    return jhelp::safe_cfun([&]() -> Janet {
+        UiNode *n = UiNodeRegistry::instance().get(nid);
+        if (!n) throw std::runtime_error("native/ui/node/place: node is not alive");
+        Frame *f = App::instance().get_frame(n->frame_id);
+        if (!f) return janet_wrap_false();
+        UiPlacement p = parse_ui_placement(pl_val);
+        return janet_wrap_boolean(f->place_node(nid, p) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_region_set(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 3);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    const char *reg_kw = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
+    Janet nodes_val = argv[2];
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto r = ui_region_from_name(reg_kw ? reg_kw : "");
+        if (!r) throw std::runtime_error("native/ui/region/set: unknown region");
+        const Janet *items = nullptr;
+        int32_t len = 0;
+        if (!janet_indexed_view(nodes_val, &items, &len)) {
+            throw std::runtime_error("native/ui/region/set: nodes must be indexed");
+        }
+        std::vector<NodeId> ids;
+        ids.reserve(static_cast<size_t>(len));
+        for (int32_t i = 0; i < len; ++i) {
+            if (!janet_checktype(items[i], JANET_NUMBER)) {
+                throw std::runtime_error("native/ui/region/set: node id must be a number");
+            }
+            ids.push_back(static_cast<NodeId>(jhelp::bounded_number(janet_unwrap_number(items[i]), 0.0, 1e15, 0.0)));
+        }
+        Frame *f = App::instance().get_frame(fid);
+        if (!f) return janet_wrap_false();
+        return janet_wrap_boolean(f->region_set(*r, ids) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_region_get(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    const char *reg_kw = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto r = ui_region_from_name(reg_kw ? reg_kw : "");
+        if (!r) throw std::runtime_error("native/ui/region/get: unknown region");
+        Frame *f = App::instance().get_frame(fid);
+        if (!f) return janet_wrap_array(janet_array(0));
+        return jhelp::make_id_array(f->region_get(*r));
+    });
+}
+
+extern "C" Janet cfun_native_ui_float_open(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 3);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    NodeId nid = janet_getuinteger64(argv, 1);
+    Janet pl_val = argv[2];
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        if (!f) return janet_wrap_false();
+        UiPlacement p = parse_ui_placement(pl_val);
+        return janet_wrap_boolean(f->open_float(nid, p) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_float_close(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_false();
+    NodeId nid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        UiNode *n = UiNodeRegistry::instance().get(nid);
+        if (!n) return janet_wrap_false();
+        Frame *f = App::instance().get_frame(n->frame_id);
+        if (!f) return janet_wrap_false();
+        return janet_wrap_boolean(f->close_float(nid) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_frame_node(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    std::string name = jhelp::to_std_string(argv[1]);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        if (!f) return janet_wrap_nil();
+        return jhelp::make_id(f->named_node(name));
+    });
+}
+
+const JanetReg native_ui_cfuns[] = {
+    {"node/create", cfun_native_ui_node_create, "(native/ui/node/create fid kind &opt props owner)"},
+    {"node/destroy!", cfun_native_ui_node_destroy, "(native/ui/node/destroy! node)"},
+    {"node/alive?", cfun_native_ui_node_alive, "(native/ui/node/alive? node)"},
+    {"node/append!", cfun_native_ui_node_append, "(native/ui/node/append! parent child)"},
+    {"node/insert!", cfun_native_ui_node_insert, "(native/ui/node/insert! parent child index)"},
+    {"node/remove!", cfun_native_ui_node_remove, "(native/ui/node/remove! child)"},
+    {"node/set!", cfun_native_ui_node_set, "(native/ui/node/set! node props)"},
+    {"node/get", cfun_native_ui_node_get, "(native/ui/node/get node key)"},
+    {"node/rect", cfun_native_ui_node_rect, "(native/ui/node/rect node)"},
+    {"node/place", cfun_native_ui_node_place, "(native/ui/node/place node placement)"},
+    {"region/set", cfun_native_ui_region_set, "(native/ui/region/set fid region nodes)"},
+    {"region/get", cfun_native_ui_region_get, "(native/ui/region/get fid region)"},
+    {"float/open", cfun_native_ui_float_open, "(native/ui/float/open fid node placement)"},
+    {"float/close", cfun_native_ui_float_close, "(native/ui/float/close node)"},
+    {"frame/node", cfun_native_ui_frame_node, "(native/ui/frame/node fid name)"},
+    {nullptr, nullptr, nullptr},
+};
+
 } // namespace
 
 void register_janet_bindings(JanetTable *env) {
@@ -2503,6 +2924,7 @@ void register_janet_bindings(JanetTable *env) {
     janet_cfuns_prefix(env, "text", text_cfuns); janet_cfuns_prefix(env, "doc", doc_cfuns);
     janet_cfuns_prefix(env, "canvas", canvas_cfuns); janet_cfuns_prefix(env, "list", list_cfuns);
     janet_cfuns_prefix(env, "overlay", overlay_cfuns); janet_cfuns_prefix(env, "ui", ui_cfuns);
+    janet_cfuns_prefix(env, "native/ui", native_ui_cfuns);
     janet_cfuns_prefix(env, "completion", completion_cfuns); janet_cfuns_prefix(env, "editor", editor_cfuns);
     janet_cfuns_prefix(env, "input", input_cfuns); janet_cfuns_prefix(env, "sys", sys_cfuns);
     janet_cfuns_prefix(env, "db", db_cfuns); janet_cfuns_prefix(env, "ipc", daemon_cfuns);

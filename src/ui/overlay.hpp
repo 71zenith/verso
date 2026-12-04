@@ -71,6 +71,7 @@ public:
     void cycle_meta();
     void set_meta_mode(MetaMode mode);
     void set_default_width(int px);
+    int default_width() const { return default_width_; }
     std::string current_query() const;
     // Read-only getter for the GTK editable text in the overlay entry.
     std::string entry_text() const;

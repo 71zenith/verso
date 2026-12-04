@@ -85,16 +85,6 @@ std::string normalize_overlay_key_event(guint keyval, GdkModifierType state) {
 
 namespace {
 
-// Floating audio bar placement. These only describe the space *around* the
-// bar inside the overlay; the bar's height is driven by its content and the
-// CSS min-height (--audio-min-h), never by a fixed ceiling here.
-constexpr int kAudioBarMinH = 40;   // matches --audio-min-h in theme CSS
-constexpr int kAudioBarMinW = 420;
-constexpr int kAudioBarMaxW = 960;
-constexpr int kAudioBarFallbackW = 620;
-constexpr int kAudioBarGap = 52;    // keep the bar >=50px above the modeline
-constexpr int kOverlayEdgePad = 12; // keep overlay children off the edges
-
 bool is_sym_codepoint(gunichar cp) {
   // Completion tokens are ASCII; non-ASCII codepoints end the token.
   return cp < 0x80 && is_eval_sym_char(static_cast<char>(cp));
@@ -286,8 +276,8 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   // Compact float audio player, centered above the bottom chrome.
   audio_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_add_css_class(audio_bar_, "lr-audio-bar");
-  gtk_widget_set_halign(audio_bar_, GTK_ALIGN_CENTER);
-  gtk_widget_set_valign(audio_bar_, GTK_ALIGN_END);
+  gtk_widget_set_halign(audio_bar_, GTK_ALIGN_FILL);
+  gtk_widget_set_valign(audio_bar_, GTK_ALIGN_FILL);
   gtk_widget_set_visible(audio_bar_, FALSE);
 
   GtkWidget *audio_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
@@ -421,10 +411,8 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   popover_ = std::make_unique<AnchoredPopover>(GTK_OVERLAY(root_overlay_));
 
   toast_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-  gtk_widget_set_halign(toast_box_, GTK_ALIGN_END);
-  gtk_widget_set_valign(toast_box_, GTK_ALIGN_START);
-  gtk_widget_set_margin_top(toast_box_, 64);
-  gtk_widget_set_margin_end(toast_box_, 16);
+  gtk_widget_set_halign(toast_box_, GTK_ALIGN_FILL);
+  gtk_widget_set_valign(toast_box_, GTK_ALIGN_FILL);
   gtk_widget_set_can_target(toast_box_, FALSE);
   gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), toast_box_);
 
@@ -500,92 +488,290 @@ void Frame::draw_progress_bar(GtkDrawingArea * /*area*/, cairo_t *cr, int width,
   }
 }
 
-Frame::OverlayRect Frame::completion_anchor_rect(GtkWidget *overlay, GtkWidget *popup, GtkWidget *entry) {
-  int ow = gtk_widget_get_width(overlay);
-  int oh = gtk_widget_get_height(overlay);
-  GtkRequisition min_r{}, nat_r{};
-  gtk_widget_get_preferred_size(popup, &min_r, &nat_r);
-  OverlayRect r;
-  r.w = std::clamp(nat_r.width > 0 ? nat_r.width + 16 : 280, 260, std::max(260, std::min(620, ow - 40)));
-  r.h = std::clamp(nat_r.height > 0 ? nat_r.height : 120, 32, 220);
-  r.x = 36;
-  r.y = std::max(16, oh - r.h - 4);
-  if (entry) {
-    graphene_rect_t eb{};
-    if (gtk_widget_compute_bounds(entry, overlay, &eb)) {
-      r.x = std::clamp(static_cast<int>(eb.origin.x), 12, std::max(12, ow - r.w - 12));
-      r.y = std::max(16, static_cast<int>(eb.origin.y) - r.h - 6);
-    }
+bool Frame::compute_float_placement(UiNode &node, int ow, int oh, GdkRectangle *alloc, int depth) {
+  if (!node.widget || !gtk_widget_get_visible(node.widget) || ow <= 0 || oh <= 0 || !alloc) {
+    return false;
   }
-  return r;
+
+  const UiPlacement &p = node.placement;
+  const int ml = std::max(0, p.margin_left);
+  const int mr = std::max(0, p.margin_right);
+  const int mt = std::max(0, p.margin_top);
+  const int mb = std::max(0, p.margin_bottom);
+  const int avail_w = std::max(1, ow - ml - mr);
+  const int avail_h = std::max(1, oh - mt - mb);
+
+  int min_w = 0, nat_w = 0;
+  gtk_widget_measure(node.widget, GTK_ORIENTATION_HORIZONTAL, -1, &min_w, &nat_w, nullptr, nullptr);
+  int w = (p.width >= 0) ? p.width : (nat_w + p.extra_width);
+  int upper_w = avail_w;
+  if (p.max_width >= 0) upper_w = std::min(upper_w, p.max_width);
+  int lower_w = 0;
+  if (p.min_width >= 0) lower_w = std::min(p.min_width, ow);
+  upper_w = std::max(upper_w, lower_w);
+  w = std::clamp(w, lower_w, std::max(lower_w, upper_w));
+  if (min_w > 0) w = std::max(w, std::min(min_w, ow));
+  w = std::clamp(w, 0, ow);
+
+  int min_h = 0, nat_h = 0;
+  gtk_widget_measure(node.widget, GTK_ORIENTATION_VERTICAL, w > 0 ? w : -1, &min_h, &nat_h, nullptr, nullptr);
+  int h = (p.height >= 0) ? p.height : nat_h;
+  int upper_h = avail_h;
+  if (p.max_height >= 0) upper_h = std::min(upper_h, p.max_height);
+  int lower_h = 0;
+  if (p.min_height >= 0) lower_h = std::min(p.min_height, oh);
+  upper_h = std::max(upper_h, lower_h);
+  h = std::clamp(h, lower_h, std::max(lower_h, upper_h));
+  if (min_h > 0) h = std::max(h, std::min(min_h, oh));
+  h = std::clamp(h, 0, oh);
+
+  const int ox = p.offset_x;
+  const int oy = p.offset_y;
+  int x = (ow - w) / 2 + ox;
+  int y = mt + oy;
+
+  auto place_relative_to_rect = [&](int ax, int ay, int aw, int ah) {
+    auto align_x = [&]() -> int {
+      switch (p.align) {
+      case UiAlign::Start: return ax + ox;
+      case UiAlign::Center: return ax + (aw - w) / 2 + ox;
+      case UiAlign::End: return ax + aw - w + ox;
+      }
+      return ax + ox;
+    };
+    auto align_y = [&]() -> int {
+      switch (p.align) {
+      case UiAlign::Start: return ay + oy;
+      case UiAlign::Center: return ay + (ah - h) / 2 + oy;
+      case UiAlign::End: return ay + ah - h + oy;
+      }
+      return ay + oy;
+    };
+    switch (p.edge) {
+    case UiEdge::Top:
+      x = align_x();
+      y = ay - h + oy;
+      if (p.flip && y < mt && (ay + ah - oy + h <= oh - mb)) {
+        y = ay + ah - oy;
+      }
+      break;
+    case UiEdge::Bottom:
+      x = align_x();
+      y = ay + ah + oy;
+      if (p.flip && y + h > oh - mb && (ay - oy - h >= mt)) {
+        y = ay - oy - h;
+      }
+      break;
+    case UiEdge::Left:
+      x = ax - w + ox;
+      y = align_y();
+      if (p.flip && x < ml && (ax + aw - ox + w <= ow - mr)) {
+        x = ax + aw - ox;
+      }
+      break;
+    case UiEdge::Right:
+      x = ax + aw + ox;
+      y = align_y();
+      if (p.flip && x + w > ow - mr) {
+        int flipped_x = ax - ox - w;
+        if (flipped_x >= ml || (ax - ml) >= (ow - mr - (ax + aw))) {
+          x = flipped_x;
+        }
+      }
+      break;
+    case UiEdge::Center:
+      x = ax + (aw - w) / 2 + ox;
+      y = ay + (ah - h) / 2 + oy;
+      break;
+    }
+  };
+
+  switch (p.anchor) {
+  case UiAnchorKind::Top:
+    x = (ow - w) / 2 + ox;
+    y = mt + oy;
+    break;
+  case UiAnchorKind::Bottom:
+    x = (ow - w) / 2 + ox;
+    y = oh - mb - h + oy;
+    break;
+  case UiAnchorKind::Left:
+    x = ml + ox;
+    y = (oh - h) / 2 + oy;
+    break;
+  case UiAnchorKind::Right:
+    x = ow - mr - w + ox;
+    y = (oh - h) / 2 + oy;
+    break;
+  case UiAnchorKind::Center:
+    x = (ow - w) / 2 + ox;
+    y = (oh - h) / 2 + oy;
+    break;
+  case UiAnchorKind::TopLeft:
+    x = ml + ox;
+    y = mt + oy;
+    break;
+  case UiAnchorKind::TopRight:
+    x = ow - mr - w + ox;
+    y = mt + oy;
+    break;
+  case UiAnchorKind::BottomLeft:
+    x = ml + ox;
+    y = oh - mb - h + oy;
+    break;
+  case UiAnchorKind::BottomRight:
+    x = ow - mr - w + ox;
+    y = oh - mb - h + oy;
+    break;
+  case UiAnchorKind::Point:
+    if (p.has_x || p.has_y) {
+      if (p.has_edge) {
+        place_relative_to_rect(p.x, p.y, 0, 0);
+      } else {
+        x = p.x + ox;
+        y = p.y + oy;
+      }
+    } else if (p.has_fallback) {
+      x = p.fallback_x;
+      y = oh - h - p.fallback_y_from_bottom;
+    }
+    break;
+  case UiAnchorKind::Cursor: {
+    int px = ow / 2;
+    int py = oh / 2;
+    if (window_ && root_overlay_) {
+      if (GtkNative *nat = gtk_widget_get_native(window_)) {
+        if (GdkSurface *surf = gtk_native_get_surface(nat)) {
+          if (GdkDisplay *disp = gtk_widget_get_display(window_)) {
+            if (GdkSeat *seat = gdk_display_get_default_seat(disp)) {
+              if (GdkDevice *ptr = gdk_seat_get_pointer(seat)) {
+                double sx = 0.0, sy = 0.0;
+                if (gdk_surface_get_device_position(surf, ptr, &sx, &sy, nullptr)) {
+                  double ox_off = 0.0, oy_off = 0.0;
+                  gtk_native_get_surface_transform(nat, &ox_off, &oy_off);
+                  graphene_point_t src = GRAPHENE_POINT_INIT(
+                      static_cast<float>(sx - ox_off), static_cast<float>(sy - oy_off));
+                  graphene_point_t dst{};
+                  if (gtk_widget_compute_point(window_, root_overlay_, &src, &dst)) {
+                    px = static_cast<int>(std::lround(dst.x));
+                    py = static_cast<int>(std::lround(dst.y));
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (p.has_edge) {
+      place_relative_to_rect(px, py, 0, 0);
+    } else {
+      x = px + ox;
+      y = py + oy;
+    }
+    break;
+  }
+  case UiAnchorKind::Node: {
+    bool resolved = false;
+    int ax = 0, ay = 0, aw = 0, ah = 0;
+    if (p.anchor_node != 0) {
+      if (UiNode *target = UiNodeRegistry::instance().get(p.anchor_node)) {
+        if (target->frame_id == id_ && target->widget) {
+          if (target->region == UiRegion::Float && target->has_placement && depth < 4) {
+            GdkRectangle tr{};
+            if (compute_float_placement(*target, ow, oh, &tr, depth + 1)) {
+              ax = tr.x;
+              ay = tr.y;
+              aw = tr.width;
+              ah = tr.height;
+              resolved = true;
+            }
+          } else if (root_overlay_) {
+            graphene_rect_t tb{};
+            if (gtk_widget_compute_bounds(target->widget, root_overlay_, &tb)) {
+              ax = static_cast<int>(std::lround(tb.origin.x));
+              ay = static_cast<int>(std::lround(tb.origin.y));
+              aw = static_cast<int>(std::lround(tb.size.width));
+              ah = static_cast<int>(std::lround(tb.size.height));
+              resolved = true;
+            } else if (target->widget == bottom_box_) {
+              ax = 0;
+              ay = oh;
+              aw = ow;
+              ah = 0;
+              resolved = true;
+            }
+          }
+        }
+      }
+    } else if (GtkWidget *aw_w = p.anchor_widget.lock()) {
+      if (root_overlay_) {
+        graphene_rect_t wb{};
+        if (gtk_widget_compute_bounds(aw_w, root_overlay_, &wb)) {
+          ax = static_cast<int>(std::lround(wb.origin.x));
+          ay = static_cast<int>(std::lround(wb.origin.y));
+          aw = static_cast<int>(std::lround(wb.size.width));
+          ah = static_cast<int>(std::lround(wb.size.height));
+          resolved = true;
+        }
+      }
+      g_object_unref(aw_w);
+    }
+
+    if (resolved) {
+      place_relative_to_rect(ax, ay, aw, ah);
+    } else if (p.has_fallback) {
+      x = p.fallback_x;
+      y = oh - h - p.fallback_y_from_bottom;
+    } else {
+      x = (ow - w) / 2 + ox;
+      y = oh - mb - h + oy;
+    }
+    break;
+  }
+  }
+
+  const int min_x = std::min(ml, std::max(0, ow - w));
+  const int max_x = std::max(min_x, ow - mr - w);
+  const int min_y = std::min(mt, std::max(0, oh - h));
+  const int max_y = std::max(min_y, oh - mb - h);
+  x = std::clamp(x, min_x, max_x);
+  y = std::clamp(y, min_y, max_y);
+
+  alloc->x = x;
+  alloc->y = y;
+  alloc->width = w;
+  alloc->height = h;
+  node.last_rect = UiRect{x, y, w, h};
+  return true;
+}
+
+void Frame::refresh_node_placement_rect(UiNode &node) {
+  if (!node.has_placement || !node.widget || !gtk_widget_get_visible(node.widget)) return;
+  int ow = root_overlay_ ? gtk_widget_get_width(root_overlay_) : 0;
+  int oh = root_overlay_ ? gtk_widget_get_height(root_overlay_) : 0;
+  if ((ow <= 0 || oh <= 0) && window_) {
+    gtk_window_get_default_size(GTK_WINDOW(window_), &ow, &oh);
+  }
+  if (ow <= 0) ow = 1360;
+  if (oh <= 0) oh = 860;
+  GdkRectangle r{};
+  compute_float_placement(node, ow, oh, &r, 0);
 }
 
 gboolean Frame::get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widget, GdkRectangle *alloc,
                                            gpointer user_data) {
   auto *self = static_cast<Frame *>(user_data);
+  if (!self || self->closing_) return FALSE;
   if (self->popover_ && widget == self->popover_->widget()) {
     return self->popover_->compute_position(overlay, alloc) ? TRUE : FALSE;
   }
-  if (widget == self->completion_popup_ && self->completion_visible_) {
-    OverlayRect r = completion_anchor_rect(GTK_WIDGET(overlay), self->completion_popup_,
-                                           self->active_repl_entry_widget());
-    alloc->x = r.x;
-    alloc->y = r.y;
-    alloc->width = r.w;
-    alloc->height = r.h;
-    return TRUE;
-  }
-  if (widget == self->completion_doc_popup_ && self->completion_visible_ &&
-      gtk_widget_get_visible(self->completion_doc_popup_)) {
-    OverlayRect c = completion_anchor_rect(GTK_WIDGET(overlay), self->completion_popup_,
-                                           self->active_repl_entry_widget());
-    int ow = gtk_widget_get_width(GTK_WIDGET(overlay));
-    int oh = gtk_widget_get_height(GTK_WIDGET(overlay));
-    GtkRequisition min_dr{}, nat_dr{};
-    gtk_widget_get_preferred_size(self->completion_doc_popup_, &min_dr, &nat_dr);
-    int dw = std::clamp(nat_dr.width > 0 ? nat_dr.width + 16 : 340, 260, std::max(260, std::min(720, ow - 40)));
-    int dh = std::clamp(nat_dr.height > 0 ? nat_dr.height : 72, 40, std::min(280, std::max(120, oh - 48)));
-    int dx = (c.x + c.w + 6 + dw <= ow - 12) ? (c.x + c.w + 6)
-                                             : std::max(12, c.x - dw - 6);
-    int dy = std::clamp(c.y, 16, std::max(16, oh - dh - 16));
-    alloc->x = dx;
-    alloc->y = dy;
-    alloc->width = dw;
-    alloc->height = dh;
-    return TRUE;
-  }
-  if (widget == self->audio_bar_ && self->audio_bar_visible_) {
-    int ow = gtk_widget_get_width(GTK_WIDGET(overlay));
-    int oh = gtk_widget_get_height(GTK_WIDGET(overlay));
-    GtkRequisition min_req{}, req{};
-    gtk_widget_get_preferred_size(self->audio_bar_, &min_req, &req);
-
-    // The modeline is the last child of the overlay's main box, so its
-    // allocated height is the bottom chrome the bar has to clear.
-    int bottom = 0;
-    if (self->modeline_box_ && gtk_widget_get_visible(self->modeline_box_))
-      bottom = gtk_widget_get_height(self->modeline_box_);
-
-    // Largest height that still fits between the top edge padding and the
-    // gap above the chrome. CSS --audio-min-h is the floor; there is no fixed
-    // ceiling, so a taller bar grows into the space that is actually there.
-    int available = std::max( kAudioBarMinH, oh - bottom - kAudioBarGap - kOverlayEdgePad);
-    int h = std::clamp(req.height > 0 ? req.height : kAudioBarMinH, kAudioBarMinH, available);
-
-    // Width is capped and centered, leaving one edge pad on each side.
-    int max_w = std::clamp(ow - 2 * kOverlayEdgePad, kAudioBarMinW, kAudioBarMaxW);
-    int w = std::clamp(req.width > 0 ? req.width : kAudioBarFallbackW, kAudioBarMinW, max_w);
-
-    // Bottom edge sits kAudioBarGap above the modeline. Clamping it into
-    // [edge + h, oh - edge] keeps both edges inside the overlay even if the
-    // modeline reports a stale or unexpected height.
-    int bottom_edge = std::clamp(oh - bottom - kAudioBarGap, kOverlayEdgePad + h,
-                   std::max(kOverlayEdgePad + h, oh - kOverlayEdgePad));
-    alloc->x = std::clamp((ow - w) / 2, kOverlayEdgePad, std::max(kOverlayEdgePad, ow - w - kOverlayEdgePad));
-    alloc->y = bottom_edge - h;
-    alloc->width = w;
-    alloc->height = h;
-    return TRUE;
+  if (UiNode *node = UiNodeRegistry::instance().find_by_widget(widget)) {
+    if (node->frame_id == self->id_ && node->has_placement) {
+      int ow = gtk_widget_get_width(GTK_WIDGET(overlay));
+      int oh = gtk_widget_get_height(GTK_WIDGET(overlay));
+      return self->compute_float_placement(*node, ow, oh, alloc, 0) ? TRUE : FALSE;
+    }
   }
   return FALSE;
 }
@@ -844,6 +1030,12 @@ void Frame::set_audio_bar(const AudioBarState &state) {
     gtk_button_set_label(GTK_BUTTON(audio_speed_btn_), sp.c_str());
   }
   if (audio_seek_area_) { gtk_widget_queue_draw(audio_seek_area_); }
+  if (state.visible) {
+    if (UiNode *ab = UiNodeRegistry::instance().get(named_node("audio-bar"))) {
+      refresh_node_placement_rect(*ab);
+    }
+  }
+  if (root_overlay_) { gtk_widget_queue_allocate(root_overlay_); }
 }
 
 void Frame::set_audio_bar_action_cb(uint64_t cb_id) {
@@ -1085,6 +1277,7 @@ void Frame::push_toast(const std::string &level, const std::string &msg, int tim
     gtk_widget_add_css_class(toast, "lr-toast-warn");
   else gtk_widget_add_css_class(toast, "lr-toast-info");
 
+  gtk_widget_set_can_target(toast, gtk_widget_get_can_target(toast_box_));
   gtk_box_append(GTK_BOX(toast_box_), toast);
   int ms = std::max(500, timeout_ms);
   auto *cleanup = new ToastCleanup{toast_box_, toast};
@@ -1165,6 +1358,9 @@ std::string Frame::current_repl_token(int *out_start_pos) const {
 void Frame::hide_completion() {
   completion_hovered_ = -1;
   if (completion_doc_popup_) gtk_widget_set_visible(completion_doc_popup_, FALSE);
+  if (UiNode *comp = UiNodeRegistry::instance().get(named_node("completion"))) {
+    comp->placement.anchor_widget.clear();
+  }
   if (!completion_visible_) return;
   completion_visible_ = false;
   completion_items_.clear();
@@ -1226,6 +1422,13 @@ void Frame::update_completion_completions() {
   }
   completion_visible_ = true;
   gtk_widget_set_visible(completion_popup_, TRUE);
+  if (UiNode *comp = UiNodeRegistry::instance().get(named_node("completion"))) {
+    comp->placement.anchor = UiAnchorKind::Node;
+    comp->placement.anchor_node = 0;
+    comp->placement.anchor_widget.set(active_repl_entry_widget());
+    comp->has_placement = true;
+    refresh_node_placement_rect(*comp);
+  }
   update_completion_doc_popup(0);
   if (GtkAdjustment *vadj = widget_vadjustment(completion_scroll_)) scroll_adjustment_to_start(vadj);
   gtk_widget_queue_allocate(root_overlay_);
@@ -1312,6 +1515,9 @@ bool Frame::update_completion_doc_popup(int idx) {
   }
   if (GtkAdjustment *vadj = widget_vadjustment(completion_doc_scroll_)) scroll_adjustment_to_start(vadj);
   gtk_widget_set_visible(completion_doc_popup_, TRUE);
+  if (UiNode *doc_node = UiNodeRegistry::instance().get(named_node("completion-doc"))) {
+    refresh_node_placement_rect(*doc_node);
+  }
   gtk_widget_queue_allocate(root_overlay_);
   return true;
 }
@@ -1908,6 +2114,99 @@ bool Frame::region_set(UiRegion r, const std::vector<NodeId> &nodes) {
     reorder_float_siblings();
   }
   if (main_vbox_) gtk_widget_queue_allocate(main_vbox_);
+  if (root_overlay_) gtk_widget_queue_allocate(root_overlay_);
+  return true;
+}
+
+bool Frame::place_node(NodeId id, const UiPlacement &placement) {
+  if (is_closing()) return false;
+  UiNode *node = UiNodeRegistry::instance().get(id);
+  if (!node || !node->alive || !node->widget || node->frame_id != id_) {
+    throw std::runtime_error("ui/node/place: invalid or cross-frame node");
+  }
+  const bool z_changed = (node->region == UiRegion::Float && (!node->has_placement || node->placement.z != placement.z));
+  node->placement = placement;
+  node->has_placement = true;
+  if (node->region == UiRegion::Float) {
+    gtk_widget_set_halign(node->widget, GTK_ALIGN_FILL);
+    gtk_widget_set_valign(node->widget, GTK_ALIGN_FILL);
+    gtk_widget_set_margin_top(node->widget, 0);
+    gtk_widget_set_margin_bottom(node->widget, 0);
+    gtk_widget_set_margin_start(node->widget, 0);
+    gtk_widget_set_margin_end(node->widget, 0);
+    apply_pointer_events(node->widget, placement.pointer_events);
+    if (z_changed) reorder_float_siblings();
+    refresh_node_placement_rect(*node);
+    if (root_overlay_) gtk_widget_queue_allocate(root_overlay_);
+  }
+  return true;
+}
+
+bool Frame::open_float(NodeId id, const UiPlacement &placement) {
+  if (is_closing() || !root_overlay_ || !GTK_IS_OVERLAY(root_overlay_)) return false;
+  auto &reg = UiNodeRegistry::instance();
+  UiNode *node = reg.get(id);
+  if (!node || !node->alive || !node->widget || node->frame_id != id_) {
+    throw std::runtime_error("ui/float/open: invalid or cross-frame node");
+  }
+
+  const bool was_in_float =
+      (node->region == UiRegion::Float && gtk_widget_get_parent(node->widget) == root_overlay_);
+  const bool z_changed = (!was_in_float || !node->has_placement || node->placement.z != placement.z);
+
+  if (!was_in_float) {
+    if (node->parent != 0) {
+      reg.remove(id);
+    } else if (node->region != UiRegion::None) {
+      detach_from_region(id);
+    } else {
+      detach_widget_from_gtk_parent(node->widget);
+    }
+    gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), node->widget);
+    gtk_overlay_set_measure_overlay(GTK_OVERLAY(root_overlay_), node->widget, FALSE);
+    node->region = UiRegion::Float;
+    node->parent = 0;
+    if (node->float_order == 0) {
+      node->float_order = reg.next_float_order();
+    }
+    auto &fl = region_nodes_[UiRegion::Float];
+    if (std::find(fl.begin(), fl.end(), id) == fl.end()) {
+      fl.push_back(id);
+    }
+  }
+
+  gtk_widget_set_halign(node->widget, GTK_ALIGN_FILL);
+  gtk_widget_set_valign(node->widget, GTK_ALIGN_FILL);
+  gtk_widget_set_margin_top(node->widget, 0);
+  gtk_widget_set_margin_bottom(node->widget, 0);
+  gtk_widget_set_margin_start(node->widget, 0);
+  gtk_widget_set_margin_end(node->widget, 0);
+
+  node->placement = placement;
+  node->has_placement = true;
+  apply_pointer_events(node->widget, placement.pointer_events);
+  gtk_widget_set_visible(node->widget, TRUE);
+  if (z_changed) reorder_float_siblings();
+  refresh_node_placement_rect(*node);
+  gtk_widget_queue_allocate(root_overlay_);
+  return true;
+}
+
+bool Frame::close_float(NodeId id) {
+  if (is_closing()) return false;
+  UiNode *node = UiNodeRegistry::instance().get(id);
+  if (!node || !node->alive || !node->widget || node->frame_id != id_) {
+    return false;
+  }
+  if (overlay_ && node->widget == overlay_->widget() && overlay_->is_open()) {
+    overlay_->close(true);
+    return true;
+  }
+  gtk_widget_set_visible(node->widget, FALSE);
+  if (!node->builtin && node->region == UiRegion::Float) {
+    detach_from_region(id);
+    detach_widget_from_gtk_parent(node->widget);
+  }
   if (root_overlay_) gtk_widget_queue_allocate(root_overlay_);
   return true;
 }

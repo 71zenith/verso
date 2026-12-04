@@ -40,10 +40,8 @@ OverlayPanel::OverlayPanel() {
     root_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_add_css_class(root_, "lr-overlay-panel");
     gtk_widget_set_visible(root_, FALSE);
-    gtk_widget_set_halign(root_, GTK_ALIGN_CENTER);
-    gtk_widget_set_valign(root_, GTK_ALIGN_START);
-    gtk_widget_set_margin_top(root_, 42);
-    gtk_widget_set_size_request(root_, 640, -1);
+    gtk_widget_set_halign(root_, GTK_ALIGN_FILL);
+    gtk_widget_set_valign(root_, GTK_ALIGN_FILL);
 
     header_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_add_css_class(header_box_, "lr-overlay-header");
@@ -109,13 +107,6 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
     if (auto m = jhelp::opt_string_field(opts, "mode")) mode_str = *m;
     mode_ = overlay_mode_from_name(mode_str);
 
-    std::string preset = jhelp::opt_string_field(opts, "preset").value_or(
-        (mode_ == OverlayMode::Search || mode_ == OverlayMode::Eval) ? "wide" : "compact");
-    int panel_w = (preset == "wide" || mode_ == OverlayMode::Eval)
-        ? std::max(760, default_width_ + 120)
-        : std::max(600, default_width_);
-    if (auto w = jhelp::opt_number_field(opts, "width")) { panel_w = std::clamp(static_cast<int>(*w), 460, 1280); }
-
     // Prompt history lives in history.janet's `:overlay` domain. The `:history`
     // option is accepted for compatibility but no longer copied into the UI.
 
@@ -160,47 +151,18 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
     std::string init_query = jhelp::opt_string_field(opts, "query").value_or("");
     set_text_silent(mode_ == OverlayMode::Password ? "" : init_query);
 
-    // Layout matrix: WhichKey / Search / password-or-text / default.
-    struct LayoutSpec {
-        bool compact;
-        GtkAlign valign;
-        int margin_top;
-        int margin_bottom;
-        bool show_entry;
-        int show_scroll; // -1 leaves the current scroll visibility alone
-        bool show_grid;
-        bool capture;
-        int width_kind; // 0 = panel width, 1 = fixed 620, 2 = text prompt
-    };
-    static const LayoutSpec kLayouts[] = {
-        {false, GTK_ALIGN_END,   0, 52, false, 0,  true,  true,  1},
-        {false, GTK_ALIGN_END,   0, 52, true,  -1, false, false, 0},
-        {true,  GTK_ALIGN_START, 84, 0, true,  0,  false, false, 2},
-        {false, GTK_ALIGN_START, 42, 0, true,  -1, false, false, 0}, };
-    int layout = 3;
-    if (mode_ == OverlayMode::WhichKey) layout = 0;
-    else if (mode_ == OverlayMode::Search) layout = 1;
-    else if (mode_ == OverlayMode::Password || is_text_prompt_) layout = 2;
-    const LayoutSpec &spec = kLayouts[layout];
-
-    if (spec.compact) gtk_widget_add_css_class(header_box_, "lr-overlay-header-compact");
-    else gtk_widget_remove_css_class(header_box_, "lr-overlay-header-compact");
-    gtk_widget_set_valign(root_, spec.valign);
-    gtk_widget_set_margin_top(root_, spec.margin_top);
-    gtk_widget_set_margin_bottom(root_, spec.margin_bottom);
-    int width = panel_w;
-    if (spec.width_kind == 1) width = 620;
-    else if (spec.width_kind == 2) width = std::max(460, default_width_ - 120);
-    gtk_widget_set_size_request(root_, width, -1);
-    gtk_widget_set_visible(entry_, spec.show_entry ? TRUE : FALSE);
-    if (spec.show_scroll >= 0) gtk_widget_set_visible(scroll_, spec.show_scroll ? TRUE : FALSE);
-    gtk_widget_set_visible(which_grid_, spec.show_grid ? TRUE : FALSE);
-    App::instance().set_capture_mode(spec.capture);
+    const bool is_which_key = (mode_ == OverlayMode::WhichKey);
+    gtk_widget_set_visible(entry_, is_which_key ? FALSE : TRUE);
+    if (is_which_key || mode_ == OverlayMode::Password || is_text_prompt_) {
+        gtk_widget_set_visible(scroll_, FALSE);
+    }
+    gtk_widget_set_visible(which_grid_, is_which_key ? TRUE : FALSE);
+    App::instance().set_capture_mode(is_which_key);
 
     refresh_from_source(mode_ == OverlayMode::Password ? "" : init_query);
     gtk_widget_set_visible(root_, TRUE);
 
-    if (mode_ != OverlayMode::WhichKey) {
+    if (!is_which_key) {
         gtk_widget_grab_focus(entry_);
         gtk_editable_set_position(GTK_EDITABLE(entry_), -1);
     }
