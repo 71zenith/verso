@@ -683,7 +683,15 @@
     (ui/node/append! scroll flow)
     (ui/node/append! root scroll)
     (put slot :quick @{:root root :scroll scroll :flow flow})
-    (let [placement (if (and topbar-btn (ui/node/alive? topbar-btn))
+    (let [hdr-node (ui/frame/node fid :header)
+          btn-rect (when (and topbar-btn (ui/node/alive? topbar-btn))
+                     (ui/node/rect topbar-btn))
+          anchor-btn? (and hdr-node
+                           (ui/node/get hdr-node :visible)
+                           btn-rect
+                           (> (get btn-rect :w 0) 0)
+                           (> (get btn-rect :h 0) 0))
+          placement (if anchor-btn?
                       @{:anchor @{:node topbar-btn :edge :bottom}
                         :align :end
                         :offset [0 6]
@@ -695,7 +703,7 @@
                         :pointer-events :auto
                         :modal false}
                       @{:anchor :top-right
-                        :offset [-10 38]
+                        :offset [-10 12]
                         :width 310
                         :max-height 260
                         :margin 10
