@@ -344,3 +344,11 @@ set_tests_properties(verso_policy_ui_nodes_test PROPERTIES
   LABELS "policy"
   TIMEOUT 60
   SKIP_RETURN_CODE 77)
+
+add_test(NAME verso_policy_ui_events_test
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/run_policy_suite.sh ${CMAKE_SOURCE_DIR}/tests/policy/test_ui_events.janet
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_policy_ui_events_test PROPERTIES
+  LABELS "policy"
+  TIMEOUT 60
+  SKIP_RETURN_CODE 77)
