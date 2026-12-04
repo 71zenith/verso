@@ -2676,6 +2676,62 @@ const JanetReg repl_cfuns[] = { {"input/exit", cfun_repl_input_exit, "(repl/inpu
     {nullptr, nullptr, nullptr},
 };
 
+extern "C" Janet cfun_test_ui_emit(int32_t argc, Janet *argv) {
+    janet_arity(argc, 2, 3);
+    NodeId nid = janet_getuinteger64(argv, 0);
+    std::string ev_name = jhelp::to_std_string(argv[1]);
+    Janet payload = argc >= 3 ? argv[2] : janet_wrap_nil();
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto bit = ui_event_bit_from_name(ev_name);
+        if (!bit) {
+            throw std::runtime_error("test/ui/emit: unsupported event type :" + ev_name);
+        }
+        auto &reg = UiNodeRegistry::instance();
+        UiNode *n = reg.get(nid);
+        if (!n) return janet_wrap_false();
+
+        UiEvent ev;
+        ev.bit = *bit;
+        ev.target = nid;
+        ev.frame_id = n->frame_id;
+        if (*bit == UI_EV_CLICK) {
+            ev.button = 1;
+            ev.n_press = 1;
+        } else if (*bit == UI_EV_DOUBLE_CLICK) {
+            ev.button = 1;
+            ev.n_press = 2;
+        } else if (*bit == UI_EV_CONTEXT_MENU) {
+            ev.button = 3;
+            ev.n_press = 1;
+        }
+        if (janet_checktype(payload, JANET_TABLE) || janet_checktype(payload, JANET_STRUCT)) {
+            const JanetKV *kvs = nullptr;
+            int32_t len = 0, cap = 0;
+            janet_dictionary_view(payload, &kvs, &len, &cap);
+            for (int32_t i = 0; i < cap; ++i) {
+                if (janet_checktype(kvs[i].key, JANET_NIL)) continue;
+                std::string k = jhelp::to_std_string(kvs[i].key);
+                Janet v = kvs[i].value;
+                if (k == "x" && janet_checktype(v, JANET_NUMBER)) ev.x = janet_unwrap_number(v);
+                else if (k == "y" && janet_checktype(v, JANET_NUMBER)) ev.y = janet_unwrap_number(v);
+                else if (k == "root-x" && janet_checktype(v, JANET_NUMBER)) ev.root_x = janet_unwrap_number(v);
+                else if (k == "root-y" && janet_checktype(v, JANET_NUMBER)) ev.root_y = janet_unwrap_number(v);
+                else if (k == "dx" && janet_checktype(v, JANET_NUMBER)) ev.dx = janet_unwrap_number(v);
+                else if (k == "dy" && janet_checktype(v, JANET_NUMBER)) ev.dy = janet_unwrap_number(v);
+                else if (k == "w" && janet_checktype(v, JANET_NUMBER)) ev.w = janet_unwrap_number(v);
+                else if (k == "h" && janet_checktype(v, JANET_NUMBER)) ev.h = janet_unwrap_number(v);
+                else if (k == "button" && janet_checktype(v, JANET_NUMBER)) ev.button = static_cast<int>(janet_unwrap_number(v));
+                else if (k == "n-press" && janet_checktype(v, JANET_NUMBER)) ev.n_press = static_cast<int>(janet_unwrap_number(v));
+                else if (k == "item" && janet_checktype(v, JANET_NUMBER)) ev.item_id = static_cast<NodeId>(janet_unwrap_number(v));
+                else if (k == "frame" && janet_checktype(v, JANET_NUMBER)) ev.frame_id = static_cast<FrameId>(janet_unwrap_number(v));
+                else if (k == "text") ev.text = jhelp::to_std_string(v);
+            }
+        }
+        reg.emit_event(ev);
+        return janet_wrap_true();
+    });
+}
+
 const JanetReg sim_cfuns[] = {
     {"input/key", cfun_sim_key, "(test/input/key frame-id key-str) or (test/input/key key-str)"},
     {"repl/text", cfun_sim_repl_text, "(test/repl/text frame-id text) or (test/repl/text text)"},
@@ -2683,6 +2739,7 @@ const JanetReg sim_cfuns[] = {
     {"input/pointer", cfun_sim_pointer, "(test/input/pointer buf-id x y)"},
     {"completion/hover", cfun_sim_completion_hover, "(test/completion/hover frame-id idx) or (test/completion/hover idx)"},
     {"completion/state", cfun_sim_completion_state, "(test/completion/state &opt frame-id)"},
+    {"ui/emit", cfun_test_ui_emit, "(test/ui/emit node event-type &opt payload)"},
     {nullptr, nullptr, nullptr},
 };
 
@@ -2896,6 +2953,42 @@ extern "C" Janet cfun_native_ui_frame_node(int32_t argc, Janet *argv) {
     });
 }
 
+extern "C" Janet cfun_native_ui_node_parent(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_nil();
+    NodeId nid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        NodeId pid = UiNodeRegistry::instance().parent_of(nid);
+        return pid != 0 ? jhelp::make_id(pid) : janet_wrap_nil();
+    });
+}
+
+extern "C" Janet cfun_native_ui_node_watch(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_false();
+    NodeId nid = janet_getuinteger64(argv, 0);
+    Janet list_val = argv[1];
+    return jhelp::safe_cfun([&]() -> Janet {
+        uint32_t mask = 0;
+        if (!janet_checktype(list_val, JANET_NIL)) {
+            const Janet *items = nullptr;
+            int32_t len = 0;
+            if (!janet_indexed_view(list_val, &items, &len)) {
+                throw std::runtime_error("native/ui/node/watch: event list must be an array or tuple");
+            }
+            for (int32_t i = 0; i < len; ++i) {
+                std::string name = jhelp::to_std_string(items[i]);
+                auto bit = ui_event_bit_from_name(name);
+                if (!bit) {
+                    throw std::runtime_error("native/ui/node/watch: unsupported event type :" + name);
+                }
+                mask |= static_cast<uint32_t>(*bit);
+            }
+        }
+        return janet_wrap_boolean(UiNodeRegistry::instance().set_event_watch(nid, mask) ? 1 : 0);
+    });
+}
+
 const JanetReg native_ui_cfuns[] = {
     {"node/create", cfun_native_ui_node_create, "(native/ui/node/create fid kind &opt props owner)"},
     {"node/destroy!", cfun_native_ui_node_destroy, "(native/ui/node/destroy! node)"},
@@ -2907,6 +3000,8 @@ const JanetReg native_ui_cfuns[] = {
     {"node/get", cfun_native_ui_node_get, "(native/ui/node/get node key)"},
     {"node/rect", cfun_native_ui_node_rect, "(native/ui/node/rect node)"},
     {"node/place", cfun_native_ui_node_place, "(native/ui/node/place node placement)"},
+    {"node/parent", cfun_native_ui_node_parent, "(native/ui/node/parent node)"},
+    {"node/watch", cfun_native_ui_node_watch, "(native/ui/node/watch node event-types)"},
     {"region/set", cfun_native_ui_region_set, "(native/ui/region/set fid region nodes)"},
     {"region/get", cfun_native_ui_region_get, "(native/ui/region/get fid region)"},
     {"float/open", cfun_native_ui_float_open, "(native/ui/float/open fid node placement)"},

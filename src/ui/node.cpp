@@ -1,4 +1,5 @@
 #include "ui/node.hpp"
+#include "janet/helpers.hpp"
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
 #include "ui/frame.hpp"
@@ -86,6 +87,39 @@ const char *ui_node_kind_name(UiNodeKind k) {
     case UiNodeKind::Spacer: return "spacer";
     }
     return "native";
+}
+
+std::optional<UiEventBit> ui_event_bit_from_name(std::string_view name) {
+    if (name == "click") return UI_EV_CLICK;
+    if (name == "press") return UI_EV_PRESS;
+    if (name == "release") return UI_EV_RELEASE;
+    if (name == "double-click") return UI_EV_DOUBLE_CLICK;
+    if (name == "hover") return UI_EV_HOVER;
+    if (name == "leave") return UI_EV_LEAVE;
+    if (name == "scroll") return UI_EV_SCROLL;
+    if (name == "resize") return UI_EV_RESIZE;
+    if (name == "change") return UI_EV_CHANGE;
+    if (name == "activate") return UI_EV_ACTIVATE;
+    if (name == "context-menu") return UI_EV_CONTEXT_MENU;
+    return std::nullopt;
+}
+
+const char *ui_event_bit_name(UiEventBit bit) {
+    switch (bit) {
+    case UI_EV_CLICK: return "click";
+    case UI_EV_PRESS: return "press";
+    case UI_EV_RELEASE: return "release";
+    case UI_EV_DOUBLE_CLICK: return "double-click";
+    case UI_EV_HOVER: return "hover";
+    case UI_EV_LEAVE: return "leave";
+    case UI_EV_SCROLL: return "scroll";
+    case UI_EV_RESIZE: return "resize";
+    case UI_EV_CHANGE: return "change";
+    case UI_EV_ACTIVATE: return "activate";
+    case UI_EV_CONTEXT_MENU: return "context-menu";
+    case UI_EV_NONE: break;
+    }
+    return "unknown";
 }
 
 void detach_widget_from_gtk_parent(GtkWidget *w) {
@@ -232,6 +266,18 @@ bool UiNodeRegistry::destroy(NodeId id, bool allow_builtin) {
     if (it == nodes_.end() || !it->second.alive) return false;
 
     UiNode &node = it->second;
+    if (!pending_coalesced_.empty()) {
+        pending_coalesced_.erase(
+            std::remove_if(pending_coalesced_.begin(), pending_coalesced_.end(),
+                           [id](const auto &kv) { return kv.first.node == id; }),
+            pending_coalesced_.end());
+        if (pending_coalesced_.empty() && coalesce_idle_id_ != 0) {
+            g_source_remove(coalesce_idle_id_);
+            coalesce_idle_id_ = 0;
+        }
+    }
+    detach_all_controllers(node);
+
     if (node.parent != 0) {
         if (auto pit = nodes_.find(node.parent); pit != nodes_.end()) {
             auto &pc = pit->second.children;
@@ -542,6 +588,625 @@ std::optional<UiRect> UiNodeRegistry::rect(NodeId id) {
         }
     }
     return node->last_rect;
+}
+
+namespace {
+
+NodeId decode_node_id(gpointer user_data) {
+    return static_cast<NodeId>(reinterpret_cast<uintptr_t>(user_data));
+}
+
+gpointer encode_node_id(NodeId id) {
+    return reinterpret_cast<gpointer>(static_cast<uintptr_t>(id));
+}
+
+UiNode *find_deepest_node_at(UiNodeRegistry &reg, UiNode *self_node, double sx, double sy) {
+    if (!self_node || !self_node->widget) return self_node;
+    GtkWidget *picked = gtk_widget_pick(self_node->widget, sx, sy, GTK_PICK_DEFAULT);
+    for (GtkWidget *cur = picked; cur; cur = gtk_widget_get_parent(cur)) {
+        if (UiNode *found = reg.find_by_widget(cur)) {
+            return found;
+        }
+        if (cur == self_node->widget) break;
+    }
+    return self_node;
+}
+
+bool widget_handled_by_node_button(UiNodeRegistry &reg, GtkWidget *self_widget, double sx, double sy) {
+    if (!self_widget) return false;
+    GtkWidget *picked = gtk_widget_pick(self_widget, sx, sy, GTK_PICK_DEFAULT);
+    for (GtkWidget *cur = picked ? picked : self_widget; cur; cur = gtk_widget_get_parent(cur)) {
+        if (UiNode *n = reg.find_by_widget(cur)) {
+            if (GTK_IS_BUTTON(cur) && n->clicked_sig != 0) return true;
+        }
+    }
+    return false;
+}
+
+void resolve_event_coords(GtkWidget *self_widget, UiNode *target, double sx, double sy, UiEvent &ev) {
+    ev.x = sx;
+    ev.y = sy;
+    ev.root_x = sx;
+    ev.root_y = sy;
+    if (!self_widget || !target || !target->widget) return;
+
+    graphene_point_t src = GRAPHENE_POINT_INIT(static_cast<float>(sx), static_cast<float>(sy));
+    graphene_point_t dst{};
+    if (self_widget != target->widget &&
+        gtk_widget_compute_point(self_widget, target->widget, &src, &dst)) {
+        ev.x = static_cast<double>(dst.x);
+        ev.y = static_cast<double>(dst.y);
+    }
+    if (Frame *f = App::instance().get_frame(target->frame_id)) {
+        if (GtkOverlay *ov = f->root_overlay()) {
+            graphene_point_t root_pt{};
+            if (gtk_widget_compute_point(self_widget, GTK_WIDGET(ov), &src, &root_pt)) {
+                ev.root_x = static_cast<double>(root_pt.x);
+                ev.root_y = static_cast<double>(root_pt.y);
+            }
+        }
+    }
+}
+
+uint32_t controller_modifiers(GtkEventController *ctrl) {
+    if (!ctrl) return 0;
+    return static_cast<uint32_t>(gtk_event_controller_get_current_event_state(ctrl));
+}
+
+const void *controller_gdk_event(GtkEventController *ctrl) {
+    return ctrl ? static_cast<const void *>(gtk_event_controller_get_current_event(ctrl)) : nullptr;
+}
+
+void on_gesture_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *self_node = reg.get(nid);
+    if (!self_node || !self_node->widget) return;
+
+    auto *ctrl = GTK_EVENT_CONTROLLER(gesture);
+    const void *gev = controller_gdk_event(ctrl);
+    UiNode *target = find_deepest_node_at(reg, self_node, x, y);
+    if (!target) return;
+
+    int btn = static_cast<int>(gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture)));
+    uint32_t mods = controller_modifiers(ctrl);
+
+    if (reg.has_ancestor_event(target->id, UI_EV_PRESS) && reg.check_and_record_gdk_event(gev, UI_EV_PRESS)) {
+        UiEvent ev;
+        ev.bit = UI_EV_PRESS;
+        ev.target = target->id;
+        ev.frame_id = target->frame_id;
+        ev.button = btn;
+        ev.n_press = n_press;
+        ev.modifiers = mods;
+        resolve_event_coords(self_node->widget, target, x, y, ev);
+        reg.emit_event(ev);
+    }
+
+    if (btn == 3 && reg.has_ancestor_event(target->id, UI_EV_CONTEXT_MENU) &&
+        reg.check_and_record_gdk_event(gev, UI_EV_CONTEXT_MENU)) {
+        UiEvent ev;
+        ev.bit = UI_EV_CONTEXT_MENU;
+        ev.target = target->id;
+        ev.frame_id = target->frame_id;
+        ev.button = btn;
+        ev.n_press = n_press;
+        ev.modifiers = mods;
+        resolve_event_coords(self_node->widget, target, x, y, ev);
+        reg.emit_event(ev);
+    }
+}
+
+void on_gesture_released(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *self_node = reg.get(nid);
+    if (!self_node || !self_node->widget) return;
+
+    auto *ctrl = GTK_EVENT_CONTROLLER(gesture);
+    const void *gev = controller_gdk_event(ctrl);
+    UiNode *target = find_deepest_node_at(reg, self_node, x, y);
+    if (!target) return;
+
+    int btn = static_cast<int>(gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture)));
+    uint32_t mods = controller_modifiers(ctrl);
+
+    if (reg.has_ancestor_event(target->id, UI_EV_RELEASE) && reg.check_and_record_gdk_event(gev, UI_EV_RELEASE)) {
+        UiEvent ev;
+        ev.bit = UI_EV_RELEASE;
+        ev.target = target->id;
+        ev.frame_id = target->frame_id;
+        ev.button = btn;
+        ev.n_press = n_press;
+        ev.modifiers = mods;
+        resolve_event_coords(self_node->widget, target, x, y, ev);
+        reg.emit_event(ev);
+    }
+
+    // Re-fetch self_node/target after release dispatch in case handlers modified the tree.
+    self_node = reg.get(nid);
+    if (!self_node || !self_node->widget) return;
+    target = reg.get(target->id);
+    if (!target) return;
+
+    if (btn == 1 && !widget_handled_by_node_button(reg, self_node->widget, x, y)) {
+        if (reg.has_ancestor_event(target->id, UI_EV_CLICK) && reg.check_and_record_gdk_event(gev, UI_EV_CLICK)) {
+            UiEvent ev;
+            ev.bit = UI_EV_CLICK;
+            ev.target = target->id;
+            ev.frame_id = target->frame_id;
+            ev.button = btn;
+            ev.n_press = n_press;
+            ev.modifiers = mods;
+            resolve_event_coords(self_node->widget, target, x, y, ev);
+            reg.emit_event(ev);
+        }
+        self_node = reg.get(nid);
+        target = reg.get(target->id);
+        if (self_node && self_node->widget && target && n_press == 2 &&
+            reg.has_ancestor_event(target->id, UI_EV_DOUBLE_CLICK) &&
+            reg.check_and_record_gdk_event(gev, UI_EV_DOUBLE_CLICK)) {
+            UiEvent ev;
+            ev.bit = UI_EV_DOUBLE_CLICK;
+            ev.target = target->id;
+            ev.frame_id = target->frame_id;
+            ev.button = btn;
+            ev.n_press = n_press;
+            ev.modifiers = mods;
+            resolve_event_coords(self_node->widget, target, x, y, ev);
+            reg.emit_event(ev);
+        }
+    }
+}
+
+void emit_motion_hover(NodeId nid, GtkEventController *ctrl, double x, double y) {
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *self_node = reg.get(nid);
+    if (!self_node || !self_node->widget) return;
+    UiNode *target = find_deepest_node_at(reg, self_node, x, y);
+    if (!target || !reg.has_ancestor_event(target->id, UI_EV_HOVER)) return;
+    const void *gev = controller_gdk_event(ctrl);
+    if (!reg.check_and_record_gdk_event(gev, UI_EV_HOVER)) return;
+
+    UiEvent ev;
+    ev.bit = UI_EV_HOVER;
+    ev.target = target->id;
+    ev.frame_id = target->frame_id;
+    ev.modifiers = controller_modifiers(ctrl);
+    resolve_event_coords(self_node->widget, target, x, y, ev);
+    reg.emit_event(ev);
+}
+
+void on_motion_enter(GtkEventControllerMotion *ctrl, double x, double y, gpointer user_data) {
+    emit_motion_hover(decode_node_id(user_data), GTK_EVENT_CONTROLLER(ctrl), x, y);
+}
+
+void on_motion_move(GtkEventControllerMotion *ctrl, double x, double y, gpointer user_data) {
+    emit_motion_hover(decode_node_id(user_data), GTK_EVENT_CONTROLLER(ctrl), x, y);
+}
+
+void on_motion_leave(GtkEventControllerMotion *ctrl, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *self_node = reg.get(nid);
+    if (!self_node || !self_node->widget) return;
+    if ((self_node->event_mask & UI_EV_LEAVE) == 0) return;
+
+    UiEvent ev;
+    ev.bit = UI_EV_LEAVE;
+    ev.target = self_node->id;
+    ev.frame_id = self_node->frame_id;
+    ev.modifiers = controller_modifiers(GTK_EVENT_CONTROLLER(ctrl));
+    if (auto r = reg.rect(self_node->id)) {
+        ev.root_x = static_cast<double>(r->x);
+        ev.root_y = static_cast<double>(r->y);
+    }
+    reg.emit_event(ev);
+}
+
+gboolean on_scroll_event(GtkEventControllerScroll *ctrl, double dx, double dy, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *self_node = reg.get(nid);
+    if (!self_node || !self_node->widget) return FALSE;
+    if (!reg.has_ancestor_event(self_node->id, UI_EV_SCROLL)) return FALSE;
+
+    auto *base_ctrl = GTK_EVENT_CONTROLLER(ctrl);
+    const void *gev = controller_gdk_event(base_ctrl);
+    if (!reg.check_and_record_gdk_event(gev, UI_EV_SCROLL)) return FALSE;
+
+    UiEvent ev;
+    ev.bit = UI_EV_SCROLL;
+    ev.target = self_node->id;
+    ev.frame_id = self_node->frame_id;
+    ev.dx = dx;
+    ev.dy = dy;
+    ev.modifiers = controller_modifiers(base_ctrl);
+    reg.emit_event(ev);
+    return FALSE; // Allow GtkScrolledWindow native scrolling to continue.
+}
+
+gboolean on_node_resize_tick(GtkWidget *widget, GdkFrameClock *, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *n = reg.get(nid);
+    if (!n || !n->alive || (n->event_mask & UI_EV_RESIZE) == 0) {
+        if (n) n->resize_tick_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+    int cw = gtk_widget_get_width(widget);
+    int ch = gtk_widget_get_height(widget);
+    if (cw != n->last_observed_w || ch != n->last_observed_h) {
+        bool had_prev = (n->last_observed_w >= 0 && n->last_observed_h >= 0);
+        n->last_observed_w = cw;
+        n->last_observed_h = ch;
+        if (had_prev || cw > 0 || ch > 0) {
+            UiEvent ev;
+            ev.bit = UI_EV_RESIZE;
+            ev.target = nid;
+            ev.frame_id = n->frame_id;
+            ev.w = static_cast<double>(cw);
+            ev.h = static_cast<double>(ch);
+            if (auto r = reg.rect(nid)) {
+                ev.x = static_cast<double>(r->x);
+                ev.y = static_cast<double>(r->y);
+                ev.root_x = ev.x;
+                ev.root_y = ev.y;
+            }
+            reg.emit_event(ev);
+        }
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+void on_editable_changed(GtkEditable *editable, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *n = reg.get(nid);
+    if (!n || !reg.has_ancestor_event(nid, UI_EV_CHANGE)) return;
+    const char *txt = gtk_editable_get_text(editable);
+    UiEvent ev;
+    ev.bit = UI_EV_CHANGE;
+    ev.target = nid;
+    ev.frame_id = n->frame_id;
+    ev.text = txt ? txt : "";
+    reg.emit_event(ev);
+}
+
+void on_entry_activate(GtkEntry *entry, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *n = reg.get(nid);
+    if (!n || !reg.has_ancestor_event(nid, UI_EV_ACTIVATE)) return;
+    const char *txt = gtk_editable_get_text(GTK_EDITABLE(entry));
+    UiEvent ev;
+    ev.bit = UI_EV_ACTIVATE;
+    ev.target = nid;
+    ev.frame_id = n->frame_id;
+    ev.text = txt ? txt : "";
+    reg.emit_event(ev);
+}
+
+void on_button_clicked(GtkButton *btn, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *n = reg.get(nid);
+    if (!n) return;
+    FrameId fid = n->frame_id;
+    const char *lbl = gtk_button_get_label(btn);
+    std::string txt = lbl ? lbl : "";
+
+    if (reg.has_ancestor_event(nid, UI_EV_CLICK)) {
+        UiEvent ev;
+        ev.bit = UI_EV_CLICK;
+        ev.target = nid;
+        ev.frame_id = fid;
+        ev.button = 1;
+        ev.n_press = 1;
+        ev.text = txt;
+        if (auto r = reg.rect(nid)) {
+            ev.root_x = static_cast<double>(r->x) + static_cast<double>(r->w) * 0.5;
+            ev.root_y = static_cast<double>(r->y) + static_cast<double>(r->h) * 0.5;
+            ev.x = static_cast<double>(r->w) * 0.5;
+            ev.y = static_cast<double>(r->h) * 0.5;
+        }
+        reg.emit_event(ev);
+    }
+    if (reg.get(nid) && reg.has_ancestor_event(nid, UI_EV_ACTIVATE)) {
+        UiEvent ev;
+        ev.bit = UI_EV_ACTIVATE;
+        ev.target = nid;
+        ev.frame_id = fid;
+        ev.button = 1;
+        ev.text = txt;
+        reg.emit_event(ev);
+    }
+}
+
+void on_flow_child_activated(GtkFlowBox *, GtkFlowBoxChild *child, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *n = reg.get(nid);
+    if (!n) return;
+    NodeId target_id = nid;
+    NodeId item_id = 0;
+    if (child) {
+        GtkWidget *inner = gtk_flow_box_child_get_child(child);
+        if (UiNode *cn = inner ? reg.find_by_widget(inner) : nullptr) {
+            target_id = cn->id;
+            item_id = cn->id;
+        }
+    }
+    if (!reg.has_ancestor_event(target_id, UI_EV_ACTIVATE)) return;
+    UiEvent ev;
+    ev.bit = UI_EV_ACTIVATE;
+    ev.target = target_id;
+    ev.frame_id = n->frame_id;
+    ev.item_id = item_id;
+    reg.emit_event(ev);
+}
+
+gboolean on_coalesce_idle(gpointer user_data) {
+    auto *reg = static_cast<UiNodeRegistry *>(user_data);
+    reg->flush_coalesced();
+    return G_SOURCE_REMOVE;
+}
+
+Janet make_modifiers_table(uint32_t mods) {
+    JanetTable *mt = janet_table(4);
+    janet_table_put(mt, janet_ckeywordv("shift"), janet_wrap_boolean((mods & GDK_SHIFT_MASK) != 0));
+    janet_table_put(mt, janet_ckeywordv("ctrl"), janet_wrap_boolean((mods & GDK_CONTROL_MASK) != 0));
+    janet_table_put(mt, janet_ckeywordv("alt"), janet_wrap_boolean((mods & GDK_ALT_MASK) != 0));
+    janet_table_put(mt, janet_ckeywordv("super"),
+                    janet_wrap_boolean((mods & (GDK_SUPER_MASK | GDK_META_MASK)) != 0));
+    return janet_wrap_table(mt);
+}
+
+} // namespace
+
+NodeId UiNodeRegistry::parent_of(NodeId id) const {
+    const UiNode *n = get(id);
+    return n ? n->parent : 0;
+}
+
+void UiNodeRegistry::link_native_child(NodeId parent_id, NodeId child_id) {
+    assert_main_thread();
+    UiNode *p = get(parent_id);
+    UiNode *c = get(child_id);
+    if (!p || !c || p == c || p->frame_id != c->frame_id) return;
+    c->parent = parent_id;
+    if (std::find(p->children.begin(), p->children.end(), child_id) == p->children.end()) {
+        p->children.push_back(child_id);
+    }
+}
+
+bool UiNodeRegistry::has_ancestor_event(NodeId id, uint32_t bit_mask) const {
+    for (NodeId cur = id; cur != 0;) {
+        const UiNode *n = get(cur);
+        if (!n) break;
+        if ((n->event_mask & bit_mask) != 0) return true;
+        cur = n->parent;
+    }
+    return false;
+}
+
+bool UiNodeRegistry::has_ancestor_event(GtkWidget *w, uint32_t bit_mask) {
+    for (GtkWidget *cur = w; cur; cur = gtk_widget_get_parent(cur)) {
+        if (UiNode *n = find_by_widget(cur)) {
+            return has_ancestor_event(n->id, bit_mask);
+        }
+    }
+    return false;
+}
+
+bool UiNodeRegistry::check_and_record_gdk_event(const void *gdk_ev, uint32_t bit) {
+    if (!gdk_ev) return true;
+    if (last_gdk_event_ != gdk_ev) {
+        last_gdk_event_ = gdk_ev;
+        last_gdk_event_mask_ = 0;
+    }
+    if ((last_gdk_event_mask_ & bit) != 0) return false;
+    last_gdk_event_mask_ |= bit;
+    return true;
+}
+
+void UiNodeRegistry::detach_all_controllers(UiNode &n) {
+    if (!n.widget) return;
+    if (n.click_ctrl) {
+        gtk_widget_remove_controller(n.widget, n.click_ctrl);
+        n.click_ctrl = nullptr;
+    }
+    if (n.motion_ctrl) {
+        gtk_widget_remove_controller(n.widget, n.motion_ctrl);
+        n.motion_ctrl = nullptr;
+    }
+    if (n.scroll_ctrl) {
+        gtk_widget_remove_controller(n.widget, n.scroll_ctrl);
+        n.scroll_ctrl = nullptr;
+    }
+    if (n.resize_tick_id != 0) {
+        gtk_widget_remove_tick_callback(n.widget, n.resize_tick_id);
+        n.resize_tick_id = 0;
+    }
+    if (n.changed_sig != 0) {
+        g_signal_handler_disconnect(n.widget, n.changed_sig);
+        n.changed_sig = 0;
+    }
+    if (n.activate_sig != 0) {
+        g_signal_handler_disconnect(n.widget, n.activate_sig);
+        n.activate_sig = 0;
+    }
+    if (n.clicked_sig != 0) {
+        g_signal_handler_disconnect(n.widget, n.clicked_sig);
+        n.clicked_sig = 0;
+    }
+    if (n.child_activated_sig != 0) {
+        g_signal_handler_disconnect(n.widget, n.child_activated_sig);
+        n.child_activated_sig = 0;
+    }
+}
+
+void UiNodeRegistry::sync_node_controllers(UiNode &n) {
+    if (!n.widget) return;
+    gpointer ud = encode_node_id(n.id);
+
+    const uint32_t click_bits = UI_EV_CLICK | UI_EV_PRESS | UI_EV_RELEASE | UI_EV_DOUBLE_CLICK | UI_EV_CONTEXT_MENU;
+    bool need_click = (n.event_mask & click_bits) != 0;
+    if (need_click && !n.click_ctrl) {
+        GtkGesture *g = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), 0);
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g), GTK_PHASE_BUBBLE);
+        g_signal_connect(g, "pressed", G_CALLBACK(on_gesture_pressed), ud);
+        g_signal_connect(g, "released", G_CALLBACK(on_gesture_released), ud);
+        gtk_widget_add_controller(n.widget, GTK_EVENT_CONTROLLER(g));
+        n.click_ctrl = GTK_EVENT_CONTROLLER(g);
+    } else if (!need_click && n.click_ctrl) {
+        gtk_widget_remove_controller(n.widget, n.click_ctrl);
+        n.click_ctrl = nullptr;
+    }
+
+    bool need_motion = (n.event_mask & (UI_EV_HOVER | UI_EV_LEAVE)) != 0;
+    if (need_motion && !n.motion_ctrl) {
+        GtkEventController *m = gtk_event_controller_motion_new();
+        gtk_event_controller_set_propagation_phase(m, GTK_PHASE_BUBBLE);
+        g_signal_connect(m, "enter", G_CALLBACK(on_motion_enter), ud);
+        g_signal_connect(m, "motion", G_CALLBACK(on_motion_move), ud);
+        g_signal_connect(m, "leave", G_CALLBACK(on_motion_leave), ud);
+        gtk_widget_add_controller(n.widget, m);
+        n.motion_ctrl = m;
+    } else if (!need_motion && n.motion_ctrl) {
+        gtk_widget_remove_controller(n.widget, n.motion_ctrl);
+        n.motion_ctrl = nullptr;
+    }
+
+    bool need_scroll = (n.event_mask & UI_EV_SCROLL) != 0;
+    if (need_scroll && !n.scroll_ctrl) {
+        GtkEventController *sc = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+        gtk_event_controller_set_propagation_phase(sc, GTK_PHASE_BUBBLE);
+        g_signal_connect(sc, "scroll", G_CALLBACK(on_scroll_event), ud);
+        gtk_widget_add_controller(n.widget, sc);
+        n.scroll_ctrl = sc;
+    } else if (!need_scroll && n.scroll_ctrl) {
+        gtk_widget_remove_controller(n.widget, n.scroll_ctrl);
+        n.scroll_ctrl = nullptr;
+    }
+
+    bool need_resize = (n.event_mask & UI_EV_RESIZE) != 0;
+    if (need_resize && n.resize_tick_id == 0) {
+        n.last_observed_w = gtk_widget_get_width(n.widget);
+        n.last_observed_h = gtk_widget_get_height(n.widget);
+        n.resize_tick_id = gtk_widget_add_tick_callback(n.widget, on_node_resize_tick, ud, nullptr);
+    } else if (!need_resize && n.resize_tick_id != 0) {
+        gtk_widget_remove_tick_callback(n.widget, n.resize_tick_id);
+        n.resize_tick_id = 0;
+    }
+
+    if (GTK_IS_EDITABLE(n.widget) && n.changed_sig == 0 && (n.event_mask & UI_EV_CHANGE) != 0) {
+        n.changed_sig = g_signal_connect(n.widget, "changed", G_CALLBACK(on_editable_changed), ud);
+    }
+    if (GTK_IS_ENTRY(n.widget) && n.activate_sig == 0 && (n.event_mask & UI_EV_ACTIVATE) != 0) {
+        n.activate_sig = g_signal_connect(n.widget, "activate", G_CALLBACK(on_entry_activate), ud);
+    }
+    if (GTK_IS_BUTTON(n.widget) && n.clicked_sig == 0 &&
+        (n.event_mask & (UI_EV_CLICK | UI_EV_ACTIVATE)) != 0) {
+        n.clicked_sig = g_signal_connect(n.widget, "clicked", G_CALLBACK(on_button_clicked), ud);
+    }
+    if (GTK_IS_FLOW_BOX(n.widget) && n.child_activated_sig == 0 &&
+        (n.event_mask & UI_EV_ACTIVATE) != 0) {
+        n.child_activated_sig = g_signal_connect(n.widget, "child-activated",
+                                                 G_CALLBACK(on_flow_child_activated), ud);
+    }
+}
+
+bool UiNodeRegistry::set_event_watch(NodeId id, uint32_t mask) {
+    assert_main_thread();
+    UiNode *n = get(id);
+    if (!n) return false;
+    n->event_mask = mask;
+    sync_node_controllers(*n);
+    return true;
+}
+
+void UiNodeRegistry::emit_event(const UiEvent &ev) {
+    assert_main_thread();
+    if (ev.bit == UI_EV_NONE) return;
+    if (ev.bit == UI_EV_HOVER || ev.bit == UI_EV_SCROLL || ev.bit == UI_EV_RESIZE) {
+        CoalesceKey key{ev.target, static_cast<uint32_t>(ev.bit)};
+        bool updated = false;
+        for (auto &kv : pending_coalesced_) {
+            if (kv.first == key) {
+                kv.second = ev;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            pending_coalesced_.emplace_back(key, ev);
+        }
+        if (coalesce_idle_id_ == 0) {
+            coalesce_idle_id_ = g_idle_add(on_coalesce_idle, this);
+        }
+        return;
+    }
+    dispatch_event_to_janet(ev);
+}
+
+void UiNodeRegistry::flush_coalesced() {
+    assert_main_thread();
+    coalesce_idle_id_ = 0;
+    if (pending_coalesced_.empty()) return;
+    auto batch = std::move(pending_coalesced_);
+    pending_coalesced_.clear();
+    for (const auto &kv : batch) {
+        const UiEvent &ev = kv.second;
+        if (ev.target != 0 && !alive(ev.target)) continue;
+        dispatch_event_to_janet(ev);
+    }
+}
+
+void UiNodeRegistry::dispatch_event_to_janet(const UiEvent &ev) {
+    if (!JanetVm::instance().is_ready()) return;
+    if (ev.target != 0 && !alive(ev.target)) return;
+
+    JanetTable *t = janet_table(16);
+    janet_table_put(t, janet_ckeywordv("type"), janet_ckeywordv(ui_event_bit_name(ev.bit)));
+    if (ev.target != 0) {
+        janet_table_put(t, janet_ckeywordv("target"), jhelp::make_id(ev.target));
+        janet_table_put(t, janet_ckeywordv("current-target"), jhelp::make_id(ev.target));
+    }
+    if (ev.frame_id != 0) {
+        janet_table_put(t, janet_ckeywordv("frame"), jhelp::make_id(ev.frame_id));
+    }
+    janet_table_put(t, janet_ckeywordv("x"), janet_wrap_number(ev.x));
+    janet_table_put(t, janet_ckeywordv("y"), janet_wrap_number(ev.y));
+    janet_table_put(t, janet_ckeywordv("root-x"), janet_wrap_number(ev.root_x));
+    janet_table_put(t, janet_ckeywordv("root-y"), janet_wrap_number(ev.root_y));
+    if (ev.bit == UI_EV_SCROLL || ev.dx != 0.0 || ev.dy != 0.0) {
+        janet_table_put(t, janet_ckeywordv("dx"), janet_wrap_number(ev.dx));
+        janet_table_put(t, janet_ckeywordv("dy"), janet_wrap_number(ev.dy));
+    }
+    if (ev.bit == UI_EV_RESIZE || ev.w != 0.0 || ev.h != 0.0) {
+        janet_table_put(t, janet_ckeywordv("w"), janet_wrap_number(ev.w));
+        janet_table_put(t, janet_ckeywordv("h"), janet_wrap_number(ev.h));
+    }
+    if (ev.button != 0) {
+        janet_table_put(t, janet_ckeywordv("button"), janet_wrap_integer(ev.button));
+    }
+    if (ev.n_press != 0) {
+        janet_table_put(t, janet_ckeywordv("n-press"), janet_wrap_integer(ev.n_press));
+    }
+    janet_table_put(t, janet_ckeywordv("modifiers"), make_modifiers_table(ev.modifiers));
+    if (!ev.text.empty() || ev.bit == UI_EV_CHANGE || ev.bit == UI_EV_ACTIVATE) {
+        janet_table_put(t, janet_ckeywordv("text"), jhelp::make_str(ev.text));
+    }
+    if (ev.item_id != 0) {
+        janet_table_put(t, janet_ckeywordv("item"), jhelp::make_id(ev.item_id));
+    }
+
+    App::ScopedCallContext call_ctx("ui/event/dispatch");
+    Janet arg = janet_wrap_table(t);
+    Janet out = janet_wrap_nil();
+    JanetVm::instance().call_global("ui/event/dispatch", 1, &arg, &out);
 }
 
 } // namespace lr

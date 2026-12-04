@@ -437,15 +437,25 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   };
 
   reg_region_node("header", header_wrap_, UiRegion::Top);
+  reg_region_node("topbar", topbar_, UiRegion::None);
   reg_region_node("sidebar", sidebar_box_, UiRegion::Left);
   reg_region_node("workspace", workspace_box_, UiRegion::Center);
   reg_region_node("modeline", modeline_box_, UiRegion::Bottom);
+  reg_region_node("modeline-left", modeline_left_, UiRegion::None);
+  reg_region_node("modeline-center", modeline_center_, UiRegion::None);
+  reg_region_node("modeline-right", modeline_right_, UiRegion::None);
   reg_region_node("bottom-region", bottom_box_, UiRegion::None);
   reg_region_node("audio-bar", audio_bar_, UiRegion::Float);
   reg_region_node("completion", completion_popup_, UiRegion::Float);
   reg_region_node("completion-doc", completion_doc_popup_, UiRegion::Float);
   reg_region_node("overlay", overlay_->widget(), UiRegion::Float);
   reg_region_node("toast", toast_box_, UiRegion::Float);
+
+  reg.link_native_child(named_node("header"), named_node("topbar"));
+  NodeId modeline_nid = named_node("modeline");
+  reg.link_native_child(modeline_nid, named_node("modeline-left"));
+  reg.link_native_child(modeline_nid, named_node("modeline-center"));
+  reg.link_native_child(modeline_nid, named_node("modeline-right"));
 
   g_signal_connect(window_, "close-request", G_CALLBACK(on_close_request), this);
   g_signal_connect(window_, "destroy", G_CALLBACK(on_window_destroy), this);
@@ -1755,10 +1765,17 @@ bool Frame::insert_into_focused_input(const std::string &text) {
   return false;
 }
 
-void Frame::on_right_click_pressed(GtkGestureClick *gesture, int /*n_press*/, double /*x*/, double /*y*/,
+void Frame::on_right_click_pressed(GtkGestureClick *gesture, int /*n_press*/, double x, double y,
                                    gpointer user_data) {
   auto *self = static_cast<Frame *>(user_data);
-  if (self && self->handle_cancel_action()) { gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED); }
+  if (!self) return;
+  if (self->root_overlay_) {
+    GtkWidget *picked = gtk_widget_pick(GTK_WIDGET(self->root_overlay_), x, y, GTK_PICK_DEFAULT);
+    if (picked && UiNodeRegistry::instance().has_ancestor_event(picked, UI_EV_CONTEXT_MENU)) {
+      return;
+    }
+  }
+  if (self->handle_cancel_action()) { gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED); }
 }
 
 bool Frame::handle_cancel_action() {

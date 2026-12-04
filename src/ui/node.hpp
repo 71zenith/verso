@@ -37,6 +37,43 @@ enum class UiNodeKind {
 std::optional<UiNodeKind> ui_node_kind_from_name(std::string_view name);
 const char *ui_node_kind_name(UiNodeKind k);
 
+enum UiEventBit : uint32_t {
+    UI_EV_NONE         = 0,
+    UI_EV_CLICK        = 1u << 0,
+    UI_EV_PRESS        = 1u << 1,
+    UI_EV_RELEASE      = 1u << 2,
+    UI_EV_DOUBLE_CLICK = 1u << 3,
+    UI_EV_HOVER        = 1u << 4,
+    UI_EV_LEAVE        = 1u << 5,
+    UI_EV_SCROLL       = 1u << 6,
+    UI_EV_RESIZE       = 1u << 7,
+    UI_EV_CHANGE       = 1u << 8,
+    UI_EV_ACTIVATE     = 1u << 9,
+    UI_EV_CONTEXT_MENU = 1u << 10,
+};
+
+std::optional<UiEventBit> ui_event_bit_from_name(std::string_view name);
+const char *ui_event_bit_name(UiEventBit bit);
+
+struct UiEvent {
+    UiEventBit bit = UI_EV_NONE;
+    NodeId target = 0;
+    FrameId frame_id = 0;
+    double x = 0.0;
+    double y = 0.0;
+    double root_x = 0.0;
+    double root_y = 0.0;
+    double dx = 0.0;
+    double dy = 0.0;
+    double w = 0.0;
+    double h = 0.0;
+    int button = 0;
+    int n_press = 0;
+    uint32_t modifiers = 0;
+    std::string text;
+    NodeId item_id = 0;
+};
+
 struct UiRect {
     int x = 0;
     int y = 0;
@@ -190,6 +227,19 @@ struct UiNode {
     bool placement_dirty = false;
     UiPlacement placement{};
     uint64_t float_order = 0;
+
+    // Event watch state & lazily attached GTK controllers/signals.
+    uint32_t event_mask = 0;
+    GtkEventController *click_ctrl = nullptr;
+    GtkEventController *motion_ctrl = nullptr;
+    GtkEventController *scroll_ctrl = nullptr;
+    guint resize_tick_id = 0;
+    int last_observed_w = -1;
+    int last_observed_h = -1;
+    gulong changed_sig = 0;
+    gulong activate_sig = 0;
+    gulong clicked_sig = 0;
+    gulong child_activated_sig = 0;
 };
 
 void detach_widget_from_gtk_parent(GtkWidget *w);
@@ -210,6 +260,10 @@ public:
     UiNode *get(NodeId id);
     const UiNode *get(NodeId id) const;
     UiNode *find_by_widget(GtkWidget *w);
+    NodeId parent_of(NodeId id) const;
+    void link_native_child(NodeId parent_id, NodeId child_id);
+    bool has_ancestor_event(NodeId id, uint32_t bit_mask) const;
+    bool has_ancestor_event(GtkWidget *w, uint32_t bit_mask);
 
     bool append(NodeId parent_id, NodeId child_id);
     bool insert(NodeId parent_id, NodeId child_id, int index);
@@ -219,15 +273,35 @@ public:
     std::optional<UiPropValue> get_prop(NodeId id, const std::string &key) const;
     std::optional<UiRect> rect(NodeId id);
 
+    bool set_event_watch(NodeId id, uint32_t mask);
+    void detach_all_controllers(UiNode &n);
+    void emit_event(const UiEvent &ev);
+    void flush_coalesced();
+    bool check_and_record_gdk_event(const void *gdk_ev, uint32_t bit);
+
     uint64_t next_float_order() { return ++float_order_seq_; }
 
 private:
     UiNodeRegistry() = default;
     ~UiNodeRegistry() = default;
 
+    void sync_node_controllers(UiNode &n);
+    void dispatch_event_to_janet(const UiEvent &ev);
+
+    struct CoalesceKey {
+        NodeId node = 0;
+        uint32_t bit = 0;
+        bool operator==(const CoalesceKey &o) const { return node == o.node && bit == o.bit; }
+    };
+
     std::unordered_map<NodeId, UiNode> nodes_;
     std::unordered_map<GtkWidget *, NodeId> widget_to_id_;
     uint64_t float_order_seq_ = 0;
+
+    std::vector<std::pair<CoalesceKey, UiEvent>> pending_coalesced_;
+    guint coalesce_idle_id_ = 0;
+    const void *last_gdk_event_ = nullptr;
+    uint32_t last_gdk_event_mask_ = 0;
 };
 
 } // namespace lr
