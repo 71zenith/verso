@@ -525,7 +525,7 @@ std::optional<UiPropValue> UiNodeRegistry::get_prop(NodeId id, const std::string
 std::optional<UiRect> UiNodeRegistry::rect(NodeId id) {
     UiNode *node = get(id);
     if (!node) return std::nullopt;
-    if (node->widget) {
+    if (!node->placement_dirty && node->widget) {
         if (Frame *f = App::instance().get_frame(node->frame_id)) {
             if (GtkOverlay *ov = f->root_overlay()) {
                 graphene_rect_t b{};

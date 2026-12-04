@@ -187,6 +187,7 @@ struct UiNode {
     bool builtin = false;
     UiRect last_rect{};
     bool has_placement = false;
+    bool placement_dirty = false;
     UiPlacement placement{};
     uint64_t float_order = 0;
 };

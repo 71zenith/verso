@@ -770,7 +770,11 @@ gboolean Frame::get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widge
     if (node->frame_id == self->id_ && node->has_placement) {
       int ow = gtk_widget_get_width(GTK_WIDGET(overlay));
       int oh = gtk_widget_get_height(GTK_WIDGET(overlay));
-      return self->compute_float_placement(*node, ow, oh, alloc, 0) ? TRUE : FALSE;
+      if (self->compute_float_placement(*node, ow, oh, alloc, 0)) {
+        node->placement_dirty = false;
+        return TRUE;
+      }
+      return FALSE;
     }
   }
   return FALSE;
@@ -1032,6 +1036,7 @@ void Frame::set_audio_bar(const AudioBarState &state) {
   if (audio_seek_area_) { gtk_widget_queue_draw(audio_seek_area_); }
   if (state.visible) {
     if (UiNode *ab = UiNodeRegistry::instance().get(named_node("audio-bar"))) {
+      ab->placement_dirty = true;
       refresh_node_placement_rect(*ab);
     }
   }
@@ -1427,6 +1432,7 @@ void Frame::update_completion_completions() {
     comp->placement.anchor_node = 0;
     comp->placement.anchor_widget.set(active_repl_entry_widget());
     comp->has_placement = true;
+    comp->placement_dirty = true;
     refresh_node_placement_rect(*comp);
   }
   update_completion_doc_popup(0);
@@ -1516,6 +1522,7 @@ bool Frame::update_completion_doc_popup(int idx) {
   if (GtkAdjustment *vadj = widget_vadjustment(completion_doc_scroll_)) scroll_adjustment_to_start(vadj);
   gtk_widget_set_visible(completion_doc_popup_, TRUE);
   if (UiNode *doc_node = UiNodeRegistry::instance().get(named_node("completion-doc"))) {
+    doc_node->placement_dirty = true;
     refresh_node_placement_rect(*doc_node);
   }
   gtk_widget_queue_allocate(root_overlay_);
@@ -2008,6 +2015,7 @@ void Frame::detach_from_region(NodeId id) {
   }
   if (UiNode *n = UiNodeRegistry::instance().get(id)) {
     n->region = UiRegion::None;
+    detach_widget_from_gtk_parent(n->widget);
   }
 }
 
@@ -2136,6 +2144,7 @@ bool Frame::place_node(NodeId id, const UiPlacement &placement) {
     gtk_widget_set_margin_end(node->widget, 0);
     apply_pointer_events(node->widget, placement.pointer_events);
     if (z_changed) reorder_float_siblings();
+    node->placement_dirty = true;
     refresh_node_placement_rect(*node);
     if (root_overlay_) gtk_widget_queue_allocate(root_overlay_);
   }
@@ -2184,6 +2193,7 @@ bool Frame::open_float(NodeId id, const UiPlacement &placement) {
 
   node->placement = placement;
   node->has_placement = true;
+  node->placement_dirty = true;
   apply_pointer_events(node->widget, placement.pointer_events);
   gtk_widget_set_visible(node->widget, TRUE);
   if (z_changed) reorder_float_siblings();
