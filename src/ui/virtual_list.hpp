@@ -18,6 +18,11 @@ inline constexpr int kVirtualListMaxWindow = 200;
 inline constexpr int kVirtualListDefaultWindow = 64;
 inline constexpr int kVirtualListOverscan = 24;
 
+enum class UiViewPresent {
+    List,
+    Grid,
+};
+
 enum class UiListMetaDisplay {
     Full,
     Compact,
@@ -41,6 +46,8 @@ struct UiListItemData {
 };
 
 struct UiListViewStats {
+    UiViewPresent present = UiViewPresent::List;
+    int columns = 4;
     int total_count = 0;
     int window_start = 0;
     int window_end = 0;
@@ -58,11 +65,18 @@ public:
     VirtualListView &operator=(const VirtualListView &) = delete;
 
     GtkWidget *widget() const { return scroll_; }
-    GtkWidget *list_widget() const { return list_view_; }
+    GtkWidget *list_widget() const { return item_view_; }
 
     void set_node_id(FrameId fid, NodeId nid);
     NodeId node_id() const { return node_id_; }
     FrameId frame_id() const { return frame_id_; }
+
+    void set_present(UiViewPresent present);
+    UiViewPresent present() const { return present_; }
+    void set_columns(int cols);
+    int columns() const { return columns_; }
+    void set_thumb_height(int px);
+    int thumb_height() const { return thumb_height_; }
 
     void set_source(uint64_t source_id);
     uint64_t source_id() const { return source_id_; }
@@ -86,6 +100,7 @@ public:
 
     bool select_index(int idx, bool emit_event = true);
     void move_selection(int delta);
+    void move_selection_2d(int dx, int dy);
     void activate_index(int idx);
     void activate_selected();
     void scroll_by(double dy);
@@ -102,6 +117,10 @@ public:
     void note_cache_miss(int pos);
 
 private:
+    void rebuild_item_view();
+    std::string effective_css_class() const;
+    GdkTexture *load_thumb_texture(const std::string &path, int target_h);
+    void clear_thumb_cache();
     bool fetch_window(int start, int end, bool update_total);
     void ensure_window_covers(int idx);
     void schedule_window_fetch();
@@ -114,7 +133,7 @@ private:
     static void on_factory_bind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_data);
     static void on_factory_unbind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_data);
     static void on_selection_changed(GtkSingleSelection *sel, GParamSpec *pspec, gpointer user_data);
-    static void on_list_activate(GtkListView *lv, guint position, gpointer user_data);
+    static void on_item_activate(GtkWidget *view, guint position, gpointer user_data);
     static void on_vadj_changed(GtkAdjustment *adj, gpointer user_data);
     static gboolean on_fetch_idle(gpointer user_data);
 
@@ -123,17 +142,24 @@ private:
     uint64_t source_id_ = 0;
 
     GtkWidget *scroll_ = nullptr;
-    GtkWidget *list_view_ = nullptr;
+    GtkWidget *item_view_ = nullptr;
     GtkSingleSelection *selection_ = nullptr;
     GListModel *model_ = nullptr;
     GtkSignalListItemFactory *factory_ = nullptr;
 
+    UiViewPresent present_ = UiViewPresent::List;
+    int columns_ = 4;
+    int thumb_height_ = 140;
     UiListMetaDisplay meta_display_ = UiListMetaDisplay::Full;
-    std::string list_css_class_ = "lr-vlist";
+    std::string custom_css_class_;
     bool single_click_activate_ = false;
+    bool focusable_ = true;
     bool destroyed_ = false;
     bool syncing_selection_ = false;
     bool in_fetch_ = false;
+
+    std::unordered_map<std::string, GdkTexture *> thumb_cache_;
+    std::vector<std::string> thumb_cache_order_;
 
     int total_count_ = 0;
     int selected_idx_ = -1;
@@ -165,9 +191,13 @@ class UiViewRegistry {
 public:
     static UiViewRegistry &instance();
 
+    NodeId create_view(FrameId fid, UiViewPresent present, uint64_t source_id,
+                       const std::string &owner = "", int max_height = -1,
+                       bool single_click = false, const std::string &css_class = "",
+                       int columns = 4, int thumb_height = 140);
     NodeId create_list_view(FrameId fid, uint64_t source_id, const std::string &owner = "",
                             int max_height = -1, bool single_click = false,
-                            const std::string &css_class = "lr-vlist");
+                            const std::string &css_class = "");
     VirtualListView *get(NodeId id);
     bool destroy_for_node(NodeId id);
 

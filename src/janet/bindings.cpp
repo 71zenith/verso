@@ -3032,16 +3032,26 @@ extern "C" Janet cfun_native_ui_view_create(int32_t argc, Janet *argv) {
                             ? jhelp::to_std_string(argv[4])
                             : std::string{};
     return jhelp::safe_cfun([&]() -> Janet {
-        if (present != "list") {
-            throw std::runtime_error("native/ui/view/create: unsupported presentation :" + present);
-        }
+        UiViewPresent pk = UiViewPresent::List;
+        if (present == "list") pk = UiViewPresent::List;
+        else if (present == "grid") pk = UiViewPresent::Grid;
+        else throw std::runtime_error("native/ui/view/create: unsupported presentation :" + present);
         int max_h = -1;
         if (auto mh = jhelp::opt_number_field(opts, "max-height")) {
             max_h = static_cast<int>(std::llround(jhelp::bounded_number(*mh, -1, 4096, -1)));
         }
+        int cols = 4;
+        if (auto c = jhelp::opt_number_field(opts, "columns")) {
+            cols = static_cast<int>(std::llround(jhelp::bounded_number(*c, 1, 16, 4)));
+        }
+        int thumb_h = 140;
+        if (auto th = jhelp::opt_number_field(opts, "thumb-height")) {
+            thumb_h = static_cast<int>(std::llround(jhelp::bounded_number(*th, 24, 480, 140)));
+        }
         bool single_click = jhelp::opt_bool_field(opts, "single-click-activate").value_or(false);
-        std::string css_cls = jhelp::opt_string_field(opts, "css-class").value_or("lr-vlist");
-        NodeId nid = UiViewRegistry::instance().create_list_view(fid, source_id, owner, max_h, single_click, css_cls);
+        std::string css_cls = jhelp::opt_string_field(opts, "css-class").value_or("");
+        NodeId nid = UiViewRegistry::instance().create_view(
+            fid, pk, source_id, owner, max_h, single_click, css_cls, cols, thumb_h);
         if (VirtualListView *v = UiViewRegistry::instance().get(nid)) {
             if (auto mm = jhelp::opt_string_field(opts, "meta-mode")) {
                 if (*mm == "compact") v->set_meta_display(UiListMetaDisplay::Compact);
@@ -3073,6 +3083,17 @@ extern "C" Janet cfun_native_ui_view_set_opts(int32_t argc, Janet *argv) {
     return jhelp::safe_cfun([&]() -> Janet {
         VirtualListView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_false();
+        if (auto p = jhelp::opt_string_field(opts, "present")) {
+            if (*p == "list") v->set_present(UiViewPresent::List);
+            else if (*p == "grid") v->set_present(UiViewPresent::Grid);
+            else throw std::runtime_error("native/ui/view/set-opts!: unsupported presentation :" + *p);
+        }
+        if (auto cols = jhelp::opt_number_field(opts, "columns")) {
+            v->set_columns(static_cast<int>(std::llround(jhelp::bounded_number(*cols, 1, 16, 4))));
+        }
+        if (auto th = jhelp::opt_number_field(opts, "thumb-height")) {
+            v->set_thumb_height(static_cast<int>(std::llround(jhelp::bounded_number(*th, 24, 480, 140))));
+        }
         if (auto mm = jhelp::opt_string_field(opts, "meta-mode")) {
             if (*mm == "compact") v->set_meta_display(UiListMetaDisplay::Compact);
             else if (*mm == "hidden") v->set_meta_display(UiListMetaDisplay::Hidden);
@@ -3119,6 +3140,19 @@ extern "C" Janet cfun_native_ui_view_move(int32_t argc, Janet *argv) {
         VirtualListView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_false();
         v->move_selection(delta);
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_move_2d(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 3);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    int dx = janet_getinteger(argv, 1);
+    int dy = janet_getinteger(argv, 2);
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_false();
+        v->move_selection_2d(dx, dy);
         return janet_wrap_true();
     });
 }
@@ -3171,7 +3205,10 @@ extern "C" Janet cfun_native_ui_view_stats(int32_t argc, Janet *argv) {
         VirtualListView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_nil();
         UiListViewStats st = v->stats();
-        JanetTable *t = janet_table(6);
+        JanetTable *t = janet_table(8);
+        janet_table_put(t, janet_ckeywordv("present"),
+                        janet_ckeywordv(st.present == UiViewPresent::Grid ? "grid" : "list"));
+        janet_table_put(t, janet_ckeywordv("columns"), janet_wrap_integer(st.columns));
         janet_table_put(t, janet_ckeywordv("count"), janet_wrap_integer(st.total_count));
         janet_table_put(t, janet_ckeywordv("window-start"), janet_wrap_integer(st.window_start));
         janet_table_put(t, janet_ckeywordv("window-end"), janet_wrap_integer(st.window_end));
@@ -3209,6 +3246,7 @@ const JanetReg native_ui_cfuns[] = {
     {"view/refresh", cfun_native_ui_view_refresh, "(native/ui/view/refresh view)"},
     {"view/select!", cfun_native_ui_view_select, "(native/ui/view/select! view idx &opt emit?)"},
     {"view/move!", cfun_native_ui_view_move, "(native/ui/view/move! view delta)"},
+    {"view/move-2d!", cfun_native_ui_view_move_2d, "(native/ui/view/move-2d! view dx dy)"},
     {"view/activate!", cfun_native_ui_view_activate, "(native/ui/view/activate! view &opt idx)"},
     {"view/scroll-to", cfun_native_ui_view_scroll_to, "(native/ui/view/scroll-to view idx)"},
     {"view/selection", cfun_native_ui_view_selection, "(native/ui/view/selection view)"},

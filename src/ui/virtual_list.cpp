@@ -4,8 +4,11 @@
 #include "ui/node.hpp"
 #include "ui/widget_helpers.hpp"
 
+#include <gdk-pixbuf/gdk-pixbuf.h>
+
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 struct _LrWindowListSlot {
@@ -175,20 +178,11 @@ VirtualListView::VirtualListView() {
     gtk_single_selection_set_autoselect(selection_, FALSE);
     gtk_single_selection_set_can_unselect(selection_, TRUE);
 
-    factory_ = GTK_SIGNAL_LIST_ITEM_FACTORY(gtk_signal_list_item_factory_new());
-    setup_sig_ = g_signal_connect(factory_, "setup", G_CALLBACK(on_factory_setup), this);
-    bind_sig_ = g_signal_connect(factory_, "bind", G_CALLBACK(on_factory_bind), this);
-    unbind_sig_ = g_signal_connect(factory_, "unbind", G_CALLBACK(on_factory_unbind), this);
-
-    list_view_ = gtk_list_view_new(GTK_SELECTION_MODEL(g_object_ref(selection_)),
-                                   GTK_LIST_ITEM_FACTORY(g_object_ref(factory_)));
-    gtk_list_view_set_single_click_activate(GTK_LIST_VIEW(list_view_), FALSE);
-    gtk_widget_add_css_class(list_view_, list_css_class_.c_str());
-
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll_), list_view_);
+    stats_.present = present_;
+    stats_.columns = columns_;
+    rebuild_item_view();
 
     sel_sig_ = g_signal_connect(selection_, "notify::selected", G_CALLBACK(on_selection_changed), this);
-    act_sig_ = g_signal_connect(list_view_, "activate", G_CALLBACK(on_list_activate), this);
     if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_))) {
         vadj_sig_ = g_signal_connect(vadj, "value-changed", G_CALLBACK(on_vadj_changed), this);
     }
@@ -196,6 +190,7 @@ VirtualListView::VirtualListView() {
 
 VirtualListView::~VirtualListView() {
     destroyed_ = true;
+    clear_thumb_cache();
     if (fetch_idle_id_ != 0) {
         g_source_remove(fetch_idle_id_);
         fetch_idle_id_ = 0;
@@ -210,8 +205,8 @@ VirtualListView::~VirtualListView() {
         g_signal_handler_disconnect(selection_, sel_sig_);
         sel_sig_ = 0;
     }
-    if (list_view_ && act_sig_ != 0) {
-        g_signal_handler_disconnect(list_view_, act_sig_);
+    if (item_view_ && act_sig_ != 0) {
+        g_signal_handler_disconnect(item_view_, act_sig_);
         act_sig_ = 0;
     }
     if (factory_) {
@@ -236,13 +231,163 @@ VirtualListView::~VirtualListView() {
     if (scroll_) {
         g_object_unref(scroll_);
         scroll_ = nullptr;
-        list_view_ = nullptr;
+        item_view_ = nullptr;
     }
+}
+
+std::string VirtualListView::effective_css_class() const {
+    if (!custom_css_class_.empty()) return custom_css_class_;
+    return (present_ == UiViewPresent::Grid) ? "lr-vgrid" : "lr-vlist";
+}
+
+void VirtualListView::clear_thumb_cache() {
+    for (auto &kv : thumb_cache_) {
+        if (kv.second) g_object_unref(kv.second);
+    }
+    thumb_cache_.clear();
+    thumb_cache_order_.clear();
+}
+
+GdkTexture *VirtualListView::load_thumb_texture(const std::string &path, int target_h) {
+    if (path.empty()) return nullptr;
+    const int h_key = std::clamp(target_h, 24, 480);
+    const std::string cache_key = path + "#" + std::to_string(h_key);
+    if (auto it = thumb_cache_.find(cache_key); it != thumb_cache_.end()) {
+        return it->second;
+    }
+
+    GError *err = nullptr;
+    GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), -1, h_key, TRUE, &err);
+    if (err) g_error_free(err);
+    if (!pb) return nullptr;
+
+    if (!gdk_pixbuf_get_has_alpha(pb) && gdk_pixbuf_get_n_channels(pb) != 3) {
+        GdkPixbuf *rgba = gdk_pixbuf_add_alpha(pb, FALSE, 0, 0, 0);
+        g_object_unref(pb);
+        pb = rgba;
+        if (!pb) return nullptr;
+    }
+
+    int w = gdk_pixbuf_get_width(pb);
+    int h = gdk_pixbuf_get_height(pb);
+    int stride = gdk_pixbuf_get_rowstride(pb);
+    bool has_alpha = gdk_pixbuf_get_has_alpha(pb) != FALSE;
+    size_t total = (w > 0 && h > 0 && stride > 0) ? (static_cast<size_t>(stride) * static_cast<size_t>(h)) : 0;
+    GdkTexture *tex = nullptr;
+    if (total > 0) {
+        auto *copy = static_cast<unsigned char *>(g_malloc(total));
+        if (copy) {
+            std::memcpy(copy, gdk_pixbuf_get_pixels(pb), total);
+            GBytes *bytes = g_bytes_new_take(copy, total);
+            if (bytes) {
+                GdkMemoryFormat fmt = has_alpha ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_R8G8B8;
+                tex = gdk_memory_texture_new(w, h, fmt, bytes, static_cast<gsize>(stride));
+                g_bytes_unref(bytes);
+            }
+        }
+    }
+    g_object_unref(pb);
+    if (!tex) return nullptr;
+
+    if (thumb_cache_.size() >= static_cast<size_t>(kVirtualListMaxWindow) && !thumb_cache_order_.empty()) {
+        std::string evict = thumb_cache_order_.front();
+        thumb_cache_order_.erase(thumb_cache_order_.begin());
+        if (auto eit = thumb_cache_.find(evict); eit != thumb_cache_.end()) {
+            if (eit->second) g_object_unref(eit->second);
+            thumb_cache_.erase(eit);
+        }
+    }
+    thumb_cache_.emplace(cache_key, tex);
+    thumb_cache_order_.push_back(cache_key);
+    return tex;
+}
+
+void VirtualListView::rebuild_item_view() {
+    in_fetch_ = true;
+    syncing_selection_ = true;
+
+    if (item_view_ && act_sig_ != 0) {
+        g_signal_handler_disconnect(item_view_, act_sig_);
+        act_sig_ = 0;
+    }
+    if (factory_) {
+        if (setup_sig_ != 0) g_signal_handler_disconnect(factory_, setup_sig_);
+        if (bind_sig_ != 0) g_signal_handler_disconnect(factory_, bind_sig_);
+        if (unbind_sig_ != 0) g_signal_handler_disconnect(factory_, unbind_sig_);
+        setup_sig_ = bind_sig_ = unbind_sig_ = 0;
+        g_object_unref(factory_);
+        factory_ = nullptr;
+    }
+
+    factory_ = GTK_SIGNAL_LIST_ITEM_FACTORY(gtk_signal_list_item_factory_new());
+    setup_sig_ = g_signal_connect(factory_, "setup", G_CALLBACK(on_factory_setup), this);
+    bind_sig_ = g_signal_connect(factory_, "bind", G_CALLBACK(on_factory_bind), this);
+    unbind_sig_ = g_signal_connect(factory_, "unbind", G_CALLBACK(on_factory_unbind), this);
+
+    if (present_ == UiViewPresent::Grid) {
+        item_view_ = gtk_grid_view_new(GTK_SELECTION_MODEL(g_object_ref(selection_)),
+                                       GTK_LIST_ITEM_FACTORY(g_object_ref(factory_)));
+        gtk_grid_view_set_min_columns(GTK_GRID_VIEW(item_view_), 1);
+        gtk_grid_view_set_max_columns(GTK_GRID_VIEW(item_view_), static_cast<guint>(std::clamp(columns_, 1, 16)));
+        gtk_grid_view_set_single_click_activate(GTK_GRID_VIEW(item_view_), single_click_activate_ ? TRUE : FALSE);
+    } else {
+        item_view_ = gtk_list_view_new(GTK_SELECTION_MODEL(g_object_ref(selection_)),
+                                       GTK_LIST_ITEM_FACTORY(g_object_ref(factory_)));
+        gtk_list_view_set_single_click_activate(GTK_LIST_VIEW(item_view_), single_click_activate_ ? TRUE : FALSE);
+    }
+
+    gtk_widget_set_focusable(item_view_, focusable_ ? TRUE : FALSE);
+    const std::string cls = effective_css_class();
+    if (!cls.empty()) gtk_widget_add_css_class(item_view_, cls.c_str());
+
+    act_sig_ = g_signal_connect(item_view_, "activate", G_CALLBACK(on_item_activate), this);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll_), item_view_);
+
+    if (selected_idx_ >= 0 && selected_idx_ < total_count_) {
+        gtk_single_selection_set_selected(selection_, static_cast<guint>(selected_idx_));
+    }
+
+    syncing_selection_ = false;
+    in_fetch_ = false;
+
+    if (node_id_ != 0) {
+        if (UiNode *n = UiNodeRegistry::instance().get(node_id_)) {
+            n->props["name"] = UiKeyword{(present_ == UiViewPresent::Grid) ? "view:grid" : "view:list"};
+        }
+    }
+    if (item_view_) gtk_widget_queue_resize(item_view_);
+    if (scroll_) gtk_widget_queue_resize(scroll_);
 }
 
 void VirtualListView::set_node_id(FrameId fid, NodeId nid) {
     frame_id_ = fid;
     node_id_ = nid;
+}
+
+void VirtualListView::set_present(UiViewPresent present) {
+    if (present_ == present) return;
+    present_ = present;
+    stats_.present = present_;
+    rebuild_item_view();
+}
+
+void VirtualListView::set_columns(int cols) {
+    int clamped = std::clamp(cols, 1, 16);
+    if (columns_ == clamped) return;
+    columns_ = clamped;
+    stats_.columns = columns_;
+    if (item_view_ && GTK_IS_GRID_VIEW(item_view_)) {
+        gtk_grid_view_set_max_columns(GTK_GRID_VIEW(item_view_), static_cast<guint>(columns_));
+    }
+}
+
+void VirtualListView::set_thumb_height(int px) {
+    int clamped = std::clamp(px, 24, 480);
+    if (thumb_height_ == clamped) return;
+    thumb_height_ = clamped;
+    if (present_ == UiViewPresent::Grid) {
+        rebuild_item_view();
+    }
 }
 
 void VirtualListView::set_source(uint64_t source_id) {
@@ -280,19 +425,29 @@ void VirtualListView::set_propagate_natural_height(bool prop) {
 
 void VirtualListView::set_single_click_activate(bool single_click) {
     single_click_activate_ = single_click;
-    if (list_view_) gtk_list_view_set_single_click_activate(GTK_LIST_VIEW(list_view_), single_click ? TRUE : FALSE);
+    if (!item_view_) return;
+    if (GTK_IS_GRID_VIEW(item_view_)) {
+        gtk_grid_view_set_single_click_activate(GTK_GRID_VIEW(item_view_), single_click ? TRUE : FALSE);
+    } else if (GTK_IS_LIST_VIEW(item_view_)) {
+        gtk_list_view_set_single_click_activate(GTK_LIST_VIEW(item_view_), single_click ? TRUE : FALSE);
+    }
 }
 
 void VirtualListView::set_focusable(bool focusable) {
+    focusable_ = focusable;
     if (scroll_) gtk_widget_set_focusable(scroll_, focusable ? TRUE : FALSE);
-    if (list_view_) gtk_widget_set_focusable(list_view_, focusable ? TRUE : FALSE);
+    if (item_view_) gtk_widget_set_focusable(item_view_, focusable ? TRUE : FALSE);
 }
 
 void VirtualListView::set_list_css_class(const std::string &cls) {
-    if (!list_view_ || cls == list_css_class_) return;
-    if (!list_css_class_.empty()) gtk_widget_remove_css_class(list_view_, list_css_class_.c_str());
-    list_css_class_ = cls;
-    if (!list_css_class_.empty()) gtk_widget_add_css_class(list_view_, list_css_class_.c_str());
+    if (cls == custom_css_class_) return;
+    std::string prev = effective_css_class();
+    custom_css_class_ = cls;
+    std::string next = effective_css_class();
+    if (item_view_ && prev != next) {
+        if (!prev.empty()) gtk_widget_remove_css_class(item_view_, prev.c_str());
+        if (!next.empty()) gtk_widget_add_css_class(item_view_, next.c_str());
+    }
 }
 
 void VirtualListView::set_callbacks(
@@ -434,6 +589,7 @@ bool VirtualListView::fetch_window(int start, int end, bool update_total) {
 
 void VirtualListView::refresh() {
     if (destroyed_) return;
+    clear_thumb_cache();
     if (fetch_idle_id_ != 0) {
         g_source_remove(fetch_idle_id_);
         fetch_idle_id_ = 0;
@@ -647,6 +803,14 @@ void VirtualListView::move_selection(int delta) {
     select_index(pos, true);
 }
 
+void VirtualListView::move_selection_2d(int dx, int dy) {
+    if (destroyed_ || total_count_ <= 0) return;
+    int delta = (present_ == UiViewPresent::Grid)
+                    ? (dx + dy * std::max(1, columns_))
+                    : (dy != 0 ? dy : dx);
+    if (delta != 0) move_selection(delta);
+}
+
 void VirtualListView::activate_index(int idx) {
     if (destroyed_ || idx < 0 || idx >= total_count_) return;
     ensure_window_covers(idx);
@@ -679,10 +843,15 @@ double VirtualListView::scroll_value() const {
 }
 
 void VirtualListView::scroll_to_index(int idx) {
-    if (!list_view_ || idx < 0 || idx >= total_count_) return;
-    if (gtk_widget_get_mapped(list_view_)) {
-        gtk_list_view_scroll_to(GTK_LIST_VIEW(list_view_), static_cast<guint>(idx),
-                                GTK_LIST_SCROLL_NONE, nullptr);
+    if (!item_view_ || idx < 0 || idx >= total_count_) return;
+    if (gtk_widget_get_mapped(item_view_)) {
+        if (GTK_IS_GRID_VIEW(item_view_)) {
+            gtk_grid_view_scroll_to(GTK_GRID_VIEW(item_view_), static_cast<guint>(idx),
+                                    GTK_LIST_SCROLL_NONE, nullptr);
+        } else if (GTK_IS_LIST_VIEW(item_view_)) {
+            gtk_list_view_scroll_to(GTK_LIST_VIEW(item_view_), static_cast<guint>(idx),
+                                    GTK_LIST_SCROLL_NONE, nullptr);
+        }
     }
 }
 
@@ -716,7 +885,8 @@ void VirtualListView::emit_activate_event(int idx, const std::shared_ptr<UiListI
     reg.emit_event(ev);
 }
 
-void VirtualListView::on_factory_setup(GtkSignalListItemFactory *, GtkListItem *item, gpointer) {
+void VirtualListView::on_factory_setup(GtkSignalListItemFactory *, GtkListItem *item, gpointer user_data) {
+    auto *self = static_cast<VirtualListView *>(user_data);
     auto *rw = new RowWidgets();
     rw->root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_hexpand(rw->root, TRUE);
@@ -726,6 +896,57 @@ void VirtualListView::on_factory_setup(GtkSignalListItemFactory *, GtkListItem *
     gtk_widget_add_css_class(rw->group_lbl, "lr-overlay-group");
     gtk_widget_set_visible(rw->group_lbl, FALSE);
     gtk_box_append(GTK_BOX(rw->root), rw->group_lbl);
+
+    if (self && self->present_ == UiViewPresent::Grid) {
+        rw->content_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_add_css_class(rw->content_box, "lr-vgrid-card");
+        gtk_widget_set_hexpand(rw->content_box, TRUE);
+
+        rw->thumb_pic = gtk_picture_new();
+        gtk_picture_set_can_shrink(GTK_PICTURE(rw->thumb_pic), TRUE);
+        gtk_picture_set_content_fit(GTK_PICTURE(rw->thumb_pic), GTK_CONTENT_FIT_CONTAIN);
+        gtk_widget_set_size_request(rw->thumb_pic, -1, self->thumb_height_);
+        gtk_widget_set_hexpand(rw->thumb_pic, TRUE);
+        gtk_widget_set_visible(rw->thumb_pic, FALSE);
+        gtk_box_append(GTK_BOX(rw->content_box), rw->thumb_pic);
+
+        rw->title_lbl = gtk_label_new("");
+        gtk_label_set_xalign(GTK_LABEL(rw->title_lbl), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(rw->title_lbl), PANGO_ELLIPSIZE_END);
+        gtk_label_set_wrap(GTK_LABEL(rw->title_lbl), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(rw->title_lbl), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_lines(GTK_LABEL(rw->title_lbl), 2);
+        gtk_widget_add_css_class(rw->title_lbl, "lr-vgrid-title");
+        gtk_box_append(GTK_BOX(rw->content_box), rw->title_lbl);
+
+        rw->sub_lbl = gtk_label_new("");
+        gtk_label_set_xalign(GTK_LABEL(rw->sub_lbl), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(rw->sub_lbl), PANGO_ELLIPSIZE_END);
+        gtk_widget_add_css_class(rw->sub_lbl, "lr-vgrid-sub");
+        gtk_widget_set_visible(rw->sub_lbl, FALSE);
+        gtk_box_append(GTK_BOX(rw->content_box), rw->sub_lbl);
+
+        GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        gtk_widget_set_hexpand(footer, TRUE);
+        rw->badges_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        gtk_widget_set_hexpand(rw->badges_box, TRUE);
+        gtk_widget_set_valign(rw->badges_box, GTK_ALIGN_CENTER);
+        gtk_widget_set_visible(rw->badges_box, FALSE);
+        gtk_box_append(GTK_BOX(footer), rw->badges_box);
+
+        rw->hint_lbl = gtk_label_new("");
+        gtk_widget_set_valign(rw->hint_lbl, GTK_ALIGN_CENTER);
+        gtk_label_set_ellipsize(GTK_LABEL(rw->hint_lbl), PANGO_ELLIPSIZE_END);
+        gtk_widget_add_css_class(rw->hint_lbl, "lr-overlay-item-hint");
+        gtk_widget_set_visible(rw->hint_lbl, FALSE);
+        gtk_box_append(GTK_BOX(footer), rw->hint_lbl);
+
+        gtk_box_append(GTK_BOX(rw->content_box), footer);
+        gtk_box_append(GTK_BOX(rw->root), rw->content_box);
+        g_object_set_data_full(G_OBJECT(item), "lr-row-widgets", rw, free_row_widgets);
+        gtk_list_item_set_child(item, rw->root);
+        return;
+    }
 
     rw->content_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_set_hexpand(rw->content_box, TRUE);
@@ -838,8 +1059,11 @@ void VirtualListView::on_factory_bind(GtkSignalListItemFactory *, GtkListItem *i
             has_img = true;
         }
     } else if (!data->image_path.empty()) {
-        gtk_picture_set_filename(GTK_PICTURE(rw->thumb_pic), data->image_path.c_str());
-        has_img = true;
+        int target_h = (self->present_ == UiViewPresent::Grid) ? self->thumb_height_ : 36;
+        if (GdkTexture *tex = self->load_thumb_texture(data->image_path, target_h)) {
+            gtk_picture_set_paintable(GTK_PICTURE(rw->thumb_pic), GDK_PAINTABLE(tex));
+            has_img = true;
+        }
     }
     if (!has_img) gtk_picture_set_paintable(GTK_PICTURE(rw->thumb_pic), nullptr);
     gtk_widget_set_visible(rw->thumb_pic, has_img);
@@ -869,7 +1093,7 @@ void VirtualListView::on_selection_changed(GtkSingleSelection *sel, GParamSpec *
     self->emit_select_event(idx, item);
 }
 
-void VirtualListView::on_list_activate(GtkListView *, guint position, gpointer user_data) {
+void VirtualListView::on_item_activate(GtkWidget *, guint position, gpointer user_data) {
     auto *self = static_cast<VirtualListView *>(user_data);
     if (!self || self->destroyed_) return;
     self->activate_index(static_cast<int>(position));
@@ -896,14 +1120,19 @@ UiViewRegistry &UiViewRegistry::instance() {
     return reg;
 }
 
-NodeId UiViewRegistry::create_list_view(FrameId fid, uint64_t source_id, const std::string &owner,
-                                        int max_height, bool single_click, const std::string &css_class) {
+NodeId UiViewRegistry::create_view(FrameId fid, UiViewPresent present, uint64_t source_id,
+                                   const std::string &owner, int max_height, bool single_click,
+                                   const std::string &css_class, int columns, int thumb_height) {
     auto view = std::make_unique<VirtualListView>();
+    if (columns > 0) view->set_columns(columns);
+    if (thumb_height > 0) view->set_thumb_height(thumb_height);
+    view->set_present(present);
     if (!css_class.empty()) view->set_list_css_class(css_class);
     if (max_height > 0) view->set_max_content_height(max_height);
     view->set_single_click_activate(single_click);
 
-    NodeId nid = UiNodeRegistry::instance().register_native(fid, view->widget(), "view:list", false);
+    const char *kind = (present == UiViewPresent::Grid) ? "view:grid" : "view:list";
+    NodeId nid = UiNodeRegistry::instance().register_native(fid, view->widget(), kind, false);
     if (UiNode *n = UiNodeRegistry::instance().get(nid)) {
         if (!owner.empty()) n->owner = owner;
     }
@@ -912,6 +1141,11 @@ NodeId UiViewRegistry::create_list_view(FrameId fid, uint64_t source_id, const s
     views_.emplace(nid, std::move(view));
     if (source_id != 0) raw_ptr->set_source(source_id);
     return nid;
+}
+
+NodeId UiViewRegistry::create_list_view(FrameId fid, uint64_t source_id, const std::string &owner,
+                                        int max_height, bool single_click, const std::string &css_class) {
+    return create_view(fid, UiViewPresent::List, source_id, owner, max_height, single_click, css_class);
 }
 
 VirtualListView *UiViewRegistry::get(NodeId id) {

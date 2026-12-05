@@ -106,11 +106,30 @@ extern "C" Janet cfun_img_free(int32_t argc, Janet *argv) {
     });
 }
 
+extern "C" Janet cfun_img_info(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    const char *path_c = janet_getcstring(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        if (!path_c || !*path_c) return janet_wrap_nil();
+        int w = 0;
+        int h = 0;
+        if (!gdk_pixbuf_get_file_info(path_c, &w, &h) || w <= 0 || h <= 0) {
+            return janet_wrap_nil();
+        }
+        JanetTable *t = janet_table(2);
+        janet_table_put(t, janet_ckeywordv("w"), janet_wrap_integer(w));
+        janet_table_put(t, janet_ckeywordv("h"), janet_wrap_integer(h));
+        return janet_wrap_table(t);
+    });
+}
+
 const JanetReg img_cfuns[] = {
     {"texture/load", cfun_img_load_async,
      "(img/texture/load path &opt opts callback)\nDecode image off-thread and pass (tex-id {:w W :h H}) to callback."},
     {"texture/free", cfun_img_free,
      "(img/texture/free tex-id)\nRelease a GPU texture allocated by img/texture/load."},
+    {"info", cfun_img_info,
+     "(img/info path)\nRead image dimensions {:w W :h H} from file header without full decode, or nil."},
     {nullptr, nullptr, nullptr},
 };
 

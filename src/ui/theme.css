@@ -105,3 +105,10 @@ paned > separator { background-color: var(--base02); min-width: 1px; min-height:
 .lr-vlist row { background-color: var(--base01); padding: var(--sp-5) var(--sp-10); margin-bottom: var(--sp-1); border-left: 2px solid transparent; }
 .lr-vlist row:hover, .lr-vlist row:selected { background-color: var(--base02); border-left: 2px solid var(--base06); }
 .lr-vlist-badge { background-color: var(--base02); color: var(--base04); font-family: var(--font-mono); font-size: var(--fs-hint); padding: 1px var(--sp-5); border: 1px solid var(--base03); }
+.lr-vgrid { background-color: var(--base00); color: var(--base05); padding: var(--sp-8); }
+.lr-vgrid child { padding: var(--sp-4); background-color: transparent; }
+.lr-vgrid-card { background-color: var(--base01); border: 1px solid var(--base02); padding: var(--sp-8); }
+.lr-vgrid child:hover .lr-vgrid-card { background-color: var(--base02); border-color: var(--base03); }
+.lr-vgrid child:selected .lr-vgrid-card { background-color: var(--base02); border: 1px solid var(--base06); }
+.lr-vgrid-title { font-family: var(--font-sans); font-size: var(--fs-text); font-weight: 600; color: var(--base06); }
+.lr-vgrid-sub { font-family: var(--font-sans); font-size: var(--fs-meta); color: var(--base04); }
