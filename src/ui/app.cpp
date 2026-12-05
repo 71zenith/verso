@@ -246,6 +246,75 @@ int App::run_daemon(const std::filesystem::path &sock_path,
     return run_gtk_lifecycle(sock_path, runtime_dir, opts);
 }
 
+int App::run_dump_api(const std::filesystem::path &runtime_dir,
+                      const std::string &section,
+                      bool as_json,
+                      const AppLaunchOpts &opts) {
+    if (runtime_dir.empty() || !std::filesystem::exists(runtime_dir / "init.janet")) {
+        std::fprintf(stderr, "verso: fatal: runtime/init.janet not found in '%s'\n", runtime_dir.c_str());
+        return 1;
+    }
+
+    launch_opts_ = opts;
+    if (launch_opts_.init_file.empty()) {
+        launch_opts_.no_init = true;
+    }
+    if (!Database::instance().open(":memory:")) {
+        std::fprintf(stderr, "verso: failed to open in-memory database\n");
+        return 1;
+    }
+
+    auto &vm = JanetVm::instance();
+    if (!vm.init()) {
+        Database::instance().close();
+        return 1;
+    }
+    register_janet_bindings(vm.env());
+
+    auto shutdown_headless = [&]() {
+        pool_.shutdown();
+        JobRegistry::instance().clear();
+        shutdown_audio_ext();
+        MainCallbackStore::instance().clear();
+        vm.shutdown();
+        buffers_.clear();
+        buffer_order_.clear();
+        pane_to_frame_.clear();
+        Database::instance().close();
+    };
+
+    std::string err;
+    if (!vm.load_runtime(runtime_dir, &err)) {
+        std::fprintf(stderr, "verso: failed loading runtime: %s\n", err.c_str());
+        shutdown_headless();
+        return 1;
+    }
+
+    const std::string sec = section.empty() ? "all" : section;
+    Janet argv[2] = {
+        janet_ckeywordv(as_json ? "json" : "text"),
+        janet_ckeywordv(sec.c_str()),
+    };
+    Janet out = janet_wrap_nil();
+    if (!vm.call_global("help/dump-api", 2, argv, &out, &err)) {
+        std::fprintf(stderr, "verso: help/dump-api failed: %s\n", err.c_str());
+        shutdown_headless();
+        return 1;
+    }
+
+    if (janet_checktype(out, JANET_STRING) || janet_checktype(out, JANET_BUFFER)) {
+        std::string txt = jhelp::to_std_string(out);
+        std::fwrite(txt.data(), 1, txt.size(), stdout);
+        if (txt.empty() || txt.back() != '\n') std::fputc('\n', stdout);
+    } else {
+        std::string s = vm.format_value(out);
+        std::printf("%s\n", s.c_str());
+    }
+    std::fflush(stdout);
+    shutdown_headless();
+    return 0;
+}
+
 void App::quit() {
     if (quitting_) return;
     quitting_ = true;

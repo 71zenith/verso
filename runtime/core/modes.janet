@@ -871,6 +871,7 @@
     "describe/mode" "describe mode"
     "describe/hook" "describe hook"
     "describe/buffer" "describe buf"
+    "describe/component" "describe comp"
     "describe/errors" "errors"
     "where-is" "where is"
     "apropos" "apropos"

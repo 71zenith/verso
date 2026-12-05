@@ -297,6 +297,28 @@
   (when-let [inv commands/last-invocation]
     (commands/invoke (inv :name) @[;(inv :args)] {:count (or count 1) :interactive true})))
 
+(defn commands/alias
+  "Register ALIAS-NAME as an interactive command forwarding to TARGET-NAME.
+   Inherits `:arg-spec`, `:arg-source`, `:module`, `:version`, and `:hint`, marks
+   `:flags` with `:alias-of`, and accepts an optional custom DESC."
+  [alias-name target-name &opt desc]
+  (def ak (string alias-name))
+  (def tk (string target-name))
+  (def target (get commands/registry tk))
+  (unless target
+    (error (string "commands/alias: unknown target command '" tk "'")))
+  (def tdesc (or (get target :desc) ""))
+  (def adesc (or desc (string "Alias of `" tk "`" (if (empty? tdesc) "" (string ": " tdesc)))))
+  (def aflags (merge @{} (or (get target :flags) {}) @{:alias-of tk}))
+  (commands/register ak adesc
+    (fn [& args] (commands/call tk ;args))
+    {:module (get target :module "alias")
+     :version (get target :version)
+     :flags aflags
+     :hint (or (get target :hint) "")
+     :arg-spec (or (get target :arg-spec) @[])
+     :arg-source (get target :arg-source :interactive)}))
+
 (defn commands/history
   "Return up to LIMIT (default 50) recent interactive command invocations, newest last."
   [&opt limit]

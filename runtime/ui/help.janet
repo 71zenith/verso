@@ -1,9 +1,9 @@
 # runtime/ui/help.janet — Self-Documenting Help System (*Help* buffer, describe/*, apropos, where-is).
 # Ownership: global *Help* buffer, help navigation history, and link cross-references.
-# Public API: help/open, help/render, help/follow-link, help/back, help/close,
+# Public API: help/open, help/render, help/follow-link, help/back, help/close, help/dump-api,
 #             describe/command, describe/function, describe/variable, describe/option,
-#             describe/mode, describe/hook, describe/keymap, describe/buffer, describe/key,
-#             describe/errors, apropos, where-is.
+#             describe/mode, describe/hook, describe/keymap, describe/buffer, describe/component,
+#             describe/key, describe/errors, apropos, where-is.
 
 (import core/context :prefix "")
 (import core/hooks :prefix "")
@@ -18,6 +18,7 @@
 (import ui/prompt :prefix "")
 (import core/errors :prefix "")
 (import workspace/repl :prefix "")
+(import ui/components :prefix "")
 (import core/util :prefix "")
 
 (var help/buf-id nil)
@@ -136,6 +137,7 @@
 (var describe-hook-fn nil)
 (var describe-keymap-fn nil)
 (var describe-buf-fn nil)
+(var describe-component-fn nil)
 (var describe-errors-fn nil)
 
 (defn- extract-link-from-line [line]
@@ -180,6 +182,8 @@
       (when describe-keymap-fn (describe-keymap-fn (string/slice tgt 7)))
       (string/has-prefix? "buf:" tgt)
       (when describe-buf-fn (describe-buf-fn (scan-number (string/slice tgt 4))))
+      (string/has-prefix? "component:" tgt)
+      (when describe-component-fn (describe-component-fn (normalize-kw (string/slice tgt 10))))
       (string/has-prefix? "errors" tgt)
       (when describe-errors-fn (describe-errors-fn))
       (get commands/registry tgt)
@@ -192,6 +196,8 @@
       (when describe-mode-fn (describe-mode-fn (normalize-kw tgt)))
       (or (get hook/defs (normalize-kw tgt)) (get hook/table (normalize-kw tgt)))
       (when describe-hook-fn (describe-hook-fn (normalize-kw tgt)))
+      (ui/component/get (normalize-kw tgt))
+      (when describe-component-fn (describe-component-fn (normalize-kw tgt)))
       (when describe-fn-fn (describe-fn-fn tgt)))))
 
 (defn help/back
@@ -361,6 +367,7 @@
                 ", "))))
   (try (ui/notification/send :info text {:timeout-ms 3500}) ([_ _] nil))
   text)
+(commands/alias "help/where-is" "where-is")
 
 (defcommand describe/command
   {:doc "Display full documentation, arguments, bindings, and advice for a command."
@@ -377,12 +384,14 @@
             bindings (find-command-bindings nm)
             env-entry (resolve-env-entry nm)
             fn-val (or (get entry :fn) (when env-entry (get env-entry :value)))
-            src (or (get entry :source) (format-source-loc env-entry fn-val))]
+            src (or (get entry :source) (format-source-loc env-entry fn-val))
+            alias-of (get-in entry [:flags :alias-of])]
         (array/push lines (string "=== Command: " nm " ==="))
         (array/push lines (string "Module: " (or (get entry :module) "-")
                                   "  Version: " (or (get entry :version) "-")
                                   "  Arg-source: " (string (get entry :arg-source :interactive))))
         (array/push lines (string "Flags: " (pp-short (get entry :flags {}))))
+        (when alias-of (array/push lines (string "Alias of: [[cmd:" alias-of "]]")))
         (when src (array/push lines (string "Source: " src)))
         (array/push lines "")
         (array/push lines "Documentation:")
@@ -783,8 +792,61 @@
   (def text (format-key-description key-seq))
   (help/open text (string "*Help: key " (string/join (split-key-seq key-seq) " ") "*")))
 
+(defcommand describe/component
+  {:doc "Inspect a registered UI component's tier, default props, lifecycle hooks, and live mounts."
+   :module "help"
+   :args @[{:name :component :type :choice :prompt "Describe UI component"
+            :choices (fn []
+                       (map (fn [ckw]
+                              (def spec (or (ui/component/get ckw) @{}))
+                              {:label (string ckw)
+                               :value ckw
+                               :sub (string "tier=" (or (get spec :tier) :builtin))})
+                            (ui/component/list)))}]}
+  [comp]
+  (def ckw (normalize-kw comp))
+  (def spec (ui/component/get ckw))
+  (def text
+    (if (nil? spec)
+      (string "=== Unknown component: :" (string ckw) " ===")
+      (let [lines @[]
+            lhooks @[]]
+        (each hk [:build :update :destroy :key :serialize :deserialize]
+          (when (get spec hk) (array/push lhooks hk)))
+        (array/push lines (string "=== Component: :" (string ckw) " ==="))
+        (array/push lines (string "Active Tier: :" (string (get spec :tier :builtin))
+                                  "  Generation: " (string (get spec :gen 0))
+                                  "  Preserve Node: " (true? (get spec :preserve-node?))))
+        (when-let [ov-user (ui/component/get ckw :user)]
+          (array/push lines (string "User Override: present (gen=" (get ov-user :gen 0) ")")))
+        (when-let [ov-plugin (ui/component/get ckw :plugin)]
+          (array/push lines (string "Plugin Override: present (gen=" (get ov-plugin :gen 0) ")")))
+        (array/push lines (string "Lifecycle Hooks: " (if (empty? lhooks) "(none)" (pp-short lhooks))))
+        (array/push lines "")
+        (array/push lines "Default Props:")
+        (def dprops (get spec :props))
+        (if (or (nil? dprops) (empty? dprops))
+          (array/push lines "  (none)")
+          (each k (sort (keys dprops) |(< (string $0) (string $1)))
+            (array/push lines (string "  - " (string k) ": " (pp-short (get dprops k))))))
+        (array/push lines "")
+        (array/push lines "Mounted Instances:")
+        (var any-mount false)
+        (each fid (try (frame/window/list) ([_ _] @[]))
+          (when-let [st (ui/layout/stats fid)
+                     mounted (get st :mounted)]
+            (each reg ui/layout-regions
+              (each m (or (get mounted reg) @[])
+                (when (= (get m :component) ckw)
+                  (set any-mount true)
+                  (array/push lines (string "  - frame=" fid " region=:" reg " key=" (pp-short (m :key)) " node=" (m :node))))))))
+        (unless any-mount
+          (array/push lines "  (none)"))
+        (string/join lines "\n"))))
+  (help/open text (string "*Help: component :" (string ckw) "*")))
+
 (defcommand apropos
-  {:doc "Search commands, variables, options, modes, hooks, and keybindings matching PATTERN."
+  {:doc "Search commands, variables, options, modes, hooks, UI components, functions, and keybindings matching PATTERN."
    :module "help"
    :args @[{:name :pattern :type :string :prompt "Apropos pattern"}]}
   [pattern]
@@ -864,7 +926,36 @@
       (array/push lines (string "  [[hook:" (string (h :name)) "]]"
                                 (if (empty? (h :doc)) "" (string " — " (h :doc)))))))
 
-  # 6. Keybindings
+  # 6. UI Components
+  (def comp-hits @[])
+  (each ckw (ui/component/list)
+    (def spec (ui/component/get ckw))
+    (when (match? (string ckw) (when spec (get spec :tier)))
+      (array/push comp-hits @{:name ckw :tier (when spec (get spec :tier))})))
+  (when (> (length comp-hits) 0)
+    (+= total (length comp-hits))
+    (array/push lines "")
+    (array/push lines (string "Components (" (length comp-hits) "):"))
+    (each c comp-hits
+      (array/push lines (string "  [[component:" (string (c :name)) "]] (tier :" (string (c :tier)) ")"))))
+
+  # 7. Functions (non-command public symbols with matching name or doc)
+  (def fn-hits @[])
+  (each f (repl/all-symbols)
+    (when (and (or (= (f :kind) "fn") (= (f :kind) "cfun") (= (f :kind) "macro"))
+               (nil? (get commands/registry (f :sym)))
+               (match? (f :sym) (f :doc)))
+      (array/push fn-hits f)))
+  (when (> (length fn-hits) 0)
+    (+= total (length fn-hits))
+    (array/push lines "")
+    (array/push lines (string "Functions (" (length fn-hits) "):"))
+    (each f (array/slice fn-hits 0 (min 80 (length fn-hits)))
+      (def line-doc (first (string/split "\n" (or (f :doc) ""))))
+      (array/push lines (string "  [[fn:" (f :sym) "]]"
+                                (if (empty? line-doc) "" (string " — " line-doc))))))
+
+  # 8. Keybindings
   (def kb-hits @[])
   (each b (modes/collect-bindings)
     (when (match? (b :title) (b :sub) (b :hint))
@@ -880,6 +971,175 @@
     (array/push lines "")
     (array/push lines "No matches found."))
   (help/open (string/join lines "\n") (string "*Help: apropos " pattern "*")))
+(commands/alias "help/apropos" "apropos")
+
+(defn- sanitize-json-value [v &opt depth]
+  (def d (or depth 0))
+  (cond
+    (> d 6) nil
+    (nil? v) nil
+    (boolean? v) v
+    (number? v) (if (and (= v v) (not= v math/inf) (not= v math/-inf)) v (string v))
+    (string? v) v
+    (or (keyword? v) (symbol? v)) (string v)
+    (indexed? v) (map |(sanitize-json-value $ (+ d 1)) v)
+    (or (table? v) (struct? v))
+    (let [out @{}]
+      (eachp [k val] v
+        (put out (string k) (sanitize-json-value val (+ d 1))))
+      out)
+    (pp-short v)))
+
+(defn help/dump-api
+  "Return a deterministic live API and schema snapshot from runtime registries.
+   FORMAT may be `:text` (default) or `:json`. SECTION may be `:all` (default),
+   `:commands`, `:options`, `:hooks`, `:modes`, `:components`, `:vars`, `:functions`, or `:keymaps`."
+  [&opt format section]
+  (def fmt (keyword (or format :text)))
+  (def sec (keyword (or section :all)))
+  (def want-all? (= sec :all))
+  (def data @{:version 1})
+
+  (when (or want-all? (= sec :commands))
+    (def cmds @[])
+    (each nm (sort (keys commands/registry))
+      (def c (get commands/registry nm))
+      (array/push cmds @{:name nm
+                         :desc (or (get c :desc) "")
+                         :module (when (get c :module) (string (get c :module)))
+                         :hint (or (get c :hint) "")
+                         :flags (sanitize-json-value (or (get c :flags) {}))
+                         :alias-of (get-in c [:flags :alias-of])
+                         :args (map (fn [sp] @{:name (string (or (get sp :name) "arg"))
+                                               :type (string (or (get sp :type) :string))
+                                               :optional (true? (get sp :optional))})
+                                    (or (get c :arg-spec) @[]))}))
+    (put data :commands cmds))
+
+  (when (or want-all? (= sec :options))
+    (def opts @[])
+    (each o (config/list-options)
+      (array/push opts @{:name (string ":" (o :name))
+                         :group (string ":" (o :group))
+                         :default (sanitize-json-value (o :default))
+                         :doc (or (o :doc) "")}))
+    (put data :options opts))
+
+  (when (or want-all? (= sec :hooks))
+    (def hnames @{})
+    (each k (keys hook/defs) (put hnames k true))
+    (each k (keys hook/table) (put hnames k true))
+    (def hs @[])
+    (each hkw (sort (keys hnames) |(< (string $0) (string $1)))
+      (def d (get hook/defs hkw))
+      (array/push hs @{:name (string ":" hkw)
+                       :args (map string (or (when d (get d :args)) @[]))
+                       :doc (or (when d (get d :doc)) "")
+                       :handler-count (length (or (get hook/table hkw) @[]))}))
+    (put data :hooks hs))
+
+  (when (or want-all? (= sec :modes))
+    (def ms @[])
+    (each mkw (sort (keys modes/registry) |(< (string $0) (string $1)))
+      (def spec (get modes/registry mkw))
+      (def kbs (map |($ :key) (keymap/bindings (get spec :keymap) false)))
+      (array/push ms @{:name (string ":" mkw)
+                       :modeline (or (get spec :modeline) "")
+                       :priority (or (get spec :priority) 0)
+                       :parent (when (get spec :parent) (string ":" (get spec :parent)))
+                       :doc (or (get spec :doc) "")
+                       :bindings kbs}))
+    (put data :modes ms))
+
+  (when (or want-all? (= sec :components))
+    (def cs @[])
+    (each ckw (ui/component/list)
+      (def spec (or (ui/component/get ckw) @{}))
+      (def hooks (filter |(not (nil? (get spec $))) [:build :update :destroy :key :serialize :deserialize]))
+      (array/push cs @{:name (string ":" ckw)
+                       :tier (string ":" (get spec :tier :builtin))
+                       :props (sanitize-json-value (or (get spec :props) {}))
+                       :hooks (map |(string ":" $) hooks)}))
+    (put data :components cs))
+
+  (when (or want-all? (= sec :vars))
+    (def vs @[])
+    (each v (var/list)
+      (array/push vs @{:name (v :name)
+                       :type (string (v :type))
+                       :default (sanitize-json-value (v :default))
+                       :doc (or (v :doc) "")}))
+    (put data :vars vs))
+
+  (when (or want-all? (= sec :functions))
+    (def fns @[])
+    (each f (repl/all-symbols)
+      (when (or (= (f :kind) "fn") (= (f :kind) "cfun") (= (f :kind) "macro"))
+        (array/push fns @{:name (f :sym)
+                          :kind (f :kind)
+                          :doc (or (f :doc) "")})))
+    (put data :functions fns))
+
+  (when (or want-all? (= sec :keymaps))
+    (def kms @{})
+    (def gbs @[])
+    (each b (keymap/bindings modes/global-map false)
+      (array/push gbs @{:key (b :key) :action (format-action-label (b :action))}))
+    (put kms :global gbs)
+    (when-let [le (resolve-env-entry "leader-map")
+               lm (get le :value)]
+      (def lbs @[])
+      (each b (keymap/bindings lm false)
+        (array/push lbs @{:key (string "SPC " (b :key)) :action (format-action-label (b :action))}))
+      (put kms :leader lbs))
+    (put data :keymaps kms))
+
+  (if (= fmt :json)
+    (json/value/encode data true)
+    (let [lines @[]]
+      (when-let [cmds (get data :commands)]
+        (array/push lines (string "=== Commands (" (length cmds) ") ==="))
+        (each c cmds
+          (def al (when (c :alias-of) (string " [alias -> " (c :alias-of) "]")))
+          (array/push lines (string "  " (c :name) (or al "") " — " (first (string/split "\n" (c :desc)))))))
+      (when-let [opts (get data :options)]
+        (array/push lines "")
+        (array/push lines (string "=== Options (" (length opts) ") ==="))
+        (each o opts
+          (array/push lines (string "  " (o :name) " (default=" (pp-short (o :default)) ") — " (o :doc)))))
+      (when-let [hs (get data :hooks)]
+        (array/push lines "")
+        (array/push lines (string "=== Hooks (" (length hs) ") ==="))
+        (each h hs
+          (array/push lines (string "  " (h :name) " (" (string/join (h :args) " ") ") — " (h :doc)))))
+      (when-let [ms (get data :modes)]
+        (array/push lines "")
+        (array/push lines (string "=== Modes (" (length ms) ") ==="))
+        (each m ms
+          (array/push lines (string "  " (m :name) " [modeline=" (pp-short (m :modeline)) "] — " (m :doc)))))
+      (when-let [cs (get data :components)]
+        (array/push lines "")
+        (array/push lines (string "=== UI Components (" (length cs) ") ==="))
+        (each c cs
+          (array/push lines (string "  " (c :name) " (tier=" (c :tier) ", hooks=" (string/join (c :hooks) " ") ")"))))
+      (when-let [vs (get data :vars)]
+        (array/push lines "")
+        (array/push lines (string "=== Variables (" (length vs) ") ==="))
+        (each v vs
+          (array/push lines (string "  " (v :name) " — " (v :doc)))))
+      (when-let [fns (get data :functions)]
+        (array/push lines "")
+        (array/push lines (string "=== Functions & Macros (" (length fns) ") ==="))
+        (each f fns
+          (array/push lines (string "  [" (f :kind) "] " (f :name) " — " (first (string/split "\n" (f :doc)))))))
+      (when-let [kms (get data :keymaps)]
+        (array/push lines "")
+        (array/push lines "=== Keymaps ===")
+        (each b (or (get kms :global) @[])
+          (array/push lines (string "  " (b :key) " -> " (b :action))))
+        (each b (or (get kms :leader) @[])
+          (array/push lines (string "  " (b :key) " -> " (b :action)))))
+      (string/join lines "\n"))))
 
 (defcommand describe/errors
   {:doc "Inspect recent policy errors recorded in `errors/history`."
@@ -910,6 +1170,7 @@
 (set describe-hook-fn describe/hook)
 (set describe-keymap-fn describe/keymap)
 (set describe-buf-fn describe/buffer)
+(set describe-component-fn describe/component)
 (set describe-errors-fn describe/errors)
 
 (modes/set-describe-key-fn

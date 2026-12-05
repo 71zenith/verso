@@ -609,6 +609,16 @@
           (def doc-str (or (get meta :doc) ""))
           (array/push out {:sym sname :kind kind :doc (if (string? doc-str) doc-str "")}))))
     (set cur (table/getproto cur))))
+
+(defn repl/all-symbols
+  "Return sorted `[{:sym :kind :doc}]` entries for every non-private binding in `repl/root-env`."
+  []
+  (def seen @{})
+  (def out @[])
+  (walk-env-symbols (or repl/root-env (curenv)) seen out)
+  (sort out (fn [a b] (< (a :sym) (b :sym))))
+  out)
+
 (defn repl/complete "Return completion candidates [{:sym :kind :doc}] matching `prefix`." [prefix]
   (def pfx (or prefix ""))
   (def lo-pfx (string/ascii-lower pfx))

@@ -51,6 +51,10 @@ public:
     int run_daemon(const std::filesystem::path &sock_path,
                    const std::filesystem::path &runtime_dir,
                    const AppLaunchOpts &opts = {});
+    int run_dump_api(const std::filesystem::path &runtime_dir,
+                     const std::string &section = "all",
+                     bool as_json = false,
+                     const AppLaunchOpts &opts = {});
     void quit();
     void set_exit_code(int code) { exit_code_ = code; }
     int exit_code() const { return exit_code_; }

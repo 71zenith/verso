@@ -616,6 +616,20 @@
 (defcmd file/picker "Open in-app file picker (directories and documents)" [&opt start-dir]
   (file/open-browser-impl start-dir))
 
+# Usage-based command aliases (preserve original `completion/*` names as compatibility surface).
+(commands/alias "command/prompt" "command-prompt")
+(commands/alias "buf/switch" "completion/open-buffers")
+(commands/alias "buf/switch-all" "completion/open-all-buffers")
+(commands/alias "file/recent" "completion/open-recents")
+(commands/alias "switcher/open" "completion/open-unified-switcher")
+(commands/alias "search/clear" "completion/clear-search")
+(commands/alias "search/open" "completion/open-search")
+(commands/alias "search/next" "completion/search-next")
+(commands/alias "search/prev" "completion/search-prev")
+(commands/alias "doc/toc-jump" "completion/open-toc-jump")
+(commands/alias "bookmark/jump" "completion/open-bookmarks")
+(commands/alias "clipboard/pick" "completion/open-clipboard-ring")
+
 (open/register :directory
   (fn [p _o] (file/open-browser-impl p))
   (fn [p] (and (string? p) (= :directory (get (or (os/stat p) {}) :mode)))))

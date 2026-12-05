@@ -57,7 +57,8 @@ void print_usage() {
         "  -q, --no-init           Start without creating or loading user init.janet\n"
         "  --debug-init            Print Janet stack trace if init.janet fails\n"
         "  --check-config          Validate config policy, print report, and exit\n"
-        "  --json                  Emit JSON report when combined with --check-config\n"
+        "  --dump-api [section]    Dump live API/schema (commands, options, hooks, modes, components, vars, functions, keymaps)\n"
+        "  --json                  Emit JSON report with --check-config or --dump-api\n"
         "  -e, --eval <expr>       Evaluate Janet S-expression\n"
         "  --socket <path>         Unix domain socket path\n"
         "  --client                Fail instead of spawning daemon when unreachable\n"
@@ -73,12 +74,20 @@ int main(int argc, char **argv) {
     bool restart_mode = false;
     bool stop_mode = false;
     bool status_mode = false;
+    bool dump_api_mode = false;
+    std::string dump_api_section = "all";
     bool client_only = false;
     std::filesystem::path sock_path = lr::default_socket_path();
     lr::AppLaunchOpts opts;
     // -e and positional files are client-side only: they go out in the IPC payload.
     std::string eval_expr;
     std::vector<std::string> files;
+
+    auto is_dump_section = [](const std::string &s) {
+        return s == "all" || s == "commands" || s == "options" || s == "hooks" ||
+               s == "modes" || s == "components" || s == "vars" ||
+               s == "functions" || s == "keymaps";
+    };
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -98,6 +107,11 @@ int main(int argc, char **argv) {
             status_mode = true;
         } else if (i == 1 && arg == "status" && !std::filesystem::exists(arg)) {
             status_mode = true;
+        } else if (arg == "--dump-api") {
+            dump_api_mode = true;
+            if (i + 1 < argc && is_dump_section(argv[i + 1])) {
+                dump_api_section = argv[++i];
+            }
         } else if ((arg == "--init-file" || arg == "--config") && i + 1 < argc) {
             opts.init_file = argv[++i];
         } else if (arg == "-q" || arg == "--no-init") {
@@ -139,6 +153,9 @@ int main(int argc, char **argv) {
     if (opts.check_json) daemon_args.push_back("--json");
 
     // Control-only flags are handled before the daemon launch decision.
+    if (dump_api_mode) {
+        return lr::App::instance().run_dump_api(rt_dir, dump_api_section, opts.check_json, opts);
+    }
     if (status_mode) {
         return lr::IpcClient::check_status(sock_path);
     }

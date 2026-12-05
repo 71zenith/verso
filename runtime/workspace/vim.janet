@@ -414,6 +414,7 @@
                     (ui/notification/send :info (string "Saved bookmark p." (info :page))))})))
 
 (defcmd help/describe-key "Describe next key sequence" [] (modes/start-describe-key))
+(commands/alias "help/key" "help/describe-key")
 
 # ---------- Two-Stage CARET -> VISUAL Navigation & Explicit Copy ----------
 
@@ -927,6 +928,7 @@
     "m" "describe/mode"
     "h" "describe/hook"
     "B" "describe/buffer"
+    "C" "describe/component"
     "k" "help/describe-key"
     "b" "help/bindings"
     "w" "where-is"
