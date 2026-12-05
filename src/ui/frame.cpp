@@ -860,17 +860,50 @@ void Frame::set_topbar_visible(bool visible) {
 void Frame::set_modeline_visible(bool visible) {
   modeline_visible_ = visible;
   if (modeline_box_) { gtk_widget_set_visible(modeline_box_, visible ? TRUE : FALSE); }
+  if (NodeId ml = named_node("modeline"); ml != 0) {
+    if (UiNode *n = UiNodeRegistry::instance().get(ml);
+        n && n->alive && n->widget && n->widget != modeline_box_) {
+      gtk_widget_set_visible(n->widget, visible ? TRUE : FALSE);
+    }
+  }
+  if (!in_modeline_shim_ && !is_closing() &&
+      JanetVm::instance().is_ready() && JanetVm::instance().is_main_thread()) {
+    struct ShimGuard {
+      bool &flag;
+      explicit ShimGuard(bool &f) : flag(f) { flag = true; }
+      ~ShimGuard() { flag = false; }
+    } guard(in_modeline_shim_);
+    Janet argv[2] = {jhelp::make_id(id_), janet_wrap_boolean(visible ? 1 : 0)};
+    JanetVm::instance().call_global("ui/layout/on-modeline-visible", 2, argv, nullptr);
+  }
 }
 
 void Frame::set_modeline(const std::string &left, const std::string &center, const std::string &right, bool is_markup) {
   auto apply_lbl = [&](GtkWidget *lbl, const std::string &txt) {
-    if (!lbl) return;
+    if (!lbl || !GTK_IS_LABEL(lbl)) return;
     if (is_markup) gtk_label_set_markup(GTK_LABEL(lbl), txt.c_str());
     else gtk_label_set_text(GTK_LABEL(lbl), txt.c_str());
   };
   apply_lbl(modeline_left_, left);
   apply_lbl(modeline_center_, center);
   apply_lbl(modeline_right_, right);
+
+  if (!in_modeline_shim_ && !is_closing() &&
+      JanetVm::instance().is_ready() && JanetVm::instance().is_main_thread()) {
+    struct ShimGuard {
+      bool &flag;
+      explicit ShimGuard(bool &f) : flag(f) { flag = true; }
+      ~ShimGuard() { flag = false; }
+    } guard(in_modeline_shim_);
+    Janet argv[5] = {
+        jhelp::make_id(id_),
+        jhelp::make_str(left),
+        jhelp::make_str(center),
+        jhelp::make_str(right),
+        janet_wrap_boolean(is_markup ? 1 : 0),
+    };
+    JanetVm::instance().call_global("ui/layout/on-modeline-set", 5, argv, nullptr);
+  }
 }
 
 void Frame::set_sidebar_width(int px) {
@@ -2053,6 +2086,12 @@ GtkWidget *Frame::region_container(UiRegion r) const {
 NodeId Frame::named_node(const std::string &name) const {
   auto it = named_nodes_.find(name);
   return it == named_nodes_.end() ? 0 : it->second;
+}
+
+void Frame::set_named_node(const std::string &name, NodeId id) {
+  if (name.empty()) return;
+  if (id == 0) named_nodes_.erase(name);
+  else named_nodes_[name] = id;
 }
 
 std::vector<NodeId> Frame::region_get(UiRegion r) const {

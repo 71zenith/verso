@@ -96,6 +96,30 @@ GtkContentFit parse_content_fit_prop(const UiPropValue &v) {
     return GTK_CONTENT_FIT_CONTAIN;
 }
 
+PangoEllipsizeMode parse_ellipsize_prop(const UiPropValue &v, const char **out_name) {
+    if (auto sv = prop_as_string(v)) {
+        if (*sv == "start") { if (out_name) *out_name = "start"; return PANGO_ELLIPSIZE_START; }
+        if (*sv == "middle") { if (out_name) *out_name = "middle"; return PANGO_ELLIPSIZE_MIDDLE; }
+        if (*sv == "end") { if (out_name) *out_name = "end"; return PANGO_ELLIPSIZE_END; }
+    }
+    if (out_name) *out_name = "none";
+    return PANGO_ELLIPSIZE_NONE;
+}
+
+void apply_label_text(UiNode &node) {
+    if (!node.widget || !GTK_IS_LABEL(node.widget)) return;
+    std::string txt;
+    if (auto it = node.props.find("text"); it != node.props.end()) {
+        if (auto sv = prop_as_string(it->second)) txt.assign(*sv);
+    }
+    bool markup = false;
+    if (auto mit = node.props.find("markup"); mit != node.props.end()) {
+        markup = parse_bool_prop(mit->second);
+    }
+    if (markup) gtk_label_set_markup(GTK_LABEL(node.widget), txt.c_str());
+    else gtk_label_set_text(GTK_LABEL(node.widget), txt.c_str());
+}
+
 } // namespace
 
 std::optional<UiRegion> ui_region_from_name(std::string_view name) {
@@ -732,8 +756,8 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
         std::string txt;
         if (auto sv = prop_as_string(val)) txt.assign(*sv);
         if (GTK_IS_LABEL(node->widget)) {
-            gtk_label_set_text(GTK_LABEL(node->widget), txt.c_str());
             node->props["text"] = txt;
+            apply_label_text(*node);
             return true;
         }
         if (GTK_IS_BUTTON(node->widget)) {
@@ -747,6 +771,27 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
             return true;
         }
         return false;
+    }
+    if (key == "markup" && GTK_IS_LABEL(node->widget)) {
+        node->props["markup"] = parse_bool_prop(val);
+        apply_label_text(*node);
+        return true;
+    }
+    if (key == "xalign" && GTK_IS_LABEL(node->widget)) {
+        double xa = 0.0;
+        if (const auto *num = std::get_if<double>(&val)) {
+            if (std::isfinite(*num)) xa = std::clamp(*num, 0.0, 1.0);
+        }
+        gtk_label_set_xalign(GTK_LABEL(node->widget), static_cast<float>(xa));
+        node->props["xalign"] = xa;
+        return true;
+    }
+    if (key == "ellipsize" && GTK_IS_LABEL(node->widget)) {
+        const char *ename = "none";
+        PangoEllipsizeMode em = parse_ellipsize_prop(val, &ename);
+        gtk_label_set_ellipsize(GTK_LABEL(node->widget), em);
+        node->props["ellipsize"] = UiKeyword{ename};
+        return true;
     }
     if ((key == "icon" || key == "icon-name") && GTK_IS_BUTTON(node->widget)) {
         if (auto sv = prop_as_string(val); sv && !sv->empty()) {

@@ -2954,6 +2954,19 @@ extern "C" Janet cfun_native_ui_frame_node(int32_t argc, Janet *argv) {
     });
 }
 
+extern "C" Janet cfun_native_ui_frame_set_node(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 3);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    std::string name = jhelp::to_std_string(argv[1]);
+    NodeId nid = janet_checktype(argv[2], JANET_NIL) ? 0 : janet_getuinteger64(argv, 2);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        if (!f) return janet_wrap_false();
+        f->set_named_node(name, nid);
+        return janet_wrap_true();
+    });
+}
+
 extern "C" Janet cfun_native_ui_node_focus(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
     if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_false();
@@ -3238,6 +3251,7 @@ const JanetReg native_ui_cfuns[] = {
     {"float/open", cfun_native_ui_float_open, "(native/ui/float/open fid node placement)"},
     {"float/close", cfun_native_ui_float_close, "(native/ui/float/close node)"},
     {"frame/node", cfun_native_ui_frame_node, "(native/ui/frame/node fid name)"},
+    {"frame/set-node!", cfun_native_ui_frame_set_node, "(native/ui/frame/set-node! fid name node-id)"},
     {"frame/focused-node", cfun_native_ui_frame_focused_node, "(native/ui/frame/focused-node fid)"},
     {"frame/modal-node", cfun_native_ui_frame_modal_node, "(native/ui/frame/modal-node fid)"},
     {"view/create", cfun_native_ui_view_create, "(native/ui/view/create fid present source-id &opt opts owner)"},

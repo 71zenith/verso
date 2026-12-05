@@ -165,6 +165,7 @@ public:
 
     GtkWidget *region_container(UiRegion r) const;
     NodeId named_node(const std::string &name) const;
+    void set_named_node(const std::string &name, NodeId id);
     std::vector<NodeId> region_get(UiRegion r) const;
     bool region_set(UiRegion r, const std::vector<NodeId> &nodes);
     void detach_from_region(NodeId id);
@@ -318,6 +319,7 @@ private:
     std::unordered_map<std::string, NodeId> named_nodes_;
     std::vector<ModalEntry> modal_stack_;
     NodeId focused_node_ = 0;
+    bool in_modeline_shim_ = false;
 };
 
 } // namespace lr
