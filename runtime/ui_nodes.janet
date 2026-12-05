@@ -274,16 +274,26 @@
         res))))
 
 (defn ui/node/new
-  "Create a retained UI node of KIND (`:box`, `:label`, `:spacer`, `:entry`, `:button`, `:scroll`, `:split`, `:flow`, `:image`) with optional PROPS."
+  "Create a retained UI node of KIND (`:box`, `:label`, `:spacer`, `:entry`, `:button`, `:scroll`, `:split`, `:flow`, `:image`, or `:native` with `:view`) with optional PROPS."
   [kind &opt props]
   (def p (or props @{}))
-  (def fid (or (get p :frame) (frame/window/current)))
-  (when (nil? fid) (error "ui/node/new: no active frame"))
-  (def owner (or (get p :owner) (if (scope/alive? fid) fid :global)))
-  (def nid (native/ui/node/create fid (keyword kind) p (string owner)))
-  (put node-owners nid owner)
-  (scope/register owner :ui-node nid ui/node/destroy!)
-  nid)
+  (if (and (= (keyword kind) :native) (number? (get p :view)))
+    (let [vid (get p :view)
+          rest-props (table/clone p)]
+      (put rest-props :view nil)
+      (put rest-props :frame nil)
+      (put rest-props :owner nil)
+      (when (not (empty? rest-props))
+        (native/ui/node/set! vid rest-props))
+      vid)
+    (do
+      (def fid (or (get p :frame) (frame/window/current)))
+      (when (nil? fid) (error "ui/node/new: no active frame"))
+      (def owner (or (get p :owner) (if (scope/alive? fid) fid :global)))
+      (def nid (native/ui/node/create fid (keyword kind) p (string owner)))
+      (put node-owners nid owner)
+      (scope/register owner :ui-node nid ui/node/destroy!)
+      nid)))
 
 (defn ui/node/alive?
   "Return true when retained node NODE is alive."

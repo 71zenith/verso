@@ -3,6 +3,7 @@
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
 #include "ui/frame.hpp"
+#include "ui/virtual_list.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -162,6 +163,7 @@ std::optional<UiEventBit> ui_event_bit_from_name(std::string_view name) {
     if (name == "change") return UI_EV_CHANGE;
     if (name == "activate") return UI_EV_ACTIVATE;
     if (name == "context-menu") return UI_EV_CONTEXT_MENU;
+    if (name == "select") return UI_EV_SELECT;
     return std::nullopt;
 }
 
@@ -178,6 +180,7 @@ const char *ui_event_bit_name(UiEventBit bit) {
     case UI_EV_CHANGE: return "change";
     case UI_EV_ACTIVATE: return "activate";
     case UI_EV_CONTEXT_MENU: return "context-menu";
+    case UI_EV_SELECT: return "select";
     case UI_EV_NONE: break;
     }
     return "unknown";
@@ -395,6 +398,7 @@ bool UiNodeRegistry::destroy(NodeId id, bool allow_builtin) {
         }
     }
     detach_all_controllers(node);
+    UiViewRegistry::instance().destroy_for_node(id);
 
     if (node.parent != 0) {
         if (auto pit = nodes_.find(node.parent); pit != nodes_.end()) {
@@ -1788,7 +1792,12 @@ void UiNodeRegistry::dispatch_event_to_janet(const UiEvent &ev) {
     if (!ev.text.empty() || ev.bit == UI_EV_CHANGE || ev.bit == UI_EV_ACTIVATE) {
         janet_table_put(t, janet_ckeywordv("text"), jhelp::make_str(ev.text));
     }
-    if (ev.item_id != 0) {
+    if (ev.index >= 0) {
+        janet_table_put(t, janet_ckeywordv("index"), janet_wrap_integer(ev.index));
+    }
+    if (ev.item_payload && !janet_checktype(ev.item_payload->get(), JANET_NIL)) {
+        janet_table_put(t, janet_ckeywordv("item"), ev.item_payload->get());
+    } else if (ev.item_id != 0) {
         janet_table_put(t, janet_ckeywordv("item"), jhelp::make_id(ev.item_id));
     }
 

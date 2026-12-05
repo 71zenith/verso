@@ -3,9 +3,12 @@
 #include "core/types.hpp"
 #include "janet/vm.hpp"
 #include "ui/editor.hpp"
+#include "ui/virtual_list.hpp"
 
 #include <gtk/gtk.h>
 
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -40,7 +43,7 @@ struct OverlayItem {
 class OverlayPanel {
 public:
     OverlayPanel();
-    ~OverlayPanel() = default;
+    ~OverlayPanel();
 
     GtkWidget *widget() const { return root_; }
     // The overlay prompt is an input surface backed by a generic EditorModel,
@@ -78,25 +81,23 @@ public:
     const std::string &placeholder() const { return placeholder_; }
     bool prompt_visible() const;
     bool counter_visible() const;
-    int selected_index() const { return selected_idx_; }
+    int selected_index() const;
     std::string selected_title() const;
-    int item_count() const { return static_cast<int>(items_.size()); }
+    int item_count() const;
 
 private:
     std::string current_eval_token(int *out_start_byte = nullptr, int *out_cursor_byte = nullptr) const;
     void set_text_silent(const std::string &text, int cursor = -1);
-    void rebuild_rows();
+    void rebuild_which_key();
+    void update_list_visibility();
+    uint64_t ensure_owned_source();
+    void sync_meta_display();
     void refresh_from_source(const std::string &query);
     void update_counter();
     void fire_highlight();
-    void ensure_selected_visible();
-    int first_selectable_idx() const;
-    int last_selectable_idx() const;
 
     static void on_entry_changed(GtkEditable *editable, gpointer user_data);
     static void on_entry_activate(GtkEntry *entry, gpointer user_data);
-    static void on_row_selected(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
-    static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
 
     FrameId owner_frame_ = 0;
     OverlayMode mode_ = OverlayMode::None;
@@ -114,8 +115,7 @@ private:
     GtkWidget *prompt_lbl_ = nullptr;
     GtkWidget *entry_ = nullptr;
     GtkWidget *counter_lbl_ = nullptr;
-    GtkWidget *scroll_ = nullptr;
-    GtkWidget *list_box_ = nullptr;
+    std::unique_ptr<VirtualListView> list_view_;
     GtkWidget *which_grid_ = nullptr;
 
     JanetRoot items_source_;
@@ -125,8 +125,9 @@ private:
     JanetRoot on_close_;
 
     EditorModel editor_;
-    std::vector<OverlayItem> items_;
-    int selected_idx_ = -1;
+    uint64_t owned_source_id_ = 0;
+    uint64_t active_source_id_ = 0;
+    std::vector<OverlayItem> which_items_;
     std::string counter_override_;
 };
 

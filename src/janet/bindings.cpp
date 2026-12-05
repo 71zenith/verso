@@ -14,6 +14,7 @@
 #include "ui/list_view.hpp"
 #include "ui/node.hpp"
 #include "ui/ui_helpers.hpp"
+#include "ui/virtual_list.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -3021,6 +3022,166 @@ extern "C" Janet cfun_native_ui_node_watch(int32_t argc, Janet *argv) {
     });
 }
 
+extern "C" Janet cfun_native_ui_view_create(int32_t argc, Janet *argv) {
+    janet_arity(argc, 3, 5);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    std::string present = jhelp::to_std_string(argv[1]);
+    uint64_t source_id = janet_getuinteger64(argv, 2);
+    Janet opts = argc >= 4 ? argv[3] : janet_wrap_nil();
+    std::string owner = (argc >= 5 && !janet_checktype(argv[4], JANET_NIL))
+                            ? jhelp::to_std_string(argv[4])
+                            : std::string{};
+    return jhelp::safe_cfun([&]() -> Janet {
+        if (present != "list") {
+            throw std::runtime_error("native/ui/view/create: unsupported presentation :" + present);
+        }
+        int max_h = -1;
+        if (auto mh = jhelp::opt_number_field(opts, "max-height")) {
+            max_h = static_cast<int>(std::llround(jhelp::bounded_number(*mh, -1, 4096, -1)));
+        }
+        bool single_click = jhelp::opt_bool_field(opts, "single-click-activate").value_or(false);
+        std::string css_cls = jhelp::opt_string_field(opts, "css-class").value_or("lr-vlist");
+        NodeId nid = UiViewRegistry::instance().create_list_view(fid, source_id, owner, max_h, single_click, css_cls);
+        if (VirtualListView *v = UiViewRegistry::instance().get(nid)) {
+            if (auto mm = jhelp::opt_string_field(opts, "meta-mode")) {
+                if (*mm == "compact") v->set_meta_display(UiListMetaDisplay::Compact);
+                else if (*mm == "hidden") v->set_meta_display(UiListMetaDisplay::Hidden);
+                else v->set_meta_display(UiListMetaDisplay::Full);
+            }
+            if (auto foc = jhelp::opt_bool_field(opts, "focusable")) v->set_focusable(*foc);
+        }
+        return jhelp::make_id(nid);
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_set_source(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    uint64_t sid = janet_checktype(argv[1], JANET_NIL) ? 0 : janet_getuinteger64(argv, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_false();
+        v->set_source(sid);
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_set_opts(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    Janet opts = argv[1];
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_false();
+        if (auto mm = jhelp::opt_string_field(opts, "meta-mode")) {
+            if (*mm == "compact") v->set_meta_display(UiListMetaDisplay::Compact);
+            else if (*mm == "hidden") v->set_meta_display(UiListMetaDisplay::Hidden);
+            else v->set_meta_display(UiListMetaDisplay::Full);
+        }
+        if (auto mh = jhelp::opt_number_field(opts, "max-height")) {
+            v->set_max_content_height(static_cast<int>(std::llround(jhelp::bounded_number(*mh, -1, 4096, -1))));
+        }
+        if (auto sc = jhelp::opt_bool_field(opts, "single-click-activate")) v->set_single_click_activate(*sc);
+        if (auto foc = jhelp::opt_bool_field(opts, "focusable")) v->set_focusable(*foc);
+        if (auto cls = jhelp::opt_string_field(opts, "css-class")) v->set_list_css_class(*cls);
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_refresh(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_false();
+        v->refresh();
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_select(int32_t argc, Janet *argv) {
+    janet_arity(argc, 2, 3);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    int idx = janet_getinteger(argv, 1);
+    bool emit = argc < 3 || janet_truthy(argv[2]) != 0;
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_false();
+        return janet_wrap_boolean(v->select_index(idx, emit) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_move(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    int delta = janet_getinteger(argv, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_false();
+        v->move_selection(delta);
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_activate(int32_t argc, Janet *argv) {
+    janet_arity(argc, 1, 2);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    int idx = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) ? janet_getinteger(argv, 1) : -1;
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_false();
+        if (idx >= 0) v->activate_index(idx);
+        else v->activate_selected();
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_scroll_to(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    int idx = janet_getinteger(argv, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_false();
+        v->scroll_to_index(idx);
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_selection(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_nil();
+        int idx = v->selected_index();
+        if (idx < 0) return janet_wrap_nil();
+        auto item = v->selected_item();
+        JanetTable *t = janet_table(2);
+        janet_table_put(t, janet_ckeywordv("index"), janet_wrap_integer(idx));
+        janet_table_put(t, janet_ckeywordv("item"), item ? item->raw.get() : janet_wrap_nil());
+        return janet_wrap_table(t);
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_stats(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_nil();
+        UiListViewStats st = v->stats();
+        JanetTable *t = janet_table(6);
+        janet_table_put(t, janet_ckeywordv("count"), janet_wrap_integer(st.total_count));
+        janet_table_put(t, janet_ckeywordv("window-start"), janet_wrap_integer(st.window_start));
+        janet_table_put(t, janet_ckeywordv("window-end"), janet_wrap_integer(st.window_end));
+        janet_table_put(t, janet_ckeywordv("window-cap"), janet_wrap_integer(st.window_cap));
+        janet_table_put(t, janet_ckeywordv("window-requests"), janet_wrap_integer(st.window_requests));
+        janet_table_put(t, janet_ckeywordv("last-request-size"), janet_wrap_integer(st.last_request_size));
+        return janet_wrap_table(t);
+    });
+}
+
 const JanetReg native_ui_cfuns[] = {
     {"node/create", cfun_native_ui_node_create, "(native/ui/node/create fid kind &opt props owner)"},
     {"node/destroy!", cfun_native_ui_node_destroy, "(native/ui/node/destroy! node)"},
@@ -3042,6 +3203,16 @@ const JanetReg native_ui_cfuns[] = {
     {"frame/node", cfun_native_ui_frame_node, "(native/ui/frame/node fid name)"},
     {"frame/focused-node", cfun_native_ui_frame_focused_node, "(native/ui/frame/focused-node fid)"},
     {"frame/modal-node", cfun_native_ui_frame_modal_node, "(native/ui/frame/modal-node fid)"},
+    {"view/create", cfun_native_ui_view_create, "(native/ui/view/create fid present source-id &opt opts owner)"},
+    {"view/set-source!", cfun_native_ui_view_set_source, "(native/ui/view/set-source! view source-id)"},
+    {"view/set-opts!", cfun_native_ui_view_set_opts, "(native/ui/view/set-opts! view opts)"},
+    {"view/refresh", cfun_native_ui_view_refresh, "(native/ui/view/refresh view)"},
+    {"view/select!", cfun_native_ui_view_select, "(native/ui/view/select! view idx &opt emit?)"},
+    {"view/move!", cfun_native_ui_view_move, "(native/ui/view/move! view delta)"},
+    {"view/activate!", cfun_native_ui_view_activate, "(native/ui/view/activate! view &opt idx)"},
+    {"view/scroll-to", cfun_native_ui_view_scroll_to, "(native/ui/view/scroll-to view idx)"},
+    {"view/selection", cfun_native_ui_view_selection, "(native/ui/view/selection view)"},
+    {"view/stats", cfun_native_ui_view_stats, "(native/ui/view/stats view)"},
     {nullptr, nullptr, nullptr},
 };
 

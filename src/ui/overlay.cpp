@@ -69,16 +69,25 @@ OverlayPanel::OverlayPanel() {
     gtk_box_append(GTK_BOX(header_box_), input_overlay);
     gtk_box_append(GTK_BOX(root_), header_box_);
 
-    scroll_ = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll_), 360);
-    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll_), TRUE);
-
-    list_box_ = gtk_list_box_new();
-    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list_box_), GTK_SELECTION_SINGLE);
-    gtk_widget_add_css_class(list_box_, "lr-overlay-list");
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll_), list_box_);
-    gtk_box_append(GTK_BOX(root_), scroll_);
+    list_view_ = std::make_unique<VirtualListView>();
+    list_view_->set_list_css_class("lr-overlay-list");
+    list_view_->set_max_content_height(360);
+    list_view_->set_propagate_natural_height(true);
+    list_view_->set_focusable(false);
+    list_view_->set_single_click_activate(true);
+    sync_meta_display();
+    list_view_->set_callbacks(
+        [this](int, const std::shared_ptr<UiListItemData> &) {
+            if (mode_ == OverlayMode::None) return;
+            update_counter();
+            fire_highlight();
+        },
+        [this](int, const std::shared_ptr<UiListItemData> &) {
+            if (mode_ == OverlayMode::None) return;
+            activate_selected();
+        });
+    gtk_widget_set_visible(list_view_->widget(), FALSE);
+    gtk_box_append(GTK_BOX(root_), list_view_->widget());
 
     which_grid_ = gtk_flow_box_new();
     gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(which_grid_), GTK_SELECTION_NONE);
@@ -93,11 +102,65 @@ OverlayPanel::OverlayPanel() {
 
     g_signal_connect(entry_, "changed", G_CALLBACK(on_entry_changed), this);
     g_signal_connect(entry_, "activate", G_CALLBACK(on_entry_activate), this);
-    g_signal_connect(list_box_, "row-selected", G_CALLBACK(on_row_selected), this);
-    g_signal_connect(list_box_, "row-activated", G_CALLBACK(on_row_activated), this);
+}
+
+OverlayPanel::~OverlayPanel() {
+    list_view_.reset();
+    if (owned_source_id_ != 0 && JanetVm::instance().is_ready() && JanetVm::instance().is_main_thread()) {
+        Janet arg = jhelp::make_id(owned_source_id_);
+        JanetVm::instance().call_global("ui/source/destroy!", 1, &arg, nullptr);
+    }
+    owned_source_id_ = 0;
+    active_source_id_ = 0;
 }
 
 const char *OverlayPanel::mode_keyword() const { return overlay_mode_name(mode_); }
+
+uint64_t OverlayPanel::ensure_owned_source() {
+    if (owned_source_id_ != 0 || !JanetVm::instance().is_ready()) return owned_source_id_;
+    JanetTable *spec = janet_table(3);
+    janet_table_put(spec, janet_ckeywordv("kind"), janet_ckeywordv("static"));
+    janet_table_put(spec, janet_ckeywordv("items"), janet_wrap_array(janet_array(0)));
+    janet_table_put(spec, janet_ckeywordv("owner"), janet_ckeywordv("global"));
+    Janet arg = janet_wrap_table(spec);
+    Janet out = janet_wrap_nil();
+    if (JanetVm::instance().call_global("ui/source/new", 1, &arg, &out) &&
+        janet_checktype(out, JANET_NUMBER)) {
+        owned_source_id_ = static_cast<uint64_t>(janet_unwrap_number(out));
+    }
+    return owned_source_id_;
+}
+
+void OverlayPanel::sync_meta_display() {
+    if (!list_view_) return;
+    switch (meta_) {
+    case MetaMode::Full: list_view_->set_meta_display(UiListMetaDisplay::Full); break;
+    case MetaMode::Compact: list_view_->set_meta_display(UiListMetaDisplay::Compact); break;
+    case MetaMode::Hidden: list_view_->set_meta_display(UiListMetaDisplay::Hidden); break;
+    }
+}
+
+void OverlayPanel::update_list_visibility() {
+    if (!list_view_) return;
+    if (mode_ == OverlayMode::WhichKey) {
+        gtk_widget_remove_css_class(header_box_, "lr-overlay-header-compact");
+        gtk_widget_set_visible(list_view_->widget(), FALSE);
+        update_counter();
+        return;
+    }
+    if (mode_ == OverlayMode::Password || is_text_prompt_) {
+        gtk_widget_add_css_class(header_box_, "lr-overlay-header-compact");
+        gtk_widget_set_visible(list_view_->widget(), FALSE);
+        update_counter();
+        return;
+    }
+    const bool show_list = (list_view_->total_count() > 0);
+    if (show_list) { gtk_widget_remove_css_class(header_box_, "lr-overlay-header-compact"); } else {
+        gtk_widget_add_css_class(header_box_, "lr-overlay-header-compact");
+    }
+    gtk_widget_set_visible(list_view_->widget(), show_list);
+    update_counter();
+}
 
 void OverlayPanel::open(FrameId owner_frame, Janet opts) {
     owner_frame_ = owner_frame;
@@ -107,13 +170,13 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
     if (auto m = jhelp::opt_string_field(opts, "mode")) mode_str = *m;
     mode_ = overlay_mode_from_name(mode_str);
 
-    // Prompt history lives in history.janet's `:overlay` domain. The `:history`
-    // option is accepted for compatibility but no longer copied into the UI.
-
     std::string prompt = jhelp::opt_string_field(opts, "prompt").value_or("");
     const bool show_side_prompt = ((mode_ == OverlayMode::WhichKey || mode_ == OverlayMode::Prompt) && !prompt.empty());
     gtk_label_set_text(GTK_LABEL(prompt_lbl_), show_side_prompt ? prompt.c_str() : "");
     gtk_widget_set_visible(prompt_lbl_, show_side_prompt);
+
+    Janet ext_source = jhelp::opt_field(opts, "source");
+    const bool has_ext_source = janet_checktype(ext_source, JANET_NUMBER) != 0;
 
     Janet raw_items = jhelp::opt_field(opts, "items");
     const Janet *arr_ptr = nullptr;
@@ -121,7 +184,7 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
     const bool is_empty_or_nil_items = janet_checktype(raw_items, JANET_NIL) ||
         (janet_indexed_view(raw_items, &arr_ptr, &arr_len) && arr_len == 0);
     is_text_prompt_ = (mode_ == OverlayMode::Password) ||
-                       ((mode_ == OverlayMode::Picker || mode_ == OverlayMode::Prompt) &&
+                       (!has_ext_source && (mode_ == OverlayMode::Picker || mode_ == OverlayMode::Prompt) &&
                         !janet_checktype(raw_items, JANET_FUNCTION) && is_empty_or_nil_items);
 
     placeholder_ = jhelp::opt_string_field(opts, "placeholder").value_or("");
@@ -153,13 +216,21 @@ void OverlayPanel::open(FrameId owner_frame, Janet opts) {
 
     const bool is_which_key = (mode_ == OverlayMode::WhichKey);
     gtk_widget_set_visible(entry_, is_which_key ? FALSE : TRUE);
-    if (is_which_key || mode_ == OverlayMode::Password || is_text_prompt_) {
-        gtk_widget_set_visible(scroll_, FALSE);
+    if ((is_which_key || mode_ == OverlayMode::Password || is_text_prompt_) && list_view_) {
+        gtk_widget_set_visible(list_view_->widget(), FALSE);
     }
     gtk_widget_set_visible(which_grid_, is_which_key ? TRUE : FALSE);
     App::instance().set_capture_mode(is_which_key);
 
-    refresh_from_source(mode_ == OverlayMode::Password ? "" : init_query);
+    if (has_ext_source && !is_which_key && mode_ != OverlayMode::Password && list_view_) {
+        active_source_id_ = static_cast<uint64_t>(janet_unwrap_number(ext_source));
+        sync_meta_display();
+        list_view_->set_source(active_source_id_);
+        update_list_visibility();
+    } else {
+        active_source_id_ = 0;
+        refresh_from_source(mode_ == OverlayMode::Password ? "" : init_query);
+    }
     gtk_widget_set_visible(root_, TRUE);
 
     if (!is_which_key) {
@@ -189,24 +260,16 @@ void OverlayPanel::close(bool invoke_callback) {
     on_change_.reset();
     on_highlight_.reset();
     on_select_.reset();
-    items_.clear();
-    selected_idx_ = -1;
+    which_items_.clear();
+    active_source_id_ = 0;
+    if (list_view_) {
+        list_view_->set_source(0);
+        gtk_widget_set_visible(list_view_->widget(), FALSE);
+    }
 
     if (invoke_callback) {
         if (JanetFunction *fn = cb.as_function()) { JanetVm::instance().pcall(fn, 0, nullptr); }
     }
-}
-
-int OverlayPanel::first_selectable_idx() const {
-    size_t max_show = std::min<size_t>(items_.size(), 180);
-    for (size_t i = 0; i < max_show; ++i) { if (!items_[i].group_header) return static_cast<int>(i); }
-    return -1;
-}
-
-int OverlayPanel::last_selectable_idx() const {
-    int max_show = static_cast<int>(std::min<size_t>(items_.size(), 180));
-    for (int i = max_show - 1; i >= 0; --i) { if (!items_[static_cast<size_t>(i)].group_header) return i; }
-    return -1;
 }
 
 void OverlayPanel::set_text_silent(const std::string &text, int cursor) {
@@ -226,24 +289,80 @@ void OverlayPanel::set_query(const std::string &query) {
 }
 
 std::string OverlayPanel::selected_title() const {
-    if (selected_idx_ >= 0 && selected_idx_ < static_cast<int>(items_.size())) {
-        return items_[static_cast<size_t>(selected_idx_)].title;
+    if (mode_ == OverlayMode::WhichKey || !list_view_) return {};
+    if (auto it = const_cast<VirtualListView *>(list_view_.get())->selected_item()) {
+        return it->title;
     }
     return {};
 }
 
+int OverlayPanel::selected_index() const {
+    if (mode_ == OverlayMode::WhichKey || !list_view_) return -1;
+    return list_view_->selected_index();
+}
+
+int OverlayPanel::item_count() const {
+    if (mode_ == OverlayMode::WhichKey) return static_cast<int>(which_items_.size());
+    return list_view_ ? list_view_->total_count() : 0;
+}
+
+void OverlayPanel::rebuild_which_key() {
+    gtk_widget_remove_css_class(header_box_, "lr-overlay-header-compact");
+    if (list_view_) gtk_widget_set_visible(list_view_->widget(), FALSE);
+    while (GtkWidget *child = gtk_widget_get_first_child(which_grid_)) {
+        gtk_flow_box_remove(GTK_FLOW_BOX(which_grid_), child);
+    }
+    for (const auto &it : which_items_) {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+        bool is_group = it.group || (!it.title.empty() && it.title[0] == '+');
+        GtkWidget *key_lbl = gtk_label_new(it.hint.empty() ? it.id.c_str() : it.hint.c_str());
+        gtk_widget_add_css_class(key_lbl, is_group ? "lr-wk-prefix-key" : "lr-wk-key");
+        GtkWidget *desc_lbl = gtk_label_new(it.title.c_str());
+        gtk_widget_add_css_class(desc_lbl, is_group ? "lr-wk-group" : "lr-wk-desc");
+        gtk_label_set_ellipsize(GTK_LABEL(desc_lbl), PANGO_ELLIPSIZE_END);
+        gtk_box_append(GTK_BOX(row), key_lbl);
+        gtk_box_append(GTK_BOX(row), desc_lbl);
+        gtk_flow_box_insert(GTK_FLOW_BOX(which_grid_), row, -1);
+    }
+    update_counter();
+}
+
 void OverlayPanel::set_items(Janet items_val, const std::string &counter_override) {
     counter_override_ = counter_override;
-    items_.clear();
-    const Janet *arr = nullptr;
-    int32_t len = 0;
-    if (janet_indexed_view(items_val, &arr, &len)) {
-        items_.reserve(static_cast<size_t>(len));
-        for (int32_t i = 0; i < len; ++i) { items_.push_back(parse_overlay_item(arr[i])); }
+    if (mode_ == OverlayMode::WhichKey) {
+        which_items_.clear();
+        const Janet *arr = nullptr;
+        int32_t len = 0;
+        if (janet_indexed_view(items_val, &arr, &len)) {
+            which_items_.reserve(static_cast<size_t>(len));
+            for (int32_t i = 0; i < len; ++i) { which_items_.push_back(parse_overlay_item(arr[i])); }
+        }
+        rebuild_which_key();
+        return;
     }
-    selected_idx_ = first_selectable_idx();
-    rebuild_rows();
-    if (mode_ != OverlayMode::WhichKey && entry_ && gtk_widget_get_visible(entry_)) {
+
+    uint64_t sid = ensure_owned_source();
+    if (sid != 0 && JanetVm::instance().is_ready()) {
+        JanetTable *patch = janet_table(1);
+        janet_table_put(patch, janet_ckeywordv("items"),
+                        janet_checktype(items_val, JANET_NIL) ? janet_wrap_array(janet_array(0)) : items_val);
+        Janet argv[2] = {jhelp::make_id(sid), janet_wrap_table(patch)};
+        Janet out = janet_wrap_nil();
+        JanetVm::instance().call_global("ui/source/set!", 2, argv, &out);
+    }
+
+    if (list_view_) {
+        sync_meta_display();
+        active_source_id_ = sid;
+        if (list_view_->source_id() != sid) {
+            list_view_->set_source(sid);
+        } else {
+            list_view_->refresh();
+        }
+    }
+    update_list_visibility();
+
+    if (entry_ && gtk_widget_get_visible(entry_)) {
         if (!gtk_widget_has_focus(entry_)) { gtk_widget_grab_focus(entry_); }
         if (mode_ != OverlayMode::Eval) {
             gtk_editable_set_position(GTK_EDITABLE(entry_), -1);
@@ -265,25 +384,28 @@ std::string OverlayPanel::current_eval_token(int *out_start_byte, int *out_curso
 }
 
 void OverlayPanel::refresh_from_source(const std::string &query) {
+    if (active_source_id_ != 0 && active_source_id_ != owned_source_id_ && list_view_) {
+        list_view_->refresh();
+        update_list_visibility();
+        return;
+    }
     Janet src = items_source_.get();
     if (janet_checktype(src, JANET_FUNCTION)) {
         std::string arg_str = query;
         if (mode_ == OverlayMode::Eval) {
             arg_str = current_eval_token();
             if (arg_str.empty()) {
-                items_.clear();
-                selected_idx_ = -1;
-                rebuild_rows();
+                set_items(janet_wrap_nil(), counter_override_);
                 return;
             }
         }
         Janet out = janet_wrap_nil();
         Janet arg = jhelp::make_str(arg_str);
         if (JanetVm::instance().pcall(janet_unwrap_function(src), 1, &arg, &out)) { set_items(out, counter_override_); }
-    } else if (!janet_checktype(src, JANET_NIL)) { set_items(src, counter_override_); } else {
-        items_.clear();
-        selected_idx_ = -1;
-        rebuild_rows();
+    } else if (!janet_checktype(src, JANET_NIL)) {
+        set_items(src, counter_override_);
+    } else {
+        set_items(janet_wrap_nil(), counter_override_);
     }
 }
 
@@ -298,187 +420,46 @@ void OverlayPanel::update_counter() {
         gtk_label_set_text(GTK_LABEL(counter_lbl_), counter_override_.c_str());
         return;
     }
-    int total_sel = 0;
     int cur_sel = 0;
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-        if (!items_[static_cast<size_t>(i)].group_header) {
-            ++total_sel;
-            if (i == selected_idx_) cur_sel = total_sel;
-        }
-    }
-    if (total_sel == 0) { gtk_label_set_text(GTK_LABEL(counter_lbl_), "[0/0]"); } else {
+    int total_sel = 0;
+    if (list_view_) list_view_->selectable_counts(&cur_sel, &total_sel);
+    if (total_sel == 0) {
+        gtk_label_set_text(GTK_LABEL(counter_lbl_), "[0/0]");
+    } else {
         std::string s = "[" + std::to_string(std::max(1, cur_sel)) + "/" + std::to_string(total_sel) + "]";
         gtk_label_set_text(GTK_LABEL(counter_lbl_), s.c_str());
     }
 }
 
-void OverlayPanel::rebuild_rows() {
-    if (mode_ == OverlayMode::WhichKey) {
-        gtk_widget_remove_css_class(header_box_, "lr-overlay-header-compact");
-        while (GtkWidget *child = gtk_widget_get_first_child(which_grid_)) {
-            gtk_flow_box_remove(GTK_FLOW_BOX(which_grid_), child);
-        }
-        for (const auto &it : items_) {
-            GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-            bool is_group = it.group || (!it.title.empty() && it.title[0] == '+');
-            GtkWidget *key_lbl = gtk_label_new(it.hint.empty() ? it.id.c_str() : it.hint.c_str());
-            gtk_widget_add_css_class(key_lbl, is_group ? "lr-wk-prefix-key" : "lr-wk-key");
-            GtkWidget *desc_lbl = gtk_label_new(it.title.c_str());
-            gtk_widget_add_css_class(desc_lbl, is_group ? "lr-wk-group" : "lr-wk-desc");
-            gtk_label_set_ellipsize(GTK_LABEL(desc_lbl), PANGO_ELLIPSIZE_END);
-            gtk_box_append(GTK_BOX(row), key_lbl);
-            gtk_box_append(GTK_BOX(row), desc_lbl);
-            gtk_flow_box_insert(GTK_FLOW_BOX(which_grid_), row, -1);
-        }
-        update_counter();
-        return;
-    }
-
-    if (mode_ == OverlayMode::Password || is_text_prompt_) {
-        gtk_widget_add_css_class(header_box_, "lr-overlay-header-compact");
-        gtk_widget_set_visible(scroll_, FALSE);
-        update_counter();
-        return;
-    }
-
-    while (GtkWidget *child = gtk_widget_get_first_child(list_box_)) {
-        gtk_list_box_remove(GTK_LIST_BOX(list_box_), child);
-    }
-
-    size_t max_show = std::min<size_t>(items_.size(), 180);
-    for (size_t i = 0; i < max_show; ++i) {
-        const auto &it = items_[i];
-        if (it.group_header) {
-            GtkWidget *hdr = gtk_label_new(it.title.c_str());
-            gtk_label_set_xalign(GTK_LABEL(hdr), 0.0f);
-            gtk_widget_add_css_class(hdr, "lr-overlay-group");
-            GtkWidget *row_wrap = gtk_list_box_row_new();
-            gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row_wrap), FALSE);
-            gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row_wrap), FALSE);
-            gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row_wrap), hdr);
-            gtk_list_box_append(GTK_LIST_BOX(list_box_), row_wrap);
-            continue;
-        }
-
-        GtkWidget *row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
-        GtkWidget *left = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
-        gtk_widget_set_hexpand(left, TRUE);
-
-        GtkWidget *title = gtk_label_new(it.title.c_str());
-        gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
-        gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
-        gtk_widget_add_css_class(title, "lr-overlay-item-title");
-        gtk_box_append(GTK_BOX(left), title);
-
-        if (meta_ == MetaMode::Full && !it.sub.empty()) {
-            GtkWidget *sub = gtk_label_new(it.sub.c_str());
-            gtk_label_set_xalign(GTK_LABEL(sub), 0.0f);
-            gtk_label_set_ellipsize(GTK_LABEL(sub), PANGO_ELLIPSIZE_END);
-            gtk_widget_add_css_class(sub, "lr-overlay-item-sub");
-            gtk_box_append(GTK_BOX(left), sub);
-        }
-
-        gtk_box_append(GTK_BOX(row_box), left);
-
-        if (meta_ != MetaMode::Hidden && !it.hint.empty()) {
-            GtkWidget *hint = gtk_label_new(it.hint.c_str());
-            gtk_widget_set_valign(hint, GTK_ALIGN_CENTER);
-            gtk_label_set_ellipsize(GTK_LABEL(hint), PANGO_ELLIPSIZE_END);
-            gtk_widget_add_css_class(hint, "lr-overlay-item-hint");
-            gtk_box_append(GTK_BOX(row_box), hint);
-        }
-
-        gtk_list_box_append(GTK_LIST_BOX(list_box_), row_box);
-    }
-
-    bool show_list = (max_show > 0);
-    if (show_list) { gtk_widget_remove_css_class(header_box_, "lr-overlay-header-compact"); } else {
-        gtk_widget_add_css_class(header_box_, "lr-overlay-header-compact");
-    }
-    gtk_widget_set_visible(scroll_, show_list);
-    if (show_list && selected_idx_ >= 0 && selected_idx_ < static_cast<int>(max_show)) {
-        if (GtkListBoxRow *r = gtk_list_box_get_row_at_index(GTK_LIST_BOX(list_box_), selected_idx_)) {
-            gtk_list_box_select_row(GTK_LIST_BOX(list_box_), r);
-        }
-    }
-    update_counter();
-}
-
 void OverlayPanel::fire_highlight() {
-    if (selected_idx_ < 0 || selected_idx_ >= static_cast<int>(items_.size())) return;
-    if (items_[static_cast<size_t>(selected_idx_)].group_header) return;
+    if (!list_view_) return;
+    auto it = list_view_->selected_item();
+    if (!it || it->group_header) return;
     if (JanetFunction *fn = on_highlight_.as_function()) {
-        Janet arg = items_[static_cast<size_t>(selected_idx_)].raw.get();
+        Janet arg = it->raw.get();
         JanetVm::instance().pcall(fn, 1, &arg);
     }
 }
 
-void OverlayPanel::ensure_selected_visible() {
-    if (!scroll_ || !list_box_ || selected_idx_ < 0) return;
-    GtkListBoxRow *row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(list_box_), selected_idx_);
-    if (!row) return;
-    GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_));
-    if (!vadj) return;
-    graphene_rect_t b{};
-    if (!gtk_widget_compute_bounds(GTK_WIDGET(row), list_box_, &b)) return;
-    ensure_adjustment_visible(vadj, b.origin.y, b.size.height);
-}
-
 void OverlayPanel::move_selection(int delta) {
-    int max_show = static_cast<int>(std::min<size_t>(items_.size(), 180));
-    if (max_show <= 0 || delta == 0) return;
-
-    int first = first_selectable_idx();
-    int last = last_selectable_idx();
-    if (first < 0 || last < 0) return;
-
-    int step = (delta > 0) ? 1 : -1;
-    int pos = selected_idx_ < 0 ? first : selected_idx_;
-    bool wrap = (std::abs(delta) == 1);
-
-    int remaining = std::abs(delta);
-    while (remaining > 0) {
-        int probe = pos + step;
-        while (probe >= 0 && probe < max_show && items_[static_cast<size_t>(probe)].group_header) { probe += step; }
-        if (probe < 0 || probe >= max_show) {
-            if (wrap && remaining == std::abs(delta)) { pos = (step > 0) ? first : last; }
-            break;
-        }
-        pos = probe;
-        --remaining;
-    }
-
-    selected_idx_ = pos;
-    if (GtkListBoxRow *r = gtk_list_box_get_row_at_index(GTK_LIST_BOX(list_box_), selected_idx_)) {
-        gtk_list_box_select_row(GTK_LIST_BOX(list_box_), r);
-    }
+    if (!list_view_ || delta == 0 || list_view_->total_count() <= 0) return;
+    list_view_->move_selection(delta);
     if (entry_ && !gtk_widget_has_focus(entry_)) { gtk_widget_grab_focus(entry_); }
-    ensure_selected_visible();
-    update_counter();
-    fire_highlight();
 }
 
 void OverlayPanel::scroll_list_by(double dy) {
-    if (!scroll_ || !gtk_widget_get_visible(scroll_)) return;
-    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_))) {
-        scroll_adjustment_by(vadj, dy);
-    }
+    if (list_view_) list_view_->scroll_by(dy);
 }
 
 double OverlayPanel::list_scroll_value() const {
-    if (!scroll_) return 0.0;
-    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_))) {
-        return gtk_adjustment_get_value(vadj);
-    }
-    return 0.0;
+    return list_view_ ? list_view_->scroll_value() : 0.0;
 }
 
 bool OverlayPanel::accept_eval_completion() {
-    if (mode_ != OverlayMode::Eval || !entry_ ||
-        selected_idx_ < 0 || selected_idx_ >= static_cast<int>(items_.size())) { return false; }
-    const auto &it = items_[static_cast<size_t>(selected_idx_)];
-    if (it.group_header) return false;
-    const std::string sym = !it.id.empty() ? it.id : it.title;
+    if (mode_ != OverlayMode::Eval || !entry_ || !list_view_) return false;
+    auto it = list_view_->selected_item();
+    if (!it || it->group_header) return false;
+    const std::string sym = !it->id.empty() ? it->id : it->title;
     if (sym.empty()) return false;
 
     std::string s = editor_.text();
@@ -489,21 +470,19 @@ bool OverlayPanel::accept_eval_completion() {
     int new_char_pos = start_char + static_cast<int>(g_utf8_strlen(sym.c_str(), -1));
     set_text_silent(next, new_char_pos);
 
-    items_.clear();
-    selected_idx_ = -1;
-    rebuild_rows();
+    set_items(janet_wrap_nil(), counter_override_);
     return true;
 }
 
 void OverlayPanel::activate_selected() {
     if (mode_ == OverlayMode::None) return;
     Janet payload = janet_wrap_nil();
+    std::shared_ptr<UiListItemData> sel_item = list_view_ ? list_view_->selected_item() : nullptr;
     if (mode_ == OverlayMode::Eval || mode_ == OverlayMode::Password || is_text_prompt_) {
         const char *txt = gtk_editable_get_text(GTK_EDITABLE(entry_));
         payload = jhelp::make_str(txt ? txt : "");
-    } else if (selected_idx_ >= 0 && selected_idx_ < static_cast<int>(items_.size()) &&
-               !items_[static_cast<size_t>(selected_idx_)].group_header) {
-        payload = items_[static_cast<size_t>(selected_idx_)].raw.get();
+    } else if (sel_item && !sel_item->group_header) {
+        payload = sel_item->raw.get();
     } else {
         const char *txt = gtk_editable_get_text(GTK_EDITABLE(entry_));
         payload = jhelp::make_str(txt ? txt : "");
@@ -543,13 +522,13 @@ void OverlayPanel::cycle_meta() {
     case MetaMode::Compact: meta_ = MetaMode::Hidden; break;
     case MetaMode::Hidden: meta_ = MetaMode::Full; break;
     }
-    rebuild_rows();
+    sync_meta_display();
 }
 
 void OverlayPanel::set_meta_mode(MetaMode mode) {
     if (meta_ != mode) {
         meta_ = mode;
-        if (mode_ != OverlayMode::None) rebuild_rows();
+        if (mode_ != OverlayMode::None) sync_meta_display();
     }
 }
 
@@ -590,34 +569,14 @@ void OverlayPanel::on_entry_changed(GtkEditable *editable, gpointer user_data) {
         Janet arg = jhelp::make_str(q);
         JanetVm::instance().pcall(fn, 1, &arg);
     }
-    if (self->items_source_.is_function()) { self->refresh_from_source(q); }
+    if (self->items_source_.is_function() ||
+        (self->active_source_id_ != 0 && self->active_source_id_ != self->owned_source_id_)) {
+        self->refresh_from_source(q);
+    }
 }
 
 void OverlayPanel::on_entry_activate(GtkEntry * /*entry*/, gpointer user_data) {
     static_cast<OverlayPanel *>(user_data)->activate_selected();
-}
-
-void OverlayPanel::on_row_selected(GtkListBox * /*box*/, GtkListBoxRow *row, gpointer user_data) {
-    auto *self = static_cast<OverlayPanel *>(user_data);
-    if (!row || self->mode_ == OverlayMode::None) return;
-    int idx = gtk_list_box_row_get_index(row);
-    if (idx < 0 || idx >= static_cast<int>(self->items_.size())) return;
-    if (self->items_[static_cast<size_t>(idx)].group_header) return;
-    if (self->selected_idx_ != idx) {
-        self->selected_idx_ = idx;
-        self->update_counter();
-        self->fire_highlight();
-    }
-}
-
-void OverlayPanel::on_row_activated(GtkListBox * /*box*/, GtkListBoxRow *row, gpointer user_data) {
-    auto *self = static_cast<OverlayPanel *>(user_data);
-    if (!row) return;
-    int idx = gtk_list_box_row_get_index(row);
-    if (idx >= 0 && idx < static_cast<int>(self->items_.size()) &&
-        self->items_[static_cast<size_t>(idx)].group_header) { return; }
-    self->selected_idx_ = idx;
-    self->activate_selected();
 }
 
 } // namespace lr

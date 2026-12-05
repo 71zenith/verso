@@ -1,10 +1,12 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "janet/vm.hpp"
 
 #include <gtk/gtk.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -56,6 +58,7 @@ enum UiEventBit : uint32_t {
     UI_EV_CHANGE       = 1u << 8,
     UI_EV_ACTIVATE     = 1u << 9,
     UI_EV_CONTEXT_MENU = 1u << 10,
+    UI_EV_SELECT       = 1u << 11,
 };
 
 std::optional<UiEventBit> ui_event_bit_from_name(std::string_view name);
@@ -78,6 +81,8 @@ struct UiEvent {
     uint32_t modifiers = 0;
     std::string text;
     NodeId item_id = 0;
+    int index = -1;
+    std::shared_ptr<JanetRoot> item_payload;
 };
 
 struct UiRect {

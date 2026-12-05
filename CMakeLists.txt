@@ -80,6 +80,7 @@ add_library(verso_core STATIC
   src/ui/repl_view.cpp
   src/ui/pane.cpp
   src/ui/node.cpp
+  src/ui/virtual_list.cpp
   src/ui/frame.cpp
   src/ui/overlay.cpp
   src/ui/popover.cpp

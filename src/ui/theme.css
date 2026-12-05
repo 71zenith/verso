@@ -101,3 +101,7 @@ paned > separator { background-color: var(--base02); min-width: 1px; min-height:
 .lr-ui-flow-btn:hover { background-color: var(--base02); border-color: var(--base03); color: var(--base06); }
 .lr-ui-flow-btn-selected { background-color: var(--base02); background-image: none; border: 1px solid var(--base03); border-left: 2px solid var(--base06); box-shadow: none; color: var(--base06); font-family: var(--font-sans); font-size: var(--fs-meta); padding: var(--sp-5) var(--sp-8); min-height: 26px; }
 .lr-ui-modal-status { font-family: var(--font-mono); font-size: var(--fs-hint); color: var(--base04); }
+.lr-vlist { background-color: var(--base01); color: var(--base05); }
+.lr-vlist row { background-color: var(--base01); padding: var(--sp-5) var(--sp-10); margin-bottom: var(--sp-1); border-left: 2px solid transparent; }
+.lr-vlist row:hover, .lr-vlist row:selected { background-color: var(--base02); border-left: 2px solid var(--base06); }
+.lr-vlist-badge { background-color: var(--base02); color: var(--base04); font-family: var(--font-mono); font-size: var(--fs-hint); padding: 1px var(--sp-5); border: 1px solid var(--base03); }
