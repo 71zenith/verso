@@ -183,10 +183,10 @@
 (defn- effective-props [fid comp-name raw-props]
   (let [entry (when comp-name (resolve-component-entry comp-name))
         defaults (if entry (or (get-in entry [:spec :props]) @{}) @{})
-        base (merge defaults (or raw-props @{}))]
+        rp (or raw-props @{})]
     (if (or (= comp-name :modeline) (= comp-name :statusline))
-      (merge (modeline-live-data fid) base)
-      base)))
+      (merge defaults (modeline-live-data fid) rp)
+      (merge defaults rp))))
 
 (defn- entry-key [entry region idx]
   (if-let [k (get entry :key)]
@@ -553,7 +553,7 @@
     @{:left (string explicit)
       :center (or (get props :center) "")
       :right (or (get props :right) "")
-      :markup (true? (get props :markup false))
+      :markup (true? (get props :text-markup false))
       :visible (not (false? (get props :visible true)))}
     @{:left (string (or (get props :left) ""))
       :center (string (or (get props :center) ""))
