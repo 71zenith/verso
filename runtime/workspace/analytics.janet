@@ -29,7 +29,10 @@
        last_read_ts INTEGER DEFAULT 0
      );"])
 
-(defn analytics/day-key [&opt unix-ts] (def d (os/date (or unix-ts (os/time)) true))
+(defn analytics/day-key
+  "Format UNIX-TS (default now) as UTC `YYYY-MM-DD` date key for dwell aggregation."
+  [&opt unix-ts]
+  (def d (os/date (or unix-ts (os/time)) true))
   (string/format "%04d-%02d-%02d" (get d :year 1970) (+ 1 (get d :month 0)) (+ 1 (get d :month-day 0))))
 
 (defn analytics/filter-dwell
@@ -55,17 +58,24 @@
          last_read_ts=excluded.last_read_ts;"
       @[doc-hash (or title "") (or total-pages 0) dur (or page 1) (+ ts dur)])) dur)
 
-(defn analytics/global-sec-per-page []
+(defn analytics/global-sec-per-page
+  "Compute global average seconds per page across recorded reading history, falling back to `:analytics/default-pages-per-min`."
+  []
   (def rows (db/sql/query "SELECT COALESCE(SUM(total_sec), 0) AS s, COALESCE(SUM(filtered_pages), 0) AS p FROM book_stats;"))
   (def r (if (> (length rows) 0) (rows 0) @{})) (def total-sec (get r :s 0)) (def pages (get r :p 0))
   (if (> pages 0) (/ total-sec pages) (/ 60.0 (max 0.1 (or (get-opt :analytics/default-pages-per-min) 1.0)))))
 
-(defn analytics/format-eta [total-sec] (cond (<= total-sec 0) "" (< total-sec 60) "<1m"
+(defn analytics/format-eta
+  "Format TOTAL-SEC remaining reading time as compact `<1m`, `Nm`, or `Nh MMm` string."
+  [total-sec]
+  (cond (<= total-sec 0) "" (< total-sec 60) "<1m"
     (< total-sec 3600) (string/format "%dm" (math/round (/ total-sec 60)))
     true (let [hrs (math/floor (/ total-sec 3600)) mins (math/round (/ (mod total-sec 3600) 60))]
            (string/format "%dh %02dm" hrs mins))))
 
-(defn analytics/book-eta [doc-hash cur-page total-pages]
+(defn analytics/book-eta
+  "Estimate remaining reading time string for DOC-HASH given CUR-PAGE and TOTAL-PAGES."
+  [doc-hash cur-page total-pages]
   (if (or (nil? total-pages) (<= total-pages 0) (<= total-pages cur-page)) ""
     (let [rem-pages (- total-pages cur-page) spp (if (and doc-hash (not (empty? doc-hash)))
             (let [rows (db/sql/query "SELECT total_sec, filtered_pages FROM book_stats WHERE doc_hash = ?1;"
@@ -74,7 +84,10 @@
                 (analytics/global-sec-per-page))) (analytics/global-sec-per-page))]
       (analytics/format-eta (* rem-pages spp)))))
 
-(defn analytics/flush-active [] (when-let [s analytics/active-session] (def now (os/time))
+(defn analytics/flush-active
+  "Record accumulated dwell time for the currently tracked document page and advance its start timestamp."
+  []
+  (when-let [s analytics/active-session] (def now (os/time))
     (def raw (- now (s :ts-start)))
     (analytics/record-dwell (s :doc-hash) (s :page) raw (s :title) (s :total-pages) (s :ts-start))
     (put s :ts-start now)))
@@ -92,7 +105,10 @@
       (var cur-ts (cond (get day-set today) check-ts (get day-set yest) (- check-ts 86400) nil)) (when cur-ts
         (while (get day-set (analytics/day-key cur-ts)) (+= streak 1) (-= cur-ts 86400))) streak)))
 
-(defn analytics/draw [&opt bid] (def target (or bid analytics/buf-id))
+(defn analytics/draw
+  "Render Base16 KPI cards, 18-week heatmap, and time/dwell charts onto canvas BID."
+  [&opt bid]
+  (def target (or bid analytics/buf-id))
   (when (and target (= (buf/state/type target) :canvas)) (def pal (theme/palette))
     (def sans (or (get-opt :ui/typography/font-sans) "Inter, IBM Plex Sans, sans-serif"))
     (def mono (or (get-opt :ui/typography/font-mono) "Helix Mono, IBM Plex Mono, monospace"))
@@ -166,7 +182,10 @@
 
     (canvas/render/draw target ops)))
 
-(defn analytics/buffer-id [] (unless (util/buf-alive? analytics/buf-id)
+(defn analytics/buffer-id
+  "Return the `*Analytics*` canvas buffer id, creating it if needed."
+  []
+  (unless (util/buf-alive? analytics/buf-id)
     (set analytics/buf-id (buf/lifecycle/create :canvas {:title "*Analytics*" :internal true})))
   analytics/buf-id)
 

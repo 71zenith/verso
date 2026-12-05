@@ -5,7 +5,10 @@
 (import core/config :prefix "")
 (defn- active-doc-buf [] (when-let [fid (frame/window/current) pid (frame/focus/pane fid)
 bid (pane/buffer/get pid)] (when (= (buf/state/type bid) :document) bid)))
-(defn magnifier/sync-opts [] (def pal (theme/palette))
+(defn magnifier/sync-opts
+  "Sync document magnifier lens radius, zoom, and border style options to the active renderer."
+  []
+  (def pal (theme/palette))
 (def r (max 48 (min 320 (or (get-opt :magnifier/radius) 120))))
 (def z (max 1.25 (min 6.0 (or (get-opt :magnifier/zoom) 2.5))))
 (def bw (max 1.0 (min 6.0 (or (get-opt :magnifier/border-width) 2.0))))
@@ -30,7 +33,9 @@ bid (pane/buffer/get pid)] (when (= (buf/state/type bid) :document) bid)))
 (defcmd magnifier/radius-down "Decrease magnifier lens radius" []
 (def cur (or (get-opt :magnifier/radius) 120)) (def nxt (max 60 (- cur 20)))
 (set-opt :magnifier/radius nxt) (magnifier/sync-opts))
-(defmode :magnifier-mode {:keymap @{"+" "magnifier/zoom-in" "=" "magnifier/zoom-in"
+(defmode :magnifier-mode
+  {:doc "Transient circular magnifier lens minor mode over a document pane."
+   :keymap @{"+" "magnifier/zoom-in" "=" "magnifier/zoom-in"
 "-" "magnifier/zoom-out" "_" "magnifier/zoom-out" "]" "magnifier/radius-up"
 "[" "magnifier/radius-down" "m" "magnifier/disable" "ESC" "magnifier/disable"
 "C-g" "magnifier/disable"} :priority 400 :modeline "MAG"})

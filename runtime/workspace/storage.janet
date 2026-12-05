@@ -71,7 +71,9 @@
     "CREATE VIRTUAL TABLE IF NOT EXISTS library_fts USING fts5(title, author, tags, path);"]
   storage/migrate-legacy)
 
-(defn storage/doc-hash [buf-id]
+(defn storage/doc-hash
+  "Compute and cache the canonical document hash string for open document buffer BUF-ID."
+  [buf-id]
   (or (get storage/doc-hashes buf-id)
       (when-let [info (doc/state/info buf-id)
                  path (info :path)
@@ -79,7 +81,9 @@
         (put storage/doc-hashes buf-id h)
         h)))
 
-(defn storage/upsert-library-book [path title &opt author series tags thumb-path total-pages]
+(defn storage/upsert-library-book
+  "Insert or update metadata for PATH in `library_books` and refresh `library_fts` if indexed fields changed."
+  [path title &opt author series tags thumb-path total-pages]
   (when (and path (not (empty? path)))
     (def now (os/time))
     (def old (db/sql/query "SELECT title, author, tags FROM library_books WHERE path = ?1;" @[path]))
@@ -117,7 +121,9 @@
         "INSERT INTO library_fts(title, author, tags, path) VALUES(?1, ?2, ?3, ?4);"
         @[eff-title eff-author eff-tags path]))))
 
-(defn storage/save-session [buf-id]
+(defn storage/save-session
+  "Persist page, scroll offset, zoom, recolor, and recent-document history for buffer BUF-ID."
+  [buf-id]
   (when-let [info (doc/state/info buf-id)
              h (storage/doc-hash buf-id)]
     (unless (info :needs-password)
@@ -143,7 +149,9 @@
                      :total_pages (info :pages)})
       (storage/upsert-library-book (info :path) (or (info :title) (info :path)) "" "" "" "" (info :pages)))))
 
-(defn storage/restore-session [buf-id]
+(defn storage/restore-session
+  "Restore saved zoom, recolor, and page position for document buffer BUF-ID; return true if restored."
+  [buf-id]
   (if-let [h (storage/doc-hash buf-id)]
     (let [rows (db/sql/query
                  "SELECT page, y_offset, zoom, scroll_mode, recolor FROM sessions WHERE doc_hash = ?1;"
@@ -161,7 +169,9 @@
         false))
     false))
 
-(defn storage/list-recent-docs [&opt limit]
+(defn storage/list-recent-docs
+  "Return up to LIMIT most recently opened documents (default 60) from `:recent` history."
+  [&opt limit]
   # Same row shape as the old documents/sessions/library_books join, now
   # served from the shared :recent history domain.
   (def rows (history/list :recent))
@@ -181,7 +191,9 @@
     (-- i))
   out)
 
-(defn storage/add-bookmark [buf-id title &opt note]
+(defn storage/add-bookmark
+  "Save a persistent bookmark with TITLE and optional NOTE at the current page of BUF-ID."
+  [buf-id title &opt note]
   (when-let [info (doc/state/info buf-id)
              h (storage/doc-hash buf-id)]
     (db/sql/exec
@@ -189,12 +201,16 @@
       @[h (info :page) title (or note "") (os/time)])
     (info :page)))
 
-(defn storage/list-bookmarks [buf-id]
+(defn storage/list-bookmarks
+  "List saved bookmarks for document buffer BUF-ID ordered by page ascending."
+  [buf-id]
   (if-let [h (storage/doc-hash buf-id)]
     (db/sql/query "SELECT id, page, title, note FROM bookmarks WHERE doc_hash = ?1 ORDER BY page ASC, id DESC;" @[h])
     @[]))
 
-(defn storage/list-all-bookmarks [&opt limit]
+(defn storage/list-all-bookmarks
+  "List up to LIMIT recent bookmarks across all documents joined with document path and title."
+  [&opt limit]
   (db/sql/query
     "SELECT b.id, b.doc_hash, b.page, b.title, b.note, d.path, COALESCE(d.title, d.path) AS doc_title
      FROM bookmarks b
@@ -203,17 +219,23 @@
      LIMIT ?1;"
     @[(or limit 100)]))
 
-(defn storage/ring/record [buf-id page text]
+(defn storage/ring/record
+  "Append non-empty copied TEXT (with BUF-ID and PAGE context) to the persistent clipboard ring table."
+  [buf-id page text]
   (when (and text (not (empty? text)))
     (def h (if buf-id (or (storage/doc-hash buf-id) "") ""))
     (db/sql/exec
       "INSERT INTO clipboard_ring(doc_hash, page, text, created_at) VALUES(?1, ?2, ?3, ?4);"
       @[h (or page 0) text (os/time)])))
 
-(defn storage/ring/list []
+(defn storage/ring/list
+  "Return the 100 most recent entries from `clipboard_ring`."
+  []
   (db/sql/query "SELECT id, doc_hash, page, text, created_at FROM clipboard_ring ORDER BY id DESC LIMIT 100;"))
 
-(defn storage/reload-buffer [buf-id &opt cb]
+(defn storage/reload-buffer
+  "Asynchronously reload document buffer BUF-ID from disk and invoke optional CB `(ok err)`."
+  [buf-id &opt cb]
   (when (and (util/buf-alive? buf-id) (= (buf/state/type buf-id) :document))
     (doc/lifecycle/reload buf-id
       (fn [ok err]

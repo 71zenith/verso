@@ -71,11 +71,15 @@
 (repl/set-env (curenv))
 
 # IPC Handlers invoked by C++ daemon socket
-(defn ipc/set-activation-token [tok]
+(defn ipc/set-activation-token
+  "Forward an XDG desktop activation token TOK to the UI host before raising/opening a frame."
+  [tok]
   (when (and tok (not (empty? tok)))
     (ipc/activation/token-set tok)))
 
-(defn ipc/open-files [paths &opt tok]
+(defn ipc/open-files
+  "IPC handler: open each filesystem path in PATHS using `open/resolve` and optional activation token TOK."
+  [paths &opt tok]
   (ipc/set-activation-token tok)
   (each p paths
     # CLI/IPC paths arrive untyped: let the registered `open/resolve`
@@ -89,7 +93,9 @@
     (ui/refresh-chrome fid)
     fid))
 
-(defn ipc/open-default [&opt tok]
+(defn ipc/open-default
+  "IPC handler: focus existing frame or open the startup buffer (`:welcome`, `:library`, or `:session`) on first launch."
+  [&opt tok]
   (ipc/set-activation-token tok)
   (if-let [fid (frame/window/current)]
     (do

@@ -16,6 +16,7 @@
 
 namespace lr {
 
+/// Named layout regions supported by each Frame (top/bottom chrome, sidebars, center panes, floating overlay).
 enum class UiRegion {
     None,
     Top,
@@ -29,6 +30,7 @@ enum class UiRegion {
 std::optional<UiRegion> ui_region_from_name(std::string_view name);
 const char *ui_region_name(UiRegion r);
 
+/// Widget backing kind for retained UiNode handles (:native wraps an existing GtkWidget).
 enum class UiNodeKind {
     Native,
     Box,
@@ -256,6 +258,8 @@ struct UiNode {
 void detach_widget_from_gtk_parent(GtkWidget *w);
 void apply_pointer_events(GtkWidget *w, bool allow);
 
+/// Main-thread singleton owning retained GtkWidget node handles, region attachment,
+/// property bags, event watches, and layout coalescing across all Frames.
 class UiNodeRegistry {
 public:
     static UiNodeRegistry &instance();

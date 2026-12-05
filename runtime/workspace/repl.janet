@@ -20,13 +20,23 @@
 # stores history any more — history.janet owns that state.
 (def repl/history/text-cfun repl/history/text)
 (def repl/history/clear-cfun repl/history/clear)
-(defn repl/status [] @{:exit repl/last-exit})
-(defn repl/set-env [env] (set repl/root-env env))
-(defn repl/load-history [&opt limit]
+(defn repl/status
+  "Return the exit status table `@{:exit n}` from the last REPL command evaluation."
+  []
+  @{:exit repl/last-exit})
+(defn repl/set-env
+  "Set the root Janet environment table used for REPL evaluation and symbol completion."
+  [env]
+  (set repl/root-env env))
+(defn repl/load-history
+  "Load up to LIMIT recent REPL input strings from persistent history."
+  [&opt limit]
   (def lim (max 1 (or limit 500)))
   (map |(get $ :item_key) (history/recent :repl lim)))
 
-(defn repl/record-command [cmd]
+(defn repl/record-command
+  "Persist non-empty CMD to `:repl` history (deduplicated against last entry) and advance cursor."
+  [cmd]
   (def c (string/trim (string (or cmd ""))))
   (unless (empty? c)
     (def last-cmd (get (first (history/recent :repl 1)) :item_key))
@@ -51,7 +61,9 @@
   (def st (if (nil? fid) (repl/cursor/state) (repl/cursor/state fid)))
   (string (or (get st :text) "")))
 
-(defn repl/history/move-impl [delta &opt fid]
+(defn repl/history/move-impl
+  "Step REPL entry history backward/forward by DELTA entries while preserving the active draft."
+  [delta &opt fid]
   (def n (min 1000 (if (< delta 0) (- delta) delta)))
   (def total (length (history/list :repl)))
   # The first step back saves the in-flight draft; C++ no longer keeps one.
@@ -65,19 +77,25 @@
         (when-let [draft (history/draft :repl)] (repl/entry-text-set draft fid)))))
   true)
 
-(defn repl/history/text [&opt fid]
+(defn repl/history/text
+  "Return the visible transcript text in the REPL buffer for frame FID (or current frame)."
+  [&opt fid]
   (if (nil? fid)
     (repl/history/text-cfun)
     (repl/history/text-cfun fid)))
 
-(defn repl/history/clear [&opt fid]
+(defn repl/history/clear
+  "Clear persistent `:repl` history entries and reset the REPL transcript/entry for FID."
+  [&opt fid]
   (history/clear :repl)
   (history/set-cursor :repl 0)
   (if (nil? fid)
     (repl/history/clear-cfun)
     (repl/history/clear-cfun fid)))
 
-(defn repl/history/set [& args]
+(defn repl/history/set
+  "Replace persistent `:repl` history with the string items in ARGS and reset cursor to end."
+  [& args]
   (def items (last args))
   (when (indexed? items)
     (history/clear :repl)
@@ -137,7 +155,9 @@
       (string "<span foreground=\"" (pal :base07) "\">" (util/pango-escape txt) "</span>")))
   val)
 
-(defn repl/ok [msg &opt fid]
+(defn repl/ok
+  "Append an `[OK]` status line containing MSG to the REPL output for frame FID."
+  [msg &opt fid]
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
     (repl/output/markup-append f
@@ -145,14 +165,18 @@
               "<span foreground=\"" (pal :base05) "\">" (util/pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
 
-(defn repl/info [msg &opt fid]
+(defn repl/info
+  "Append a muted informational line MSG to the REPL output for frame FID."
+  [msg &opt fid]
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
     (repl/output/markup-append f
       (string "<span foreground=\"" (pal :base04) "\">" (util/pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
 
-(defn repl/warn [msg &opt fid]
+(defn repl/warn
+  "Append a highlighted `[WARN]` line MSG to the REPL output for frame FID."
+  [msg &opt fid]
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
     (repl/output/markup-append f
@@ -160,7 +184,9 @@
               "<span foreground=\"" (pal :base06) "\">" (util/pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
 
-(defn repl/err [msg &opt fid]
+(defn repl/err
+  "Append a highlighted `[ERR]` error line MSG to the REPL output for frame FID."
+  [msg &opt fid]
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
     (repl/output/markup-append f
@@ -168,7 +194,9 @@
               "<span foreground=\"" (pal :base0A) "\">" (util/pango-escape (ensure-nl (string msg))) "</span>")))
   msg)
 
-(defn repl/hr [&opt ch width fid]
+(defn repl/hr
+  "Append a horizontal rule of CH repeated WIDTH times (default 48) to the REPL output."
+  [&opt ch width fid]
   (when-let [f (target-frame fid)]
     (def pal (theme/palette))
     (def unit (or ch "─"))
@@ -423,7 +451,9 @@
 # function directly and no `(set ...)` after definition is involved.
 (def repl/register-caret-fn repl/register-caret)
 
-(defn repl/ensure-buffer []
+(defn repl/ensure-buffer
+  "Ensure the internal `*REPL*` buffer exists with caret policy registered, returning its buffer id."
+  []
   (def alive? (util/buf-alive? repl/buf-id))
   (unless alive? (set repl/buf-id (buf/lifecycle/create :repl {:title "*REPL*" :internal true})))
   # The `v` binding calls selection/caret-toggle directly, so the REPL policy
@@ -549,7 +579,8 @@
     (editor/cursor/set to bid)))
 
 (defmode :repl-mode
-  {:keymap @{"i" "repl/enter-insert"
+  {:doc "Major mode for the interactive `*REPL*` buffer (normal navigation, insert prompt, and history)."
+   :keymap @{"i" "repl/enter-insert"
              "RET" "repl/enter-insert"
              # vim motions: h/l move the input cursor, j/k walk command history.
              "h" (fn [c _] (for _ 0 c (repl/cursor-step -1)) true)
@@ -667,7 +698,9 @@
     (repl/println line))
   true)
 
-(defn state/current []
+(defn state/current
+  "Return a table describing the focused frame, pane, buffer, document state, and active modes."
+  []
   (def fid (frame/window/current))
   (def pid (when fid (frame/focus/pane fid)))
   (def bid (when pid (pane/buffer/get pid)))
@@ -683,7 +716,9 @@
      :recolor (get info :recolor)
      :modes (when bid (mode/list bid))})
 
-(defn cmd/find [query]
+(defn cmd/find
+  "Filter registered commands matching substring QUERY across id, subtitle, and key hint."
+  [query]
   (def q (string/ascii-lower (or query "")))
   (filter (fn [c]
             (or (empty? q)
@@ -692,7 +727,9 @@
                 (string/find q (string/ascii-lower (string (c :hint))))))
           (commands/list)))
 
-(defn opt/find [query]
+(defn opt/find
+  "Filter registered configuration options matching substring QUERY in name or doc."
+  [query]
   (def q (string/ascii-lower (or query "")))
   (filter (fn [o]
             (or (empty? q)
@@ -700,8 +737,13 @@
                 (string/find q (string/ascii-lower (string (o :doc))))))
           (config/list-options)))
 
-(defn db/tables [] (db/sql/query "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"))
-(defn db/count [table]
+(defn db/tables
+  "Return sorted list of SQLite table names in verso's database."
+  []
+  (db/sql/query "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"))
+(defn db/count
+  "Return the row count for safe SQL identifier TABLE (or `:invalid-table-name`)."
+  [table]
   (def name (string table))
   (var ok (> (length name) 0))
   (when ok
@@ -716,7 +758,9 @@
     (db/sql/query (string "SELECT count(*) AS n FROM " name ";"))
     :invalid-table-name))
 
-(defn buf/find [text]
+(defn buf/find
+  "Return open buffer `{:id :title :type}` records whose title contains TEXT."
+  [text]
   (def q (string/ascii-lower (or text "")))
   (map (fn [bid] @{:id bid :title (buf/state/title bid) :type (string (buf/state/type bid))})
        (filter (fn [bid]
@@ -724,30 +768,46 @@
                      (string/find q (string/ascii-lower (string (buf/state/title bid))))))
                (buf/lifecycle/list))))
 
-(defn doc/outline [&opt bid]
+(defn doc/outline
+  "Return simplified `{:page :title}` TOC entries for document buffer BID (or current buffer)."
+  [&opt bid]
   (def target (or bid (get (state/current) :buf)))
   (when (and target (= (buf/state/type target) :document))
     (map (fn [e] @{:page (get e :page) :title (get e :title)}) (doc/content/toc target))))
 
-(defn log/tail [&opt n]
+(defn log/tail
+  "Return the last N lines (default 20) of text from `*Logs*`."
+  [&opt n]
   (def lines (string/split "\n" (log/get-text)))
   (def k (min (length lines) (or n 20)))
   (string/join (array/slice lines (- (length lines) k)) "\n"))
 
-(defn repl/history []
+(defn repl/history
+  "Return the visible REPL transcript string for the current frame."
+  []
   (if-let [fid (frame/window/current)]
     (repl/history/text fid)
     ""))
 
-(defn repl/clear [&opt fid] (repl/history/clear fid))
-(defn theme/swatches []
+(defn repl/clear
+  "Clear REPL history and transcript text for FID (or current frame)."
+  [&opt fid]
+  (repl/history/clear fid))
+(defn theme/swatches
+  "Return a table mapping `:base00`..`:base0F` hex color strings from the active theme palette."
+  []
   (def pal (theme/palette))
   (def out @{})
   (eachp [k v] pal (when (string/has-prefix? "base" (string k)) (put out (string k) v)))
   out)
 
-(defn session/dump [] (when-let [f (resolve-root-val "session/collect-snapshot")] (when (function? f) (f))))
-(defn tts/status-full []
+(defn session/dump
+  "Return the current serialized workspace session snapshot table."
+  []
+  (when-let [f (resolve-root-val "session/collect-snapshot")] (when (function? f) (f))))
+(defn tts/status-full
+  "Return combined audio playback state and resolved `tts/state` table for diagnostics."
+  []
   (def st (resolve-root-val "tts/state"))
   @{:audio (audio/playback/state) :tts st})
 

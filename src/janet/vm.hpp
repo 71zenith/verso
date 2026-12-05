@@ -11,6 +11,7 @@
 
 namespace lr {
 
+/// RAII GC root keeping a Janet value (typically a callback closure) alive across C++ calls.
 class JanetRoot {
 public:
     JanetRoot() = default;
@@ -80,6 +81,8 @@ private:
     bool rooted_ = false;
 };
 
+/// Main-thread singleton embedding the Janet VM, loading runtime modules, and
+/// dispatching global hooks/commands cleanly under pcall isolation.
 class JanetVm {
 public:
     using ErrorSink = std::function<void(const std::string &)>;

@@ -48,8 +48,9 @@
 :series-index (when (and (get r :series_id) (not (empty? (string (get r :series)))))
 (or (get r :series_index) 1.0)) :format fmt :tags (string (or (get r :tags) "")) :path path
 :thumb-path thumb :_prio prio})))) (each b books (put b :_prio nil)) books)))
-(defn calibre/load-library [dir callback]
-"Read a Calibre metadata.db with db/sql/query (ATTACH) and pass book records to callback."
+(defn calibre/load-library
+  "Read a Calibre metadata.db with db/sql/query (ATTACH) and pass book records to callback."
+  [dir callback]
 (def resolved (calibre/resolve-dir dir)) (def dbpath (string (string/trimr resolved "/") "/metadata.db"))
 (if (not= :file (get (or (os/stat dbpath) {}) :mode))
 (do (when callback (callback @[] (string "Calibre metadata.db not found at " dbpath))) false)

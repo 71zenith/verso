@@ -354,8 +354,8 @@ extern "C" Janet cfun_proc_kill(int32_t argc, Janet *argv) {
 }
 
 const JanetReg proc_cfuns[] = {
-    {"lines/spawn", cfun_proc_spawn_lines, "(proc/lines/spawn argv &opt {:on-line fn :on-done fn :cwd str})"},
-    {"process/kill", cfun_proc_kill, "(proc/process/kill proc-id)"},
+    {"lines/spawn", cfun_proc_spawn_lines, "(proc/lines/spawn argv &opt {:on-line fn :on-done fn :cwd str})\nSpawn an async child process and stream stdout lines to :on-line."},
+    {"process/kill", cfun_proc_kill, "(proc/process/kill proc-id)\nTerminate a running spawned child process by handle id."},
     {nullptr, nullptr, nullptr},
 };
 

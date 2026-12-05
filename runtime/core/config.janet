@@ -405,7 +405,9 @@
             (put config/applied k eff)))))
     true))
 
-(defn config/list-options []
+(defn config/list-options
+  "Return a sorted array of `{:name :group :leaf :value :default :doc}` tables for all registered options."
+  []
   (def out @[])
   (eachp [k spec] config/options
     (array/push out {:name k :group (spec :group) :leaf (spec :leaf) :value (opt-value k)
@@ -449,13 +451,17 @@
    :base08 "#5fd7d7" :base09 "#ffaf00" :base0A "#ff5f87" :base0B "#5fafff"
    :base0C "#cfcfcf" :base0D "#5faf5f" :base0E "#af87ff" :base0F "#b8b8b8"})
 
-(defn theme/register [name spec] (def k (keyword name)) (put theme/registry k spec) k)
+(defn theme/register
+  "Register a Base16 theme SPEC struct under keyword NAME."
+  [name spec] (def k (keyword name)) (put theme/registry k spec) k)
 
 (defmacro define-theme
   "Define a verso theme using Base16 palette slots and :recolor mode."
   [name spec] ~(upscope (theme/register ,(keyword name) ,spec)))
 
-(defn theme/palette [&opt theme-kw]
+(defn theme/palette
+  "Return the resolved Base16 palette plus `:recolor` for THEME-KW (or active `:theme/name`), with user overrides applied."
+  [&opt theme-kw]
   (def tname (theme/canonical-name (or theme-kw (get-opt :theme/name :dark))))
   (def base (merge config/default-base16 (or (get theme/registry tname) {})))
   (def pal @{})
@@ -489,7 +495,9 @@
   (def names (sort (keys root-props)))
   (string ":root { " (string/join (map |(string $ ": " (get root-props $) ";") names) " ") " }\n"))
 
-(defn theme/apply-to-buffer [buf-id &opt theme-kw]
+(defn theme/apply-to-buffer
+  "Apply THEME-KW recolor mode and palette shaders to document buffer BUF-ID."
+  [buf-id &opt theme-kw]
   (when (= (buf/state/type buf-id) :document)
     (def info (doc/state/info buf-id))
     (if (and info (= (info :kind) :comic)
@@ -510,7 +518,9 @@
           (do (mode/disable buf-id :dark-mode) (mode/disable buf-id :sepia-mode)))
         (doc/recolor/set buf-id rec {:bg (pal :base00) :fg (pal :base05) :contrast contrast})))))
 
-(defn theme/load [&opt theme-kw quiet]
+(defn theme/load
+  "Activate THEME-KW globally, reload generated CSS, update open frames/buffers, and run `:on-theme-change`."
+  [&opt theme-kw quiet]
   (def k (theme/canonical-name (or theme-kw (get-opt :theme/name :dark))))
   (if (get theme/registry k)
     (do
@@ -536,7 +546,9 @@
 
 # ---------- EPUB Layout & @font-face Builder ----------
 
-(defn config/build-epub-css []
+(defn config/build-epub-css
+  "Build the user EPUB CSS string from `:epub/*` typography, margin, and font options."
+  []
   (def fpath (or (get-opt :epub/font-path) ""))
   (def ffam (or (get-opt :epub/font-family) "serif"))
   (def fsize (or (get-opt :epub/font-size) 16))
@@ -559,7 +571,9 @@
   (when (not (empty? (string/trim extra))) (buffer/push buf extra "\n"))
   (string buf))
 
-(defn config/apply-epub-layout [&opt target-bid cb]
+(defn config/apply-epub-layout
+  "Apply EPUB user stylesheet and viewport page-size options to TARGET-BID or all open reflowable buffers."
+  [&opt target-bid cb]
   (def css (config/build-epub-css))
   (def fsize (or (get-opt :epub/font-size) 16))
   (def ignore-pub (true? (get-opt :epub/ignore-publisher-css)))
@@ -1071,7 +1085,9 @@
 
 # ---------- First-launch ~/.config/verso/init.janet template ----------
 
-(defn config/user-init-path []
+(defn config/user-init-path
+  "Return the resolved path to the user's `init.janet` under `XDG_CONFIG_HOME` or `~/.config`."
+  []
   (def cfg-home (or (os/getenv "XDG_CONFIG_HOME") (string (or (os/getenv "HOME") "") "/.config")))
   (string cfg-home "/verso/init.janet"))
 
@@ -1107,7 +1123,9 @@
   (string ;out))
 
 (def config/default-init-template (generate-init-template))
-(defn config/ensure-default-init [&opt target-path]
+(defn config/ensure-default-init
+  "Write the default commented `init.janet` template to TARGET-PATH (or `(config/user-init-path)`) if missing."
+  [&opt target-path]
   (def path (or target-path (config/user-init-path)))
   (when (nil? (os/stat path))
     (def slash-idx (last (or (string/find-all "/" path) @[])))
@@ -1659,7 +1677,9 @@
   (fn [p]
     (config/load-file p {:reset-opts? false :throw? true :finalize? (= config/load-depth 0) :watch? true :quiet? true})))
 
-(defn config/eval-user-init [path]
+(defn config/eval-user-init
+  "Evaluate user configuration file PATH, resetting options beforehand without final UI refresh."
+  [path]
   (set config/active-init-path (normalize-file-path path))
   (config/load-file path {:reset-opts? true :throw? true :finalize? false :watch? false :quiet? true}))
 

@@ -18,7 +18,9 @@
 # Rebuild the text buffer in batches instead of on every append once full.
 (def log/trim-batch 200)
 (def log/search-state @{:query "" :idx 0 :count 0 :matches @[]})
-(defn log/stats []
+(defn log/stats
+  "Return `{:info :errors :total}` line counts from the in-memory `*Logs*` buffer."
+  []
   (var info 0)
   (var errors 0)
   (each line log/entries
@@ -91,7 +93,9 @@
   true)
 
 (defn- ensure-log-mode [bid] (when bid (unless (mode/active? bid :log-mode) (mode/enable bid :log-mode))))
-(defn log/buffer-id []
+(defn log/buffer-id
+  "Return the `*Logs*` buffer id, creating and initializing it if needed."
+  []
   (unless (util/buf-alive? log/buf-id)
     (def bid (buf/lifecycle/create :text {:title "*Logs*" :internal true :content ""}))
     (set log/buf-id bid)
@@ -138,7 +142,9 @@
 (defn log/warn "Append a WARN entry to *Logs*." [msg] (log/append :warn msg))
 (defn log/info "Append an INFO entry to *Logs*." [msg] (log/append :info msg))
 
-(defn log/clear []
+(defn log/clear
+  "Clear `*Logs*` entries, search state, active selection, and buffer contents."
+  []
   (array/clear log/entries)
   (array/clear log/markup-entries)
   (put log/search-state :query "")
@@ -152,7 +158,9 @@
     (text/content/set bid "")
     (ensure-log-mode bid)))
 
-(defn log/get-text []
+(defn log/get-text
+  "Return the plain-text contents of `*Logs*` (or empty string)."
+  []
   (if-let [bid (log/buffer-id)]
     (or (text/content/get bid) "")
     ""))
@@ -177,7 +185,9 @@
         (put log/search-state :matches (or (get res :matches) @[]))
         cnt))))
 
-(defn log/search-prompt []
+(defn log/search-prompt
+  "Open incremental text search overlay targeting the `*Logs*` buffer."
+  []
   (overlay/session/open
     {:mode :search
      :preset :wide
@@ -185,19 +195,26 @@
      :on-select (fn [_item] (overlay/session/close))
      :on-cancel (fn [] (log/apply-search "" 0))}))
 
-(defn log/search-next [&opt count]
+(defn log/search-next
+  "Jump forward COUNT matches in the current `*Logs*` search."
+  [&opt count]
   (def q (get log/search-state :query ""))
   (when (not (empty? q))
     (def step (max 1 (or count 1)))
     (log/apply-search q (+ (get log/search-state :idx 0) step))))
 
-(defn log/search-prev [&opt count]
+(defn log/search-prev
+  "Jump backward COUNT matches in the current `*Logs*` search."
+  [&opt count]
   (def q (get log/search-state :query ""))
   (when (not (empty? q))
     (def step (max 1 (or count 1)))
     (log/apply-search q (- (get log/search-state :idx 0) step))))
 
-(defn log/clear-search [] (log/apply-search "" 0))
+(defn log/clear-search
+  "Clear active search highlights and query state on `*Logs*`."
+  []
+  (log/apply-search "" 0))
 (defcmd log/copy-all "Copy *Logs* contents to system clipboard" []
   (def txt (log/get-text))
   (clipboard/copy txt (log/buffer-id) 1)
@@ -242,7 +259,8 @@
   true)
 
 (defmode :log-mode
-  {:keymap @{"j" (fn [cnt _] (text/scroll/by (log/buffer-id) 0 (* 48 (max 1 (or cnt 1)))))
+  {:doc "Major mode for viewing, searching, and yanking entries in the `*Logs*` buffer."
+   :keymap @{"j" (fn [cnt _] (text/scroll/by (log/buffer-id) 0 (* 48 (max 1 (or cnt 1)))))
              "k" (fn [cnt _] (text/scroll/by (log/buffer-id) 0 (* -48 (max 1 (or cnt 1)))))
              "h" (fn [cnt _] (text/scroll/by (log/buffer-id) (* -48 (max 1 (or cnt 1))) 0))
              "l" (fn [cnt _] (text/scroll/by (log/buffer-id) (* 48 (max 1 (or cnt 1))) 0))
@@ -287,7 +305,9 @@
     (hook/run :on-buf-switch bid))
   bid)
 
-(defn log/init []
+(defn log/init
+  "Create `*Logs*`, wire `:verso/log-fn` and `errors/set-log-fn`, and return its buffer id."
+  []
   (log/buffer-id)
   (setdyn :verso/log-fn log/append)
   (errors/set-log-fn log/append)

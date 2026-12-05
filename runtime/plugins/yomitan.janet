@@ -18,7 +18,10 @@ registered at import time, so they always exist here." [&opt callback]
   (set terms (or (get row :terms) 0))) ([_ _] nil))
 (def result @{:dicts dicts :terms terms :elapsed-ms (math/round (* 1000 (- (os/clock) started)))})
 (when callback (callback result)) result)
-(defn yomitan/invalidate-cache [] (table/clear yomitan/lookup-cache) (set yomitan/internal-has-meta nil))
+(defn yomitan/invalidate-cache
+  "Clear in-memory Yomitan lookup cache and frequency/pitch metadata flag."
+  []
+  (table/clear yomitan/lookup-cache) (set yomitan/internal-has-meta nil))
 (hook/add :on-word-hover :yomitan-track-hover (fn [buf-id word bbox]
 (set yomitan/last-hover @{:buf-id buf-id :word word :bbox bbox})) {:priority 75})
 (storage/register-schema :yomitan
@@ -56,7 +59,9 @@ registered at import time, so they always exist here." [&opt callback]
          title TEXT DEFAULT '',
          installed_at INTEGER NOT NULL
        );"])
-(defn yomitan/download-zip [url &opt dest-name on-done]
+(defn yomitan/download-zip
+  "Download a Yomitan dictionary archive from URL into `:yomitan/dict-dir` and import it asynchronously."
+  [url &opt dest-name on-done]
 (def dir (util/expand-home (get-opt :yomitan/dict-dir))) (util/mkdir-p dir)
 (def fname (or dest-name "downloaded-yomitan.zip")) (def out-path (string dir "/" fname))
 (ui/notification/send :info (string "Downloading Yomitan zip: " fname) {:timeout-ms 2500})
@@ -73,7 +78,9 @@ registered at import time, so they always exist here." [&opt callback]
 (db/sql/query "SELECT COUNT(*) AS c FROM yomitan_terms;" @[])
 (db/sql/query "SELECT id FROM yomitan_dicts WHERE title = ?1;" @[t]))] (if (empty? t)
 (> (get (drows 0) :c 0) 0) (> (length drows) 0)))))
-(defn yomitan/ensure-default-dicts [&opt force on-all-done]
+(defn yomitan/ensure-default-dicts
+  "Download and import configured default Yomitan dictionaries if not already installed."
+  [&opt force on-all-done]
 (def no-env? (not (empty? (or (os/getenv "VERSO_NO_AUTO_DOWNLOAD") "")))) (cond
 (and (not force) (or no-env? (not (true? (get-opt :yomitan/auto-download true)))))
 (do (when on-all-done (on-all-done :skipped)) :skipped) yomitan/auto-running
@@ -108,7 +115,9 @@ dir (util/expand-home (get-opt :yomitan/dict-dir)) zpath (string dir "/" fnm)] (
 (yomitan/ensure-default-dicts true))
 (defn- decode-utf8-codepoints [s] (util/codepoints s))
 (defn- utf8-prefix-slices [s max-chars] (util/utf8-prefix-slices s max-chars))
-(defn yomitan/japanese-script? [s] (prompt :jp (each cp (decode-utf8-codepoints s)
+(defn yomitan/japanese-script?
+  "Return true if string S contains Hiragana, Katakana, or CJK ideographs."
+  [s] (prompt :jp (each cp (decode-utf8-codepoints s)
 (when (or (and (>= cp 0x3040) (<= cp 0x309F)) (and (>= cp 0x30A0) (<= cp 0x30FF))
 (and (>= cp 0x4E00) (<= cp 0x9FFF)) (and (>= cp 0x3400) (<= cp 0x4DBF))) (return :jp true))) false))
 (def- jp-rules [["っています" "う"] ["ています" "る"] ["きました" "く"] ["ぎました" "ぐ"]
@@ -121,7 +130,9 @@ dir (util/expand-home (get-opt :yomitan/dict-dir)) zpath (string dir "/" fnm)] (
 (defn punct? [ch] (or (<= ch 32) (not (nil? (find |(= $ ch) @[(chr ".") (chr ",") (chr "!") (chr "?") (chr ":") (chr ";") (chr "\"") (chr "'") (chr "(") (chr ")") (chr "[") (chr "]")])))))
 (while (and (< a b) (punct? (s a))) (+= a 1)) (while (and (> b a) (punct? (s (- b 1)))) (-= b 1))
 (string/slice s a b))
-(defn yomitan/candidate-forms [raw-text] (def s (strip-edge-punct (string/trim (or raw-text ""))))
+(defn yomitan/candidate-forms
+  "Generate ordered morphological lookup candidates from RAW-TEXT (JP deinflection or EN inflection stems)."
+  [raw-text] (def s (strip-edge-punct (string/trim (or raw-text ""))))
 (def cands @[]) (def seen @{}) (defn add-c [c] (when (and (not (empty? c)) (not (get seen c)))
 (put seen c true) (array/push cands c))) (unless (empty? s)
 (def route-auto (true? (get-opt :yomitan/auto-script-route true)))

@@ -22,7 +22,10 @@
     :ext "" :size 0 :tex nil :w 0 :h 0 :zoom 1.0 :ox 0 :oy 0 :magnifier false
     :info false                       # 'i' overlay (ext, size, idx/total, zoom)
     :lens-x 0 :lens-y 0 :lens-zoom 2.0})  # lens focus is in image pixels
-(defn image-viewer/state [key] (get viewer-state key))  # public read-only accessor
+(defn image-viewer/state
+  "Return field KEY from the active image-viewer state table."
+  [key]
+  (get viewer-state key))  # public read-only accessor
 (def image-viewer/cache @[])       # LRU {:path :tex :w :h}, oldest entry first
 (def image-viewer/pending @{})
 (def image-viewer/extensions {"png" true "jpg" true "jpeg" true "gif" true "bmp" true
@@ -102,12 +105,16 @@
 # top-to-bottom, so a forward reference would not resolve at load time).
 (def image/gallery-caret-spec @{})
 (def image/image-caret-spec @{})
-(defn image/gallery-caret-register []
+(defn image/gallery-caret-register
+  "Register visual and caret selection handlers on `*Gallery*` when alive."
+  []
   (when-let [bid image-viewer/gallery-bid]
     (when (util/buf-alive? bid)
       (selection/register-visual bid (image/gallery-caret-spec :visual))
       (selection/register-caret bid (image/gallery-caret-spec :caret)))))
-(defn image/image-caret-register []
+(defn image/image-caret-register
+  "Register visual and caret selection handlers on `*Image*` when alive."
+  []
   (when-let [iid image-viewer/image-bid]
     (when (util/buf-alive? iid)
       (selection/register-visual iid (image/image-caret-spec :visual))
@@ -151,7 +158,10 @@
                       40)))
   image-viewer/image-bid)
 # ---- render -----------------------------------------------------------------
-(defn image-viewer/draw [&opt bid] (def target (or bid image-viewer/image-bid))
+(defn image-viewer/draw
+  "Render the active image texture, optional magnifier lens, and info HUD onto canvas BID."
+  [&opt bid]
+  (def target (or bid image-viewer/image-bid))
   (when (and target (util/buf-alive? target) (= :canvas (buf/state/type target)))
     (def sz (canvas/view/size target)) (def cw (max 1 (get sz :w 800))) (def ch (max 1 (get sz :h 600)))
     (def st viewer-state) (def pal (theme/palette)) (if (st :tex) (let [z (max 0.01 (get st :zoom 1.0))
@@ -204,7 +214,10 @@
           (array/push ops [:text (+ bx 10) (+ by 6) info-text {:size 13 :color (pal :base05)}]))
         (canvas/render/draw target ops)) (canvas/render/draw target @[[:clear (pal :base00)]
           [:text (/ cw 2) (/ ch 2) "No image" {:size 16 :align :center :color (pal :base04)}]]))))
-(defn image-viewer/fit [&opt bid] (def target (or bid (image-viewer/ensure-image)))
+(defn image-viewer/fit
+  "Fit the active image inside the viewport of BID (or `*Image*`), resetting pan offset."
+  [&opt bid]
+  (def target (or bid (image-viewer/ensure-image)))
   (def sz (canvas/view/size target)) (def iw (max 1 (get viewer-state :w 1)))
   (def ih (max 1 (get viewer-state :h 1))) (def z (max 0.05 (min 8.0 (min (/ (max 1 (get sz :w 800)) iw)
                                    (/ (max 1 (get sz :h 600)) ih))))) (set image-viewer/zoom-pending 0)
@@ -244,7 +257,10 @@
   (def gid (image-viewer/ensure-gallery)) (list/items/set gid items) (list/selection/index gid 0)
   (selection/start :gallery 0 gid) (when-let [fid (frame/window/current) pid (frame/focus/pane fid)]
     (pane/buffer/set pid gid)) (image-viewer/refresh-modeline) gid)
-(defn image-viewer/open [source] (def src (util/expand-home (string/trim (string (or source "")))))
+(defn image-viewer/open
+  "Open an image file or directory SOURCE in `*Gallery*` via local scan and async `sys/dir/scan`."
+  [source]
+  (def src (util/expand-home (string/trim (string (or source "")))))
   (def base (string/trimr src "/")) (def mode (get (or (os/stat base) {}) :mode)) (cond
     (= mode :file) (image-viewer/build-gallery @[base]) (= mode :directory) (do
       (ui/notification/send :info (string "Scanning " base " ...") {:timeout-ms 1200})
@@ -270,18 +286,30 @@
 (defn- image-viewer/step-to [idx] (def st viewer-state) (put st :index idx)
   (when (util/buf-alive? image-viewer/gallery-bid) (list/selection/index image-viewer/gallery-bid idx)
     (selection/move :gallery idx image-viewer/gallery-bid)) (image-viewer/load-index))
-(defn image-viewer/step [delta] (def st viewer-state) (def n (get st :total 0)) (when (> n 0)
+(defn image-viewer/step
+  "Move to the gallery image at relative DELTA index (wrapping around) and display it."
+  [delta]
+  (def st viewer-state) (def n (get st :total 0)) (when (> n 0)
     (image-viewer/step-to (mod (+ (get st :index 0) delta) n))))
 # VISUAL/CARET motions share the :image range, so they must never wrap: a wrap
 # from index 0 to the last image would silently turn a one-step motion into a
 # selection spanning almost the whole gallery. Navigation (image/next, image/prev)
 # keeps the wrapping image-viewer/step above.
-(defn image-viewer/step-clamped [delta] (def st viewer-state) (def n (get st :total 0)) (when (> n 0)
+(defn image-viewer/step-clamped
+  "Move to the gallery image at relative DELTA index without wrap-around."
+  [delta]
+  (def st viewer-state) (def n (get st :total 0)) (when (> n 0)
     (image-viewer/step-to (max 0 (min (dec n) (+ (get st :index 0) delta))))))
-(defn image-viewer/zoom [factor] (set image-viewer/zoom-pending 1)
+(defn image-viewer/zoom
+  "Scale the image zoom level by FACTOR and redraw `*Image*`."
+  [factor]
+  (set image-viewer/zoom-pending 1)
   (put viewer-state :zoom (max 0.05 (min 64.0 (* (get viewer-state :zoom 1.0) factor)))) (image-viewer/draw)
   (image-viewer/refresh-modeline))
-(defn image-viewer/pan [dx dy] (def d (or (get-opt :image/viewer/pan-step 80) 80)) (def st viewer-state)
+(defn image-viewer/pan
+  "Pan the image viewport by `(DX, DY)` steps of `:image/viewer/pan-step` pixels."
+  [dx dy]
+  (def d (or (get-opt :image/viewer/pan-step 80) 80)) (def st viewer-state)
   (image-viewer/put-all st :ox (+ (get st :ox 0) (* dx d)) :oy (+ (get st :oy 0) (* dy d)))
   (image-viewer/draw))
 # ---- image file/folder picker -----------------------------------------------
@@ -661,8 +689,11 @@
 (defmode :gallery-visual-mode
   # Legacy alias: 'v' now enables :visual-mode, but anything still enabling
   # this keyword gets the same shared keymap and VISUAL badge.
-  {:keymap selection/visual-keymap :priority 900 :modeline "VISUAL"})
-(defmode :gallery-mode {:keymap @{"h" (fn [_ _] (image-viewer/gallery-move -1 0))
+  {:doc "Legacy visual range-selection alias for the `*Gallery*` image grid."
+   :keymap selection/visual-keymap :priority 900 :modeline "VISUAL"})
+(defmode :gallery-mode
+  {:doc "Major mode for browsing thumbnail items in the `*Gallery*` grid/list."
+   :keymap @{"h" (fn [_ _] (image-viewer/gallery-move -1 0))
              "l" (fn [_ _] (image-viewer/gallery-move 1 0)) "j" (fn [_ _] (image-viewer/gallery-move 0 1))
              "k" (fn [_ _] (image-viewer/gallery-move 0 -1))
              "LEFT" (fn [_ _] (image-viewer/gallery-move -1 0))
@@ -676,7 +707,9 @@
 # vim keys h/l/j/k (and the remaining arrows) still pan, so they are aliases
 # for panning rather than navigation. N remains a prev alias for old muscle
 # memory. All semantics live in commands, never in the keymap.
-(defmode :image-mode {:keymap @{"n" "image/next" "SPC" "image/next" "RIGHT" "image/next"
+(defmode :image-mode
+  {:doc "Major mode for viewing, panning, zooming, and OCR-ing images in `*Image*`."
+   :keymap @{"n" "image/next" "SPC" "image/next" "RIGHT" "image/next"
              "p" "image/prev" "LEFT" "image/prev" "N" "image/prev" "q" "image/toggle" "ESC" "image/toggle"
              "+" "image/zoom-in" "=" "image/zoom-in" "-" "image/zoom-out" "_" "image/zoom-out" "0" "image/fit"
              "h" "image/pan-left" "l" "image/pan-right" "j" "image/pan-down" "k" "image/pan-up"
@@ -684,7 +717,9 @@
              "m" "image/magnifier-toggle" "v" "selection/caret-toggle" "o" "image/ocr"} :priority 300 :modeline "IMAGE"})
 # Stacked on top of :image-mode while the lens is on, so focus/zoom keys have
 # their own meanings without disturbing the underlying pan/zoom state.
-(defmode :image-magnifier-mode {:keymap @{"h" "image/magnifier-left" "l" "image/magnifier-right"
+(defmode :image-magnifier-mode
+  {:doc "Stacked lens minor mode for panning and zooming the magnifier over `*Image*`."
+   :keymap @{"h" "image/magnifier-left" "l" "image/magnifier-right"
              "k" "image/magnifier-up" "j" "image/magnifier-down"
              "LEFT" "image/magnifier-left" "RIGHT" "image/magnifier-right"
              "UP" "image/magnifier-up" "DOWN" "image/magnifier-down"

@@ -140,15 +140,22 @@
   (def idx (get st :index total))
   @{ :index (max 0 (min total idx)) :draft (get st :draft) :total total })
 
-(defn history/set-cursor [domain index &opt subkey]
+(defn history/set-cursor
+  "Set the active history navigation index for DOMAIN (and optional SUBKEY)."
+  [domain index &opt subkey]
   (put (cursor-state domain subkey) :index index)
   index)
 
-(defn history/set-draft [domain draft &opt subkey]
+(defn history/set-draft
+  "Store an in-progress draft input string for DOMAIN (and optional SUBKEY)."
+  [domain draft &opt subkey]
   (put (cursor-state domain subkey) :draft draft)
   draft)
 
-(defn history/draft [domain &opt subkey] (get (cursor-state domain subkey) :draft))
+(defn history/draft
+  "Return the saved draft input string for DOMAIN (and optional SUBKEY)."
+  [domain &opt subkey]
+  (get (cursor-state domain subkey) :draft))
 (defn history/prev "Move the cursor one entry back and return its value (nil at the start)."
   [domain &opt subkey]
   (def items (history/list domain nil subkey))

@@ -210,7 +210,9 @@
     :slot-keys (sort (keys (or (get spec :slots) {})) |(< (string $0) (string $1)))
     :keymap-keys (sort (map string (filter string? (keys (or (get spec :keymap) {})))))})
 
-(defn modes/register [name spec]
+(defn modes/register
+  "Register a minor/major mode under NAME with SPEC (`:keymap`, `:priority`, `:parent`, `:slots`, `:on-enable`, `:on-disable`, `:doc`, etc.)."
+  [name spec]
   (def mkw (keyword name))
   (def sp (or spec @{}))
   (def raw-p (get sp :priority))
@@ -327,8 +329,13 @@
                    (modes/call-parent-on-enable ,$p (or b bid) (or i inst))))
                ,;body))))))
 
-(defn mode/list [buf-id] (or (get modes/buffer-modes buf-id) @[]))
-(defn mode/active? [buf-id mode-kw]
+(defn mode/list
+  "Return the list of active mode keywords enabled on BUF-ID."
+  [buf-id]
+  (or (get modes/buffer-modes buf-id) @[]))
+(defn mode/active?
+  "Return true if MODE-KW is currently enabled on BUF-ID."
+  [buf-id mode-kw]
   (def mkw (keyword mode-kw))
   (not (nil? (find |(= $ mkw) (mode/list buf-id)))))
 
@@ -459,7 +466,9 @@
           (invalidate-keymap-cache buf-id)
           true)))))
 
-(defn mode/disable [buf-id mode-kw]
+(defn mode/disable
+  "Disable MODE-KW on BUF-ID, running `:on-disable`, cleaning scoped hooks/vars, and updating keymap caches."
+  [buf-id mode-kw]
   (def mkw (keyword mode-kw))
   (when-let [list (get modes/buffer-modes buf-id)]
     (when (find |(= $ mkw) list)
@@ -493,7 +502,9 @@
 # key event, so the shared CARET->VISUAL transition works from every call path.
 (selection/set-mode-fns mode/enable mode/disable mode/active?)
 
-(defn mode/toggle [buf-id mode-kw]
+(defn mode/toggle
+  "Toggle MODE-KW on BUF-ID and return the new enabled boolean state."
+  [buf-id mode-kw]
   (if (mode/active? buf-id mode-kw)
     (do (mode/disable buf-id mode-kw) false)
     (true? (mode/enable buf-id mode-kw))))
@@ -642,7 +653,9 @@
     (when (table? nxt) (set cur nxt)))
   (put cur (last keys) action))
 
-(defn bind-global [key-spec action]
+(defn bind-global
+  "Bind KEY-SPEC (single key string or tuple/array sequence) to ACTION in the global keymap."
+  [key-spec action]
   # Bindings are the single source of truth. Key hints are derived from the
   # finished keymaps by `modes/derive-key-hints`, never hand-maintained here.
   (def res
@@ -682,7 +695,9 @@
   (walk-hints modes/global-map "")
   true)
 
-(defn modes/start-describe-key []
+(defn modes/start-describe-key
+  "Enter one-shot describe-key capture mode so the next key sequence shows its binding details."
+  []
   (set modes/describe-key-active true)
   (array/clear modes/describe-prefix-keys)
   (ui/notification/send :info "Describe key: press any key sequence..." {:timeout-ms 4000}))
@@ -766,7 +781,8 @@
     @{:consumed false :insert nil :forward true}))
 
 (defmode :insert-mode
-  {:keymap @{"ESC" (fn [_ _] (insert-escape))
+  {:doc "Active text-entry minor mode while editing in the REPL or inline prompts."
+   :keymap @{"ESC" (fn [_ _] (insert-escape))
              "C-g" (fn [_ _] (insert-escape))
              "C-a" (fn [_ _] (when-let [b (input-bid)] (editor/home b)) true)
              "C-e" (fn [_ _] (when-let [b (input-bid)] (editor/end b)) true)
@@ -796,7 +812,8 @@
   # Same keymap as every VISUAL buffer. repl/enter-visual registers the :repl
   # handlers that give h/j/k/l (and arrows), y and ESC/C-g/v their REPL meaning.
   # The legacy keyword stays so existing REPL transitions/E2E checks hold.
-  {:keymap selection/visual-keymap :priority 900 :modeline "VISUAL"})
+  {:doc "Visual selection mode on the REPL buffer using the shared selection keymap."
+   :keymap selection/visual-keymap :priority 900 :modeline "VISUAL"})
 
 (def modes/short-labels
   @{"command-prompt" "commands"
@@ -899,7 +916,9 @@
     "tts/doctor" "doctor"
     "tts/clear" "clear"})
 
-(defn modes/short-label [val]
+(defn modes/short-label
+  "Return a concise which-key display label (max 16 chars) for keymap binding target VAL."
+  [val]
   (cond
     (or (table? val) (struct? val))
     (let [lbl (string (or (get val :_label) "+prefix"))]
@@ -932,7 +951,9 @@
     (function? val) "lambda"
     (string val)))
 
-(defn modes/collect-bindings [&opt frame-id]
+(defn modes/collect-bindings
+  "Collect effective key bindings for FRAME-ID (active modes by priority plus global keymap) for picker display."
+  [&opt frame-id]
   (def fid (or frame-id (frame/window/current)))
   (def pid (when fid (frame/focus/pane fid)))
   (def bid (when pid (pane/buffer/get pid)))

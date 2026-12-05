@@ -47,7 +47,10 @@
                          "<span foreground=\"" (pal :base05) "\">" (util/pango-escape txt) "</span>")
            :max-w 620})))))
 
-(defn footnote/find-link-at [buf-id page &opt bbox] (def links (doc/content/links buf-id page))
+(defn footnote/find-link-at
+  "Return the internal document link near BBOX (or first internal link) on PAGE of BUF-ID."
+  [buf-id page &opt bbox]
+  (def links (doc/content/links buf-id page))
   (if (empty? links) nil (if bbox (let [cx (* 0.5 (+ (bbox 0) (bbox 2))) cy (* 0.5 (+ (bbox 1) (bbox 3)))]
         (or (find (fn [l] (let [b (l :bbox)] (and (>= cx (- (b 0) 6)) (<= cx (+ (b 2) 6))
                            (>= cy (- (b 1) 6)) (<= cy (+ (b 3) 6))))) links) (links 0)))

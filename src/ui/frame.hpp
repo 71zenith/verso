@@ -58,6 +58,8 @@ struct AudioBarState {
     std::string title;
 };
 
+/// Top-level GTK application window owning the header bar, modeline, sidebars,
+/// floating overlay container, recursive PaneTree, and active buffer views.
 class Frame {
 public:
     Frame(FrameId id, GtkApplication *app, const std::string &title, int width, int height, BufId initial_buf,

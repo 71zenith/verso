@@ -28,7 +28,10 @@ chap (when show-chap? (ui/find-active-chapter (doc/content/toc bid) page pages))
 (def state (if (empty? parts) "In document" (string/join parts " · "))) @{:details details
 :state state :large-image "verso" :large-text (if show-title? title "verso")}) @{:details "verso"
 :state (or (get-opt :discord/idle-text) "On the dashboard") :large-image "verso" :large-text "verso"}))
-(defn discord/sync-now [&opt force] (if (not (true? (get-opt :discord/rpc-enabled false)))
+(defn discord/sync-now
+  "Sync current reading/dashboard activity with Discord Rich Presence (connecting or disconnecting as needed)."
+  [&opt force]
+  (if (not (true? (get-opt :discord/rpc-enabled false)))
 (let [st (try (discord/session/status) ([_ _] nil))] (when (or discord/connected? (and st (st :connected)))
 (try (discord/activity/clear) ([_ _] nil)) (try (discord/session/disconnect) ([_ _] nil))
 (set discord/connected? false) (set discord/last-activity-key nil) nil))
@@ -49,7 +52,9 @@ chap (when show-chap? (ui/find-active-chapter (doc/content/toc bid) page pages))
 (set discord/connected? true) (set discord/last-activity-key nil)
 (log-rpc :rpc "Discord Rich Presence connected") (discord/sync-now true)) (do (set discord/connected? false)
 (log-rpc :warn (string "Discord RPC connect failed: " (or err "socket unavailable")))))))))))))))
-(defn discord/schedule-sync [&opt delay-ms force]
+(defn discord/schedule-sync
+  "Schedule a debounced Discord Rich Presence update after DELAY-MS milliseconds."
+  [&opt delay-ms force]
   (when discord/timer
     (scope/unregister :global discord/timer)
     (try (sys/timer/cancel discord/timer) ([_ _] nil))

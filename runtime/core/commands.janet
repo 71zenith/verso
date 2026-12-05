@@ -91,7 +91,9 @@
     (or (array? flags) (tuple? flags)) (if (find |(= $ flag) flags) true false)
     true false))
 
-(defn commands/set-key-hint [cmd-name key-str]
+(defn commands/set-key-hint
+  "Update the display key-binding HINT string for CMD-NAME."
+  [cmd-name key-str]
   (def k (string cmd-name))
   (def hint (or key-str ""))
   (when-let [entry (get commands/registry k)] (put entry :hint hint))
@@ -338,7 +340,9 @@
               " ")
             ")")))
 
-(defn commands/list [&opt filter-prefix]
+(defn commands/list
+  "Return a sorted array of `{:id :title :sub :hint :meta :flags}` command descriptors, optionally filtered by FILTER-PREFIX."
+  [&opt filter-prefix]
   (def out @[])
   (eachp [_ entry] commands/registry
     (def nm (entry :name))

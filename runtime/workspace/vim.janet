@@ -59,7 +59,9 @@
 (defn- jump/back-key [bid] (string "back:" bid))
 (defn- jump/fwd-key [bid] (string "fwd:" bid))
 (defn- jump/position [info] @{:page (info :page) :y (or (info :y-offset) 0.0)})
-(defn jump/record [buf-id &opt explicit-page]
+(defn jump/record
+  "Push the current (or EXPLICIT-PAGE) position of BUF-ID onto its back jump history and clear forward jumps."
+  [buf-id &opt explicit-page]
   (when-let [info (doc/state/info buf-id)]
     (unless (info :needs-password)
       (def p (or explicit-page (info :page)))
@@ -675,7 +677,8 @@
 # caret handlers' :move, while w/b/0/$ delegate to the same handlers' :word /
 # :edge used by :visual-mode. Only the mode-exit keys remain local.
 (defmode :caret-mode
-  {:keymap (merge selection/caret-keymap
+  {:doc "Shared caret inspection mode for moving a focus cursor across items and yanking at point."
+   :keymap (merge selection/caret-keymap
                   @{"v" "vim/toggle-caret" "ESC" "vim/exit-modes" "C-g" "vim/exit-modes"})
    :priority 900
    :modeline "CARET"})
@@ -684,7 +687,8 @@
   # Shared generic keymap: documents get their motions through the :document
   # handlers registered in register-doc-visual, every other buffer through its
   # own handlers. The badge stays "VISUAL" in all of them.
-  {:keymap selection/visual-keymap :priority 900 :modeline "VISUAL"})
+  {:doc "Shared visual range-selection minor mode spanning text, document, list, and image buffers."
+   :keymap selection/visual-keymap :priority 900 :modeline "VISUAL"})
 
 # ---------- Hint-Jump Mode (link labels) ----------
 
@@ -781,7 +785,8 @@
               (decorations/refresh bid))))))))
 
 (defmode :hint-mode
-  {:keymap @{:any (fn [_cnt key-str]
+  {:doc "Transient keyboard link-hint jump minor mode rendered over visible page links."
+   :keymap @{:any (fn [_cnt key-str]
                     (when-let [bid (cur-buf)] (hint-handle-key bid key-str)))}
    :priority 400
    :slots @{:prefix "" :items @{} :ordered @[]}
@@ -896,11 +901,11 @@
     "y" "copy" "/" "completion/open-search" "n" "completion/search-next"
     "N" "completion/search-prev" "ESC" "vim/exit-modes"})
 
-(defmode :pdf-mode {:keymap (merge @{} doc-common-keymap) :priority 300 :modeline "PDF"})
-(defmode :epub-mode {:keymap (merge @{} doc-common-keymap) :priority 300 :modeline "EPUB"})
-(defmode :comic-mode {:keymap (merge @{} doc-common-keymap) :priority 300 :modeline "COMIC"})
-(defmode :dark-mode {:keymap @{} :priority 400 :modeline "DARK"})
-(defmode :sepia-mode {:keymap @{} :priority 400 :modeline "SEPIA"})
+(defmode :pdf-mode {:doc "Major mode for fixed-layout PDF documents." :keymap (merge @{} doc-common-keymap) :priority 300 :modeline "PDF"})
+(defmode :epub-mode {:doc "Major mode for reflowable EPUB documents." :keymap (merge @{} doc-common-keymap) :priority 300 :modeline "EPUB"})
+(defmode :comic-mode {:doc "Major mode for CBZ/ZIP comic archives." :keymap (merge @{} doc-common-keymap) :priority 300 :modeline "COMIC"})
+(defmode :dark-mode {:doc "Minor mode tracking active dark document recoloring." :keymap @{} :priority 400 :modeline "DARK"})
+(defmode :sepia-mode {:doc "Minor mode tracking active sepia document recoloring." :keymap @{} :priority 400 :modeline "SEPIA"})
 # Document major mode selection lives in runtime/core/auto_mode.janet (:auto-mode-doc-open at priority 20);
 # this hook only installs VISUAL/CARET handlers.
 (hook/add :on-doc-open :attach-doc-visual

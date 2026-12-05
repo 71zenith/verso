@@ -41,10 +41,15 @@
 
 (def ui/modeline-providers @{})
 (def ui/modeline-segment-providers @[])
-(defn ui/register-modeline-provider [buf-type provider]
+(defn ui/register-modeline-provider
+  "Register modeline segment PROVIDER callback for buffer type BUF-TYPE."
+  [buf-type provider]
   (put ui/modeline-providers (keyword buf-type) provider))
 
-(defn ui/register-modeline-segment-provider [provider] (array/push ui/modeline-segment-providers provider))
+(defn ui/register-modeline-segment-provider
+  "Append an extra segment PROVIDER callback to the modeline renderer pipeline."
+  [provider]
+  (array/push ui/modeline-segment-providers provider))
 (defn- ui/clear-sidebar [ctx]
   (def fid (ctx :frame))
   (when (get ui/sidebar-state fid false)
@@ -189,7 +194,9 @@
 (each pkey [:repl :logs :library :welcome :analytics :canvas :text]
   (ui/register-modeline-provider pkey ui/simple-modeline))
 
-(defn ui/refresh-chrome [&opt frame-id]
+(defn ui/refresh-chrome
+  "Recompute and apply progress bar colors, active mode badges, and modeline segments for FRAME-ID."
+  [&opt frame-id]
   (prompt :done
     (def fid (or frame-id (frame/window/current)))
     (when (nil? fid) (return :done nil))
@@ -281,7 +288,9 @@
                      (or (segs :right) "")
                      (true? (get segs :markup true)))))
 
-(defn ui/toggle-toc-sidebar [&opt frame-id]
+(defn ui/toggle-toc-sidebar
+  "Toggle the document table-of-contents sidebar open or closed on FRAME-ID."
+  [&opt frame-id]
   (when-let [fid (or frame-id (frame/window/current))]
     (def pid (frame/focus/pane fid))
     (def bid (when pid (pane/buffer/get pid)))

@@ -19,7 +19,10 @@
      );"])
 
 # Thin idempotent wrapper: the schema is registered at import time above.
-(defn session/init-schema [] true)
+(defn session/init-schema
+  "Idempotent helper kept for callers; returns true since schema migrations run on module load."
+  []
+  true)
 (defn- attach-leaf-vars [node doc-vars]
   (when (or (table? node) (struct? node))
     (if (get node :leaf)
@@ -39,7 +42,9 @@
         (attach-leaf-vars (get node :first) doc-vars)
         (attach-leaf-vars (get node :second) doc-vars)))))
 
-(defn session/collect-snapshot []
+(defn session/collect-snapshot
+  "Serialize open frames, pane trees, buffer variables, and active modes into a session snapshot table."
+  []
   (def frames-out @[])
   (def doc-vars @{})
   (each fid (frame/window/list)
@@ -172,7 +177,9 @@
                (ui/notification/send :error (string "Session restore error: " err))
                false))))))))
 
-(defn session/schedule-save []
+(defn session/schedule-save
+  "Schedule a debounced asynchronous `session/save` unless a session restore is currently in flight."
+  []
   (unless session/restoring
     (when session/save-timer
       (scope/unregister :global session/save-timer)

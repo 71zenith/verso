@@ -14,13 +14,19 @@
 (defn- clean-font-name [s fallback] (def raw (->> (string (or s "")) (string/replace-all "\"" "")
                 (string/replace-all "'" "") (string/trim))) (if (empty? raw) fallback raw))
 
-(defn welcome/resolve-username [] (def opt (get-opt :ui/startup/dashboard-username ""))
+(defn welcome/resolve-username
+  "Resolve the greeting username from `:ui/startup/dashboard-username` or environment variables."
+  []
+  (def opt (get-opt :ui/startup/dashboard-username ""))
   (def clean-opt (if (string? opt) (string/trim opt) "")) (if (not (empty? clean-opt)) clean-opt
     (or (let [u (os/getenv "USER")] (when (and (string? u) (not (empty? u))) u))
         (let [u (os/getenv "LOGNAME")] (when (and (string? u) (not (empty? u))) u))
         (let [u (os/getenv "USERNAME")] (when (and (string? u) (not (empty? u))) u)) "reader")))
 
-(defn welcome/pick-next-accent [] (def pal (theme/palette))
+(defn welcome/pick-next-accent
+  "Choose the next theme accent color (or custom `:ui/startup/dashboard-accent-color`) for the `*Welcome*` canvas."
+  []
+  (def pal (theme/palette))
   (def custom (let [c (get-opt :ui/startup/dashboard-accent-color "")] (if (string? c) (string/trim c) "")))
   (if (not (empty? custom)) (do (set welcome/current-accent custom) custom) (do
       (def cands (filter |(not= $ welcome/last-accent-slot) welcome/accent-slots))
@@ -28,7 +34,10 @@
       (set welcome/last-accent-slot slot) (def col (get pal slot "#5fafff")) (set welcome/current-accent col)
       col)))
 
-(defn welcome/draw [&opt bid] (def target (or bid welcome/buf-id))
+(defn welcome/draw
+  "Render the centered `*Welcome*` dashboard greeting onto canvas buffer BID."
+  [&opt bid]
+  (def target (or bid welcome/buf-id))
   (when (and target (= (buf/state/type target) :canvas)) (def sz (canvas/view/size target))
     (def cw (max 700 (get sz :w 1280))) (def ch (max 420 (get sz :h 760))) (def pal (theme/palette))
     (def uname (welcome/resolve-username))
@@ -48,7 +57,10 @@
          {:size 60 :font sans :bold true :markup true :align :center :color (pal :base05)}]])
     (canvas/render/draw target ops)))
 
-(defn welcome/ensure-buffer [] (def alive? (util/buf-alive? welcome/buf-id)) (unless alive?
+(defn welcome/ensure-buffer
+  "Ensure the `*Welcome*` canvas buffer exists, draw it, and return its buffer id."
+  []
+  (def alive? (util/buf-alive? welcome/buf-id)) (unless alive?
     (set welcome/buf-id (buf/lifecycle/create :canvas {:title "*Welcome*" :internal true})))
   (welcome/draw welcome/buf-id) welcome/buf-id)
 

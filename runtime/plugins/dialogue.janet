@@ -46,7 +46,9 @@
       (array/push ops [:rect page (q 0) (q 1) (max 1 (- (q 2) (q 0))) (max 1 (- (q 3) (q 1))) hl-col])))
   ops)
 
-(defn dialogue/refresh [&opt buf-id page]
+(defn dialogue/refresh
+  "Recompute quoted dialogue spans for PAGE of BUF-ID and refresh the `:dialogue` overlay layer."
+  [&opt buf-id page]
   (when-let [bid (or buf-id (when-let [fid (frame/window/current) pid (frame/focus/pane fid)] (pane/buffer/get pid)))]
     (when (and (= (buf/state/type bid) :document) (mode/active? bid :dialogue-highlight-mode))
       (when-let [info (doc/state/info bid)]
@@ -73,7 +75,8 @@
       (length (dialogue/find-spans chars pairs)))))
 
 (defmode :dialogue-highlight-mode
-  {:keymap @{}
+  {:doc "Minor mode highlighting quoted dialogue and optionally dimming surrounding narration."
+   :keymap @{}
    :priority 400
    :modeline "DLG"
    :slots @{:page nil :spans @[] :pairs nil :dim-narration false}

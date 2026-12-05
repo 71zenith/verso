@@ -15,7 +15,9 @@
 (var library/buf-id nil)
 (var library/layout :grid)
 (var library/items @[])
-(defn library/stats []
+(defn library/stats
+  "Return `{:books :series}` counts from the cached `*Library*` items."
+  []
   (def series @{})
   (each it library/items
     (def s (string/trim (or (it :series) "")))
@@ -79,7 +81,9 @@
     :thumb-path thumb
     :progress prog})
 
-(defn library/rebuild-items []
+(defn library/rebuild-items
+  "Query SQLite library/session rows and merged Calibre catalog entries into `library/items`."
+  []
   (def by-path @{})
   # 1. Local SQLite library + sessions
   (def rows
@@ -253,7 +257,8 @@
   true)
 
 (defmode :library-mode
-  {:keymap @{"h" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id -1 0)))
+  {:doc "Major mode for navigating, filtering, and opening items in `*Library*` grid/list views."
+   :keymap @{"h" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id -1 0)))
              "l" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 1 0)))
              "j" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 0 1)))
              "k" (fn [_cnt _] (when library/buf-id (list/selection/move library/buf-id 0 -1)))
@@ -294,7 +299,9 @@
    :priority 300
    :modeline "LIB"})
 
-(defn library/ensure-buffer []
+(defn library/ensure-buffer
+  "Ensure the `*Library*` grid buffer exists with activation callback and `:library-mode`, returning its id."
+  []
   (def alive? (util/buf-alive? library/buf-id))
   (unless alive?
     (set library/buf-id (buf/lifecycle/create :grid {:title "*Library*" :internal true}))
@@ -335,7 +342,9 @@
   bid)
 
 # Fallback policy helper when no non-internal buffer remains open
-(defn buf/on-last-closed [&opt closing-bid]
+(defn buf/on-last-closed
+  "Fallback policy hook called when CLOSING-BID leaves no user buffers: opens/returns `*Library*`."
+  [&opt closing-bid]
   (if (and closing-bid (= closing-bid library/buf-id))
     nil
     (do

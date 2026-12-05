@@ -358,16 +358,16 @@ extern "C" Janet cfun_editor_clipboard_set_image(int32_t argc, Janet *argv) {
 }
 
 const JanetReg editor_cfuns[] = {
-    {"text", cfun_editor_text, "(editor/text &opt bid)"},
-    {"cursor", cfun_editor_cursor, "(editor/cursor &opt bid)"},
-    {"cursor/set", cfun_editor_cursor_set, "(editor/cursor/set pos &opt bid)"},
-    {"insert", cfun_editor_insert, "(editor/insert str &opt bid)"},
-    {"delete", cfun_editor_delete, "(editor/delete delta &opt bid)"},
-    {"home", cfun_editor_home, "(editor/home &opt bid)"},
-    {"end", cfun_editor_end, "(editor/end &opt bid)"},
-    {"history/push", cfun_editor_history_push, "(editor/history/push str &opt bid)"},
-    {"history/move", cfun_editor_history_move, "(editor/history/move delta &opt bid)"},
-    {"clipboard/set-image", cfun_editor_clipboard_set_image, "(editor/clipboard/set-image tex-id)"},
+    {"text", cfun_editor_text, "(editor/text &opt bid)\nReturn the current editable text string for buffer BID (or current buffer)."},
+    {"cursor", cfun_editor_cursor, "(editor/cursor &opt bid)\nReturn {:pos :len :text} for the active line-editor buffer."},
+    {"cursor/set", cfun_editor_cursor_set, "(editor/cursor/set pos &opt bid)\nSet the line-editor cursor offset POS in buffer BID."},
+    {"insert", cfun_editor_insert, "(editor/insert str &opt bid)\nInsert STR at the current cursor offset in buffer BID."},
+    {"delete", cfun_editor_delete, "(editor/delete delta &opt bid)\nDelete DELTA characters forward (>0) or backward (<0) from cursor."},
+    {"home", cfun_editor_home, "(editor/home &opt bid)\nMove cursor to start of line-editor text."},
+    {"end", cfun_editor_end, "(editor/end &opt bid)\nMove cursor to end of line-editor text."},
+    {"history/push", cfun_editor_history_push, "(editor/history/push str &opt bid)\nAppend STR to buffer-local editor history."},
+    {"history/move", cfun_editor_history_move, "(editor/history/move delta &opt bid)\nStep buffer-local editor history by DELTA entries."},
+    {"clipboard/set-image", cfun_editor_clipboard_set_image, "(editor/clipboard/set-image tex-id)\nCopy image texture TEX-ID to the GTK system clipboard."},
     {nullptr, nullptr, nullptr},
 };
 

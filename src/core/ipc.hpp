@@ -12,6 +12,7 @@ struct IpcClientConn;
 
 std::filesystem::path default_socket_path();
 
+/// Unix domain socket IPC server running inside the main daemon loop.
 class IpcServer {
 public:
     IpcServer() = default;
@@ -40,6 +41,7 @@ private:
     std::vector<IpcClientConn *> clients_;
 };
 
+/// One-shot Unix socket client helpers used by `--eval`, `--restart`, `--stop`, and file-open CLI invocations.
 class IpcClient {
 public:
     static int run_client(const std::filesystem::path &sock_path,

@@ -26,8 +26,14 @@
           (when-let [draft (history/draft :overlay)] (overlay/entry/text-set draft))))
       true)))
 
-(defn overlay/history/prev [] (overlay/history-move -1))
-(defn overlay/history/next [] (overlay/history-move 1))
+(defn overlay/history/prev
+  "Move backward to an older entry in the active overlay prompt history."
+  []
+  (overlay/history-move -1))
+(defn overlay/history/next
+  "Move forward toward newer history or the saved draft in the active overlay prompt."
+  []
+  (overlay/history-move 1))
 
 # ---------- result helper (same shape as input.janet) ----------
 

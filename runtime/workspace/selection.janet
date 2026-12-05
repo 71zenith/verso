@@ -17,7 +17,10 @@
 # Legacy names are the real backing stores, not copies.
 (def caret/state (selection/table :caret))
 (def selection/mouse-state (selection/table :mouse))
-(defn selection/state [domain &opt buf-id] (get (selection/table domain) (or buf-id :global)))
+(defn selection/state
+  "Return the active selection state table for DOMAIN and optional BUF-ID (or `:global`)."
+  [domain &opt buf-id]
+  (get (selection/table domain) (or buf-id :global)))
 (defn selection/start "Begin (or restart) a selection at POSITION, merging optional EXTRA fields."
   [domain position &opt buf-id extra]
   (def st (merge @{:anchor position :cursor position} (or extra {})))
@@ -38,12 +41,22 @@
       :start (min (st :anchor) (st :cursor))
       :end (max (st :anchor) (st :cursor))}))
 
-(defn selection/anchor [domain &opt buf-id] (get (selection/state domain buf-id) :anchor))
-(defn selection/cursor [domain &opt buf-id] (get (selection/state domain buf-id) :cursor))
-(defn selection/active? [domain &opt buf-id]
+(defn selection/anchor
+  "Return the anchor position of the selection in DOMAIN for BUF-ID, or nil."
+  [domain &opt buf-id]
+  (get (selection/state domain buf-id) :anchor))
+(defn selection/cursor
+  "Return the cursor position of the selection in DOMAIN for BUF-ID, or nil."
+  [domain &opt buf-id]
+  (get (selection/state domain buf-id) :cursor))
+(defn selection/active?
+  "Return true if DOMAIN has an active selection on BUF-ID."
+  [domain &opt buf-id]
   (not (or (nil? (selection/state domain buf-id)) (false? (selection/state domain buf-id)))))
 
-(defn selection/clear [domain &opt buf-id]
+(defn selection/clear
+  "Clear the selection state for DOMAIN on BUF-ID."
+  [domain &opt buf-id]
   (put (selection/table domain) (or buf-id :global) nil)
   true)
 
@@ -64,30 +77,45 @@
   (put selection/visual-handlers buf-id handlers)
   handlers)
 
-(defn selection/unregister-visual [buf-id]
+(defn selection/unregister-visual
+  "Remove visual selection handlers registered for BUF-ID."
+  [buf-id]
   (put selection/visual-handlers buf-id nil)
   true)
 
 (defn- visual/bid [] (or (context/buffer) (buf/focus/current)))
 (defn- visual/handlers [&opt bid] (get selection/visual-handlers (or bid (visual/bid))))
-(defn selection/visual-handler? [bid] (not (nil? (get selection/visual-handlers bid))))
-(defn visual/move [cnt dx dy]
+(defn selection/visual-handler?
+  "Return true if visual selection handlers are registered for buffer BID."
+  [bid]
+  (not (nil? (get selection/visual-handlers bid))))
+(defn visual/move
+  "Dispatch a visual selection directional move `(CNT, DX, DY)` to the current buffer's handler."
+  [cnt dx dy]
   (when-let [h (visual/handlers)] (when-let [f (h :move)] (f (max 1 (or cnt 1)) dx dy)))
   true)
 
-(defn visual/word [cnt dir]
+(defn visual/word
+  "Dispatch a visual word motion `(CNT, DIR)` to the current buffer's handler."
+  [cnt dir]
   (when-let [h (visual/handlers)] (when-let [f (h :word)] (f (max 1 (or cnt 1)) dir)))
   true)
 
-(defn visual/edge [end?]
+(defn visual/edge
+  "Jump the active visual selection to start (`end?` false) or end (`end?` true) using buffer handlers."
+  [end?]
   (when-let [h (visual/handlers)] (when-let [f (h :edge)] (f end?)))
   true)
 
-(defn visual/copy []
+(defn visual/copy
+  "Yank the active visual selection via the current buffer's visual handler."
+  []
   (when-let [h (visual/handlers)] (when-let [f (h :copy)] (f)))
   true)
 
-(defn visual/exit []
+(defn visual/exit
+  "Exit VISUAL mode using the current buffer's registered `:exit` handler."
+  []
   (when-let [h (visual/handlers)] (when-let [f (h :exit)] (f)))
   true)
 
@@ -134,7 +162,9 @@
   (put selection/caret-handlers buf-id handlers)
   handlers)
 
-(defn selection/unregister-caret [buf-id]
+(defn selection/unregister-caret
+  "Remove CARET mode policy handlers registered for BUF-ID."
+  [buf-id]
   (put selection/caret-handlers buf-id nil)
   true)
 
@@ -186,12 +216,19 @@
     (f :warn msg {:timeout-ms 1200}))
   true)
 
-(defn caret/bid [] (or (context/buffer) (buf/focus/current)))
+(defn caret/bid
+  "Return the active buffer id used by shared CARET operations."
+  []
+  (or (context/buffer) (buf/focus/current)))
 
-(defn caret/handlers [&opt bid]
+(defn caret/handlers
+  "Return the registered CARET handler table for BID (or current buffer)."
+  [&opt bid]
   (get selection/caret-handlers (or bid (caret/bid))))
 
-(defn caret/move [cnt dx dy]
+(defn caret/move
+  "Move the CARET point by `(DX, DY)` scaled by CNT and sync the domain cursor."
+  [cnt dx dy]
   (when-let [h (caret/handlers)]
     (when-let [f (h :move)] (f (max 1 (or cnt 1)) dx dy))
     # Keep the domain cursor in step with the current item so promoting the
@@ -203,14 +240,18 @@
           ([_ _] nil)))))
   true)
 
-(defn caret/exit []
+(defn caret/exit
+  "Run `:on-exit`, clear domain selection state, and disable `:caret-mode`."
+  []
   (when-let [h (caret/handlers)]
     (when-let [f (h :on-exit)] (f))
     (when-let [domain (h :domain)] (selection/clear (keyword domain) (caret/bid))))
   (caret/mode-disable (caret/bid) :caret-mode)
   true)
 
-(defn caret/point-copy []
+(defn caret/point-copy
+  "Copy the item or token at the CARET point and leave CARET mode."
+  []
   (when-let [h (caret/handlers)]
     (when-let [f (h :point-copy)] (f))
     # A CARET yank copies the current item and returns to normal mode, uniformly
@@ -494,11 +535,15 @@
 # Native cfunctions are registered as flat symbols in the root env by
 # janet_cfuns_prefix. Checking before *mentioning* a not-yet-landed primitive
 # keeps this file loadable while the matching C++ agent is still landing it.
-(defn selection/native? [name]
+(defn selection/native?
+  "Return true if native C++ cfunction NAME is bound in the runtime environment."
+  [name]
   (def v (get (curenv) name))
   (not (or (nil? v) (false? v))))
 
-(defn selection/native-call [name & args]
+(defn selection/native-call
+  "Invoke native C++ cfunction NAME with ARGS if bound (unwrapping Janet doc tables), or nil."
+  [name & args]
   # janet_cfuns_prefix registers cfuns as doc tables {:doc ... :value <cfunction>},
   # not bare callables. Unwrap :value so the guard works for newer Janet builds
   # that expose the descriptor rather than the raw function.

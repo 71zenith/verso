@@ -21,13 +21,17 @@
              pid (frame/focus/pane fid)]
     (pane/buffer/get pid)))
 
-(defn completion/record-usage [scope item-key]
+(defn completion/record-usage
+  "Record a completion pick for ITEM-KEY under frecency SCOPE."
+  [scope item-key]
   (when (and scope item-key (not (empty? (string item-key))))
     (def s (string scope))
     (def k (string item-key))
     (history/push :completion k {:scope s :item-key k} s)))
 
-(defn completion/frecency-map [scope]
+(defn completion/frecency-map
+  "Build a `{item-key -> frecency-score}` lookup table for completion SCOPE."
+  [scope]
   (def now (os/time))
   (def fmap @{})
   (each r (history/list :completion nil (string scope))
@@ -37,7 +41,9 @@
     (put fmap k score))
   fmap)
 
-(defn completion/rank-items [scope query items &opt limit key-fn]
+(defn completion/rank-items
+  "Filter and rank ITEMS by orderless match against QUERY combined with frecency under SCOPE (capped by LIMIT)."
+  [scope query items &opt limit key-fn]
   (def lim (or limit 120))
   (if (empty? items)
     @[]
@@ -264,12 +270,16 @@
         (array/push ops [:rect (h :page) (b 0) (b 1) (max 1 (- (b 2) (b 0))) (max 1 (- (b 3) (b 1))) col]))))
   (overlay/layer/draw buf-id :search ops))
 
-(defn completion/chapter-for-page [toc page]
+(defn completion/chapter-for-page
+  "Return the chapter title in TOC enclosing PAGE, or \"Document\" if none."
+  [toc page]
   (var chap "Document")
   (each entry toc (when (<= (entry :page) page) (set chap (entry :title))))
   chap)
 
-(defn completion/group-search-hits [toc hits]
+(defn completion/group-search-hits
+  "Convert document search HITS into picker items grouped by chapter headings from TOC."
+  [toc hits]
   (def items @[])
   (var last-chap nil)
   (for i 0 (length hits)
@@ -307,7 +317,9 @@
     (when had? (hook/run :on-header-refresh))
     had?))
 
-(defn completion/jump-to-search-hit [buf-id idx]
+(defn completion/jump-to-search-hit
+  "Navigate document BUF-ID to search hit IDX (wrapping per `:search/wrap`) and redraw highlights."
+  [buf-id idx]
   (when-let [st (get completion/search-state buf-id)
              hits (st :hits)]
     (when (> (length hits) 0)
@@ -522,8 +534,13 @@
       (string/has-suffix? ".cbz" lo)
       (string/has-suffix? ".zip" lo)))
 
-(defn file/open-browser [&opt start-dir] (open/resolve start-dir {:kind :directory}))
-(defn file/open-browser-impl [&opt start-dir]
+(defn file/open-browser
+  "Open the directory file browser starting at START-DIR via `open/resolve`."
+  [&opt start-dir]
+  (open/resolve start-dir {:kind :directory}))
+(defn file/open-browser-impl
+  "Interactive directory picker implementation rooted at START-DIR."
+  [&opt start-dir]
   (def bid (cur-buf))
   (def doc-dir
     (when (and bid (= (buf/state/type bid) :document))
