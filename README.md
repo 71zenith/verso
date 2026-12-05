@@ -21,7 +21,7 @@ verso is a document reader for PDF, EPUB and CBZ files. A single IPC daemon owns
 - Offline text-to-speech with word highlighting and a mini player
 - Yomitan dictionary lookup, OCR, reading analytics and Discord presence
 - Base16 themes, dark/sepia recoloring and a circular magnifier
-- Janet config at `~/.config/verso/init.janet` (reloads on save) and a live REPL
+- Janet config at `~/.config/verso/init.janet` (reloads on save), built-in `C-h` help, and a live REPL
 
 ## Build
 
@@ -39,6 +39,7 @@ Install the package with `nix profile install .`; it provides `verso`, `verso-ba
 ```sh
 verso book.pdf                     # open in the daemon session
 verso -e '(buf/lifecycle/list)'    # evaluate Janet through the daemon
+verso --dump-api --json            # inspect live commands, options, hooks, modes, components
 verso-bake --help                  # offline TTS baker
 ```
 
@@ -49,8 +50,12 @@ A minimal config:
 (set-opt :ui/startup/view :library)
 ```
 
-Options use hierarchical compound keys (`:theme/name`, `:ui/typography/size-text`, …).
+Options use hierarchical compound keys (`:theme/name`, `:ui/typography/size-text`, ...).
 `(get-opt :ui/typography)` returns a group snapshot and `(set-opt :ui/typography {:size-text 18})`
 updates several leaves at once.
 
-See `HANDBOOK.md` for the full list of options, commands and internals.
+## Documentation
+
+- [docs/README.md](docs/README.md) — CLI reference, paths, and live help discovery (`C-h` & `--dump-api`)
+- [AGENTS.md](AGENTS.md) — contributor and agent architecture guide
+- [docs/migration.md](docs/migration.md) — directory layout and command alias map
