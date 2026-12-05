@@ -2,6 +2,10 @@
 
 (import errors :prefix "")
 (import scope :prefix "")
+(import util :prefix "")
+(import config :prefix "")
+(import plugins/calibre :prefix "")
+(import plugins/image_viewer :prefix "")
 
 (def ui/source/max-window-size 200)
 
@@ -22,6 +26,45 @@
       (set dot i)))
   (when (and dot (> dot 0) (< (+ dot 1) (length name)))
     (string/ascii-upper (string/slice name (+ dot 1)))))
+
+(defn- human-size [nbytes]
+  (var v (max 0 (or nbytes 0)))
+  (cond
+    (< v 1024) (string (math/round v) " B")
+    :else (do
+            (set v (/ v 1024))
+            (if (< v 1024)
+              (string/format "%.1f KB" v)
+              (do
+                (set v (/ v 1024))
+                (if (< v 1024)
+                  (string/format "%.1f MB" v)
+                  (string/format "%.1f GB" (/ v 1024))))))))
+
+(defn- exts-set [exts]
+  (cond
+    (nil? exts) nil
+    (or (table? exts) (struct? exts))
+    (let [s @{}]
+      (eachp [k v] exts
+        (when v
+          (put s (string/triml (string/ascii-lower (string k)) ".") true)))
+      s)
+    (indexed? exts)
+    (let [s @{}]
+      (each e exts
+        (let [n (string/triml (string/ascii-lower (string e)) ".")]
+          (when (not (empty? n)) (put s n true))))
+      s)
+    nil))
+
+(defn- apply-item-map [spec raw]
+  (if-let [mfn (get spec :map)]
+    (let [res (errors/guard {:phase :ui-source-map} mfn raw)]
+      (if (and (res :ok) (not (nil? (res :value))))
+        (res :value)
+        raw))
+    raw))
 
 (defn- join-dir-path [dir name]
   (cond
@@ -67,6 +110,11 @@
           badges (if (indexed? raw-badges)
                    (map string raw-badges)
                    @[])
+          raw-img (or (get raw :image)
+                      (get raw :thumb)
+                      (get raw :thumb-path)
+                      (get raw :cover))
+          img (if (and (string? raw-img) (empty? raw-img)) nil raw-img)
           id-fn (get spec :identity)
           id (cond
                (function? id-fn) (let [res (errors/guard {:phase :ui-source-id} id-fn raw)]
@@ -79,7 +127,7 @@
         :subtitle sub
         :hint hint
         :badges badges
-        :image (or (get raw :image) (get raw :thumb))
+        :image img
         :meta meta
         :group-header (not (or (nil? (get raw :group-header)) (false? (get raw :group-header))))
         :group (not (or (nil? (get raw :group)) (false? (get raw :group))))
@@ -129,9 +177,20 @@
       (< (string/ascii-lower (a :title))
          (string/ascii-lower (b :title))))))
 
+(defn- dir-mtime-sort [a b]
+  (let [ma (get-in a [:meta :mtime] 0)
+        mb (get-in b [:meta :mtime] 0)]
+    (if (not= ma mb) (> ma mb) (default-dir-sort a b))))
+
+(defn- dir-size-sort [a b]
+  (let [sa (get-in a [:meta :size] 0)
+        sb (get-in b [:meta :size] 0)]
+    (if (not= sa sb) (> sa sb) (default-dir-sort a b))))
+
 (defn- build-dir-items [spec]
-  (let [dir (or (get spec :path) ".")
+  (let [dir (util/expand-home (string (or (get spec :path) ".")))
         show-hidden? (not (or (nil? (get spec :show-hidden?)) (false? (get spec :show-hidden?))))
+        allow-exts (exts-set (get spec :extensions))
         names (or (try (os/dir dir) ([_ _] @[])) @[])
         norm @[]]
     (each name names
@@ -141,22 +200,111 @@
               mode (get st :mode :unknown)
               dir? (= mode :directory)
               size (or (get st :size) 0)
+              mtime (or (get st :modified) 0)
               ext (when (not dir?) (path-ext name))
-              badges (cond
-                       dir? @["DIR"]
-                       ext @[ext]
-                       @[])
-              title (if dir? (string name "/") name)
-              raw @{:id full
-                    :title title
-                    :subtitle full
-                    :badges badges
-                    :meta @{:path full :name name :mode mode :size size :dir? dir?}}]
-          (array/push norm (normalize-item spec raw (length norm))))))
-    (let [cmp (or (get spec :sort) default-dir-sort)
+              ext-lo (if ext (string/ascii-lower ext) "")
+              include? (or (nil? allow-exts)
+                           (and (= mode :file) (not (empty? ext-lo)) (get allow-exts ext-lo)))]
+          (when include?
+            (let [badges (cond
+                           dir? @["DIR"]
+                           ext @[ext]
+                           @[])
+                  title (if dir? (string name "/") name)
+                  raw @{:id full
+                        :path full
+                        :name name
+                        :ext ext-lo
+                        :size size
+                        :mtime mtime
+                        :dir? dir?
+                        :mode mode
+                        :title title
+                        :subtitle full
+                        :badges badges
+                        :meta @{:path full :name name :ext ext-lo :mode mode :size size :mtime mtime :dir? dir?}}]
+              (array/push norm (normalize-item spec (apply-item-map spec raw) (length norm))))))))
+    (let [sort-by (keyword (or (get spec :sort-by) :name))
+          cmp (or (get spec :sort)
+                  (case sort-by
+                    :mtime dir-mtime-sort
+                    :size dir-size-sort
+                    default-dir-sort))
           eff-spec (table/clone spec)]
       (put eff-spec :sort cmp)
       (apply-filter-sort norm eff-spec))))
+
+(defn- build-calibre-items [spec]
+  (let [raw-dir (or (get spec :path) (get-opt :library/path "") "")
+        dir (string/trim (string raw-dir))]
+    (if (empty? dir)
+      @[]
+      (do
+        (var books @[])
+        (calibre/load-library dir
+          (fn [loaded err]
+            (when (and (not err) (indexed? loaded))
+              (set books loaded))))
+        (let [norm @[]]
+          (for i 0 (length books)
+            (let [b (books i)
+                  path (or (get b :path) "")
+                  author (or (get b :author) "")
+                  fmt (string/ascii-lower (string (or (get b :format) "")))
+                  series (string/trim (or (get b :series) ""))
+                  sidx (get b :series-index)
+                  raw-cov (get b :thumb-path)
+                  cov (when (and (string? raw-cov) (not (empty? raw-cov))
+                                 (= :file (get (or (os/stat raw-cov) {}) :mode)))
+                        raw-cov)
+                  hint (if (empty? series)
+                         ""
+                         (if (number? sidx)
+                           (string series " #" sidx)
+                           series))
+                  badges (if (empty? fmt) @[] @[(string/ascii-upper fmt)])
+                  raw @{:id (if (empty? path) i path)
+                        :kind :document
+                        :path path
+                        :calibre-id (get b :calibre-id)
+                        :title (let [t (or (get b :title) "")] (if (empty? t) path t))
+                        :subtitle author
+                        :author author
+                        :cover cov
+                        :image cov
+                        :badges badges
+                        :hint hint
+                        :series series
+                        :series-index sidx
+                        :format fmt
+                        :tags (or (get b :tags) "")
+                        :meta @{:kind :document
+                                :path path
+                                :calibre-id (get b :calibre-id)
+                                :author author
+                                :series series
+                                :series-index sidx
+                                :format fmt
+                                :tags (or (get b :tags) "")
+                                :cover cov}}]
+              (array/push norm (normalize-item spec (apply-item-map spec raw) i))))
+          (apply-filter-sort norm spec))))))
+
+(defn- build-sql-items [spec]
+  (let [sql (or (get spec :sql) "")
+        params (get spec :params)]
+    (if (empty? sql)
+      @[]
+      (let [res (errors/guard {:phase :ui-source-sql}
+                  (fn []
+                    (if (indexed? params)
+                      (db/sql/query sql params)
+                      (db/sql/query sql))))
+            rows (if (and (res :ok) (indexed? (res :value))) (res :value) @[])
+            norm @[]]
+        (for i 0 (length rows)
+          (array/push norm (normalize-item spec (apply-item-map spec (rows i)) i)))
+        (apply-filter-sort norm spec)))))
 
 (defn- notify-subscribers! [src]
   (when-let [subs (get src :subs)]
@@ -194,6 +342,8 @@
       (case kind
         :static (put entry :data (build-static-items spec))
         :dir (put entry :data (build-dir-items spec))
+        :calibre (put entry :data (build-calibre-items spec))
+        :sql (put entry :data (build-sql-items spec))
         :custom (when-let [rf (get spec :refresh)]
                   (errors/guard {:phase :ui-source-refresh :source src} rf))
         (error (string "ui/source/refresh: unknown kind " kind)))
@@ -202,14 +352,14 @@
     false))
 
 (defn ui/source/new
-  "Create a retained UI data source from SPEC (:kind `:static` | `:dir` | `:custom`). Returns source-id."
+  "Create a retained UI data source from SPEC (:kind `:static` | `:dir` | `:calibre` | `:sql` | `:custom`). Returns source-id."
   [spec]
   (unless (or (table? spec) (struct? spec))
     (error "ui/source/new: spec must be a table or struct"))
   (let [id (alloc-id source-seq)
         s (table/clone spec)
         kind (keyword (or (get s :kind) :static))
-        _ (unless (or (= kind :static) (= kind :dir) (= kind :custom))
+        _ (unless (or (= kind :static) (= kind :dir) (= kind :calibre) (= kind :sql) (= kind :custom))
             (error (string "ui/source/new: unsupported source kind :" kind)))
         entry @{:id id
                 :kind kind
@@ -226,6 +376,8 @@
     (case kind
       :static (put entry :data (build-static-items s))
       :dir (put entry :data (build-dir-items s))
+      :calibre (put entry :data (build-calibre-items s))
+      :sql (put entry :data (build-sql-items s))
       :custom (when-let [sub-fn (get s :subscribe)]
                 (let [res (errors/guard {:phase :ui-source-subscribe :source id}
                             sub-fn (fn [& _] (ui/source/refresh id)))]
@@ -338,3 +490,62 @@
       (put (entry :subs) sub nil)
       true)
     false))
+
+(defn ui/source/image-dir
+  "Create a `:dir` source filtered to image files under PATH, enriched with `img/info` dimensions."
+  [path &opt opts]
+  (let [o (or opts @{})
+        exts (or (get o :extensions) (keys image-viewer/extensions))
+        dim-cache @{}
+        spec @{:kind :dir
+               :frame (get o :frame)
+               :owner (get o :owner)
+               :path path
+               :show-hidden? (get o :show-hidden? false)
+               :extensions exts
+               :sort-by (or (get o :sort-by) :name)
+               :sort (get o :sort)
+               :filter (get o :filter)
+               :map (fn [raw]
+                      (let [full (get raw :path "")
+                            mtime (or (get raw :mtime) 0)
+                            sz (or (get raw :size) 0)
+                            sz-str (human-size sz)
+                            ck (string full "#" mtime)
+                            info (if (has-key? dim-cache ck)
+                                   (get dim-cache ck)
+                                   (let [i (or (try (img/info full) ([_ _] nil)) false)]
+                                     (put dim-cache ck i)
+                                     i))
+                            dims (when (and (or (table? info) (struct? info))
+                                            (number? (get info :w))
+                                            (number? (get info :h)))
+                                   (string (info :w) "×" (info :h)))
+                            out (table/clone raw)]
+                        (put out :kind :image)
+                        (put out :image full)
+                        (put out :w (when dims (info :w)))
+                        (put out :h (when dims (info :h)))
+                        (put out :subtitle (if dims (string dims " · " sz-str) sz-str))
+                        (put out :hint (or dims sz-str))
+                        (when-let [m (get out :meta)]
+                          (put m :kind :image)
+                          (put m :w (when dims (info :w)))
+                          (put m :h (when dims (info :h))))
+                        out))}]
+    (ui/source/new spec)))
+
+(defn ui/source/calibre
+  "Create a `:calibre` source reading metadata.db from PATH (default `:library/path`)."
+  [&opt path opts]
+  (let [o (or opts @{})
+        dir (or path (get-opt :library/path "") "")
+        spec @{:kind :calibre
+               :frame (get o :frame)
+               :owner (get o :owner)
+               :path dir
+               :filter (get o :filter)
+               :sort (get o :sort)
+               :map (get o :map)
+               :identity (get o :identity)}]
+    (ui/source/new spec)))
