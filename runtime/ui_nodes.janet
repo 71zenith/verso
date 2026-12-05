@@ -784,42 +784,32 @@
         (ui/region/set fid :bottom @[ml-nid])
         (ui/region/set fid :top @[hdr-nid ml-nid])))))
 
+(defn ui/modeline/open-context-menu
+  "Open the modeline context menu at (RX, RY) on frame FID."
+  [fid rx ry]
+  (let [move-label (if (modeline-in-top-region? fid)
+                     "Move Modeline to Bottom"
+                     "Move Modeline to Top")
+        items @[@{:label move-label
+                  :action (fn [] (toggle-modeline-region! fid))}
+                @{:label "Quick Actions"
+                  :action (fn [] (ui/quick-panel/open fid))}
+                @{:label "Command Prompt (M-x)"
+                  :action (fn []
+                            (frame/window/focus fid)
+                            (commands/invoke "command-prompt" @[] {:interactive true}))}
+                @{:label "Switch Buffer"
+                  :action (fn []
+                            (frame/window/focus fid)
+                            (commands/invoke "completion/open-unified-switcher" @[] {:interactive true}))}]]
+    (ui/context-menu/open fid rx ry items)))
+
 (defn ui/init-frame-interactive
   "Attach U1a interactive node proof surfaces to existing frame FID (idempotent)."
   [fid]
   (when (and (number? fid) (nil? (get frame-chrome-nodes fid)))
-    (let [ml-right (ui/frame/node fid :modeline-right)
-          ml-box (ui/frame/node fid :modeline)
-          topbar (ui/frame/node fid :topbar)
+    (let [topbar (ui/frame/node fid :topbar)
           state @{:fid fid}]
-      (when (and ml-right (ui/node/alive? ml-right))
-        (ui/node/on ml-right :click
-          (fn [_ev]
-            (ui/context-menu/close fid)
-            (ui/quick-panel/close fid)
-            (frame/window/focus fid)
-            (commands/invoke "command-prompt" @[] {:interactive true}))))
-      (when (and ml-box (ui/node/alive? ml-box))
-        (ui/node/on ml-box :context-menu
-          (fn [ev]
-            (let [rx (or (get ev :root-x) 40)
-                  ry (or (get ev :root-y) 40)
-                  move-label (if (modeline-in-top-region? fid)
-                               "Move Modeline to Bottom"
-                               "Move Modeline to Top")
-                  items @[@{:label move-label
-                            :action (fn [] (toggle-modeline-region! fid))}
-                          @{:label "Quick Actions"
-                            :action (fn [] (ui/quick-panel/open fid))}
-                          @{:label "Command Prompt (M-x)"
-                            :action (fn []
-                                      (frame/window/focus fid)
-                                      (commands/invoke "command-prompt" @[] {:interactive true}))}
-                          @{:label "Switch Buffer"
-                            :action (fn []
-                                      (frame/window/focus fid)
-                                      (commands/invoke "completion/open-unified-switcher" @[] {:interactive true}))}]]
-              (ui/context-menu/open fid rx ry items)))))
       (when (and topbar (ui/node/alive? topbar))
         (let [btn (ui/node/new :button @{:frame fid
                                          :text "⋮"

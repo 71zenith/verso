@@ -127,11 +127,15 @@
                      :activate (fn [ev] (set act-ev ev))}))
     (ui/node/append! box view)
     (ui/float/open fid box @{:anchor :top :offset [0 48] :width 420 :max-height 280 :z 125 :modal false})
-    (test/events/drain)
+    (var r0 nil)
+    (for _ 0 25
+      (test/events/drain)
+      (set r0 (ui/view/rect view))
+      (when (and r0 (> (r0 :w) 0) (> (r0 :h) 0)) (break))
+      (os/sleep 0.01))
 
     # First source: :static
     (testing/assert (ui/node/alive? view) "view node alive")
-    (def r0 (ui/view/rect view))
     (testing/assert (and r0 (> (r0 :w) 0) (> (r0 :h) 0)) "view allocated non-empty rect")
     (def sel0 (ui/view/selection view))
     (testing/assert-eq (sel0 :index) 0)
