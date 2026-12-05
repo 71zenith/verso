@@ -24,7 +24,7 @@ jobs:
         run: |
           nix develop -c cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
           nix develop -c cmake --build build -j"$(nproc)"
-          nix develop -c python3 tests/generate_fixtures.py
+          nix develop -c python3 tests/support/generate_fixtures.py
       - name: Run policy tests
         run: nix develop -c ctest --test-dir build -L policy --output-on-failure
       - name: Run full ctest suite
@@ -60,6 +60,6 @@ jobs:
         run: |
           nix develop -c cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DVERSO_SANITIZERS=ON
           nix develop -c cmake --build build-san --target verso-tests -j"$(nproc)"
-          nix develop -c python3 tests/generate_fixtures.py
+          nix develop -c python3 tests/support/generate_fixtures.py
           cp -a build/test_fixtures build-san/test_fixtures
-          nix develop -c ctest --test-dir build-san -R verso_core_tests --output-on-failure
+          nix develop -c ctest --test-dir build-san -R verso_unit_core --output-on-failure

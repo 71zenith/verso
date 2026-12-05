@@ -1,10 +1,10 @@
 # runtime/plugins/calibre.janet — Series-Grouped Calibre Library Grid Plugin
-(import hooks :prefix "")
-(import commands :prefix "")
-(import modes :prefix "")
-(import config :prefix "")
-(import completion :prefix "")
-(import util :prefix "")
+(import core/hooks :prefix "")
+(import core/commands :prefix "")
+(import core/modes :prefix "")
+(import core/config :prefix "")
+(import ui/completion :prefix "")
+(import core/util :prefix "")
 (defn- calibre/resolve-dir [raw] (def p (util/expand-home raw))
 (if (= :directory (get (or (os/stat p) {}) :mode)) p (do
 (var cur (if (string/has-prefix? "/" p) "/" (os/getenv "PWD" ".")))

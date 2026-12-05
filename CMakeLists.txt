@@ -80,7 +80,7 @@ add_library(verso_core STATIC
   src/ui/repl_view.cpp
   src/ui/pane.cpp
   src/ui/node.cpp
-  src/ui/virtual_list.cpp
+  src/ui/virtual_view.cpp
   src/ui/frame.cpp
   src/ui/overlay.cpp
   src/ui/popover.cpp
@@ -165,7 +165,7 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/verso.service DESTINATION ${CMAKE_INST
 # Tests
 enable_testing()
 add_executable(verso-tests
-  tests/test_core.cpp
+  tests/unit/test_core.cpp
 )
 target_link_libraries(verso-tests PRIVATE verso_core)
 target_compile_definitions(verso-tests PRIVATE
@@ -182,206 +182,89 @@ if(VERSO_SANITIZERS)
     target_link_options(${tgt} PRIVATE -fsanitize=address,undefined)
   endforeach()
 endif()
-add_test(NAME verso_core_tests COMMAND verso-tests)
-set_tests_properties(verso_core_tests PROPERTIES TIMEOUT 60)
+
+# Unit tests
+add_test(NAME verso_unit_core COMMAND verso-tests)
+set_tests_properties(verso_unit_core PROPERTIES TIMEOUT 60)
+
 # Guard the compaction claim: buffer.cpp was pure layout reflow in
 # the trim commit and must stay token-identical to the pre-trim baseline.
-# bindings.cpp and vm.cpp were also token-identical at trim time, but later
-# intentional refactors (helper consolidation and M6-T1 hook dispatch) changed them,
-# so they are no longer valid pre-trim guard targets.
-add_test(NAME verso_token_stability_buffer
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/check_token_stability.sh
+add_test(NAME verso_unit_buffer_token_stability
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/unit/check_token_stability.sh
           src/ui/buffer.cpp f9ba265^
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_token_stability_buffer PROPERTIES TIMEOUT 30)
-# Portable IPC suites (no compositor needed) so `ctest` catches command-level
-# regressions, not just core/token stability. The wtype harnesses need niri and
-# are intentionally excluded; they are run by the full battery script.
-foreach(suite test_ipc_e2e.sh test_commands_b.sh test_commands_c.sh test_robustness.sh test_pickers_grid.sh)
-  add_test(NAME verso_${suite}
-    COMMAND bash ${CMAKE_SOURCE_DIR}/tests/${suite}
+set_tests_properties(verso_unit_buffer_token_stability PROPERTIES TIMEOUT 30)
+
+# Integration & compositor E2E suites
+add_test(NAME verso_integration_ipc_e2e
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/integration/test_ipc_e2e.sh
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_integration_ipc_e2e PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+
+add_test(NAME verso_integration_command_behavior
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/integration/test_command_behavior.sh
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_integration_command_behavior PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
+
+add_test(NAME verso_integration_fullscreen_toggle
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/integration/test_fullscreen_toggle.sh
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_integration_fullscreen_toggle PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+
+add_test(NAME verso_integration_robustness
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/integration/test_robustness.sh
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_integration_robustness PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
+
+add_test(NAME verso_e2e_pickers_grid
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/e2e/test_pickers_grid.sh
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_e2e_pickers_grid PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+
+# Policy suites (label = policy)
+add_test(NAME verso_policy_api_surface
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/test_api_surface.sh
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(verso_policy_api_surface PROPERTIES
+  LABELS "policy"
+  TIMEOUT 60
+  SKIP_RETURN_CODE 77)
+
+foreach(psuite IN ITEMS
+    errors context vars scope effect_prompt commands advice hooks help
+    modes decorations keymaps config auto_rules)
+  add_test(NAME verso_policy_${psuite}
+    COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/test_${psuite}.sh
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  set_tests_properties(verso_policy_${psuite} PROPERTIES
+    LABELS "policy"
+    TIMEOUT 60
+    SKIP_RETURN_CODE 77)
 endforeach()
-set_tests_properties(verso_test_ipc_e2e.sh PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
-set_tests_properties(verso_test_commands_b.sh PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
-set_tests_properties(verso_test_commands_c.sh PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
-set_tests_properties(verso_test_robustness.sh PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
-set_tests_properties(verso_test_pickers_grid.sh PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-add_test(NAME verso_api_surface_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/api_surface_test.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_api_surface_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_errors_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_errors.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_errors_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_context_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_context.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_context_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_vars_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_vars.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_vars_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_scope_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_scope.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_scope_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_effect_prompt_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_effect_prompt.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_effect_prompt_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_commands_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_commands.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_commands_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_advice_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_advice.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_advice_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_hooks_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_hooks.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_hooks_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_help_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_help.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_help_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_m1_substrate_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/run_policy_suite.sh ${CMAKE_SOURCE_DIR}/tests/policy/test_m1_substrate.janet
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_m1_substrate_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_m1_gate_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/test_m1_gate.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_m1_gate_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_modes_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_modes.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_modes_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-add_test(NAME verso_policy_decorations_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_decorations.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_decorations_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
 
-add_test(NAME verso_policy_keymaps_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_keymaps.sh
+add_test(NAME verso_policy_events
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/test_events.sh
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_keymaps_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-
-add_test(NAME verso_policy_config_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_config.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_config_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-
-add_test(NAME verso_policy_auto_rules_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_auto_rules.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_auto_rules_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-
-add_test(NAME verso_policy_events_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_policy_events.sh
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_events_test PROPERTIES
+set_tests_properties(verso_policy_events PROPERTIES
   LABELS "policy"
   TIMEOUT 90
   SKIP_RETURN_CODE 77)
 
-add_test(NAME verso_policy_ui_nodes_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/run_policy_suite.sh ${CMAKE_SOURCE_DIR}/tests/policy/test_ui_nodes.janet
+add_test(NAME verso_policy_substrate_gate
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/test_substrate_gate.sh
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_ui_nodes_test PROPERTIES
+set_tests_properties(verso_policy_substrate_gate PROPERTIES
   LABELS "policy"
   TIMEOUT 60
   SKIP_RETURN_CODE 77)
 
-add_test(NAME verso_policy_ui_events_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/run_policy_suite.sh ${CMAKE_SOURCE_DIR}/tests/policy/test_ui_events.janet
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_ui_events_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-
-add_test(NAME verso_policy_ui_keys_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/run_policy_suite.sh ${CMAKE_SOURCE_DIR}/tests/policy/test_ui_keys.janet
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_ui_keys_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-
-add_test(NAME verso_policy_ui_views_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/run_policy_suite.sh ${CMAKE_SOURCE_DIR}/tests/policy/test_ui_views.janet
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_ui_views_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-
-add_test(NAME verso_policy_ui_grid_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/run_policy_suite.sh ${CMAKE_SOURCE_DIR}/tests/policy/test_ui_grid.janet
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_ui_grid_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
-
-add_test(NAME verso_policy_ui_components_test
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/run_policy_suite.sh ${CMAKE_SOURCE_DIR}/tests/policy/test_ui_components.janet
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-set_tests_properties(verso_policy_ui_components_test PROPERTIES
-  LABELS "policy"
-  TIMEOUT 60
-  SKIP_RETURN_CODE 77)
+foreach(jsuite IN ITEMS
+    substrate ui_nodes ui_events ui_keys ui_views ui_grid ui_components)
+  add_test(NAME verso_policy_${jsuite}
+    COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/run_suite.sh ${CMAKE_SOURCE_DIR}/tests/policy/test_${jsuite}.janet
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  set_tests_properties(verso_policy_${jsuite} PROPERTIES
+    LABELS "policy"
+    TIMEOUT 60
+    SKIP_RETURN_CODE 77)
+endforeach()

@@ -1,16 +1,16 @@
 # runtime/plugins/image_viewer.janet — Lean image viewer + gallery.
 # Two buffers: gallery is :grid (native list_store + async thumbnails), viewer
 # is :canvas. All policy (order, counts, strings, cache, keys) lives in Janet.
-(import hooks :prefix "")
-(import scope :prefix "")
-(import commands :prefix "")
-(import config :prefix "")
-(import modes :prefix "")
-(import util :prefix "")
-(import ui :prefix "")
-(import open :prefix "")
-(import selection :prefix "")
-(import clipboard :prefix "")
+(import core/hooks :prefix "")
+(import core/scope :prefix "")
+(import core/commands :prefix "")
+(import core/config :prefix "")
+(import core/modes :prefix "")
+(import core/util :prefix "")
+(import ui/chrome :prefix "")
+(import workspace/open :prefix "")
+(import workspace/selection :prefix "")
+(import workspace/clipboard :prefix "")
 
 # ---- state ----------------------------------------------------------------
 (var image-viewer/gallery-bid nil)

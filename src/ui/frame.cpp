@@ -6,7 +6,7 @@
 #include "ui/app.hpp"
 #include "ui/editor.hpp"
 #include "ui/repl_view.hpp"
-#include "ui/ui_helpers.hpp"
+#include "ui/input_codec.hpp"
 #include "ui/widget_helpers.hpp"
 
 #include <algorithm>

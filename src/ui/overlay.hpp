@@ -3,7 +3,7 @@
 #include "core/types.hpp"
 #include "janet/vm.hpp"
 #include "ui/editor.hpp"
-#include "ui/virtual_list.hpp"
+#include "ui/virtual_view.hpp"
 
 #include <gtk/gtk.h>
 
@@ -115,7 +115,7 @@ private:
     GtkWidget *prompt_lbl_ = nullptr;
     GtkWidget *entry_ = nullptr;
     GtkWidget *counter_lbl_ = nullptr;
-    std::unique_ptr<VirtualListView> list_view_;
+    std::unique_ptr<VirtualView> list_view_;
     GtkWidget *which_grid_ = nullptr;
 
     JanetRoot items_source_;

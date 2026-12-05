@@ -1,9 +1,9 @@
 # runtime/plugins/ocr.janet — Tesseract 5.5.4 + Leptonica Asynchronous OCR Plugin
-(import commands :prefix "")
-(import config :prefix "")
-(import log :prefix "")
-(import util :prefix "")
-(import clipboard :prefix "")
+(import core/commands :prefix "")
+(import core/config :prefix "")
+(import ui/log :prefix "")
+(import core/util :prefix "")
+(import workspace/clipboard :prefix "")
 (defn- cur-buf [] (when-let [fid (frame/window/current) pid (frame/focus/pane fid)] (pane/buffer/get pid)))
 (defn- ocr/context-current? [bid page]
   # Results may only be applied to the buffer + page captured at dispatch.

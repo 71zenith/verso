@@ -1,7 +1,7 @@
 #include "ui/overlay.hpp"
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
-#include "ui/ui_helpers.hpp"
+#include "ui/input_codec.hpp"
 #include "ui/widget_helpers.hpp"
 
 #include <algorithm>
@@ -69,7 +69,7 @@ OverlayPanel::OverlayPanel() {
     gtk_box_append(GTK_BOX(header_box_), input_overlay);
     gtk_box_append(GTK_BOX(root_), header_box_);
 
-    list_view_ = std::make_unique<VirtualListView>();
+    list_view_ = std::make_unique<VirtualView>();
     list_view_->set_list_css_class("lr-overlay-list");
     list_view_->set_max_content_height(360);
     list_view_->set_propagate_natural_height(true);
@@ -290,7 +290,7 @@ void OverlayPanel::set_query(const std::string &query) {
 
 std::string OverlayPanel::selected_title() const {
     if (mode_ == OverlayMode::WhichKey || !list_view_) return {};
-    if (auto it = const_cast<VirtualListView *>(list_view_.get())->selected_item()) {
+    if (auto it = const_cast<VirtualView *>(list_view_.get())->selected_item()) {
         return it->title;
     }
     return {};

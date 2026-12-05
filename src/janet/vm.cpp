@@ -310,7 +310,10 @@ bool JanetVm::load_runtime(const std::filesystem::path &runtime_dir, std::string
         "(do "
         "  (def runtime-dir \"" + escaped + "\") "
         "  (array/insert module/paths 0 [(string runtime-dir \"/:all:.janet\") :source]) "
-        "  (array/insert module/paths 1 [(string runtime-dir \"/:all:/init.janet\") :source]))";
+        "  (array/insert module/paths 1 [(string runtime-dir \"/:all:/init.janet\") :source]) "
+        "  (array/insert module/paths 2 [(string runtime-dir \"/core/:all:.janet\") :source]) "
+        "  (array/insert module/paths 3 [(string runtime-dir \"/ui/:all:.janet\") :source]) "
+        "  (array/insert module/paths 4 [(string runtime-dir \"/workspace/:all:.janet\") :source]))";
     if (!eval_string(setup, "<runtime-paths>", nullptr, err_out)) {
         return false;
     }

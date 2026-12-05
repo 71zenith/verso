@@ -3,7 +3,7 @@
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
 #include "ui/frame.hpp"
-#include "ui/virtual_list.hpp"
+#include "ui/virtual_view.hpp"
 
 #include <algorithm>
 #include <cmath>

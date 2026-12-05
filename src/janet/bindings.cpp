@@ -13,8 +13,8 @@
 #include "ui/frame.hpp"
 #include "ui/list_view.hpp"
 #include "ui/node.hpp"
-#include "ui/ui_helpers.hpp"
-#include "ui/virtual_list.hpp"
+#include "ui/input_codec.hpp"
+#include "ui/virtual_view.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -3065,7 +3065,7 @@ extern "C" Janet cfun_native_ui_view_create(int32_t argc, Janet *argv) {
         std::string css_cls = jhelp::opt_string_field(opts, "css-class").value_or("");
         NodeId nid = UiViewRegistry::instance().create_view(
             fid, pk, source_id, owner, max_h, single_click, css_cls, cols, thumb_h);
-        if (VirtualListView *v = UiViewRegistry::instance().get(nid)) {
+        if (VirtualView *v = UiViewRegistry::instance().get(nid)) {
             if (auto mm = jhelp::opt_string_field(opts, "meta-mode")) {
                 if (*mm == "compact") v->set_meta_display(UiListMetaDisplay::Compact);
                 else if (*mm == "hidden") v->set_meta_display(UiListMetaDisplay::Hidden);
@@ -3082,7 +3082,7 @@ extern "C" Janet cfun_native_ui_view_set_source(int32_t argc, Janet *argv) {
     NodeId vid = janet_getuinteger64(argv, 0);
     uint64_t sid = janet_checktype(argv[1], JANET_NIL) ? 0 : janet_getuinteger64(argv, 1);
     return jhelp::safe_cfun([&]() -> Janet {
-        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_false();
         v->set_source(sid);
         return janet_wrap_true();
@@ -3094,7 +3094,7 @@ extern "C" Janet cfun_native_ui_view_set_opts(int32_t argc, Janet *argv) {
     NodeId vid = janet_getuinteger64(argv, 0);
     Janet opts = argv[1];
     return jhelp::safe_cfun([&]() -> Janet {
-        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_false();
         if (auto p = jhelp::opt_string_field(opts, "present")) {
             if (*p == "list") v->set_present(UiViewPresent::List);
@@ -3126,7 +3126,7 @@ extern "C" Janet cfun_native_ui_view_refresh(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
     NodeId vid = janet_getuinteger64(argv, 0);
     return jhelp::safe_cfun([&]() -> Janet {
-        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_false();
         v->refresh();
         return janet_wrap_true();
@@ -3139,7 +3139,7 @@ extern "C" Janet cfun_native_ui_view_select(int32_t argc, Janet *argv) {
     int idx = janet_getinteger(argv, 1);
     bool emit = argc < 3 || janet_truthy(argv[2]) != 0;
     return jhelp::safe_cfun([&]() -> Janet {
-        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_false();
         return janet_wrap_boolean(v->select_index(idx, emit) ? 1 : 0);
     });
@@ -3150,7 +3150,7 @@ extern "C" Janet cfun_native_ui_view_move(int32_t argc, Janet *argv) {
     NodeId vid = janet_getuinteger64(argv, 0);
     int delta = janet_getinteger(argv, 1);
     return jhelp::safe_cfun([&]() -> Janet {
-        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_false();
         v->move_selection(delta);
         return janet_wrap_true();
@@ -3163,7 +3163,7 @@ extern "C" Janet cfun_native_ui_view_move_2d(int32_t argc, Janet *argv) {
     int dx = janet_getinteger(argv, 1);
     int dy = janet_getinteger(argv, 2);
     return jhelp::safe_cfun([&]() -> Janet {
-        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_false();
         v->move_selection_2d(dx, dy);
         return janet_wrap_true();
@@ -3175,7 +3175,7 @@ extern "C" Janet cfun_native_ui_view_activate(int32_t argc, Janet *argv) {
     NodeId vid = janet_getuinteger64(argv, 0);
     int idx = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) ? janet_getinteger(argv, 1) : -1;
     return jhelp::safe_cfun([&]() -> Janet {
-        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_false();
         if (idx >= 0) v->activate_index(idx);
         else v->activate_selected();
@@ -3188,7 +3188,7 @@ extern "C" Janet cfun_native_ui_view_scroll_to(int32_t argc, Janet *argv) {
     NodeId vid = janet_getuinteger64(argv, 0);
     int idx = janet_getinteger(argv, 1);
     return jhelp::safe_cfun([&]() -> Janet {
-        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_false();
         v->scroll_to_index(idx);
         return janet_wrap_true();
@@ -3199,7 +3199,7 @@ extern "C" Janet cfun_native_ui_view_selection(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
     NodeId vid = janet_getuinteger64(argv, 0);
     return jhelp::safe_cfun([&]() -> Janet {
-        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_nil();
         int idx = v->selected_index();
         if (idx < 0) return janet_wrap_nil();
@@ -3215,7 +3215,7 @@ extern "C" Janet cfun_native_ui_view_stats(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
     NodeId vid = janet_getuinteger64(argv, 0);
     return jhelp::safe_cfun([&]() -> Janet {
-        VirtualListView *v = UiViewRegistry::instance().get(vid);
+        VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_nil();
         UiListViewStats st = v->stats();
         JanetTable *t = janet_table(8);

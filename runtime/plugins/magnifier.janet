@@ -1,8 +1,8 @@
 # runtime/plugins/magnifier.janet — Circular Magnifier Lens Plugin
-(import hooks :prefix "")
-(import commands :prefix "")
-(import modes :prefix "")
-(import config :prefix "")
+(import core/hooks :prefix "")
+(import core/commands :prefix "")
+(import core/modes :prefix "")
+(import core/config :prefix "")
 (defn- active-doc-buf [] (when-let [fid (frame/window/current) pid (frame/focus/pane fid)
 bid (pane/buffer/get pid)] (when (= (buf/state/type bid) :document) bid)))
 (defn magnifier/sync-opts [] (def pal (theme/palette))

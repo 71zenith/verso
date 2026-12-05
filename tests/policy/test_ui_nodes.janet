@@ -1,6 +1,6 @@
 # tests/policy/test_ui_nodes.janet — U0-lite retained nodes, regions, and float placement tests.
 
-(deftest u0/modeline-moves-between-top-and-bottom
+(deftest ui-nodes/modeline-moves-between-top-and-bottom
   (def fid (frame/window/current))
   (def header (ui/frame/node fid :header))
   (def modeline (ui/frame/node fid :modeline))
@@ -21,7 +21,7 @@
     (testing/assert-eq (ui/region/get fid :top) @[header] "header restored to :top")
     (testing/assert-eq (ui/region/get fid :bottom) @[modeline] "modeline restored to :bottom")))
 
-(deftest u0/overlay-placement-picker-search-which-key
+(deftest ui-nodes/overlay-placement-picker-search-which-key
   (def fid (frame/window/current))
   (def ov (ui/frame/node fid :overlay))
   (testing/assert (ui/node/alive? ov) "overlay node alive")
@@ -44,7 +44,7 @@
     (testing/assert (and rw (> (rw :w) 0) (> (rw :h) 0) (> (rw :y) (rp :y)))
                     (string "which-key rect expected at bottom, got " (string/format "%q" rw)))))
 
-(deftest u0/retained-node-lifecycle-and-cross-frame-rejection
+(deftest ui-nodes/retained-node-lifecycle-and-cross-frame-rejection
   (def fid (frame/window/current))
   (def box (ui/node/new :box {:orientation :horizontal :gap 6}))
   (def lbl (ui/node/new :label {:text "hello"}))
