@@ -199,13 +199,14 @@ public:
                             int max_height = -1, bool single_click = false,
                             const std::string &css_class = "");
     VirtualListView *get(NodeId id);
+    std::shared_ptr<VirtualListView> hold(NodeId id);
     bool destroy_for_node(NodeId id);
 
 private:
     UiViewRegistry() = default;
     ~UiViewRegistry() = default;
 
-    std::unordered_map<NodeId, std::unique_ptr<VirtualListView>> views_;
+    std::unordered_map<NodeId, std::shared_ptr<VirtualListView>> views_;
 };
 
 } // namespace lr

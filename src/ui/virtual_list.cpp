@@ -757,6 +757,7 @@ void VirtualListView::selectable_counts(int *out_selected_ord, int *out_total_se
 
 bool VirtualListView::select_index(int idx, bool emit_event) {
     if (destroyed_ || total_count_ == 0 || idx < 0 || idx >= total_count_) return false;
+    auto self_guard = UiViewRegistry::instance().hold(node_id_);
     ensure_window_covers(idx);
     auto item = cached_item(idx);
     if (item && (item->group_header || item->disabled)) return false;
@@ -770,7 +771,7 @@ bool VirtualListView::select_index(int idx, bool emit_event) {
     scroll_to_index(idx);
     if (emit_event) {
         if (on_select_cb_) on_select_cb_(idx, item);
-        emit_select_event(idx, item);
+        if (!destroyed_) emit_select_event(idx, item);
     }
     return true;
 }
@@ -813,12 +814,13 @@ void VirtualListView::move_selection_2d(int dx, int dy) {
 
 void VirtualListView::activate_index(int idx) {
     if (destroyed_ || idx < 0 || idx >= total_count_) return;
+    auto self_guard = UiViewRegistry::instance().hold(node_id_);
     ensure_window_covers(idx);
     auto item = cached_item(idx);
     if (item && (item->group_header || item->disabled)) return;
     selected_idx_ = idx;
     if (on_activate_cb_) on_activate_cb_(idx, item);
-    emit_activate_event(idx, item);
+    if (!destroyed_) emit_activate_event(idx, item);
 }
 
 void VirtualListView::activate_selected() {
@@ -1123,7 +1125,7 @@ UiViewRegistry &UiViewRegistry::instance() {
 NodeId UiViewRegistry::create_view(FrameId fid, UiViewPresent present, uint64_t source_id,
                                    const std::string &owner, int max_height, bool single_click,
                                    const std::string &css_class, int columns, int thumb_height) {
-    auto view = std::make_unique<VirtualListView>();
+    auto view = std::make_shared<VirtualListView>();
     if (columns > 0) view->set_columns(columns);
     if (thumb_height > 0) view->set_thumb_height(thumb_height);
     view->set_present(present);
@@ -1137,9 +1139,9 @@ NodeId UiViewRegistry::create_view(FrameId fid, UiViewPresent present, uint64_t 
         if (!owner.empty()) n->owner = owner;
     }
     view->set_node_id(fid, nid);
-    VirtualListView *raw_ptr = view.get();
+    std::shared_ptr<VirtualListView> kept = view;
     views_.emplace(nid, std::move(view));
-    if (source_id != 0) raw_ptr->set_source(source_id);
+    if (source_id != 0) kept->set_source(source_id);
     return nid;
 }
 
@@ -1151,6 +1153,12 @@ NodeId UiViewRegistry::create_list_view(FrameId fid, uint64_t source_id, const s
 VirtualListView *UiViewRegistry::get(NodeId id) {
     auto it = views_.find(id);
     return it != views_.end() ? it->second.get() : nullptr;
+}
+
+std::shared_ptr<VirtualListView> UiViewRegistry::hold(NodeId id) {
+    if (id == 0) return nullptr;
+    auto it = views_.find(id);
+    return it != views_.end() ? it->second : nullptr;
 }
 
 bool UiViewRegistry::destroy_for_node(NodeId id) {
