@@ -257,6 +257,7 @@ void VirtualListView::set_meta_display(UiListMetaDisplay mode) {
         int s = std::clamp(win_start_, 0, total_count_);
         int e = std::clamp(win_end_, s, total_count_);
         if (e > s) {
+            in_fetch_ = true;
             syncing_selection_ = true;
             g_list_model_items_changed(model_, static_cast<guint>(s),
                                        static_cast<guint>(e - s), static_cast<guint>(e - s));
@@ -264,6 +265,7 @@ void VirtualListView::set_meta_display(UiListMetaDisplay mode) {
                 gtk_single_selection_set_selected(selection_, static_cast<guint>(selected_idx_));
             }
             syncing_selection_ = false;
+            in_fetch_ = false;
         }
     }
 }
@@ -301,9 +303,15 @@ void VirtualListView::set_callbacks(
 }
 
 std::shared_ptr<UiListItemData> VirtualListView::cached_item(int pos) const {
-    if (pos < win_start_ || pos >= win_end_) return nullptr;
-    size_t offset = static_cast<size_t>(pos - win_start_);
-    return offset < win_items_.size() ? win_items_[offset] : nullptr;
+    if (pos >= win_start_ && pos < win_end_) {
+        size_t offset = static_cast<size_t>(pos - win_start_);
+        if (offset < win_items_.size()) return win_items_[offset];
+    }
+    if (pos >= prev_win_start_ && pos < prev_win_end_) {
+        size_t offset = static_cast<size_t>(pos - prev_win_start_);
+        if (offset < prev_win_items_.size()) return prev_win_items_[offset];
+    }
+    return nullptr;
 }
 
 std::shared_ptr<UiListItemData> VirtualListView::selected_item() {
@@ -329,14 +337,19 @@ bool VirtualListView::fetch_window(int start, int end, bool update_total) {
         win_start_ = 0;
         win_end_ = 0;
         win_items_.clear();
+        prev_win_start_ = 0;
+        prev_win_end_ = 0;
+        prev_win_items_.clear();
         stats_.total_count = total_count_;
         stats_.window_start = 0;
         stats_.window_end = 0;
         m->total = static_cast<guint>(total_count_);
         if (old_total != m->total || old_total > 0) {
+            in_fetch_ = true;
             syncing_selection_ = true;
             g_list_model_items_changed(model_, 0, old_total, m->total);
             syncing_selection_ = false;
+            in_fetch_ = false;
         }
     }
 
@@ -344,6 +357,9 @@ bool VirtualListView::fetch_window(int start, int end, bool update_total) {
         win_start_ = 0;
         win_end_ = 0;
         win_items_.clear();
+        prev_win_start_ = 0;
+        prev_win_end_ = 0;
+        prev_win_items_.clear();
         stats_.window_start = 0;
         stats_.window_end = 0;
         stats_.last_request_size = 0;
@@ -353,9 +369,6 @@ bool VirtualListView::fetch_window(int start, int end, bool update_total) {
     int s = std::clamp(start, 0, total_count_);
     int e = std::clamp(end, s, std::min(total_count_, s + kVirtualListMaxWindow));
     if (e <= s) return true;
-
-    int prev_s = win_start_;
-    int prev_e = win_end_;
 
     Janet out = janet_wrap_nil();
     bool ok = false;
@@ -388,8 +401,14 @@ bool VirtualListView::fetch_window(int start, int end, bool update_total) {
         }
     }
 
+    const int new_end = s + static_cast<int>(fetched.size());
+    if (!update_total && win_end_ > win_start_ && (win_end_ <= s || win_start_ >= new_end)) {
+        prev_win_start_ = win_start_;
+        prev_win_end_ = win_end_;
+        prev_win_items_ = std::move(win_items_);
+    }
     win_start_ = s;
-    win_end_ = s + static_cast<int>(fetched.size());
+    win_end_ = new_end;
     win_items_ = std::move(fetched);
 
     ++stats_.window_requests;
@@ -398,15 +417,8 @@ bool VirtualListView::fetch_window(int start, int end, bool update_total) {
     stats_.window_end = win_end_;
     stats_.last_request_size = win_end_ - win_start_;
 
+    in_fetch_ = true;
     syncing_selection_ = true;
-    if (prev_e > prev_s && (prev_e <= win_start_ || prev_s >= win_end_)) {
-        int os = std::clamp(prev_s, 0, total_count_);
-        int oe = std::clamp(prev_e, os, total_count_);
-        if (oe > os) {
-            g_list_model_items_changed(model_, static_cast<guint>(os),
-                                       static_cast<guint>(oe - os), static_cast<guint>(oe - os));
-        }
-    }
     if (win_end_ > win_start_) {
         g_list_model_items_changed(model_, static_cast<guint>(win_start_),
                                    static_cast<guint>(win_end_ - win_start_),
@@ -416,6 +428,7 @@ bool VirtualListView::fetch_window(int start, int end, bool update_total) {
         gtk_single_selection_set_selected(selection_, static_cast<guint>(selected_idx_));
     }
     syncing_selection_ = false;
+    in_fetch_ = false;
     return true;
 }
 
@@ -427,6 +440,7 @@ void VirtualListView::refresh() {
     }
     miss_min_ = -1;
     miss_max_ = -1;
+    last_vadj_value_ = 0.0;
 
     selected_idx_ = -1;
     if (source_id_ == 0) {
@@ -435,15 +449,19 @@ void VirtualListView::refresh() {
         total_count_ = 0;
         win_start_ = win_end_ = 0;
         win_items_.clear();
+        prev_win_start_ = prev_win_end_ = 0;
+        prev_win_items_.clear();
         m->total = 0;
         stats_.total_count = 0;
         stats_.window_start = 0;
         stats_.window_end = 0;
         stats_.last_request_size = 0;
         if (old > 0) {
+            in_fetch_ = true;
             syncing_selection_ = true;
             g_list_model_items_changed(model_, 0, old, 0);
             syncing_selection_ = false;
+            in_fetch_ = false;
         }
         return;
     }
@@ -461,7 +479,7 @@ void VirtualListView::refresh() {
 
 void VirtualListView::ensure_window_covers(int idx) {
     if (idx < 0 || idx >= total_count_) return;
-    if (idx >= win_start_ && idx < win_end_) return;
+    if (cached_item(idx)) return;
     int s = std::max(0, idx - kVirtualListOverscan);
     int e = std::min(total_count_, s + kVirtualListDefaultWindow);
     if (e <= idx) e = std::min(total_count_, idx + kVirtualListOverscan + 1);
@@ -469,7 +487,7 @@ void VirtualListView::ensure_window_covers(int idx) {
 }
 
 void VirtualListView::note_cache_miss(int pos) {
-    if (destroyed_ || pos < 0 || pos >= total_count_) return;
+    if (destroyed_ || in_fetch_ || pos < 0 || pos >= total_count_) return;
     if (miss_min_ < 0 || pos < miss_min_) miss_min_ = pos;
     if (miss_max_ < 0 || pos > miss_max_) miss_max_ = pos;
     schedule_window_fetch();
@@ -487,16 +505,35 @@ void VirtualListView::flush_scheduled_fetch() {
         return;
     }
     if (miss_min_ >= 0 && miss_max_ >= miss_min_) {
-        int s = std::max(0, miss_min_ - kVirtualListOverscan);
-        int e = std::min(total_count_, miss_max_ + 1 + kVirtualListOverscan);
-        if (e - s < kVirtualListDefaultWindow) {
+        int s = 0;
+        int e = 0;
+        if (miss_max_ - miss_min_ + 1 > kVirtualListMaxWindow) {
+            int anchor = (selected_idx_ >= miss_min_ && selected_idx_ <= miss_max_) ? selected_idx_ : miss_max_;
+            s = std::max(0, anchor - kVirtualListOverscan);
             e = std::min(total_count_, s + kVirtualListDefaultWindow);
             if (e - s < kVirtualListDefaultWindow && s > 0) {
                 s = std::max(0, e - kVirtualListDefaultWindow);
             }
+        } else {
+            int desired_s = std::max(0, miss_min_ - kVirtualListOverscan);
+            int desired_e = std::min(total_count_, miss_max_ + 1 + kVirtualListOverscan);
+            if (win_end_ > win_start_) {
+                int uni_s = std::min(win_start_, desired_s);
+                int uni_e = std::max(win_end_, desired_e);
+                if (uni_e - uni_s <= kVirtualListMaxWindow) {
+                    desired_s = uni_s;
+                    desired_e = uni_e;
+                }
+            }
+            s = desired_s;
+            e = std::min(total_count_, std::max(desired_e, s + kVirtualListDefaultWindow));
+            if (e - s < kVirtualListDefaultWindow && s > 0) {
+                s = std::max(0, e - kVirtualListDefaultWindow);
+            }
+            e = std::min(e, s + kVirtualListMaxWindow);
         }
-        e = std::min(e, s + kVirtualListMaxWindow);
         miss_min_ = miss_max_ = -1;
+        if (s >= win_start_ && e <= win_end_) return;
         fetch_window(s, e, false);
         return;
     }
@@ -838,9 +875,14 @@ void VirtualListView::on_list_activate(GtkListView *, guint position, gpointer u
     self->activate_index(static_cast<int>(position));
 }
 
-void VirtualListView::on_vadj_changed(GtkAdjustment *, gpointer user_data) {
+void VirtualListView::on_vadj_changed(GtkAdjustment *adj, gpointer user_data) {
     auto *self = static_cast<VirtualListView *>(user_data);
-    if (self && !self->destroyed_) self->schedule_window_fetch();
+    if (!self || self->destroyed_ || self->in_fetch_ || !adj) return;
+    double val = gtk_adjustment_get_value(adj);
+    if (std::abs(val - self->last_vadj_value_) > 1.0) {
+        self->last_vadj_value_ = val;
+        self->schedule_window_fetch();
+    }
 }
 
 gboolean VirtualListView::on_fetch_idle(gpointer user_data) {

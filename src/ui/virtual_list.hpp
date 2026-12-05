@@ -133,12 +133,17 @@ private:
     bool single_click_activate_ = false;
     bool destroyed_ = false;
     bool syncing_selection_ = false;
+    bool in_fetch_ = false;
 
     int total_count_ = 0;
     int selected_idx_ = -1;
     int win_start_ = 0;
     int win_end_ = 0;
     std::vector<std::shared_ptr<UiListItemData>> win_items_;
+    int prev_win_start_ = 0;
+    int prev_win_end_ = 0;
+    std::vector<std::shared_ptr<UiListItemData>> prev_win_items_;
+    double last_vadj_value_ = 0.0;
 
     int miss_min_ = -1;
     int miss_max_ = -1;
