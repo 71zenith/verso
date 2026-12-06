@@ -170,10 +170,6 @@ Frame::~Frame() {
     size_notify_idle_id_ = 0;
   }
   destroying_ = true;
-  if (audio_bar_cb_id_ != 0) {
-    MainCallbackStore::instance().erase(audio_bar_cb_id_);
-    audio_bar_cb_id_ = 0;
-  }
   if (window_ && !closing_) {
     closing_ = true;
     gtk_window_destroy(GTK_WINDOW(window_));
@@ -275,69 +271,6 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   panes_.init_root(workspace_box_, id_, initial_pane, initial_buf);
   panes_.update_focus_styles(focused_pane_);
 
-  // Compact float audio player, centered above the bottom chrome.
-  audio_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  gtk_widget_add_css_class(audio_bar_, "lr-audio-bar");
-  gtk_widget_set_halign(audio_bar_, GTK_ALIGN_FILL);
-  gtk_widget_set_valign(audio_bar_, GTK_ALIGN_FILL);
-  gtk_widget_set_visible(audio_bar_, FALSE);
-
-  GtkWidget *audio_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
-  auto make_audio_btn = [&](const char *glyph, const char *act, const char *tip) -> GtkWidget * {
-    GtkWidget *b = gtk_button_new_with_label(glyph);
-    gtk_widget_add_css_class(b, "lr-audio-btn");
-    gtk_widget_set_focusable(b, FALSE);
-    gtk_widget_set_tooltip_text(b, tip);
-    g_object_set_data(G_OBJECT(b), "lr-audio-act", const_cast<char *>(act));
-    g_signal_connect(b, "clicked", G_CALLBACK(on_audio_btn_clicked), this);
-    gtk_box_append(GTK_BOX(audio_btns), b);
-    return b;
-  };
-  make_audio_btn("«", "skip-back", "Skip back 10s");
-  audio_play_btn_ = make_audio_btn("▶", "play-pause", "Play / Pause");
-  gtk_widget_add_css_class(audio_play_btn_, "lr-audio-play");
-  make_audio_btn("»", "skip-fwd", "Skip forward 10s");
-  gtk_box_append(GTK_BOX(audio_bar_), audio_btns);
-
-  audio_seek_area_ = gtk_drawing_area_new();
-  gtk_widget_set_hexpand(audio_seek_area_, TRUE);
-  gtk_widget_set_valign(audio_seek_area_, GTK_ALIGN_CENTER);
-  gtk_widget_set_size_request(audio_seek_area_, 180, 26);
-  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(audio_seek_area_), draw_audio_seekbar, this, nullptr);
-
-  GtkGesture *seek_click = gtk_gesture_click_new();
-  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(seek_click), GDK_BUTTON_PRIMARY);
-  g_signal_connect(seek_click, "pressed", G_CALLBACK(on_audio_seek_pressed), this);
-  gtk_widget_add_controller(audio_seek_area_, GTK_EVENT_CONTROLLER(seek_click));
-
-  GtkGesture *seek_drag = gtk_gesture_drag_new();
-  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(seek_drag), GDK_BUTTON_PRIMARY);
-  g_signal_connect(seek_drag, "drag-begin", G_CALLBACK(on_audio_seek_drag_begin), this);
-  g_signal_connect(seek_drag, "drag-update", G_CALLBACK(on_audio_seek_drag_update), this);
-  g_signal_connect(seek_drag, "drag-end", G_CALLBACK(on_audio_seek_drag_end), this);
-  gtk_widget_add_controller(audio_seek_area_, GTK_EVENT_CONTROLLER(seek_drag));
-  gtk_box_append(GTK_BOX(audio_bar_), audio_seek_area_);
-
-  GtkWidget *audio_right = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-  audio_time_lbl_ = gtk_label_new("00:00 / 00:00");
-  gtk_widget_add_css_class(audio_time_lbl_, "lr-audio-time");
-  gtk_box_append(GTK_BOX(audio_right), audio_time_lbl_);
-
-  audio_speaker_lbl_ = gtk_label_new("");
-  gtk_widget_add_css_class(audio_speaker_lbl_, "lr-audio-speaker");
-  gtk_widget_set_visible(audio_speaker_lbl_, FALSE);
-  gtk_box_append(GTK_BOX(audio_right), audio_speaker_lbl_);
-
-  audio_speed_btn_ = gtk_button_new_with_label("1.0x");
-  gtk_widget_add_css_class(audio_speed_btn_, "lr-audio-speed");
-  gtk_widget_set_focusable(audio_speed_btn_, FALSE);
-  gtk_widget_set_tooltip_text(audio_speed_btn_, "Cycle playback speed");
-  g_object_set_data(G_OBJECT(audio_speed_btn_), "lr-audio-act", const_cast<char *>("cycle-speed"));
-  g_signal_connect(audio_speed_btn_, "clicked", G_CALLBACK(on_audio_btn_clicked), this);
-  gtk_box_append(GTK_BOX(audio_right), audio_speed_btn_);
-  gtk_box_append(GTK_BOX(audio_bar_), audio_right);
-  gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), audio_bar_);
-
   bottom_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_box_append(GTK_BOX(main_vbox_), bottom_box_);
 
@@ -412,13 +345,7 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
 
   popover_ = std::make_unique<AnchoredPopover>(GTK_OVERLAY(root_overlay_));
 
-  toast_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-  gtk_widget_set_halign(toast_box_, GTK_ALIGN_FILL);
-  gtk_widget_set_valign(toast_box_, GTK_ALIGN_FILL);
-  gtk_widget_set_can_target(toast_box_, FALSE);
-  gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), toast_box_);
-
-  for (GtkWidget *fw : {audio_bar_, completion_popup_, completion_doc_popup_, overlay_->widget(), toast_box_}) {
+  for (GtkWidget *fw : {completion_popup_, completion_doc_popup_, overlay_->widget()}) {
     if (fw) gtk_overlay_set_measure_overlay(GTK_OVERLAY(root_overlay_), fw, FALSE);
   }
 
@@ -447,11 +374,9 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   reg_region_node("modeline-center", modeline_center_, UiRegion::None);
   reg_region_node("modeline-right", modeline_right_, UiRegion::None);
   reg_region_node("bottom-region", bottom_box_, UiRegion::None);
-  reg_region_node("audio-bar", audio_bar_, UiRegion::Float);
   reg_region_node("completion", completion_popup_, UiRegion::Float);
   reg_region_node("completion-doc", completion_doc_popup_, UiRegion::Float);
   reg_region_node("overlay", overlay_->widget(), UiRegion::Float);
-  reg_region_node("toast", toast_box_, UiRegion::Float);
 
   reg.link_native_child(named_node("header"), named_node("topbar"));
   NodeId modeline_nid = named_node("modeline");
@@ -1012,172 +937,25 @@ GtkWidget *Frame::active_repl_scroll_widget() const {
   return nullptr;
 }
 
-namespace {
-
-std::string format_audio_ms(int64_t ms) {
-  int64_t total_sec = std::max<int64_t>(0, ms) / 1000;
-  int64_t hrs = total_sec / 3600;
-  int64_t mins = (total_sec % 3600) / 60;
-  int64_t secs = total_sec % 60;
-  char buf[32];
-  if (hrs > 0) {
-    std::snprintf(buf, sizeof(buf), "%lld:%02lld:%02lld", static_cast<long long>(hrs), static_cast<long long>(mins),
-                  static_cast<long long>(secs));
-  } else {
-    std::snprintf(buf, sizeof(buf), "%02lld:%02lld", static_cast<long long>(mins), static_cast<long long>(secs));
-  }
-  return std::string(buf);
-}
-
-std::string format_speed_label(double sp) {
-  char buf[24];
-  std::snprintf(buf, sizeof(buf), "%.2fx", sp);
-  std::string out(buf);
-  if (out.size() >= 4 && out.substr(out.size() - 2) == "0x" && out[out.size() - 3] != '.') {
-    out.erase(out.size() - 2, 1);
-  }
-  return out;
-}
-
-} // namespace
-
-void Frame::set_audio_bar(const AudioBarState &state) {
-  int64_t kept_pos = audio_bar_state_.pos_ms;
-  audio_bar_state_ = state;
-  if (audio_scrubbing_) { audio_bar_state_.pos_ms = kept_pos; }
-  audio_bar_visible_ = state.visible;
-  if (audio_bar_) {
-    gtk_widget_set_visible(audio_bar_, state.visible ? TRUE : FALSE);
-    if (!state.title.empty()) { gtk_widget_set_tooltip_text(audio_bar_, state.title.c_str()); } else {
-      gtk_widget_set_tooltip_text(audio_bar_, nullptr);
+bool Frame::is_audio_bar_visible() const {
+  if (NodeId nid = named_node("audio-bar"); nid != 0) {
+    if (const UiNode *n = UiNodeRegistry::instance().get(nid);
+        n && n->alive && n->widget) {
+      return gtk_widget_get_visible(n->widget) != 0;
     }
   }
-  if (audio_play_btn_) { gtk_button_set_label(GTK_BUTTON(audio_play_btn_), state.playing ? "⏸" : "▶"); }
-  if (audio_time_lbl_) {
-    std::string txt = format_audio_ms(audio_bar_state_.pos_ms) + " / " + format_audio_ms(state.duration_ms);
-    gtk_label_set_text(GTK_LABEL(audio_time_lbl_), txt.c_str());
-  }
-  if (audio_speaker_lbl_) {
-    if (state.speaker.empty()) {
-      gtk_widget_set_visible(audio_speaker_lbl_, FALSE);
-      gtk_label_set_text(GTK_LABEL(audio_speaker_lbl_), "");
-    } else {
-      RgbaColor parsed{};
-      std::string col = parse_hex_color(state.speaker_color, parsed)
-                            ? state.speaker_color
-                            : "#5fafff";
-      gchar *esc_col = g_markup_escape_text(col.c_str(), -1);
-      gchar *esc_spk = g_markup_escape_text(state.speaker.c_str(), -1);
-      gchar *markup = g_strdup_printf("<span foreground=\"%s\">%s</span>", esc_col, esc_spk);
-      gtk_label_set_markup(GTK_LABEL(audio_speaker_lbl_), markup);
-      g_free(markup);
-      g_free(esc_spk);
-      g_free(esc_col);
-      gtk_widget_set_visible(audio_speaker_lbl_, TRUE);
-    }
-  }
-  if (audio_speed_btn_) {
-    std::string sp = format_speed_label(state.speed);
-    gtk_button_set_label(GTK_BUTTON(audio_speed_btn_), sp.c_str());
-  }
-  if (audio_seek_area_) { gtk_widget_queue_draw(audio_seek_area_); }
-  if (state.visible) {
-    if (UiNode *ab = UiNodeRegistry::instance().get(named_node("audio-bar"))) {
-      ab->placement_dirty = true;
-      refresh_node_placement_rect(*ab);
-    }
-  }
-  if (root_overlay_) { gtk_widget_queue_allocate(root_overlay_); }
-}
-
-void Frame::set_audio_bar_action_cb(uint64_t cb_id) {
-  if (audio_bar_cb_id_ != 0 && audio_bar_cb_id_ != cb_id) { MainCallbackStore::instance().erase(audio_bar_cb_id_); }
-  audio_bar_cb_id_ = cb_id;
+  return false;
 }
 
 int Frame::audio_bar_height() const {
-  if (!audio_bar_visible_ || !audio_bar_ || !gtk_widget_get_visible(audio_bar_)) { return 0; }
-  return gtk_widget_get_height(audio_bar_);
-}
-
-void Frame::invoke_audio_bar_action(const char *action, Janet value) {
-  if (!action || audio_bar_cb_id_ == 0) return;
-  JanetRoot cb = MainCallbackStore::instance().get(audio_bar_cb_id_);
-  if (JanetFunction *fn = cb.as_function()) {
-    Janet args[2] = {janet_ckeywordv(action), value};
-    JanetVm::instance().pcall(fn, 2, args);
+  if (NodeId nid = named_node("audio-bar"); nid != 0) {
+    if (const UiNode *n = UiNodeRegistry::instance().get(nid);
+        n && n->alive && n->widget && gtk_widget_get_visible(n->widget)) {
+      int h = gtk_widget_get_height(n->widget);
+      return h > 0 ? h : n->last_rect.h;
+    }
   }
-}
-
-void Frame::seek_audio_from_x(double x, bool emit_action) {
-  if (!audio_seek_area_) return;
-  int w = gtk_widget_get_width(audio_seek_area_);
-  if (w <= 0) return;
-  double frac = std::clamp(x / static_cast<double>(w), 0.0, 1.0);
-  int64_t dur = std::max<int64_t>(0, audio_bar_state_.duration_ms);
-  int64_t ms = static_cast<int64_t>(std::llround(frac * static_cast<double>(dur)));
-  audio_bar_state_.pos_ms = ms;
-  if (audio_time_lbl_) {
-    std::string txt = format_audio_ms(ms) + " / " + format_audio_ms(dur);
-    gtk_label_set_text(GTK_LABEL(audio_time_lbl_), txt.c_str());
-  }
-  gtk_widget_queue_draw(audio_seek_area_);
-  if (emit_action) { invoke_audio_bar_action("seek-ms", janet_wrap_number(static_cast<double>(ms))); }
-}
-
-void Frame::draw_audio_seekbar(GtkDrawingArea * /*area*/, cairo_t *cr, int width, int height, gpointer user_data) {
-  auto *self = static_cast<Frame *>(user_data);
-  double track_h = 3.0;
-  double track_y = (static_cast<double>(height) - track_h) * 0.5;
-  cairo_set_source_rgba(cr, self->prog_track_.r, self->prog_track_.g, self->prog_track_.b, self->prog_track_.a);
-  cairo_rectangle(cr, 0.0, track_y, static_cast<double>(width), track_h);
-  cairo_fill(cr);
-
-  double frac = 0.0;
-  if (self->audio_bar_state_.duration_ms > 0) {
-    frac = std::clamp(static_cast<double>(self->audio_bar_state_.pos_ms) /
-                       static_cast<double>(self->audio_bar_state_.duration_ms), 0.0, 1.0);
-  }
-  double fill_w = frac * static_cast<double>(width);
-  if (fill_w > 0.0) {
-    cairo_set_source_rgba(cr, self->prog_fill_.r, self->prog_fill_.g, self->prog_fill_.b, self->prog_fill_.a);
-    cairo_rectangle(cr, 0.0, track_y, fill_w, track_h);
-    cairo_fill(cr);
-  }
-}
-
-void Frame::on_audio_seek_pressed(GtkGestureClick * /*gesture*/, int /*n_press*/, double x, double /*y*/,
-                                  gpointer user_data) {
-  auto *self = static_cast<Frame *>(user_data);
-  self->seek_audio_from_x(x, true);
-}
-
-void Frame::on_audio_seek_drag_begin(GtkGestureDrag * /*gesture*/, double start_x, double /*start_y*/,
-                                     gpointer user_data) {
-  auto *self = static_cast<Frame *>(user_data);
-  self->audio_scrubbing_ = true;
-  self->audio_drag_start_x_ = start_x;
-}
-
-void Frame::on_audio_seek_drag_update(GtkGestureDrag * /*gesture*/, double offset_x, double /*offset_y*/,
-                                      gpointer user_data) {
-  auto *self = static_cast<Frame *>(user_data);
-  if (!self->audio_scrubbing_) return;
-  self->seek_audio_from_x(self->audio_drag_start_x_ + offset_x, false);
-}
-
-void Frame::on_audio_seek_drag_end(GtkGestureDrag * /*gesture*/, double offset_x, double /*offset_y*/,
-                                   gpointer user_data) {
-  auto *self = static_cast<Frame *>(user_data);
-  if (!self->audio_scrubbing_) return;
-  self->audio_scrubbing_ = false;
-  self->seek_audio_from_x(self->audio_drag_start_x_ + offset_x, true);
-}
-
-void Frame::on_audio_btn_clicked(GtkButton *btn, gpointer user_data) {
-  auto *self = static_cast<Frame *>(user_data);
-  const char *act = static_cast<const char *>( g_object_get_data(G_OBJECT(btn), "lr-audio-act"));
-  self->invoke_audio_bar_action(act, janet_wrap_nil());
+  return 0;
 }
 
 void Frame::scroll_repl_to_bottom() {
@@ -1286,57 +1064,6 @@ void Frame::set_fullscreen(bool fs) {
   if (!window_) return;
   if (fs) gtk_window_fullscreen(GTK_WINDOW(window_));
   else gtk_window_unfullscreen(GTK_WINDOW(window_));
-}
-
-namespace {
-struct ToastCleanup {
-  GtkWidget *box = nullptr;
-  GtkWidget *toast = nullptr;
-};
-
-void toast_box_weak_notify(gpointer data, GObject *) {
-  if (auto *tc = static_cast<ToastCleanup *>(data)) tc->box = nullptr;
-}
-
-void toast_weak_notify(gpointer data, GObject *) {
-  if (auto *tc = static_cast<ToastCleanup *>(data)) tc->toast = nullptr;
-}
-
-gboolean dismiss_toast_cb(gpointer user_data) {
-  auto *tc = static_cast<ToastCleanup *>(user_data);
-  // Each weak ref must be released independently: either widget may have died
-  // earlier, and its weak notify has already cleared that pointer. Leaving a
-  // surviving weak notify registered would call back into a deleted tc.
-  if (tc->box) { g_object_weak_unref(G_OBJECT(tc->box), toast_box_weak_notify, tc); }
-  if (tc->toast) {
-    g_object_weak_unref(G_OBJECT(tc->toast), toast_weak_notify, tc);
-    if (tc->box && gtk_widget_get_parent(tc->toast) == tc->box) { gtk_box_remove(GTK_BOX(tc->box), tc->toast); }
-  }
-  delete tc;
-  return G_SOURCE_REMOVE;
-}
-} // namespace
-
-void Frame::push_toast(const std::string &level, const std::string &msg, int timeout_ms) {
-  if (!toast_box_) return;
-  GtkWidget *toast = gtk_label_new(msg.c_str());
-  gtk_label_set_wrap(GTK_LABEL(toast), TRUE);
-  gtk_label_set_max_width_chars(GTK_LABEL(toast), 56);
-  gtk_label_set_xalign(GTK_LABEL(toast), 0.0f);
-  gtk_widget_add_css_class(toast, "lr-toast");
-  if (level == "error") gtk_widget_add_css_class(toast, "lr-toast-error");
-  else if (level == "warn")
-    gtk_widget_add_css_class(toast, "lr-toast-warn");
-  else gtk_widget_add_css_class(toast, "lr-toast-info");
-
-  gtk_widget_set_can_target(toast, gtk_widget_get_can_target(toast_box_));
-  gtk_box_append(GTK_BOX(toast_box_), toast);
-  int ms = std::max(500, timeout_ms);
-  auto *cleanup = new ToastCleanup{toast_box_, toast};
-  // Weak refs prevent UAF if the frame/widgets die before the timeout.
-  g_object_weak_ref(G_OBJECT(toast_box_), toast_box_weak_notify, cleanup);
-  g_object_weak_ref(G_OBJECT(toast), toast_weak_notify, cleanup);
-  g_timeout_add(static_cast<guint>(ms), dismiss_toast_cb, cleanup);
 }
 
 void Frame::present_with_token(const std::string &activation_token) {

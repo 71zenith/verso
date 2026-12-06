@@ -495,18 +495,6 @@
 (defn ui/init-frame-floats
   "Attach default generic placement rules to frame FID's built-in float nodes."
   [fid]
-  (when-let [bottom-nid (ui/frame/node fid :bottom-region)
-             audio-nid (ui/frame/node fid :audio-bar)]
-    (ui/node/place audio-nid
-      @{:anchor @{:node bottom-nid :edge :top :align :center}
-        :offset [0 -52]
-        :min-width 420
-        :max-width 960
-        :min-height 40
-        :margin 12
-        :z 100
-        :pointer-events :auto
-        :modal false}))
   (when-let [comp-nid (ui/frame/node fid :completion)]
     (ui/node/place comp-nid
       @{:anchor :point
@@ -539,15 +527,7 @@
           :pointer-events :auto
           :modal false})))
   (when-let [ov-nid (ui/frame/node fid :overlay)]
-    (ui/node/place ov-nid (ui/overlay/preset-compact)))
-  (when-let [toast-nid (ui/frame/node fid :toast)]
-    (ui/node/place toast-nid
-      @{:anchor :top-right
-        :offset [0 52]
-        :margin [16 12]
-        :z 400
-        :pointer-events :none
-        :modal false})))
+    (ui/node/place ov-nid (ui/overlay/preset-compact))))
 
 # Interactive proof surfaces: context menu, topbar action button & scrollable flow panel.
 (def- frame-popups @{})

@@ -1766,29 +1766,58 @@ extern "C" Janet cfun_ui_toggle_topbar(int32_t argc, Janet *argv) { janet_arity(
 
 extern "C" Janet cfun_ui_set_audio_bar(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
     FrameId fid = janet_getuinteger64(argv, 0); Janet opts = argv[1];
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().get_frame(fid); if (!f) return janet_wrap_nil();
-        AudioBarState st = f->audio_bar_state(); if (auto v = jhelp::opt_bool_field(opts, "visible")) st.visible = *v;
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        if (!f || f->is_closing()) return janet_wrap_nil();
+        AudioBarState st = f->audio_bar_state();
+        if (auto v = jhelp::opt_bool_field(opts, "visible")) st.visible = *v;
         if (auto p = jhelp::opt_bool_field(opts, "playing")) st.playing = *p;
         if (auto pos = jhelp::opt_number_field(opts, "pos-ms")) {
-            st.pos_ms = (int64_t)jhelp::bounded_number(*pos, 0, 1e12, 0);
+            st.pos_ms = static_cast<int64_t>(jhelp::bounded_number(*pos, 0, 1e12, 0));
         }
         if (auto dur = jhelp::opt_number_field(opts, "duration-ms")) {
-            st.duration_ms = (int64_t)jhelp::bounded_number(*dur, 0, 1e12, 0);
+            st.duration_ms = static_cast<int64_t>(jhelp::bounded_number(*dur, 0, 1e12, 0));
         }
-        if (auto sp = jhelp::opt_number_field(opts, "speed")) { st.speed = std::clamp(*sp, 0.5, 3.0);
+        if (auto sp = jhelp::opt_number_field(opts, "speed")) {
+            st.speed = jhelp::bounded_number(*sp, 0.5, 3.0, st.speed);
         }
         if (auto spk = jhelp::opt_string_field(opts, "speaker")) st.speaker = *spk;
         if (auto col = jhelp::opt_string_field(opts, "speaker-color")) st.speaker_color = *col;
         if (auto t = jhelp::opt_string_field(opts, "title")) st.title = *t;
-        f->set_audio_bar(st); return janet_wrap_nil();
+        f->set_audio_bar_state(st);
+
+        if (JanetVm::instance().is_ready()) {
+            JanetTable *tbl = janet_table(8);
+            JanetRoot tbl_root(janet_wrap_table(tbl));
+            janet_table_put(tbl, janet_ckeywordv("visible"), janet_wrap_boolean(st.visible ? 1 : 0));
+            janet_table_put(tbl, janet_ckeywordv("playing"), janet_wrap_boolean(st.playing ? 1 : 0));
+            janet_table_put(tbl, janet_ckeywordv("pos-ms"), janet_wrap_number(static_cast<double>(st.pos_ms)));
+            janet_table_put(tbl, janet_ckeywordv("duration-ms"), janet_wrap_number(static_cast<double>(st.duration_ms)));
+            janet_table_put(tbl, janet_ckeywordv("speed"), janet_wrap_number(st.speed));
+            janet_table_put(tbl, janet_ckeywordv("speaker"), jhelp::make_str(st.speaker));
+            janet_table_put(tbl, janet_ckeywordv("speaker-color"), jhelp::make_str(st.speaker_color));
+            janet_table_put(tbl, janet_ckeywordv("title"), jhelp::make_str(st.title));
+            Janet call_argv[2] = {jhelp::make_id(fid), tbl_root.get()};
+            App::ScopedCallContext call_ctx("ui/audio-bar/apply!");
+            JanetVm::instance().call_global("ui/audio-bar/apply!", 2, call_argv, nullptr);
+        }
+        return janet_wrap_nil();
     });
 }
 
 extern "C" Janet cfun_ui_on_audio_bar_action(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
     FrameId fid = janet_getuinteger64(argv, 0); Janet cb_val = argv[1];
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().get_frame(fid); if (!f) return janet_wrap_nil();
-        uint64_t cb_id = janet_checktype(cb_val, JANET_FUNCTION) ? MainCallbackStore::instance().store(cb_val)
-                             : 0; f->set_audio_bar_action_cb(cb_id); return janet_wrap_nil();
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        if (!f || f->is_closing()) return janet_wrap_nil();
+        if (JanetVm::instance().is_ready()) {
+            Janet fn_arg = janet_checktype(cb_val, JANET_FUNCTION) ? cb_val : janet_wrap_nil();
+            JanetRoot fn_root(fn_arg);
+            Janet call_argv[2] = {jhelp::make_id(fid), fn_root.get()};
+            App::ScopedCallContext call_ctx("ui/audio-bar/set-action-cb!");
+            JanetVm::instance().call_global("ui/audio-bar/set-action-cb!", 2, call_argv, nullptr);
+        }
+        return janet_wrap_nil();
     });
 }
 

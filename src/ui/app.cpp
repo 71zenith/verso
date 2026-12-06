@@ -76,7 +76,7 @@ void App::report_policy_error(const std::string &err, const char *ctx) {
         }
         if (Frame *f = current_frame()) {
             f->append_repl_line("[ERR] " + err);
-            f->push_toast("error", err, 5000);
+            show_toast("error", err, 5000);
         }
     } catch (...) {
         // Error reporter itself must never unwind through GTK callbacks.
@@ -839,11 +839,22 @@ void App::log_to_janet(const std::string &level, const std::string &msg) {
 }
 
 bool App::show_toast(const std::string &level, const std::string &msg, int timeout_ms) {
-    if (Frame *f = current_frame()) {
-        f->push_toast(level, msg, timeout_ms);
-        return true;
-    }
-    return false;
+    Frame *f = current_frame();
+    if (!f || f->is_closing()) return false;
+    auto &vm = JanetVm::instance();
+    if (!vm.is_ready() || !vm.is_main_thread()) return false;
+    const char *lvl = level.empty() ? "info" : level.c_str();
+    JanetRoot msg_root(jhelp::make_str(msg));
+    Janet argv[4] = {
+        jhelp::make_id(f->id()),
+        janet_ckeywordv(lvl),
+        msg_root.get(),
+        janet_wrap_integer(timeout_ms),
+    };
+    Janet out = janet_wrap_nil();
+    ScopedCallContext call_ctx("ui/toast/push!");
+    if (!vm.call_global("ui/toast/push!", 4, argv, &out)) return false;
+    return janet_truthy(out) != 0;
 }
 
 void App::clipboard_set(const std::string &text) {

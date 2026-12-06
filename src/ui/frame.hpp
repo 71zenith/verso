@@ -128,13 +128,11 @@ public:
     void set_fullscreen(bool fs);
     bool is_fullscreen() const { return fullscreen_; }
 
-    void set_audio_bar(const AudioBarState &state);
-    void set_audio_bar_action_cb(uint64_t cb_id);
-    bool is_audio_bar_visible() const { return audio_bar_visible_; }
+    void set_audio_bar_state(const AudioBarState &state) { audio_bar_state_ = state; }
+    bool is_audio_bar_visible() const;
     int audio_bar_height() const;
     const AudioBarState &audio_bar_state() const { return audio_bar_state_; }
 
-    void push_toast(const std::string &level, const std::string &msg, int timeout_ms);
     void present_with_token(const std::string &activation_token);
     void close_window();
 
@@ -197,18 +195,9 @@ private:
     void exit_repl_input();
     // Simulations may precede the pane; open via Janet so the normal pane path runs.
     GtkWidget *ensure_repl_entry_for_sim();
-    void invoke_audio_bar_action(const char *action, Janet value);
-    void seek_audio_from_x(double x, bool emit_action);
     void scroll_repl_to_bottom();
 
     static void draw_progress_bar(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user_data);
-    static void draw_audio_seekbar(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user_data);
-    static void on_audio_seek_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
-    static void on_audio_seek_drag_begin(GtkGestureDrag *gesture, double start_x, double start_y, gpointer user_data);
-    static void on_audio_seek_drag_update(GtkGestureDrag *gesture, double offset_x,
-                                          double offset_y, gpointer user_data);
-    static void on_audio_seek_drag_end(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data);
-    static void on_audio_btn_clicked(GtkButton *btn, gpointer user_data);
     static gboolean get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widget,
                                                GdkRectangle *alloc, gpointer user_data);
     bool compute_float_placement(UiNode &node, int ow, int oh, GdkRectangle *alloc, int depth);
@@ -283,17 +272,7 @@ private:
     GtkWidget *modeline_center_ = nullptr;
     GtkWidget *modeline_right_ = nullptr;
 
-    GtkWidget *audio_bar_ = nullptr;
-    GtkWidget *audio_play_btn_ = nullptr;
-    GtkWidget *audio_seek_area_ = nullptr;
-    GtkWidget *audio_time_lbl_ = nullptr;
-    GtkWidget *audio_speaker_lbl_ = nullptr;
-    GtkWidget *audio_speed_btn_ = nullptr;
-    bool audio_bar_visible_ = false;
-    bool audio_scrubbing_ = false;
-    double audio_drag_start_x_ = 0.0;
     AudioBarState audio_bar_state_{};
-    uint64_t audio_bar_cb_id_ = 0;
 
     GtkWidget *completion_popup_ = nullptr;
     GtkWidget *completion_scroll_ = nullptr;
@@ -309,7 +288,6 @@ private:
 
     std::unique_ptr<OverlayPanel> overlay_;
     std::unique_ptr<AnchoredPopover> popover_;
-    GtkWidget *toast_box_ = nullptr;
 
     struct ModalEntry {
         NodeId node_id = 0;
