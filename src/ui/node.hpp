@@ -42,6 +42,7 @@ enum class UiNodeKind {
     Split,
     Flow,
     Image,
+    Canvas,
 };
 
 std::optional<UiNodeKind> ui_node_kind_from_name(std::string_view name);
@@ -61,6 +62,7 @@ enum UiEventBit : uint32_t {
     UI_EV_ACTIVATE     = 1u << 9,
     UI_EV_CONTEXT_MENU = 1u << 10,
     UI_EV_SELECT       = 1u << 11,
+    UI_EV_DRAG         = 1u << 12,
 };
 
 std::optional<UiEventBit> ui_event_bit_from_name(std::string_view name);
@@ -81,6 +83,7 @@ struct UiEvent {
     int button = 0;
     int n_press = 0;
     uint32_t modifiers = 0;
+    std::string phase;
     std::string text;
     NodeId item_id = 0;
     int index = -1;
@@ -223,6 +226,17 @@ struct UiPlacement {
     bool modal = false;
 };
 
+struct UiCanvasOp {
+    enum class Kind { Clear, Rect, RectRel, Line, LineRel };
+    Kind kind = Kind::Rect;
+    double x = 0.0;
+    double y = 0.0;
+    double w = 0.0;
+    double h = 0.0;
+    double line_width = 1.0;
+    RgbaColor color{1.0f, 1.0f, 1.0f, 1.0f};
+};
+
 struct UiNode {
     NodeId id = 0;
     FrameId frame_id = 0;
@@ -246,6 +260,9 @@ struct UiNode {
     GtkEventController *click_ctrl = nullptr;
     GtkEventController *motion_ctrl = nullptr;
     GtkEventController *scroll_ctrl = nullptr;
+    GtkEventController *drag_ctrl = nullptr;
+    double drag_start_x = 0.0;
+    double drag_start_y = 0.0;
     guint resize_tick_id = 0;
     int last_observed_w = -1;
     int last_observed_h = -1;
@@ -253,6 +270,7 @@ struct UiNode {
     gulong activate_sig = 0;
     gulong clicked_sig = 0;
     gulong child_activated_sig = 0;
+    std::vector<UiCanvasOp> canvas_ops;
 };
 
 void detach_widget_from_gtk_parent(GtkWidget *w);
@@ -285,6 +303,7 @@ public:
     bool remove(NodeId child_id);
 
     bool set_prop(NodeId id, const std::string &key, const UiPropValue &val);
+    bool set_canvas_ops(NodeId id, std::vector<UiCanvasOp> ops);
     std::optional<UiPropValue> get_prop(NodeId id, const std::string &key) const;
     std::optional<UiRect> rect(NodeId id);
 

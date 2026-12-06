@@ -120,6 +120,63 @@ void apply_label_text(UiNode &node) {
     else gtk_label_set_text(GTK_LABEL(node.widget), txt.c_str());
 }
 
+NodeId decode_node_id(gpointer user_data) {
+    return static_cast<NodeId>(reinterpret_cast<uintptr_t>(user_data));
+}
+
+gpointer encode_node_id(NodeId id) {
+    return reinterpret_cast<gpointer>(static_cast<uintptr_t>(id));
+}
+
+template <typename Fn>
+void for_each_css_token(std::string_view sv, Fn &&fn) {
+    size_t i = 0;
+    while (i < sv.size()) {
+        while (i < sv.size() && (sv[i] == ' ' || sv[i] == '\t' || sv[i] == '\n' || sv[i] == '\r')) ++i;
+        if (i >= sv.size()) break;
+        size_t j = i;
+        while (j < sv.size() && sv[j] != ' ' && sv[j] != '\t' && sv[j] != '\n' && sv[j] != '\r') ++j;
+        fn(std::string(sv.substr(i, j - i)));
+        i = j;
+    }
+}
+
+void draw_canvas_node(GtkDrawingArea * /*area*/, cairo_t *cr, int width, int height, gpointer user_data) {
+    UiNode *n = UiNodeRegistry::instance().get(decode_node_id(user_data));
+    if (!n || !n->alive || width <= 0 || height <= 0) return;
+    for (const auto &op : n->canvas_ops) {
+        cairo_set_source_rgba(cr, op.color.r, op.color.g, op.color.b, op.color.a);
+        switch (op.kind) {
+        case UiCanvasOp::Kind::Clear:
+            cairo_rectangle(cr, 0.0, 0.0, static_cast<double>(width), static_cast<double>(height));
+            cairo_fill(cr);
+            break;
+        case UiCanvasOp::Kind::Rect:
+            cairo_rectangle(cr, op.x, op.y, op.w, op.h);
+            cairo_fill(cr);
+            break;
+        case UiCanvasOp::Kind::RectRel:
+            cairo_rectangle(cr, op.x * width, op.y * height, op.w * width, op.h * height);
+            cairo_fill(cr);
+            break;
+        case UiCanvasOp::Kind::Line:
+            cairo_set_line_width(cr, op.line_width);
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+            cairo_move_to(cr, op.x, op.y);
+            cairo_line_to(cr, op.w, op.h);
+            cairo_stroke(cr);
+            break;
+        case UiCanvasOp::Kind::LineRel:
+            cairo_set_line_width(cr, op.line_width);
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+            cairo_move_to(cr, op.x * width, op.y * height);
+            cairo_line_to(cr, op.w * width, op.h * height);
+            cairo_stroke(cr);
+            break;
+        }
+    }
+}
+
 } // namespace
 
 std::optional<UiRegion> ui_region_from_name(std::string_view name) {
@@ -156,6 +213,7 @@ std::optional<UiNodeKind> ui_node_kind_from_name(std::string_view name) {
     if (name == "split") return UiNodeKind::Split;
     if (name == "flow") return UiNodeKind::Flow;
     if (name == "image") return UiNodeKind::Image;
+    if (name == "canvas") return UiNodeKind::Canvas;
     return std::nullopt;
 }
 
@@ -171,6 +229,7 @@ const char *ui_node_kind_name(UiNodeKind k) {
     case UiNodeKind::Split: return "split";
     case UiNodeKind::Flow: return "flow";
     case UiNodeKind::Image: return "image";
+    case UiNodeKind::Canvas: return "canvas";
     }
     return "native";
 }
@@ -188,6 +247,7 @@ std::optional<UiEventBit> ui_event_bit_from_name(std::string_view name) {
     if (name == "activate") return UI_EV_ACTIVATE;
     if (name == "context-menu") return UI_EV_CONTEXT_MENU;
     if (name == "select") return UI_EV_SELECT;
+    if (name == "drag") return UI_EV_DRAG;
     return std::nullopt;
 }
 
@@ -205,6 +265,7 @@ const char *ui_event_bit_name(UiEventBit bit) {
     case UI_EV_ACTIVATE: return "activate";
     case UI_EV_CONTEXT_MENU: return "context-menu";
     case UI_EV_SELECT: return "select";
+    case UI_EV_DRAG: return "drag";
     case UI_EV_NONE: break;
     }
     return "unknown";
@@ -359,6 +420,9 @@ NodeId UiNodeRegistry::create(FrameId fid, UiNodeKind kind,
         gtk_picture_set_can_shrink(GTK_PICTURE(widget), TRUE);
         gtk_picture_set_content_fit(GTK_PICTURE(widget), GTK_CONTENT_FIT_CONTAIN);
         break;
+    case UiNodeKind::Canvas:
+        widget = gtk_drawing_area_new();
+        break;
     case UiNodeKind::Native:
         break;
     }
@@ -383,6 +447,9 @@ NodeId UiNodeRegistry::create(FrameId fid, UiNodeKind kind,
 
     nodes_.emplace(id, std::move(node));
     widget_to_id_.emplace(widget, id);
+    if (kind == UiNodeKind::Canvas) {
+        gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(widget), draw_canvas_node, encode_node_id(id), nullptr);
+    }
 
     for (const auto &[k, v] : initial_props) {
         if (k == "frame" || k == "owner") continue;
@@ -739,17 +806,28 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
     if (key == "css-class") {
         if (auto old_it = node->props.find(key); old_it != node->props.end()) {
             if (auto old_cls = prop_as_string(old_it->second); old_cls && !old_cls->empty()) {
-                std::string old_str(*old_cls);
-                gtk_widget_remove_css_class(node->widget, old_str.c_str());
+                for_each_css_token(*old_cls, [&](const std::string &tok) {
+                    gtk_widget_remove_css_class(node->widget, tok.c_str());
+                });
             }
         }
         if (auto cls = prop_as_string(val); cls && !cls->empty()) {
             std::string cls_str(*cls);
-            gtk_widget_add_css_class(node->widget, cls_str.c_str());
+            for_each_css_token(cls_str, [&](const std::string &tok) {
+                gtk_widget_add_css_class(node->widget, tok.c_str());
+            });
             node->props[key] = cls_str;
         } else {
             node->props.erase(key);
         }
+        return true;
+    }
+    if (key == "max-width-chars" && GTK_IS_LABEL(node->widget)) {
+        int mc = parse_int_prop(val, -1);
+        if (mc < -1) mc = -1;
+        gtk_label_set_max_width_chars(GTK_LABEL(node->widget), mc);
+        if (mc >= 0) node->props[key] = static_cast<double>(mc);
+        else node->props.erase(key);
         return true;
     }
     if (key == "text" || key == "label") {
@@ -1118,6 +1196,15 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
     return true;
 }
 
+bool UiNodeRegistry::set_canvas_ops(NodeId id, std::vector<UiCanvasOp> ops) {
+    assert_main_thread();
+    UiNode *node = get(id);
+    if (!node || node->kind != UiNodeKind::Canvas || !node->widget) return false;
+    node->canvas_ops = std::move(ops);
+    gtk_widget_queue_draw(node->widget);
+    return true;
+}
+
 std::optional<UiPropValue> UiNodeRegistry::get_prop(NodeId id, const std::string &key) const {
     const UiNode *node = get(id);
     if (!node) return std::nullopt;
@@ -1200,14 +1287,6 @@ std::optional<UiRect> UiNodeRegistry::rect(NodeId id) {
 }
 
 namespace {
-
-NodeId decode_node_id(gpointer user_data) {
-    return static_cast<NodeId>(reinterpret_cast<uintptr_t>(user_data));
-}
-
-gpointer encode_node_id(NodeId id) {
-    return reinterpret_cast<gpointer>(static_cast<uintptr_t>(id));
-}
 
 UiNode *find_deepest_node_at(UiNodeRegistry &reg, UiNode *self_node, double sx, double sy) {
     if (!self_node || !self_node->widget) return self_node;
@@ -1435,6 +1514,59 @@ gboolean on_scroll_event(GtkEventControllerScroll *ctrl, double dx, double dy, g
     return FALSE; // Allow GtkScrolledWindow native scrolling to continue.
 }
 
+void emit_drag_event(NodeId nid, GtkEventController *ctrl, const char *phase,
+                     double x, double y, double dx, double dy) {
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *n = reg.get(nid);
+    if (!n || !n->widget || !reg.has_ancestor_event(nid, UI_EV_DRAG)) return;
+    UiEvent ev;
+    ev.bit = UI_EV_DRAG;
+    ev.target = nid;
+    ev.frame_id = n->frame_id;
+    ev.phase = phase;
+    ev.dx = dx;
+    ev.dy = dy;
+    ev.w = static_cast<double>(gtk_widget_get_width(n->widget));
+    ev.h = static_cast<double>(gtk_widget_get_height(n->widget));
+    ev.button = 1;
+    ev.modifiers = controller_modifiers(ctrl);
+    resolve_event_coords(n->widget, n, x, y, ev);
+    reg.emit_event(ev);
+}
+
+void on_drag_begin(GtkGestureDrag *gesture, double start_x, double start_y, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    if (UiNode *n = UiNodeRegistry::instance().get(nid)) {
+        n->drag_start_x = start_x;
+        n->drag_start_y = start_y;
+    }
+    emit_drag_event(nid, GTK_EVENT_CONTROLLER(gesture), "begin", start_x, start_y, 0.0, 0.0);
+}
+
+void on_drag_update(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    UiNode *n = UiNodeRegistry::instance().get(nid);
+    if (!n) return;
+    emit_drag_event(nid, GTK_EVENT_CONTROLLER(gesture), "update",
+                    n->drag_start_x + offset_x, n->drag_start_y + offset_y, offset_x, offset_y);
+}
+
+void on_drag_end(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    UiNode *n = UiNodeRegistry::instance().get(nid);
+    if (!n) return;
+    emit_drag_event(nid, GTK_EVENT_CONTROLLER(gesture), "end",
+                    n->drag_start_x + offset_x, n->drag_start_y + offset_y, offset_x, offset_y);
+}
+
+void on_drag_cancel(GtkGesture *gesture, GdkEventSequence * /*sequence*/, gpointer user_data) {
+    auto nid = decode_node_id(user_data);
+    UiNode *n = UiNodeRegistry::instance().get(nid);
+    if (!n) return;
+    emit_drag_event(nid, GTK_EVENT_CONTROLLER(gesture), "cancel",
+                    n->drag_start_x, n->drag_start_y, 0.0, 0.0);
+}
+
 gboolean on_node_resize_tick(GtkWidget *widget, GdkFrameClock *, gpointer user_data) {
     auto nid = decode_node_id(user_data);
     auto &reg = UiNodeRegistry::instance();
@@ -1633,6 +1765,13 @@ void UiNodeRegistry::detach_all_controllers(UiNode &n) {
         gtk_widget_remove_controller(n.widget, n.scroll_ctrl);
         n.scroll_ctrl = nullptr;
     }
+    if (n.drag_ctrl) {
+        gtk_widget_remove_controller(n.widget, n.drag_ctrl);
+        n.drag_ctrl = nullptr;
+    }
+    if (n.kind == UiNodeKind::Canvas && GTK_IS_DRAWING_AREA(n.widget)) {
+        gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(n.widget), nullptr, nullptr, nullptr);
+    }
     if (n.resize_tick_id != 0) {
         gtk_widget_remove_tick_callback(n.widget, n.resize_tick_id);
         n.resize_tick_id = 0;
@@ -1700,6 +1839,22 @@ void UiNodeRegistry::sync_node_controllers(UiNode &n) {
         n.scroll_ctrl = nullptr;
     }
 
+    bool need_drag = (n.event_mask & UI_EV_DRAG) != 0;
+    if (need_drag && !n.drag_ctrl) {
+        GtkGesture *dg = gtk_gesture_drag_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(dg), GDK_BUTTON_PRIMARY);
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(dg), GTK_PHASE_BUBBLE);
+        g_signal_connect(dg, "drag-begin", G_CALLBACK(on_drag_begin), ud);
+        g_signal_connect(dg, "drag-update", G_CALLBACK(on_drag_update), ud);
+        g_signal_connect(dg, "drag-end", G_CALLBACK(on_drag_end), ud);
+        g_signal_connect(dg, "cancel", G_CALLBACK(on_drag_cancel), ud);
+        gtk_widget_add_controller(n.widget, GTK_EVENT_CONTROLLER(dg));
+        n.drag_ctrl = GTK_EVENT_CONTROLLER(dg);
+    } else if (!need_drag && n.drag_ctrl) {
+        gtk_widget_remove_controller(n.widget, n.drag_ctrl);
+        n.drag_ctrl = nullptr;
+    }
+
     bool need_resize = (n.event_mask & UI_EV_RESIZE) != 0;
     if (need_resize && n.resize_tick_id == 0) {
         n.last_observed_w = gtk_widget_get_width(n.widget);
@@ -1757,7 +1912,10 @@ bool UiNodeRegistry::set_event_watch(NodeId id, uint32_t mask) {
 void UiNodeRegistry::emit_event(const UiEvent &ev) {
     assert_main_thread();
     if (ev.bit == UI_EV_NONE) return;
-    if (ev.bit == UI_EV_HOVER || ev.bit == UI_EV_SCROLL || ev.bit == UI_EV_RESIZE) {
+    const bool coalesce_ev =
+        (ev.bit == UI_EV_HOVER || ev.bit == UI_EV_SCROLL || ev.bit == UI_EV_RESIZE ||
+         (ev.bit == UI_EV_DRAG && ev.phase == "update"));
+    if (coalesce_ev) {
         CoalesceKey key{ev.target, static_cast<uint32_t>(ev.bit)};
         bool updated = false;
         for (auto &kv : pending_coalesced_) {
@@ -1774,6 +1932,26 @@ void UiNodeRegistry::emit_event(const UiEvent &ev) {
             coalesce_idle_id_ = g_idle_add(on_coalesce_idle, this);
         }
         return;
+    }
+    if (ev.bit == UI_EV_DRAG &&
+        (ev.phase == "begin" || ev.phase == "end" || ev.phase == "cancel") &&
+        !pending_coalesced_.empty()) {
+        CoalesceKey key{ev.target, static_cast<uint32_t>(UI_EV_DRAG)};
+        for (auto it = pending_coalesced_.begin(); it != pending_coalesced_.end(); ++it) {
+            if (it->first == key) {
+                UiEvent pending = std::move(it->second);
+                pending_coalesced_.erase(it);
+                if (pending_coalesced_.empty() && coalesce_idle_id_ != 0) {
+                    g_source_remove(coalesce_idle_id_);
+                    coalesce_idle_id_ = 0;
+                }
+                if (ev.phase != "cancel" && (pending.target == 0 || alive(pending.target))) {
+                    dispatch_event_to_janet(pending);
+                }
+                break;
+            }
+        }
+        if (ev.target != 0 && !alive(ev.target)) return;
     }
     dispatch_event_to_janet(ev);
 }
@@ -1826,7 +2004,9 @@ void UiNodeRegistry::dispatch_event_to_janet(const UiEvent &ev) {
         janet_table_put(t, janet_ckeywordv("clicks"), janet_wrap_integer(ev.n_press));
         janet_table_put(t, janet_ckeywordv("n-press"), janet_wrap_integer(ev.n_press));
     }
-    if (ev.bit == UI_EV_PRESS || ev.bit == UI_EV_CONTEXT_MENU) {
+    if (!ev.phase.empty()) {
+        janet_table_put(t, janet_ckeywordv("phase"), janet_ckeywordv(ev.phase.c_str()));
+    } else if (ev.bit == UI_EV_PRESS || ev.bit == UI_EV_CONTEXT_MENU) {
         janet_table_put(t, janet_ckeywordv("phase"), janet_ckeywordv("press"));
     } else if (ev.bit == UI_EV_RELEASE || ev.bit == UI_EV_CLICK || ev.bit == UI_EV_DOUBLE_CLICK) {
         janet_table_put(t, janet_ckeywordv("phase"), janet_ckeywordv("release"));

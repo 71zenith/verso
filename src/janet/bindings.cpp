@@ -1486,6 +1486,77 @@ Janet ui_prop_to_janet(const UiPropValue &v) {
     return janet_wrap_nil();
 }
 
+std::vector<UiCanvasOp> parse_canvas_ops(Janet v) {
+    std::vector<UiCanvasOp> ops;
+    const Janet *arr = nullptr;
+    int32_t len = 0;
+    if (!janet_indexed_view(v, &arr, &len) || len <= 0) return ops;
+    const int32_t capped = std::min<int32_t>(len, 4096);
+    ops.reserve(static_cast<size_t>(capped));
+
+    auto finite_num = [](Janet x, double &out) -> bool {
+        if (!janet_checktype(x, JANET_NUMBER)) return false;
+        double d = janet_unwrap_number(x);
+        if (!std::isfinite(d)) return false;
+        out = d;
+        return true;
+    };
+    auto parse_col = [](Janet x, RgbaColor &col) {
+        if (janet_checktype(x, JANET_STRING) || janet_checktype(x, JANET_KEYWORD) ||
+            janet_checktype(x, JANET_SYMBOL)) {
+            RgbaColor parsed{};
+            if (parse_hex_color(jhelp::to_std_string(x), parsed)) {
+                col = parsed;
+            }
+        }
+    };
+
+    for (int32_t i = 0; i < capped; ++i) {
+        const Janet *row = nullptr;
+        int32_t rlen = 0;
+        if (!janet_indexed_view(arr[i], &row, &rlen) || rlen < 1) continue;
+        std::string kind = jhelp::to_std_string(row[0]);
+        UiCanvasOp op;
+        if (kind == "clear") {
+            op.kind = UiCanvasOp::Kind::Clear;
+            if (rlen >= 2) parse_col(row[1], op.color);
+            ops.push_back(op);
+        } else if (kind == "rect" || kind == "rect-rel") {
+            if (rlen < 5) continue;
+            double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+            if (!finite_num(row[1], x) || !finite_num(row[2], y) ||
+                !finite_num(row[3], w) || !finite_num(row[4], h)) {
+                continue;
+            }
+            op.kind = (kind == "rect-rel") ? UiCanvasOp::Kind::RectRel : UiCanvasOp::Kind::Rect;
+            op.x = x;
+            op.y = y;
+            op.w = std::max(0.0, w);
+            op.h = std::max(0.0, h);
+            if (rlen >= 6) parse_col(row[5], op.color);
+            ops.push_back(op);
+        } else if (kind == "line" || kind == "line-rel") {
+            if (rlen < 5) continue;
+            double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+            if (!finite_num(row[1], x0) || !finite_num(row[2], y0) ||
+                !finite_num(row[3], x1) || !finite_num(row[4], y1)) {
+                continue;
+            }
+            double lw = 1.0;
+            if (rlen >= 6) finite_num(row[5], lw);
+            op.kind = (kind == "line-rel") ? UiCanvasOp::Kind::LineRel : UiCanvasOp::Kind::Line;
+            op.x = x0;
+            op.y = y0;
+            op.w = x1;
+            op.h = y1;
+            op.line_width = std::clamp(lw, 0.5, 1024.0);
+            if (rlen >= 7) parse_col(row[6], op.color);
+            ops.push_back(op);
+        }
+    }
+    return ops;
+}
+
 } // namespace
 
 extern "C" Janet cfun_overlay_open(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
@@ -2726,6 +2797,7 @@ extern "C" Janet cfun_test_ui_emit(int32_t argc, Janet *argv) {
                 else if (k == "n-press" && janet_checktype(v, JANET_NUMBER)) ev.n_press = static_cast<int>(janet_unwrap_number(v));
                 else if (k == "item" && janet_checktype(v, JANET_NUMBER)) ev.item_id = static_cast<NodeId>(janet_unwrap_number(v));
                 else if (k == "frame" && janet_checktype(v, JANET_NUMBER)) ev.frame_id = static_cast<FrameId>(janet_unwrap_number(v));
+                else if (k == "phase") ev.phase = jhelp::to_std_string(v);
                 else if (k == "text") ev.text = jhelp::to_std_string(v);
             }
         }
@@ -2757,6 +2829,8 @@ extern "C" Janet cfun_native_ui_node_create(int32_t argc, Janet *argv) {
         auto kind = ui_node_kind_from_name(kind_kw ? kind_kw : "");
         if (!kind) throw std::runtime_error("native/ui/node/create: unknown node kind");
         std::unordered_map<std::string, UiPropValue> props_map;
+        bool has_draw = false;
+        Janet draw_val = janet_wrap_nil();
         if (janet_checktype(props_val, JANET_TABLE) || janet_checktype(props_val, JANET_STRUCT)) {
             const JanetKV *kvs = nullptr;
             int32_t len = 0, cap = 0;
@@ -2764,10 +2838,18 @@ extern "C" Janet cfun_native_ui_node_create(int32_t argc, Janet *argv) {
             for (int32_t i = 0; i < cap; ++i) {
                 if (janet_checktype(kvs[i].key, JANET_NIL)) continue;
                 std::string k = jhelp::to_std_string(kvs[i].key);
-                if (!k.empty()) props_map.emplace(std::move(k), janet_to_ui_prop(kvs[i].value));
+                if (k == "draw") {
+                    has_draw = true;
+                    draw_val = kvs[i].value;
+                } else if (!k.empty()) {
+                    props_map.emplace(std::move(k), janet_to_ui_prop(kvs[i].value));
+                }
             }
         }
         NodeId nid = UiNodeRegistry::instance().create(fid, *kind, props_map, owner);
+        if (has_draw) {
+            UiNodeRegistry::instance().set_canvas_ops(nid, parse_canvas_ops(draw_val));
+        }
         return jhelp::make_id(nid);
     });
 }
@@ -2833,7 +2915,11 @@ extern "C" Janet cfun_native_ui_node_set(int32_t argc, Janet *argv) {
         for (int32_t i = 0; i < cap; ++i) {
             if (janet_checktype(kvs[i].key, JANET_NIL)) continue;
             std::string k = jhelp::to_std_string(kvs[i].key);
-            if (!k.empty()) reg.set_prop(nid, k, janet_to_ui_prop(kvs[i].value));
+            if (k == "draw") {
+                reg.set_canvas_ops(nid, parse_canvas_ops(kvs[i].value));
+            } else if (!k.empty()) {
+                reg.set_prop(nid, k, janet_to_ui_prop(kvs[i].value));
+            }
         }
         return janet_wrap_true();
     });

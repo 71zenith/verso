@@ -274,7 +274,7 @@
         res))))
 
 (defn ui/node/new
-  "Create a retained UI node of KIND (`:box`, `:label`, `:spacer`, `:entry`, `:button`, `:scroll`, `:split`, `:flow`, `:image`, or `:native` with `:view`) with optional PROPS."
+  "Create a retained UI node of KIND (`:box`, `:label`, `:spacer`, `:entry`, `:button`, `:scroll`, `:split`, `:flow`, `:image`, `:canvas`, or `:native` with `:view`) with optional PROPS."
   [kind &opt props]
   (def p (or props @{}))
   (if (and (= (keyword kind) :native) (number? (get p :view)))
