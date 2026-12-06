@@ -30,7 +30,9 @@
         :badges (let [b (pick :badges (get norm :badges))]
                   (if (indexed? b) (map string b) @[]))
         :image (pick :image (get norm :image))
-        :meta (get norm :meta @{})}
+        :meta (get norm :meta @{})
+        :indent (let [v (pick :indent (get norm :indent))]
+                  (if (number? v) (max 0 (min 256 (math/round v))) 0))}
       )))
 
 (defn ui/view/window-items
@@ -110,6 +112,8 @@
                :meta-mode (or (get spec :meta-mode) :full)}
         _ (when (string? (get spec :css-class))
             (put opts :css-class (get spec :css-class)))
+        _ (when (has-key? spec :propagate-natural-height)
+            (put opts :propagate-natural-height (true? (get spec :propagate-natural-height))))
         vid (native/ui/view/create fid present 0 opts (string owner))
         meta @{:id vid
                :present present

@@ -87,6 +87,7 @@
         :group false
         :selected? false
         :disabled? false
+        :indent 0
         :raw raw})
 
     (or (table? raw) (struct? raw))
@@ -133,6 +134,9 @@
         :group (not (or (nil? (get raw :group)) (false? (get raw :group))))
         :selected? (not (or (nil? (get raw :selected?)) (false? (get raw :selected?))))
         :disabled? (not (or (nil? (get raw :disabled?)) (false? (get raw :disabled?))))
+        :indent (if (number? (get raw :indent))
+                  (max 0 (min 256 (math/round (get raw :indent))))
+                  0)
         :raw raw})
 
     @{:id idx
@@ -146,6 +150,7 @@
       :group false
       :selected? false
       :disabled? false
+      :indent 0
       :raw raw}))
 
 (defn- apply-filter-sort [items spec]

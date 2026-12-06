@@ -133,6 +133,9 @@ std::shared_ptr<UiListItemData> parse_item_from_janet(Janet v, int index) {
     if (auto gp = jhelp::opt_bool_field(v, "group")) item->group = *gp;
     if (auto sel = jhelp::opt_bool_field(v, "selected?")) item->selected = *sel;
     if (auto dis = jhelp::opt_bool_field(v, "disabled?")) item->disabled = *dis;
+    if (auto ind = jhelp::opt_number_field(v, "indent")) {
+        item->indent = static_cast<int>(std::llround(jhelp::bounded_number(*ind, 0.0, 256.0, 0.0)));
+    }
 
     Janet badges_v = jhelp::opt_field(v, "badges");
     const Janet *b_items = nullptr;
@@ -756,7 +759,17 @@ void VirtualView::selectable_counts(int *out_selected_ord, int *out_total_select
 }
 
 bool VirtualView::select_index(int idx, bool emit_event) {
-    if (destroyed_ || total_count_ == 0 || idx < 0 || idx >= total_count_) return false;
+    if (destroyed_) return false;
+    if (idx < 0) {
+        selected_idx_ = -1;
+        if (selection_) {
+            syncing_selection_ = true;
+            gtk_single_selection_set_selected(selection_, GTK_INVALID_LIST_POSITION);
+            syncing_selection_ = false;
+        }
+        return true;
+    }
+    if (total_count_ == 0 || idx >= total_count_) return false;
     auto self_guard = UiViewRegistry::instance().hold(node_id_);
     ensure_window_covers(idx);
     auto item = cached_item(idx);
@@ -1008,6 +1021,7 @@ void VirtualView::on_factory_bind(GtkSignalListItemFactory *, GtkListItem *item,
     if (!data) {
         gtk_widget_set_visible(rw->group_lbl, FALSE);
         gtk_widget_set_visible(rw->content_box, TRUE);
+        gtk_widget_set_margin_start(rw->content_box, 0);
         gtk_widget_set_visible(rw->thumb_pic, FALSE);
         gtk_label_set_text(GTK_LABEL(rw->title_lbl), "");
         gtk_widget_set_visible(rw->sub_lbl, FALSE);
@@ -1023,6 +1037,7 @@ void VirtualView::on_factory_bind(GtkSignalListItemFactory *, GtkListItem *item,
         gtk_label_set_text(GTK_LABEL(rw->group_lbl), data->title.c_str());
         gtk_widget_set_visible(rw->group_lbl, TRUE);
         gtk_widget_set_visible(rw->content_box, FALSE);
+        gtk_widget_set_margin_start(rw->content_box, 0);
         gtk_list_item_set_selectable(item, FALSE);
         gtk_list_item_set_activatable(item, FALSE);
         return;
@@ -1030,6 +1045,7 @@ void VirtualView::on_factory_bind(GtkSignalListItemFactory *, GtkListItem *item,
 
     gtk_widget_set_visible(rw->group_lbl, FALSE);
     gtk_widget_set_visible(rw->content_box, TRUE);
+    gtk_widget_set_margin_start(rw->content_box, data->indent);
     gtk_list_item_set_selectable(item, data->disabled ? FALSE : TRUE);
     gtk_list_item_set_activatable(item, data->disabled ? FALSE : TRUE);
 

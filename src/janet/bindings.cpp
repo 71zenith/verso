@@ -3188,6 +3188,9 @@ extern "C" Janet cfun_native_ui_view_create(int32_t argc, Janet *argv) {
                 else v->set_meta_display(UiListMetaDisplay::Full);
             }
             if (auto foc = jhelp::opt_bool_field(opts, "focusable")) v->set_focusable(*foc);
+            if (auto pnh = jhelp::opt_bool_field(opts, "propagate-natural-height")) {
+                v->set_propagate_natural_height(*pnh);
+            }
         }
         return jhelp::make_id(nid);
     });
@@ -3233,6 +3236,9 @@ extern "C" Janet cfun_native_ui_view_set_opts(int32_t argc, Janet *argv) {
         }
         if (auto sc = jhelp::opt_bool_field(opts, "single-click-activate")) v->set_single_click_activate(*sc);
         if (auto foc = jhelp::opt_bool_field(opts, "focusable")) v->set_focusable(*foc);
+        if (auto pnh = jhelp::opt_bool_field(opts, "propagate-natural-height")) {
+            v->set_propagate_natural_height(*pnh);
+        }
         if (auto cls = jhelp::opt_string_field(opts, "css-class")) v->set_list_css_class(*cls);
         return janet_wrap_true();
     });

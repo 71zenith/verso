@@ -42,6 +42,7 @@ struct UiListItemData {
     bool group = false;
     bool selected = false;
     bool disabled = false;
+    int indent = 0;
     JanetRoot raw;
 };
 
