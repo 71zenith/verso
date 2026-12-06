@@ -13,6 +13,7 @@
 (import core/input :prefix "")
 (import ui/log :prefix "")
 (import ui/overlay :prefix "")
+(import workspace/repl :prefix "")
 
 (def- component-tiers @{:user @{} :plugin @{} :builtin @{}})
 (def- tier-precedence [:user :plugin :builtin])
@@ -30,6 +31,8 @@
 (def- legacy-overlay-nodes @{})
 (def- picker-instances @{})
 (def- which-key-instances @{})
+(def- pane-mounted-components @{})
+(def- repl-instances @{})
 (var- overlay-default-width 640)
 (var- overlay-default-meta :full)
 (var- active-overlay-dispatch-session nil)
@@ -125,6 +128,7 @@
         (build-placeholder-node fid name (string "[error component :" name "]"))))))
 
 (var- flush-dirty-frames-fn nil)
+(var- remount-pane-components-fn nil)
 
 (defn- mark-component-dirty! [name]
   (let [kw (keyword name)]
@@ -146,6 +150,8 @@
         (when hit
           (unless (get dirty-frames fid)
             (put dirty-frames fid @{})))))
+    (when (function? remount-pane-components-fn)
+      (remount-pane-components-fn kw))
     (when (and (= batch-depth 0) (function? flush-dirty-frames-fn))
       (flush-dirty-frames-fn))))
 
@@ -2217,8 +2223,205 @@
       (when (= (get st :frame) fid)
         (put st :closed? true)
         (destroy-which-key-state! st))))
+  (each k (keys pane-mounted-components)
+    (when-let [m (get pane-mounted-components k)]
+      (when (= (get m :frame) fid)
+        (put pane-mounted-components k nil)
+        (put repl-instances (get m :root) nil))))
+  (each k (keys repl-instances)
+    (when-let [st (get repl-instances k)]
+      (when (= (get st :frame) fid)
+        (put repl-instances k nil))))
   (put frame-overlay-prefs fid nil)
   (put legacy-overlay-nodes fid nil))
+
+# ---------- :repl component & pane container mount ----------
+
+(defn- normalize-repl-input-position [raw]
+  (let [pos (keyword (or raw :bottom))]
+    (if (find |(= $ pos) [:bottom :top :left :right :inline])
+      pos
+      :bottom)))
+
+(defn- build-repl-component [props ctx]
+  (let [fid (or (get ctx :frame) (get props :frame) (frame/window/current))
+        pid (or (get ctx :pane) (get props :pane))
+        bid (or (get ctx :buf) (get props :buf))
+        input-pos (normalize-repl-input-position (get props :input-position))
+        prompt-str (string (or (get props :prompt) ">"))
+        wrap-val (if (nil? (get props :wrap)) true (get props :wrap))
+        on-submit (get props :on-submit)
+        on-change (get props :on-change)
+        horiz? (or (= input-pos :left) (= input-pos :right))
+        inline? (= input-pos :inline)
+        input-first? (or (= input-pos :top) (= input-pos :left))
+        root (ui/node/new :box @{:frame fid
+                                 :orientation (if horiz? :horizontal :vertical)
+                                 :spacing 0
+                                 :hexpand true
+                                 :vexpand true
+                                 :css-class "lr-repl-pane"})
+        scroll (ui/node/new :scroll @{:frame fid
+                                      :hpolicy :never
+                                      :vpolicy :automatic
+                                      :propagate-natural-width false
+                                      :propagate-natural-height false
+                                      :hexpand true
+                                      :vexpand true})
+        tv-props @{:frame fid
+                   :editable false
+                   :cursor-visible false
+                   :focusable true
+                   :wrap wrap-val
+                   :hexpand true
+                   :vexpand true
+                   :css-class "lr-repl-history"}
+        _ (when (number? bid) (put tv-props :buffer bid))
+        text-view (ui/node/new :text tv-props)
+        entry-props @{:frame fid
+                      :hexpand true
+                      :route-keys :modes
+                      :css-class "lr-repl-entry"}
+        _ (when (number? bid) (put entry-props :editor-buffer bid))
+        _ (when inline? (put entry-props :placeholder prompt-str))
+        entry (ui/node/new :entry entry-props)]
+    (ui/node/append! scroll text-view)
+    (ui/node/on text-view :press
+      (fn [_ev]
+        (when (number? pid)
+          (pane/focus/id pid))))
+    (ui/node/on entry :focus-in
+      (fn [_ev]
+        (when (and (number? fid) (number? pid))
+          (native/ui/pane/focus-from-entry fid pid))
+        (input/mode :passthrough)))
+    (ui/node/on entry :change
+      (fn [ev]
+        (when (function? on-change)
+          (on-change ev))
+        (when (number? fid)
+          (completion/show fid))))
+    (ui/node/on entry :activate
+      (fn [ev]
+        (if (function? on-submit)
+          (on-submit ev)
+          (when (and (number? fid) (number? bid))
+            (repl/submit fid bid)))))
+    (var prompt-bar nil)
+    (var prompt-lbl nil)
+    (when (not inline?)
+      (set prompt-bar
+           (ui/node/new :box @{:frame fid
+                               :orientation :horizontal
+                               :spacing 6
+                               :hexpand (not horiz?)
+                               :valign (if horiz? :start :fill)
+                               :css-class "lr-repl-prompt-bar"}))
+      (set prompt-lbl
+           (ui/node/new :label @{:frame fid
+                                 :text prompt-str
+                                 :css-class "lr-repl-prompt-label"}))
+      (ui/node/append! prompt-bar prompt-lbl)
+      (ui/node/append! prompt-bar entry))
+    (if inline?
+      (do
+        (ui/node/append! root scroll)
+        (ui/node/append! root entry))
+      (if input-first?
+        (do
+          (ui/node/append! root prompt-bar)
+          (ui/node/append! root scroll))
+        (do
+          (ui/node/append! root scroll)
+          (ui/node/append! root prompt-bar))))
+    (put repl-instances root @{:root root
+                               :scroll scroll
+                               :text text-view
+                               :entry entry
+                               :prompt-bar prompt-bar
+                               :prompt-lbl prompt-lbl
+                               :input-position input-pos
+                               :prompt prompt-str
+                               :wrap wrap-val
+                               :buf bid
+                               :pane pid
+                               :frame fid})
+    root))
+
+(ui/component/register :repl
+  @{:doc "Built-in interactive REPL pane component (`:input-position`, `:prompt`, `:wrap`)."
+    :props @{:input-position :bottom :prompt ">" :wrap true}
+    :build build-repl-component
+    :destroy
+    (fn [node _ctx]
+      (put repl-instances node nil))}
+  :builtin)
+
+(defn ui/pane/unmount-component
+  "Unmount and destroy any component mounted inside pane PID on frame FID."
+  [fid pid]
+  (when-let [m (get pane-mounted-components pid)]
+    (when (or (nil? fid) (= (get m :frame) fid))
+      (put pane-mounted-components pid nil)
+      (let [root (get m :root)]
+        (put repl-instances root nil)
+        (when (and (number? root) (ui/node/alive? root))
+          (ui/node/destroy! root)))
+      true)))
+
+(defn ui/pane/mount-component
+  "Mount registered component COMP-NAME into CONTAINER-NID for pane PID / buffer BUF-ID on frame FID."
+  [fid pid buf-id comp-name container-nid &opt extra-props]
+  (when (and (number? fid) (number? pid) (number? container-nid) (ui/node/alive? container-nid))
+    (ui/pane/unmount-component fid pid)
+    (let [kw (keyword comp-name)
+          clean-extra (merge @{} (or extra-props @{}))
+          props (merge @{:frame fid :pane pid :buf buf-id} clean-extra)
+          root (ui/component/instantiate kw props @{:frame fid :pane pid :buf buf-id :container container-nid})]
+      (when (and (number? root) (ui/node/alive? root))
+        (ui/node/append! container-nid root)
+        (put pane-mounted-components pid @{:frame fid
+                                           :pane pid
+                                           :buf buf-id
+                                           :component kw
+                                           :container container-nid
+                                           :root root
+                                           :props clean-extra})
+        root))))
+
+(defn ui/pane/set-props!
+  "Update extra props on the component mounted in pane PID and re-mount it cleanly."
+  [pid props]
+  (when-let [m (get pane-mounted-components pid)]
+    (when (ui/node/alive? (get m :container))
+      (let [next-props (merge (or (get m :props) @{}) (or props @{}))]
+        (ui/pane/mount-component (get m :frame) pid (get m :buf) (get m :component)
+                                 (get m :container) next-props)))))
+
+(defn ui/pane/nodes
+  "Return handle table (`:container`, `:root`, `:scroll`, `:text`, `:entry`, `:prompt-bar`, `:prompt-lbl`, etc.) for mounted pane PID, or nil."
+  [pid]
+  (when-let [m (get pane-mounted-components pid)]
+    (let [root (get m :root)]
+      (when (and (number? root) (ui/node/alive? root))
+        (merge @{:container (get m :container)
+                 :root root
+                 :component (get m :component)
+                 :buf (get m :buf)
+                 :pane (get m :pane)
+                 :frame (get m :frame)}
+               (or (get repl-instances root) @{}))))))
+
+(defn- remount-pane-components! [kw]
+  (each pid (keys pane-mounted-components)
+    (when-let [m (get pane-mounted-components pid)]
+      (when (and (= (get m :component) kw)
+                 (number? (get m :container))
+                 (ui/node/alive? (get m :container)))
+        (ui/pane/mount-component (get m :frame) pid (get m :buf) kw
+                                 (get m :container) (get m :props))))))
+
+(set remount-pane-components-fn remount-pane-components!)
 
 (defn ui/layout/default-spec
   "Return a fresh default layout spec composing `:top`, `:left`, `:center`, `:right`, `:bottom`, and `:float`."

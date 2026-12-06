@@ -278,6 +278,25 @@
     (repl/err (get r :err "error") fid))
   r)
 
+(defn repl/submit
+  "Submit the current input line from REPL buffer BID on frame FID (or accept an active completion)."
+  [fid bid]
+  (when (and (number? fid) (number? bid))
+    (if (completion/visible? fid)
+      (do
+        (completion/accept fid)
+        true)
+      (let [code (string (or (editor/text bid) ""))
+            trimmed (string/trim code)]
+        (if (empty? trimmed)
+          false
+          (do
+            (repl/output/append fid (string "> " code "\n"))
+            (repl/entry/text-set "" bid)
+            (repl/record-command code)
+            (repl/eval-line fid code)
+            true))))))
+
 (defn window/split-and-switch
   "Split the current pane and show `buf-id` in the new one. Direction defaults
    to :horizontal (a window below the current one)."

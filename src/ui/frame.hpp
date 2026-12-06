@@ -108,10 +108,6 @@ public:
     // Called by the REPL view's focus controller without stealing focus back
     // to the transcript (unlike set_focused_pane).
     void set_focused_pane_from_entry(PaneId pid);
-    // Signals from the REPL entry widget; the buffer's EditorModel is the
-    // single source of truth for the input text.
-    void repl_entry_changed(BufId bid);
-    void repl_entry_activate(GtkEntry *entry, BufId bid);
     // Called by the single window-level key router when input/handle returns
     // an :insert string. Returns false when there is no editable target.
     bool insert_into_focused_input(const std::string &text);

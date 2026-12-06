@@ -359,6 +359,7 @@ FrameId App::create_frame(const std::string &title, int width, int height, BufId
     }
     FrameId prev_fid = current_frame_id_;
     frames_.emplace(fid, std::move(frame));
+    if (Frame *f = get_frame(fid)) f->panes().mount_pending_components();
     current_frame_id_ = fid;
 
     call_hook_safe("on-frame-new", {jhelp::make_id(fid)});

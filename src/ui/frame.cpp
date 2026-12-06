@@ -5,7 +5,6 @@
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
 #include "ui/editor.hpp"
-#include "ui/repl_view.hpp"
 #include "ui/input_codec.hpp"
 #include "ui/widget_helpers.hpp"
 
@@ -112,6 +111,16 @@ void clear_list_box(GtkWidget *list) {
 
 GtkAdjustment *widget_vadjustment(GtkWidget *sw) {
   return sw ? gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw)) : nullptr;
+}
+
+GtkWidget *find_first_descendant_of_type(GtkWidget *root, GType type) {
+  if (!root) return nullptr;
+  if (G_TYPE_CHECK_INSTANCE_TYPE(root, type)) return root;
+  for (GtkWidget *child = gtk_widget_get_first_child(root); child != nullptr;
+       child = gtk_widget_get_next_sibling(child)) {
+    if (GtkWidget *found = find_first_descendant_of_type(child, type)) return found;
+  }
+  return nullptr;
 }
 
 } // namespace
@@ -705,7 +714,7 @@ void Frame::set_focused_pane(PaneId pid) {
     if (pn->view_type == BufType::Repl && pn->view_widget) {
       // Focus the history view, not the entry, so global vim/SPC keymaps keep
       // receiving keys. The entry is focused explicitly (via repl/input/focus).
-      if (GtkWidget *tv = lr_repl_view_text_view(pn->view_widget)) {
+      if (GtkWidget *tv = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_TEXT_VIEW)) {
         if (GTK_IS_TEXT_VIEW(tv)) gtk_widget_grab_focus(tv);
       }
     }
@@ -843,7 +852,7 @@ std::shared_ptr<BufferModel> Frame::focused_repl_buffer() {
 GtkWidget *Frame::active_repl_entry_widget() const {
   const PaneNode *pn = panes_.find_pane(focused_pane_);
   if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) return nullptr;
-  GtkWidget *entry = lr_repl_view_entry(pn->view_widget);
+  GtkWidget *entry = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_ENTRY);
   if (entry && GTK_IS_ENTRY(entry) && gtk_widget_get_visible(entry)) return entry;
   return nullptr;
 }
@@ -851,7 +860,7 @@ GtkWidget *Frame::active_repl_entry_widget() const {
 GtkWidget *Frame::active_repl_scroll_widget() const {
   const PaneNode *pn = panes_.find_pane(focused_pane_);
   if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) return nullptr;
-  GtkWidget *sw = lr_repl_view_scroll(pn->view_widget);
+  GtkWidget *sw = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_SCROLLED_WINDOW);
   if (sw && GTK_IS_SCROLLED_WINDOW(sw) && gtk_widget_get_visible(sw)) return sw;
   return nullptr;
 }
@@ -891,8 +900,8 @@ void Frame::scroll_repl_to_bottom() {
   for (PaneId pid : buf->attached_panes) {
     PaneNode *pn = panes_.find_pane(pid);
     if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) continue;
-    GtkWidget *sw = lr_repl_view_scroll(pn->view_widget);
-    GtkWidget *tv = lr_repl_view_text_view(pn->view_widget);
+    GtkWidget *sw = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_SCROLLED_WINDOW);
+    GtkWidget *tv = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_TEXT_VIEW);
     if (tv && GTK_IS_TEXT_VIEW(tv)) { gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(tv), mark, 0.0, TRUE, 0.0, 1.0); }
     if (sw && GTK_IS_SCROLLED_WINDOW(sw)) {
       if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw))) {
@@ -927,7 +936,7 @@ void Frame::insert_repl_buffer_impl(const char *data, size_t len, bool is_markup
   for (PaneId pid : buf->attached_panes) {
     PaneNode *pn = panes_.find_pane(pid);
     if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) continue;
-    GtkWidget *sw = lr_repl_view_scroll(pn->view_widget);
+    GtkWidget *sw = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_SCROLLED_WINDOW);
     if (!sw || !GTK_IS_SCROLLED_WINDOW(sw)) continue;
     any_view = true;
     if (!is_pinned(sw)) pinned = false;
@@ -1256,9 +1265,9 @@ bool Frame::simulate_repl_eval(const std::string &code) {
   if (!ew) return false;
   auto buf = focused_repl_buffer();
   if (!buf) return false;
-  hide_completion();
   buf->editor.set_text(code);
-  repl_entry_activate(GTK_ENTRY(ew), buf->id);
+  hide_completion();
+  g_signal_emit_by_name(ew, "activate");
   return true;
 }
 
@@ -1450,6 +1459,12 @@ bool Frame::insert_into_focused_input(const std::string &text) {
     UiNode *fn = UiNodeRegistry::instance().get(fnid);
     if (fn && !fn->builtin && fn->widget && GTK_IS_EDITABLE(fn->widget) &&
         gtk_editable_get_editable(GTK_EDITABLE(fn->widget))) {
+      if (fn->editor_buf_id != 0) {
+        if (auto ebuf = App::instance().get_buffer(fn->editor_buf_id)) {
+          ebuf->editor.insert(text);
+          return true;
+        }
+      }
       int pos = gtk_editable_get_position(GTK_EDITABLE(fn->widget));
       gtk_editable_insert_text(GTK_EDITABLE(fn->widget), text.data(), static_cast<int>(text.size()), &pos);
       gtk_editable_set_position(GTK_EDITABLE(fn->widget), pos);
@@ -1610,60 +1625,12 @@ bool Frame::save_screenshot(const std::string &out_png_path) {
   return ok == TRUE;
 }
 
-void Frame::repl_entry_changed(BufId bid) {
-  auto buf = App::instance().get_buffer(bid);
-  if (!buf) return;
-  // EditorModel is already synced from the entry by the REPL view.
-  update_completion_completions();
-}
-
-void Frame::repl_entry_activate(GtkEntry *entry, BufId bid) {
-  if (!entry) return;
-  auto buf = App::instance().get_buffer(bid);
-  if (!buf || buf->type != BufType::Repl) return;
-  EditorModel &ed = buf->editor;
-  if (completion_visible_) {
-    accept_completion_selection();
-    return;
-  }
-  std::string code = ed.text();
-  bool only_ws = std::all_of(code.begin(), code.end(), [](unsigned char c) {
-    return std::isspace(c) != 0;
-  });
-  if (only_ws) return;
-
-  // The command is recorded once by `repl/record-command` in the canonical
-  // history service; the editor keeps only its in-flight draft.
-  append_repl_raw("> " + code + "\n");
-  ed.set_text("");
-
-  auto &vm = JanetVm::instance();
-  call_vm_global("repl/record-command", nullptr, jhelp::make_str(code));
-  if (vm.env()) {
-    // Keep the resolve/function check here: a failing eval-line call must not
-    // fall through to the C++ evaluator and run the same code twice.
-    Janet eval_fn = janet_wrap_nil();
-    if (janet_resolve(vm.env(), janet_csymbol("repl/eval-line"), &eval_fn) != JANET_BINDING_NONE &&
-        janet_checktype(eval_fn, JANET_FUNCTION)) {
-      Janet argv[2] = {jhelp::make_id(id_), jhelp::make_str(code)};
-      vm.pcall(janet_unwrap_function(eval_fn), 2, argv);
-      return;
-    }
-  }
-
-  Janet out = janet_wrap_nil();
-  std::string err;
-  if (vm.eval_string(code, "<repl>", &out, &err, /*report=*/false)) {
-    append_repl_line("[OK] " + vm.format_value(out));
-  } else { append_repl_line("[ERR] " + err); }
-}
-
 void Frame::exit_repl_input() {
   // Escape/C-g dismiss only the suggestion; the REPL pane stays open.
   hide_completion();
   App::instance().set_capture_mode(true);
   if (PaneNode *pn = panes_.find_pane(focused_pane_)) {
-    if (GtkWidget *tv = lr_repl_view_text_view(pn->view_widget)) {
+    if (GtkWidget *tv = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_TEXT_VIEW)) {
       if (GTK_IS_TEXT_VIEW(tv)) gtk_widget_grab_focus(tv);
     }
   }

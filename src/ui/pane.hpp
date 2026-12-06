@@ -19,6 +19,7 @@ struct PaneNode {
 
     GtkWidget *leaf_box = nullptr;
     GtkWidget *view_widget = nullptr;
+    NodeId container_node = 0;
     BufType view_type = BufType::Text;
 
     GtkWidget *paned = nullptr;
@@ -65,6 +66,7 @@ public:
     bool redo(PaneId &out_focus);
 
     void set_pane_buffer(PaneId target_pane_id, BufId new_buf_id);
+    void mount_pending_components();
     void update_focus_styles(PaneId focused_pane_id);
     const PaneNode *root() const { return root_.get(); }
 
@@ -72,6 +74,7 @@ private:
     PaneNode *find_pane_recursive(PaneNode *node, PaneId pane_id);
     const PaneNode *find_pane_recursive(const PaneNode *node, PaneId pane_id) const;
     std::unique_ptr<PaneNode> create_leaf(FrameId frame_id, PaneId pane_id, BufId buf_id);
+    void teardown_leaf_container(PaneNode *leaf);
     void attach_view_to_leaf(PaneNode *leaf, BufId buf_id);
     void update_focus_recursive(PaneNode *node, PaneId focused_pane_id);
     bool close_recursive(std::unique_ptr<PaneNode> &node_ref, GtkWidget *parent_container, bool is_first_child, PaneId target_id, PaneId &fallback_focus);
