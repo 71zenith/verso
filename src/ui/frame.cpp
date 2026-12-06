@@ -235,26 +235,6 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   left_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_box_append(GTK_BOX(center_hbox_), left_box_);
 
-  sidebar_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_add_css_class(sidebar_box_, "lr-sidebar");
-  gtk_widget_set_vexpand(sidebar_box_, TRUE);
-  gtk_widget_set_size_request(sidebar_box_, sidebar_width_, -1);
-  gtk_widget_set_visible(sidebar_box_, FALSE);
-
-  sidebar_header_ = make_ellipsized_label("CONTENTS", 0.0f, "lr-section-label");
-  gtk_box_append(GTK_BOX(sidebar_box_), sidebar_header_);
-
-  sidebar_scroll_ = make_vertical_scroller();
-  gtk_widget_set_vexpand(sidebar_scroll_, TRUE);
-  sidebar_list_ = gtk_list_box_new();
-  gtk_list_box_set_selection_mode(GTK_LIST_BOX(sidebar_list_), GTK_SELECTION_SINGLE);
-  gtk_widget_add_css_class(sidebar_list_, "lr-sidebar-list");
-  g_signal_connect(sidebar_list_, "row-activated", G_CALLBACK(on_sidebar_row_activated), this);
-  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sidebar_scroll_), sidebar_list_);
-  gtk_box_append(GTK_BOX(sidebar_box_), sidebar_scroll_);
-
-  gtk_box_append(GTK_BOX(left_box_), sidebar_box_);
-
   center_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_set_hexpand(center_box_, TRUE);
   gtk_widget_set_vexpand(center_box_, TRUE);
@@ -367,7 +347,6 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
 
   reg_region_node("header", header_wrap_, UiRegion::Top);
   reg_region_node("topbar", topbar_, UiRegion::None);
-  reg_region_node("sidebar", sidebar_box_, UiRegion::Left);
   reg_region_node("workspace", workspace_box_, UiRegion::Center);
   reg_region_node("modeline", modeline_box_, UiRegion::Bottom);
   reg_region_node("modeline-left", modeline_left_, UiRegion::None);
@@ -831,74 +810,14 @@ void Frame::set_modeline(const std::string &left, const std::string &center, con
   }
 }
 
-void Frame::set_sidebar_width(int px) {
-  sidebar_width_ = std::clamp(px, 180, 640);
-  if (sidebar_box_) { gtk_widget_set_size_request(sidebar_box_, sidebar_width_, -1); }
-}
-
-void Frame::set_sidebar(const std::string &mode, const std::vector<SidebarItem> &items, int active_idx) {
-  if (mode == "none") {
-    if (sidebar_mode_ != "none") { clear_list_box(sidebar_list_); }
-    sidebar_mode_ = "none";
-    sidebar_items_.clear();
-    sidebar_active_idx_ = -1;
-    gtk_widget_set_visible(sidebar_box_, FALSE);
-    return;
-  }
-
-  bool same_items = (mode == sidebar_mode_ && items.size() == sidebar_items_.size());
-  if (same_items) {
-    for (size_t i = 0; i < items.size(); ++i) {
-      if (items[i].title != sidebar_items_[i].title || items[i].page != sidebar_items_[i].page ||
-          items[i].depth != sidebar_items_[i].depth || items[i].meta != sidebar_items_[i].meta) {
-        same_items = false;
-        break;
-      }
+bool Frame::is_sidebar_open() const {
+  if (NodeId nid = named_node("sidebar"); nid != 0) {
+    if (const UiNode *n = UiNodeRegistry::instance().get(nid);
+        n && n->alive && n->widget) {
+      return gtk_widget_get_visible(n->widget) != 0;
     }
   }
-
-  if (same_items) {
-    if (active_idx != sidebar_active_idx_) {
-      if (active_idx >= 0 && active_idx < static_cast<int>(items.size())) {
-        if (GtkListBoxRow *row = gtk_list_box_get_row_at_index( GTK_LIST_BOX(sidebar_list_), active_idx)) {
-          gtk_list_box_select_row(GTK_LIST_BOX(sidebar_list_), row);
-        }
-      } else { gtk_list_box_unselect_all(GTK_LIST_BOX(sidebar_list_)); }
-      sidebar_active_idx_ = active_idx;
-    }
-    gtk_widget_set_visible(sidebar_box_, TRUE);
-    return;
-  }
-
-  sidebar_mode_ = mode;
-  sidebar_items_ = items;
-  sidebar_active_idx_ = active_idx;
-
-  clear_list_box(sidebar_list_);
-
-  gtk_label_set_text(GTK_LABEL(sidebar_header_), mode == "search" ? "SEARCH RESULTS" : "CONTENTS");
-  for (const auto &it : items) {
-    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_widget_set_margin_start(row, it.depth * 16);
-
-    GtkWidget *lbl = make_ellipsized_label(it.title.c_str(), 0.0f);
-    gtk_widget_set_hexpand(lbl, TRUE);
-    gtk_box_append(GTK_BOX(row), lbl);
-
-    std::string meta = it.meta.empty() ? std::to_string(it.page) : it.meta;
-    GtkWidget *pg = gtk_label_new(meta.c_str());
-    gtk_widget_add_css_class(pg, "lr-sidebar-meta");
-    gtk_box_append(GTK_BOX(row), pg);
-
-    gtk_list_box_append(GTK_LIST_BOX(sidebar_list_), row);
-  }
-
-  if (active_idx >= 0 && active_idx < static_cast<int>(items.size())) {
-    if (GtkListBoxRow *row = gtk_list_box_get_row_at_index( GTK_LIST_BOX(sidebar_list_), active_idx)) {
-      gtk_list_box_select_row(GTK_LIST_BOX(sidebar_list_), row);
-    }
-  }
-  gtk_widget_set_visible(sidebar_box_, TRUE);
+  return false;
 }
 
 std::shared_ptr<BufferModel> Frame::focused_repl_buffer() {
@@ -1689,20 +1608,6 @@ bool Frame::save_screenshot(const std::string &out_png_path) {
   gboolean ok = gdk_texture_save_to_png(tex, out_png_path.c_str());
   g_object_unref(tex);
   return ok == TRUE;
-}
-
-void Frame::on_sidebar_row_activated(GtkListBox * /*box*/, GtkListBoxRow *row, gpointer user_data) {
-  auto *self = static_cast<Frame *>(user_data);
-  if (!row) return;
-  int idx = gtk_list_box_row_get_index(row);
-  if (idx < 0 || idx >= static_cast<int>(self->sidebar_items_.size())) return;
-  const auto &it = self->sidebar_items_[static_cast<size_t>(idx)];
-  if (PaneNode *pane = self->panes_.find_pane(self->focused_pane_)) {
-    if (pane->view_widget && LR_IS_DOC_VIEW(pane->view_widget)) {
-      lr_doc_view_goto(LR_DOC_VIEW(pane->view_widget), it.page, 0.0);
-      gtk_widget_grab_focus(pane->view_widget);
-    }
-  }
 }
 
 void Frame::repl_entry_changed(BufId bid) {

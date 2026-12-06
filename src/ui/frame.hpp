@@ -34,13 +34,6 @@ template <typename... Args> bool call_vm_global(const char *name, Janet *out, Ar
   }
 }
 
-struct SidebarItem {
-    std::string title;
-    int page = 1;
-    int depth = 0;
-    std::string meta;
-};
-
 struct CompletionItem {
     std::string sym;
     std::string kind;
@@ -96,9 +89,7 @@ public:
     void set_modeline(const std::string &left, const std::string &center,
                       const std::string &right, bool is_markup = false);
 
-    void set_sidebar(const std::string &mode, const std::vector<SidebarItem> &items, int active_idx = -1);
-    void set_sidebar_width(int px);
-    bool is_sidebar_open() const { return sidebar_mode_ != "none"; }
+    bool is_sidebar_open() const;
 
     void append_repl_line(const std::string &line);
     void append_repl_markup(const std::string &markup);
@@ -214,7 +205,6 @@ private:
                                    guint keycode, GdkModifierType state,
                                    gpointer user_data);
     static void on_right_click_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
-    static void on_sidebar_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
     static void on_completion_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
     static void on_completion_motion(GtkEventControllerMotion *ctrl, double x, double y, gpointer user_data);
     static void on_completion_leave(GtkEventControllerMotion *ctrl, gpointer user_data);
@@ -255,14 +245,6 @@ private:
     GtkWidget *center_box_ = nullptr;
     GtkWidget *right_box_ = nullptr;
     GtkWidget *bottom_box_ = nullptr;
-    GtkWidget *sidebar_box_ = nullptr;
-    GtkWidget *sidebar_header_ = nullptr;
-    GtkWidget *sidebar_scroll_ = nullptr;
-    GtkWidget *sidebar_list_ = nullptr;
-    int sidebar_width_ = 260;
-    std::vector<SidebarItem> sidebar_items_;
-    std::string sidebar_mode_ = "none";
-    int sidebar_active_idx_ = -1;
 
     GtkWidget *workspace_box_ = nullptr;
     PaneTree panes_;

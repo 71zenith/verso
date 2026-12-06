@@ -2,6 +2,8 @@
 
 (import ui/nodes :prefix "")
 (import ui/chrome :prefix "")
+(import ui/sources :prefix "")
+(import ui/views :prefix "")
 (import core/hooks :prefix "")
 (import core/scope :prefix "")
 (import core/errors :prefix "")
@@ -17,6 +19,7 @@
 (def ui/layout-regions [:top :bottom :left :right :center :float])
 (def- frame-layouts @{})
 (def- frame-modeline-data @{})
+(def- frame-sidebar-data @{})
 (def- frame-toast-state @{})
 (def- frame-audio-bar-data @{})
 (def- frame-audio-bar-cbs @{})
@@ -185,6 +188,13 @@
         (put frame-modeline-data fid init)
         init)))
 
+(defn- sidebar-live-data [fid]
+  (or (get frame-sidebar-data fid)
+      (let [w (max 180 (min 640 (math/round (or (try (get-opt :ui/chrome/sidebar-width) ([_ _] nil)) 260))))
+            init @{:mode :none :items @[] :active-idx -1 :width w}]
+        (put frame-sidebar-data fid init)
+        init)))
+
 (defn- audio-bar-live-data [fid]
   (or (get frame-audio-bar-data fid)
       (let [init @{:visible false
@@ -211,6 +221,9 @@
     (cond
       (or (= comp-name :modeline) (= comp-name :statusline))
       (merge defaults (modeline-live-data fid) rp)
+
+      (= comp-name :sidebar)
+      (merge defaults (sidebar-live-data fid) rp)
 
       (= comp-name :audio-bar)
       (merge defaults (audio-bar-live-data fid) rp)
@@ -274,6 +287,10 @@
           (when (= (ui/frame/node fid :audio-bar) nid)
             (native/ui/frame/set-node! fid :audio-bar nil))
 
+          (= cname :sidebar)
+          (when (= (ui/frame/node fid :sidebar) nid)
+            (native/ui/frame/set-node! fid :sidebar nil))
+
           (or (= cname :modeline) (= cname :statusline))
           (when (= (ui/frame/node fid :modeline) nid)
             (native/ui/frame/set-node! fid :modeline nil))))
@@ -306,6 +323,9 @@
         (cond
           (or (= cname :modeline) (= cname :statusline))
           (native/ui/frame/set-node! fid :modeline nid)
+
+          (= cname :sidebar)
+          (native/ui/frame/set-node! fid :sidebar nid)
 
           (= cname :toast)
           (native/ui/frame/set-node! fid :toast nid)
@@ -592,6 +612,31 @@
 
 # ---------- Built-in components & C++ setter shims ----------
 
+(defn- update-mounted-components-by-name! [fid targets]
+  (when-let [state (get frame-layouts fid)
+             mounted (get state :mounted)]
+    (each r ui/layout-regions
+      (when-let [items (get mounted r)]
+        (for i 0 (length items)
+          (let [m (items i)
+                cname (get m :component)]
+            (when (and (some |(= cname $) targets)
+                       (number? (m :node))
+                       (ui/node/alive? (m :node)))
+              (let [entry (get m :entry)
+                    old-p (or (get m :props) @{})
+                    new-p (effective-props fid cname (when entry (get entry :props)))
+                    ufn (get m :update-fn)
+                    c-entry (resolve-component-entry cname)
+                    ctx @{:frame fid :region r :index i :key (m :key) :component cname
+                          :tier (when c-entry (c-entry :tier))
+                          :place (get m :resolved-place)}]
+                (put m :props new-p)
+                (if (function? ufn)
+                  (errors/guard {:phase :ui-component-update :component cname :frame fid}
+                    ufn (m :node) new-p old-p ctx)
+                  (update-primitive-props! (m :node) new-p old-p))))))))))
+
 (defn- sync-modeline-nodes! [box left-lbl center-lbl right-lbl props]
   (let [markup? (true? (get props :markup true))
         vis? (not (false? (get props :visible true)))
@@ -604,6 +649,7 @@
     (ui/node/set! right-lbl @{:text r :markup markup?})))
 
 (def- modeline-child-refs @{})
+(def- sidebar-child-refs @{})
 
 (ui/component/register :topbar
   @{:preserve-node? true
@@ -611,11 +657,180 @@
              (ui/frame/node (ctx :frame) :header))}
   :builtin)
 
+(defn ui/sidebar/flatten-toc
+  "Flatten nested TOC/search ENTRIES (recursing into `:children`, max depth 128) into normalized sidebar rows with `:title`, `:page`, `:depth`, `:indent`, `:meta`, and `:hint`."
+  [entries]
+  (let [out @[]]
+    (defn walk [arr depth]
+      (when (> depth 128)
+        (error "TOC nesting too deep"))
+      (when (indexed? arr)
+        (each row arr
+          (when (or (table? row) (struct? row))
+            (let [raw-d (get row :depth)
+                  eff-d (if (and (= depth 0) (number? raw-d))
+                          (max 0 (math/floor raw-d))
+                          depth)
+                  title (cond
+                          (not (nil? (get row :title))) (string (get row :title))
+                          (not (nil? (get row :snippet))) (string (get row :snippet))
+                          (not (nil? (get row :label))) (string (get row :label))
+                          "")
+                  page (if (number? (get row :page)) (math/floor (get row :page)) 1)
+                  meta (if (string? (get row :meta)) (get row :meta) "")
+                  hint (if (empty? meta) (string page) meta)
+                  indent (* (min 16 eff-d) 16)
+                  ch (get row :children)]
+              (array/push out @{:id (length out)
+                                :title title
+                                :page page
+                                :depth eff-d
+                                :indent indent
+                                :meta meta
+                                :hint hint})
+              (when (indexed? ch)
+                (walk ch (+ eff-d 1))))))))
+    (walk entries 0)
+    out))
+
+(defn- activate-sidebar-entry! [fid item]
+  (when (and (number? fid) (or (table? item) (struct? item)))
+    (let [pid (frame/focus/pane fid)
+          bid (when pid (pane/buffer/get pid))]
+      (when (and bid (= (buf/state/type bid) :document))
+        (let [page (if (number? (get item :page)) (math/round (get item :page)) 1)]
+          (when (not= fid (frame/window/current))
+            (frame/window/focus fid))
+          (doc/navigation/goto bid page 0.0)
+          (pane/focus/id pid))))))
+
+(defn- sync-sidebar-nodes! [root refs props]
+  (let [w (max 180 (min 640 (math/round (or (get props :width) 260))))
+        mode (keyword (or (get props :mode) :none))
+        items (if (indexed? (get props :items)) (get props :items) @[])
+        active-idx (if (number? (get props :active-idx)) (math/floor (get props :active-idx)) -1)
+        view (get refs :view)
+        src (get refs :source)
+        hdr (get refs :header)]
+    (when (not= w (get refs :width))
+      (ui/node/set! root @{:width w})
+      (put refs :width w))
+    (if (= mode :none)
+      (do
+        (when (not= (get refs :mode) :none)
+          (ui/source/set! src @{:items @[]})
+          (ui/view/select! view -1 false))
+        (put refs :mode :none)
+        (put refs :items @[])
+        (put refs :active-idx -1)
+        (ui/node/set! root @{:visible false}))
+      (let [same-items? (and (= mode (get refs :mode)) (deep= items (get refs :items)))]
+        (if same-items?
+          (when (not= active-idx (get refs :active-idx))
+            (if (and (>= active-idx 0) (< active-idx (length items)))
+              (ui/view/select! view active-idx false)
+              (ui/view/select! view -1 false))
+            (put refs :active-idx active-idx))
+          (do
+            (ui/node/set! hdr @{:text (if (= mode :search) "SEARCH RESULTS" "CONTENTS")})
+            (ui/source/set! src @{:items items})
+            (if (and (>= active-idx 0) (< active-idx (length items)))
+              (ui/view/select! view active-idx false)
+              (ui/view/select! view -1 false))
+            (put refs :mode mode)
+            (put refs :items items)
+            (put refs :active-idx active-idx)))
+        (ui/node/set! root @{:visible true})))))
+
 (ui/component/register :sidebar
-  @{:preserve-node? true
-    :build (fn [_props ctx]
-             (ui/frame/node (ctx :frame) :sidebar))}
+  @{:doc "Left TOC and search-results sidebar backed by a static source and virtualized :list view."
+    :props @{:mode :none :items @[] :active-idx -1 :width 260}
+    :build
+    (fn [props ctx]
+      (let [fid (ctx :frame)
+            w (max 180 (min 640 (math/round (or (get props :width) 260))))
+            root (ui/node/new :box @{:frame fid
+                                     :orientation :vertical
+                                     :vexpand true
+                                     :width w
+                                     :visible false
+                                     :css-class "lr-sidebar"})
+            hdr (ui/node/new :label @{:frame fid
+                                      :text "CONTENTS"
+                                      :xalign 0.0
+                                      :ellipsize :end
+                                      :css-class "lr-section-label"})
+            src (ui/source/new @{:kind :static :frame fid :owner fid :items @[]})
+            view (ui/view/new @{:present :list
+                                :frame fid
+                                :owner fid
+                                :source src
+                                :css-class "lr-sidebar-list"
+                                :single-click-activate true
+                                :propagate-natural-height false
+                                :vexpand true
+                                :hexpand true
+                                :activate (fn [ev] (activate-sidebar-entry! fid (get ev :item)))})
+            refs @{:frame fid
+                   :header hdr
+                   :source src
+                   :view view
+                   :mode :none
+                   :items @[]
+                   :active-idx -1
+                   :width w}]
+        (ui/node/append! root hdr)
+        (ui/node/append! root view)
+        (put sidebar-child-refs root refs)
+        (native/ui/frame/set-node! fid :sidebar root)
+        (sync-sidebar-nodes! root refs props)
+        root))
+    :update
+    (fn [node props _old _ctx]
+      (when-let [refs (get sidebar-child-refs node)]
+        (sync-sidebar-nodes! node refs props)))
+    :destroy
+    (fn [node _ctx]
+      (when-let [refs (get sidebar-child-refs node)]
+        (put sidebar-child-refs node nil)
+        (when-let [view (get refs :view)]
+          (ui/view/destroy! view))
+        (when-let [src (get refs :source)]
+          (ui/source/destroy! src))))}
   :builtin)
+
+(defn ui/sidebar/apply!
+  "Apply mode (`:toc` | `:search` | `:none`), optional DATA entries, and ACTIVE-IDX onto frame FID's `:sidebar` component."
+  [fid mode &opt data active-idx]
+  (when (number? fid)
+    (let [m (keyword (or mode :none))
+          flat (if (= m :none) @[] (ui/sidebar/flatten-toc data))
+          aidx (if (number? active-idx) (math/floor active-idx) -1)
+          d (sidebar-live-data fid)]
+      (put d :mode m)
+      (put d :items flat)
+      (put d :active-idx aidx)
+      (update-mounted-components-by-name! fid [:sidebar])
+      true)))
+
+(defn ui/sidebar/set-width!
+  "Set sidebar width PX (clamped to [180, 640]) on frame FID and update its mounted `:sidebar` component."
+  [fid px]
+  (when (number? fid)
+    (let [w (max 180 (min 640 (math/round px)))]
+      (put (sidebar-live-data fid) :width w)
+      (update-mounted-components-by-name! fid [:sidebar])
+      true)))
+
+(defn ui/sidebar/nodes
+  "Return child node/source handles (`:root`, `:header`, `:view`, `:source`) for the mounted `:sidebar` on frame FID, or nil."
+  [fid]
+  (when-let [root (ui/frame/node fid :sidebar)
+             refs (get sidebar-child-refs root)]
+    @{:root root
+      :header (get refs :header)
+      :view (get refs :view)
+      :source (get refs :source)}))
 
 (ui/component/register :panes
   @{:preserve-node? true
@@ -759,31 +974,6 @@
       (let [st @{:root nil :items @[] :seq 0 :max-width-chars 56}]
         (put frame-toast-state fid st)
         st)))
-
-(defn- update-mounted-components-by-name! [fid targets]
-  (when-let [state (get frame-layouts fid)
-             mounted (get state :mounted)]
-    (each r ui/layout-regions
-      (when-let [items (get mounted r)]
-        (for i 0 (length items)
-          (let [m (items i)
-                cname (get m :component)]
-            (when (and (some |(= cname $) targets)
-                       (number? (m :node))
-                       (ui/node/alive? (m :node)))
-              (let [entry (get m :entry)
-                    old-p (or (get m :props) @{})
-                    new-p (effective-props fid cname (when entry (get entry :props)))
-                    ufn (get m :update-fn)
-                    c-entry (resolve-component-entry cname)
-                    ctx @{:frame fid :region r :index i :key (m :key) :component cname
-                          :tier (when c-entry (c-entry :tier))
-                          :place (get m :resolved-place)}]
-                (put m :props new-p)
-                (if (function? ufn)
-                  (errors/guard {:phase :ui-component-update :component cname :frame fid}
-                    ufn (m :node) new-p old-p ctx)
-                  (update-primitive-props! (m :node) new-p old-p))))))))))
 
 (defn- toast-css-class [level]
   (case (keyword (or level :info))
@@ -1191,6 +1381,7 @@
   [fid]
   (when (and (number? fid) (nil? (get frame-layouts fid)))
     (modeline-live-data fid)
+    (sidebar-live-data fid)
     (audio-bar-live-data fid)
     (ensure-toast-state fid)
     (put frame-layouts fid @{:spec (ui/layout/default-spec)
@@ -1218,6 +1409,7 @@
       (ui/toast/clear! fid)
       (put frame-layouts fid nil)
       (put frame-modeline-data fid nil)
+      (put frame-sidebar-data fid nil)
       (put frame-toast-state fid nil)
       (put frame-audio-bar-data fid nil)
       (put frame-audio-bar-cbs fid nil)

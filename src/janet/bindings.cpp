@@ -1710,7 +1710,14 @@ extern "C" Janet cfun_ui_set_progress_ticks_visible(int32_t argc, Janet *argv) {
 
 extern "C" Janet cfun_ui_set_sidebar_width(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
     FrameId fid = janet_getuinteger64(argv, 0); int w = janet_getinteger(argv, 1);
-    return jhelp::safe_cfun([&]() -> Janet { if (Frame *f = App::instance().get_frame(fid)) { f->set_sidebar_width(w);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        if (!f || f->is_closing()) return janet_wrap_nil();
+        int clamped = std::clamp(w, 180, 640);
+        if (JanetVm::instance().is_ready()) {
+            Janet call_argv[2] = {jhelp::make_id(fid), janet_wrap_integer(clamped)};
+            App::ScopedCallContext call_ctx("ui/sidebar/set-width!");
+            JanetVm::instance().call_global("ui/sidebar/set-width!", 2, call_argv, nullptr);
         }
         return janet_wrap_nil();
     });
@@ -1731,26 +1738,22 @@ extern "C" Janet cfun_ui_set_sidebar(int32_t argc, Janet *argv) { janet_arity(ar
     const char *mode = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
     Janet data = argc >= 3 ? argv[2] : janet_wrap_nil();
     int active_idx = (argc >= 4 && !janet_checktype(argv[3], JANET_NIL)) ? janet_getinteger(argv, 3) : -1;
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().get_frame(fid); if (!f) return janet_wrap_nil();
-        std::string m = mode ? mode : "none"; std::vector<SidebarItem> flat;
-
-        auto flatten_toc = [&](auto &self, Janet arr_val, int depth) -> void {
-            if (depth > 128) throw std::runtime_error("TOC nesting too deep");
-            const Janet *items = nullptr; int32_t len = 0; if (!janet_indexed_view(arr_val, &items, &len)) return;
-            for (int32_t i = 0; i < len; ++i) { Janet row = items[i];
-                SidebarItem si; si.title = jhelp::opt_string_field(row, "title").value_or(
-                    jhelp::opt_string_field(row, "snippet").value_or(""));
-                si.page = static_cast<int>(jhelp::opt_number_field(row, "page").value_or(1.0)); si.depth = depth;
-                if (auto meta = jhelp::opt_string_field(row, "meta")) si.meta = *meta;
-                flat.push_back(std::move(si)); Janet children = jhelp::opt_field(row, "children");
-                if (!janet_checktype(children, JANET_NIL)) { self(self, children, depth + 1);
-                }
-            }
-        };
-
-        if (m != "none" && !janet_checktype(data, JANET_NIL)) { flatten_toc(flatten_toc, data, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        if (!f || f->is_closing()) return janet_wrap_nil();
+        JanetRoot data_root(data);
+        if (JanetVm::instance().is_ready()) {
+            const char *m = mode ? mode : "none";
+            Janet call_argv[4] = {
+                jhelp::make_id(fid),
+                janet_ckeywordv(m),
+                data_root.get(),
+                janet_wrap_integer(active_idx),
+            };
+            App::ScopedCallContext call_ctx("ui/sidebar/apply!");
+            JanetVm::instance().call_global("ui/sidebar/apply!", 4, call_argv, nullptr);
         }
-        f->set_sidebar(m, flat, active_idx); return janet_wrap_nil();
+        return janet_wrap_nil();
     });
 }
 

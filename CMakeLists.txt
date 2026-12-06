@@ -259,7 +259,7 @@ set_tests_properties(verso_policy_substrate_gate PROPERTIES
   SKIP_RETURN_CODE 77)
 
 foreach(jsuite IN ITEMS
-    substrate ui_nodes ui_events ui_keys ui_views ui_grid ui_components ui_floats)
+    substrate ui_nodes ui_events ui_keys ui_views ui_grid ui_components ui_floats ui_sidebar)
   add_test(NAME verso_policy_${jsuite}
     COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/run_suite.sh ${CMAKE_SOURCE_DIR}/tests/policy/test_${jsuite}.janet
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
