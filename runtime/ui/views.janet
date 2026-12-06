@@ -196,6 +196,11 @@
   [view idx]
   (native/ui/view/scroll-to view idx))
 
+(defn ui/view/scroll-by
+  "Scroll VIEW vertically by DY pixels."
+  [view dy]
+  (native/ui/view/scroll-by view dy))
+
 (defn ui/view/selection
   "Return @{:index i :item item} for VIEW's active selection, or nil."
   [view]

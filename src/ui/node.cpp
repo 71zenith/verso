@@ -676,6 +676,11 @@ bool UiNodeRegistry::insert(NodeId parent_id, NodeId child_id, int index) {
         int count = static_cast<int>(parent->children.size());
         int pos = (index < 0 || index >= count) ? count : index;
         gtk_flow_box_insert(GTK_FLOW_BOX(parent->widget), child->widget, pos >= count ? -1 : pos);
+        if (!gtk_widget_get_focusable(parent->widget)) {
+            if (GtkWidget *wrapper = gtk_widget_get_parent(child->widget); wrapper && GTK_IS_FLOW_BOX_CHILD(wrapper)) {
+                gtk_widget_set_focusable(wrapper, FALSE);
+            }
+        }
         parent->children.insert(parent->children.begin() + pos, child_id);
     }
 
@@ -904,7 +909,21 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
     if (key == "password" && GTK_IS_ENTRY(node->widget)) {
         bool pw = parse_bool_prop(val);
         gtk_entry_set_visibility(GTK_ENTRY(node->widget), pw ? FALSE : TRUE);
+        if (pw) {
+            gtk_entry_set_invisible_char(GTK_ENTRY(node->widget), 0x2022);
+        }
         node->props[key] = pw;
+        return true;
+    }
+    if ((key == "cursor" || key == "cursor-position") && GTK_IS_EDITABLE(node->widget)) {
+        int pos = std::max(-1, parse_int_prop(val, -1));
+        gtk_editable_set_position(GTK_EDITABLE(node->widget), pos);
+        if (pos < 0) {
+            gtk_editable_select_region(GTK_EDITABLE(node->widget), -1, -1);
+        } else {
+            gtk_editable_select_region(GTK_EDITABLE(node->widget), pos, pos);
+        }
+        node->props["cursor"] = static_cast<double>(pos);
         return true;
     }
     if (key == "orientation") {
@@ -1231,6 +1250,9 @@ std::optional<UiPropValue> UiNodeRegistry::get_prop(NodeId id, const std::string
     }
     if (key == "editable" && node->widget && GTK_IS_EDITABLE(node->widget)) {
         return UiPropValue{gtk_editable_get_editable(GTK_EDITABLE(node->widget)) != 0};
+    }
+    if ((key == "cursor" || key == "cursor-position") && node->widget && GTK_IS_EDITABLE(node->widget)) {
+        return UiPropValue{static_cast<double>(gtk_editable_get_position(GTK_EDITABLE(node->widget)))};
     }
     if (key == "position" && node->widget && GTK_IS_PANED(node->widget)) {
         return UiPropValue{static_cast<double>(gtk_paned_get_position(GTK_PANED(node->widget)))};

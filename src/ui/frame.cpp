@@ -1367,7 +1367,8 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
   // so the existing overlay keymaps still match; everything else uses the
   // canonical normalize_key_event spelling.
   const bool overlay_for_key = self->overlay_ && self->overlay_->is_open();
-  const std::string key_str = overlay_for_key
+  const NodeId modal_id = self->active_modal_node();
+  const std::string key_str = (overlay_for_key || modal_id != 0)
                                   ? normalize_overlay_key_event(keyval, state)
                                   : normalize_key_event(keyval, state);
   if (key_str.empty()) return FALSE;
@@ -1391,7 +1392,6 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
   }
 
   const bool overlay_open = overlay_for_key;
-  NodeId modal_id = self->active_modal_node();
   NodeId fnid = self->focused_node_id();
   std::vector<NodeId> node_path = self->focused_node_path();
   if (modal_id != 0 && std::find(node_path.begin(), node_path.end(), modal_id) == node_path.end()) {

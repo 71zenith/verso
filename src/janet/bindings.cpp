@@ -3320,6 +3320,18 @@ extern "C" Janet cfun_native_ui_view_scroll_to(int32_t argc, Janet *argv) {
     });
 }
 
+extern "C" Janet cfun_native_ui_view_scroll_by(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    double dy = janet_getnumber(argv, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_false();
+        v->scroll_by(dy);
+        return janet_wrap_true();
+    });
+}
+
 extern "C" Janet cfun_native_ui_view_selection(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
     NodeId vid = janet_getuinteger64(argv, 0);
@@ -3329,9 +3341,12 @@ extern "C" Janet cfun_native_ui_view_selection(int32_t argc, Janet *argv) {
         int idx = v->selected_index();
         if (idx < 0) return janet_wrap_nil();
         auto item = v->selected_item();
-        JanetTable *t = janet_table(2);
+        JanetTable *t = janet_table(4);
         janet_table_put(t, janet_ckeywordv("index"), janet_wrap_integer(idx));
         janet_table_put(t, janet_ckeywordv("item"), item ? item->raw.get() : janet_wrap_nil());
+        janet_table_put(t, janet_ckeywordv("title"), jhelp::make_str(item ? item->title : ""));
+        janet_table_put(t, janet_ckeywordv("group-header"),
+                        janet_wrap_boolean((item && item->group_header) ? 1 : 0));
         return janet_wrap_table(t);
     });
 }
@@ -3343,11 +3358,16 @@ extern "C" Janet cfun_native_ui_view_stats(int32_t argc, Janet *argv) {
         VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_nil();
         UiListViewStats st = v->stats();
-        JanetTable *t = janet_table(8);
+        int sel_ord = 0;
+        int total_sel = 0;
+        v->selectable_counts(&sel_ord, &total_sel);
+        JanetTable *t = janet_table(10);
         janet_table_put(t, janet_ckeywordv("present"),
                         janet_ckeywordv(st.present == UiViewPresent::Grid ? "grid" : "list"));
         janet_table_put(t, janet_ckeywordv("columns"), janet_wrap_integer(st.columns));
         janet_table_put(t, janet_ckeywordv("count"), janet_wrap_integer(st.total_count));
+        janet_table_put(t, janet_ckeywordv("selected-ordinal"), janet_wrap_integer(sel_ord));
+        janet_table_put(t, janet_ckeywordv("selectable-count"), janet_wrap_integer(total_sel));
         janet_table_put(t, janet_ckeywordv("window-start"), janet_wrap_integer(st.window_start));
         janet_table_put(t, janet_ckeywordv("window-end"), janet_wrap_integer(st.window_end));
         janet_table_put(t, janet_ckeywordv("window-cap"), janet_wrap_integer(st.window_cap));
@@ -3388,6 +3408,7 @@ const JanetReg native_ui_cfuns[] = {
     {"view/move-2d!", cfun_native_ui_view_move_2d, "(native/ui/view/move-2d! view dx dy)\nMove virtual view VIEW selection in 2D grid coordinates by `(dx, dy)`."},
     {"view/activate!", cfun_native_ui_view_activate, "(native/ui/view/activate! view &opt idx)\nActivate currently selected (or IDX) item in virtual view VIEW."},
     {"view/scroll-to", cfun_native_ui_view_scroll_to, "(native/ui/view/scroll-to view idx)\nScroll virtual view VIEW so item IDX is visible."},
+    {"view/scroll-by", cfun_native_ui_view_scroll_by, "(native/ui/view/scroll-by view dy)\nScroll virtual view VIEW vertically by DY pixels."},
     {"view/selection", cfun_native_ui_view_selection, "(native/ui/view/selection view)\nReturn `{:index :item :count}` for current selection in virtual view VIEW."},
     {"view/stats", cfun_native_ui_view_stats, "(native/ui/view/stats view)\nReturn virtualization metrics (rendered widgets, pool size, visible range) for VIEW."},
     {nullptr, nullptr, nullptr},
