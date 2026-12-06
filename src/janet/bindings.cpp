@@ -1976,13 +1976,14 @@ extern "C" Janet cfun_sys_dir_scan(int32_t argc, Janet *argv) { janet_fixarity(a
             std::vector<DirEntryMeta> entries = scan_directory(path, err);
             WorkerPool::post_main([entries = std::move(entries), err = std::move(err), cb_id, jid]() {
                 JanetRoot cb = MainCallbackStore::instance().take(cb_id);
-                Janet entries_val = dir_entries_to_janet(entries);
-                Janet err_val = err.empty() ? janet_wrap_nil() : jhelp::make_str(err); if (err.empty()) {
+                JanetRoot entries_root(dir_entries_to_janet(entries));
+                JanetRoot err_root(err.empty() ? janet_wrap_nil() : jhelp::make_str(err));
+                if (err.empty()) {
                     JobRegistry::instance().update_progress(jid, 1.0);
                     JobRegistry::instance().complete(jid, janet_wrap_number(static_cast<double>(entries.size())));
                 } else { JobRegistry::instance().fail(jid, err);
                 }
-                if (JanetFunction *fn = cb.as_function()) { Janet args[2] = {entries_val, err_val};
+                if (JanetFunction *fn = cb.as_function()) { Janet args[2] = {entries_root.get(), err_root.get()};
                     JanetVm::instance().pcall(fn, 2, args);
                 }
             });

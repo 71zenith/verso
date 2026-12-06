@@ -119,10 +119,11 @@ const char *OverlayPanel::mode_keyword() const { return overlay_mode_name(mode_)
 uint64_t OverlayPanel::ensure_owned_source() {
     if (owned_source_id_ != 0 || !JanetVm::instance().is_ready()) return owned_source_id_;
     JanetTable *spec = janet_table(3);
+    JanetRoot spec_root(janet_wrap_table(spec));
     janet_table_put(spec, janet_ckeywordv("kind"), janet_ckeywordv("static"));
     janet_table_put(spec, janet_ckeywordv("items"), janet_wrap_array(janet_array(0)));
     janet_table_put(spec, janet_ckeywordv("owner"), janet_ckeywordv("global"));
-    Janet arg = janet_wrap_table(spec);
+    Janet arg = spec_root.get();
     Janet out = janet_wrap_nil();
     if (JanetVm::instance().call_global("ui/source/new", 1, &arg, &out) &&
         janet_checktype(out, JANET_NUMBER)) {
@@ -328,12 +329,13 @@ void OverlayPanel::rebuild_which_key() {
 }
 
 void OverlayPanel::set_items(Janet items_val, const std::string &counter_override) {
+    JanetRoot items_root(items_val);
     counter_override_ = counter_override;
     if (mode_ == OverlayMode::WhichKey) {
         which_items_.clear();
         const Janet *arr = nullptr;
         int32_t len = 0;
-        if (janet_indexed_view(items_val, &arr, &len)) {
+        if (janet_indexed_view(items_root.get(), &arr, &len)) {
             which_items_.reserve(static_cast<size_t>(len));
             for (int32_t i = 0; i < len; ++i) { which_items_.push_back(parse_overlay_item(arr[i])); }
         }
@@ -344,9 +346,11 @@ void OverlayPanel::set_items(Janet items_val, const std::string &counter_overrid
     uint64_t sid = ensure_owned_source();
     if (sid != 0 && JanetVm::instance().is_ready()) {
         JanetTable *patch = janet_table(1);
+        JanetRoot patch_root(janet_wrap_table(patch));
         janet_table_put(patch, janet_ckeywordv("items"),
-                        janet_checktype(items_val, JANET_NIL) ? janet_wrap_array(janet_array(0)) : items_val);
-        Janet argv[2] = {jhelp::make_id(sid), janet_wrap_table(patch)};
+                        janet_checktype(items_root.get(), JANET_NIL) ? janet_wrap_array(janet_array(0))
+                                                                     : items_root.get());
+        Janet argv[2] = {jhelp::make_id(sid), patch_root.get()};
         Janet out = janet_wrap_nil();
         JanetVm::instance().call_global("ui/source/set!", 2, argv, &out);
     }
@@ -401,7 +405,10 @@ void OverlayPanel::refresh_from_source(const std::string &query) {
         }
         Janet out = janet_wrap_nil();
         Janet arg = jhelp::make_str(arg_str);
-        if (JanetVm::instance().pcall(janet_unwrap_function(src), 1, &arg, &out)) { set_items(out, counter_override_); }
+        if (JanetVm::instance().pcall(janet_unwrap_function(src), 1, &arg, &out)) {
+            JanetRoot out_root(out);
+            set_items(out_root.get(), counter_override_);
+        }
     } else if (!janet_checktype(src, JANET_NIL)) {
         set_items(src, counter_override_);
     } else {

@@ -66,18 +66,40 @@ std::string JanetVm::format_value(Janet v) const {
     return std::string(reinterpret_cast<const char *>(buf->data), buf->count);
 }
 
+namespace {
+struct GcLockGuard {
+    int handle = 0;
+    bool locked = true;
+    GcLockGuard() : handle(janet_gclock()) {}
+    void unlock() {
+        if (locked) {
+            janet_gcunlock(handle);
+            locked = false;
+        }
+    }
+    ~GcLockGuard() { unlock(); }
+};
+} // namespace
+
 std::string JanetVm::format_fiber_error(JanetFiber *fiber, Janet err) {
+    JanetRoot fiber_root(fiber ? janet_wrap_fiber(fiber) : janet_wrap_nil());
+    JanetRoot err_root(err);
     if (JanetFunction *fmt_fn = format_error_fn_.as_function(); fmt_fn && fiber) {
-        Janet argv[2] = {janet_wrap_fiber(fiber), err};
+        Janet argv[2] = {fiber_root.get(), err_root.get()};
         Janet out = janet_wrap_nil();
         JanetFiber *fmt_fiber = nullptr;
-        if (janet_pcall(fmt_fn, 2, argv, &out, &fmt_fiber) == JANET_SIGNAL_OK &&
+        {
+            GcLockGuard gc_lock;
+            fmt_fiber = janet_fiber(fmt_fn, 64, 2, argv);
+        }
+        if (fmt_fiber &&
+            janet_continue(fmt_fiber, janet_wrap_nil(), &out) == JANET_SIGNAL_OK &&
             janet_checktype(out, JANET_STRING)) {
             JanetString s = janet_unwrap_string(out);
             return std::string(reinterpret_cast<const char *>(s), janet_string_length(s));
         }
     }
-    JanetString s = janet_formatc("%v", err);
+    JanetString s = janet_formatc("%v", err_root.get());
     return std::string(reinterpret_cast<const char *>(s), janet_string_length(s));
 }
 
@@ -88,10 +110,21 @@ bool JanetVm::pcall(JanetFunction *fn, int32_t argc, const Janet *argv, Janet *o
     }
     Janet ret = janet_wrap_nil();
     JanetFiber *fiber = nullptr;
-    JanetSignal sig = janet_pcall(fn, argc, argv, &ret, &fiber);
+    {
+        GcLockGuard gc_lock;
+        fiber = janet_fiber(fn, 64, argc, argv);
+    }
+    JanetSignal sig = JANET_SIGNAL_ERROR;
+    if (!fiber) {
+        ret = janet_cstringv("arity mismatch");
+    } else {
+        sig = janet_continue(fiber, janet_wrap_nil(), &ret);
+    }
     if (sig != JANET_SIGNAL_OK && sig != JANET_SIGNAL_EVENT) {
-        std::string msg = format_fiber_error(fiber, ret);
-        if (msg.empty()) msg = format_value(ret);
+        JanetRoot fiber_root(fiber ? janet_wrap_fiber(fiber) : janet_wrap_nil());
+        JanetRoot ret_root(ret);
+        std::string msg = format_fiber_error(fiber, ret_root.get());
+        if (msg.empty()) msg = format_value(ret_root.get());
         if (err_out) *err_out = msg;
         report_error(msg);
         return false;
@@ -107,10 +140,13 @@ bool JanetVm::call_global(const char *name, int32_t argc, const Janet *argv,
         return false;
     }
     Janet binding = janet_wrap_nil();
-    if (janet_resolve(env_, janet_csymbol(name), &binding) == JANET_BINDING_NONE ||
-        !janet_checktype(binding, JANET_FUNCTION)) {
-        if (err_out) *err_out = std::string("missing or non-function binding: ") + name;
-        return false;
+    {
+        GcLockGuard gc_lock;
+        if (janet_resolve(env_, janet_csymbol(name), &binding) == JANET_BINDING_NONE ||
+            !janet_checktype(binding, JANET_FUNCTION)) {
+            if (err_out) *err_out = std::string("missing or non-function binding: ") + name;
+            return false;
+        }
     }
     return pcall(janet_unwrap_function(binding), argc, argv, out, err_out);
 }
@@ -127,6 +163,7 @@ bool JanetVm::call_hook_global(const char *name, int argc, const Janet *argv) {
         return false;
     }
 
+    GcLockGuard gc_lock;
     Janet binding = janet_wrap_nil();
     if (janet_resolve(env_, janet_csymbol("hook/run"), &binding) == JANET_BINDING_NONE ||
         !janet_checktype(binding, JANET_FUNCTION)) {
@@ -163,34 +200,45 @@ bool JanetVm::call_hook_global(const char *name, int argc, const Janet *argv) {
             error_sink_(failure_msg);
         } else {
             JanetTable *et = janet_table(3);
-            janet_table_put(et, janet_ckeywordv("source"), janet_ckeywordv("hook"));
+            JanetRoot et_root(janet_wrap_table(et));
             Janet where_s = janet_cstringv(event_name);
+            janet_table_put(et, janet_ckeywordv("where"), where_s);
             Janet msg_s = janet_stringv(
                 reinterpret_cast<const uint8_t *>(failure_msg.data()),
                 static_cast<int32_t>(failure_msg.size()));
-            janet_table_put(et, janet_ckeywordv("where"), where_s);
+            janet_table_put(et, janet_ckeywordv("source"), janet_ckeywordv("hook"));
             janet_table_put(et, janet_ckeywordv("error"), msg_s);
-            Janet err_val = janet_wrap_table(et);
+            Janet err_val = et_root.get();
             call_hook_global("on-error", 1, &err_val);
         }
     };
 
     try {
         Janet ret = janet_wrap_nil();
-        JanetFiber *fiber = nullptr;
-        JanetSignal sig = janet_pcall(janet_unwrap_function(binding),
-                                      static_cast<int32_t>(total), full, &ret, &fiber);
+        JanetFiber *fiber = janet_fiber(janet_unwrap_function(binding),
+                                        64, static_cast<int32_t>(total), full);
+        gc_lock.unlock();
+        JanetSignal sig = JANET_SIGNAL_ERROR;
+        if (!fiber) {
+            ret = janet_cstringv("arity mismatch");
+        } else {
+            sig = janet_continue(fiber, janet_wrap_nil(), &ret);
+        }
         if (sig != JANET_SIGNAL_OK && sig != JANET_SIGNAL_EVENT) {
-            std::string failure_msg = format_fiber_error(fiber, ret);
-            if (failure_msg.empty()) failure_msg = format_value(ret);
+            JanetRoot fiber_root(fiber ? janet_wrap_fiber(fiber) : janet_wrap_nil());
+            JanetRoot ret_root(ret);
+            std::string failure_msg = format_fiber_error(fiber, ret_root.get());
+            if (failure_msg.empty()) failure_msg = format_value(ret_root.get());
             emit_hook_failure(failure_msg);
             return false;
         }
         return true;
     } catch (const std::exception &e) {
+        gc_lock.unlock();
         emit_hook_failure(e.what());
         return false;
     } catch (...) {
+        gc_lock.unlock();
         emit_hook_failure("unknown C++ exception");
         return false;
     }
