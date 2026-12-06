@@ -274,7 +274,7 @@
         res))))
 
 (defn ui/node/new
-  "Create a retained UI node of KIND (`:box`, `:label`, `:spacer`, `:entry`, `:button`, `:scroll`, `:split`, `:flow`, `:image`, `:canvas`, or `:native` with `:view`) with optional PROPS."
+  "Create a retained UI node of KIND (`:box`, `:label`, `:spacer`, `:entry`, `:button`, `:scroll`, `:split`, `:flow`, `:image`, `:canvas`, `:text`, or `:native` with `:view`) with optional PROPS."
   [kind &opt props]
   (def p (or props @{}))
   (if (and (= (keyword kind) :native) (number? (get p :view)))
@@ -329,6 +329,13 @@
   "Return last allocated @{:x :y :w :h} for NODE, or nil if not alive."
   [node]
   (native/ui/node/rect node))
+
+(defn ui/node/children
+  "Return array of direct child NodeIds of container NODE in order."
+  [node]
+  (if (and (number? node) (native/ui/node/alive? node))
+    (native/ui/node/children node)
+    @[]))
 
 (defn ui/node/place
   "Attach or update float PLACEMENT data on NODE."
@@ -936,7 +943,9 @@
                 (input/result true))
 
               (input/result true))
-            (when (editable-entry-node? target)
+            (when (and (editable-entry-node? target)
+                       (not= (ui/node/get target :route-keys) :modes)
+                       (nil? (ui/node/get target :editor-buffer)))
               (cond
                 (printable-key? k) (input/result true (if (= k "SPC") " " k) false)
                 (entry-edit-key? k) (input/result false nil true)

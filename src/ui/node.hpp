@@ -43,6 +43,7 @@ enum class UiNodeKind {
     Flow,
     Image,
     Canvas,
+    Text,
 };
 
 std::optional<UiNodeKind> ui_node_kind_from_name(std::string_view name);
@@ -63,6 +64,8 @@ enum UiEventBit : uint32_t {
     UI_EV_CONTEXT_MENU = 1u << 10,
     UI_EV_SELECT       = 1u << 11,
     UI_EV_DRAG         = 1u << 12,
+    UI_EV_FOCUS_IN     = 1u << 13,
+    UI_EV_FOCUS_OUT    = 1u << 14,
 };
 
 std::optional<UiEventBit> ui_event_bit_from_name(std::string_view name);
@@ -261,6 +264,7 @@ struct UiNode {
     GtkEventController *motion_ctrl = nullptr;
     GtkEventController *scroll_ctrl = nullptr;
     GtkEventController *drag_ctrl = nullptr;
+    GtkEventController *focus_ctrl = nullptr;
     double drag_start_x = 0.0;
     double drag_start_y = 0.0;
     guint resize_tick_id = 0;
@@ -270,6 +274,7 @@ struct UiNode {
     gulong activate_sig = 0;
     gulong clicked_sig = 0;
     gulong child_activated_sig = 0;
+    BufId editor_buf_id = 0;
     std::vector<UiCanvasOp> canvas_ops;
 };
 

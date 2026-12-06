@@ -2,6 +2,7 @@
 #include "janet/helpers.hpp"
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
+#include "ui/editor.hpp"
 #include "ui/frame.hpp"
 #include "ui/virtual_view.hpp"
 
@@ -104,6 +105,33 @@ PangoEllipsizeMode parse_ellipsize_prop(const UiPropValue &v, const char **out_n
     }
     if (out_name) *out_name = "none";
     return PANGO_ELLIPSIZE_NONE;
+}
+
+GtkWrapMode parse_wrap_mode_prop(const UiPropValue &v, const char **out_name) {
+    if (const auto *b = std::get_if<bool>(&v)) {
+        if (out_name) *out_name = *b ? "word-char" : "none";
+        return *b ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE;
+    }
+    if (std::holds_alternative<std::monostate>(v)) {
+        if (out_name) *out_name = "none";
+        return GTK_WRAP_NONE;
+    }
+    if (auto sv = prop_as_string(v)) {
+        if (*sv == "none") { if (out_name) *out_name = "none"; return GTK_WRAP_NONE; }
+        if (*sv == "char") { if (out_name) *out_name = "char"; return GTK_WRAP_CHAR; }
+        if (*sv == "word") { if (out_name) *out_name = "word"; return GTK_WRAP_WORD; }
+    }
+    if (out_name) *out_name = "word-char";
+    return GTK_WRAP_WORD_CHAR;
+}
+
+uint64_t parse_id_prop(const UiPropValue &v) {
+    if (const auto *num = std::get_if<double>(&v)) {
+        if (std::isfinite(*num) && *num > 0.0) {
+            return static_cast<uint64_t>(std::llround(*num));
+        }
+    }
+    return 0;
 }
 
 void apply_label_text(UiNode &node) {
@@ -214,6 +242,7 @@ std::optional<UiNodeKind> ui_node_kind_from_name(std::string_view name) {
     if (name == "flow") return UiNodeKind::Flow;
     if (name == "image") return UiNodeKind::Image;
     if (name == "canvas") return UiNodeKind::Canvas;
+    if (name == "text") return UiNodeKind::Text;
     return std::nullopt;
 }
 
@@ -230,6 +259,7 @@ const char *ui_node_kind_name(UiNodeKind k) {
     case UiNodeKind::Flow: return "flow";
     case UiNodeKind::Image: return "image";
     case UiNodeKind::Canvas: return "canvas";
+    case UiNodeKind::Text: return "text";
     }
     return "native";
 }
@@ -248,6 +278,8 @@ std::optional<UiEventBit> ui_event_bit_from_name(std::string_view name) {
     if (name == "context-menu") return UI_EV_CONTEXT_MENU;
     if (name == "select") return UI_EV_SELECT;
     if (name == "drag") return UI_EV_DRAG;
+    if (name == "focus-in") return UI_EV_FOCUS_IN;
+    if (name == "focus-out") return UI_EV_FOCUS_OUT;
     return std::nullopt;
 }
 
@@ -266,6 +298,8 @@ const char *ui_event_bit_name(UiEventBit bit) {
     case UI_EV_CONTEXT_MENU: return "context-menu";
     case UI_EV_SELECT: return "select";
     case UI_EV_DRAG: return "drag";
+    case UI_EV_FOCUS_IN: return "focus-in";
+    case UI_EV_FOCUS_OUT: return "focus-out";
     case UI_EV_NONE: break;
     }
     return "unknown";
@@ -422,6 +456,12 @@ NodeId UiNodeRegistry::create(FrameId fid, UiNodeKind kind,
         break;
     case UiNodeKind::Canvas:
         widget = gtk_drawing_area_new();
+        break;
+    case UiNodeKind::Text:
+        widget = gtk_text_view_new();
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(widget), FALSE);
+        gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(widget), FALSE);
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(widget), GTK_WRAP_WORD_CHAR);
         break;
     case UiNodeKind::Native:
         break;
@@ -853,6 +893,13 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
             node->props["text"] = txt;
             return true;
         }
+        if (GTK_IS_TEXT_VIEW(node->widget)) {
+            if (GtkTextBuffer *tb = gtk_text_view_get_buffer(GTK_TEXT_VIEW(node->widget))) {
+                gtk_text_buffer_set_text(tb, txt.c_str(), static_cast<gint>(txt.size()));
+            }
+            node->props["text"] = txt;
+            return true;
+        }
         return false;
     }
     if (key == "markup" && GTK_IS_LABEL(node->widget)) {
@@ -917,6 +964,15 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
     }
     if ((key == "cursor" || key == "cursor-position") && GTK_IS_EDITABLE(node->widget)) {
         int pos = std::max(-1, parse_int_prop(val, -1));
+        if (node->editor_buf_id != 0) {
+            if (auto ebuf = App::instance().get_buffer(node->editor_buf_id)) {
+                int target_pos = (pos < 0) ? ebuf->editor.state().len : pos;
+                ebuf->editor.set_cursor(target_pos);
+                int actual = ebuf->editor.state().pos;
+                node->props["cursor"] = static_cast<double>(actual);
+                return true;
+            }
+        }
         gtk_editable_set_position(GTK_EDITABLE(node->widget), pos);
         if (pos < 0) {
             gtk_editable_select_region(GTK_EDITABLE(node->widget), -1, -1);
@@ -925,6 +981,65 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
         }
         node->props["cursor"] = static_cast<double>(pos);
         return true;
+    }
+    if (key == "editor-buffer" && GTK_IS_ENTRY(node->widget)) {
+        if (node->editor_buf_id != 0) {
+            if (auto prev_buf = App::instance().get_buffer(node->editor_buf_id)) {
+                prev_buf->editor.detach_entry(GTK_ENTRY(node->widget));
+            }
+            node->editor_buf_id = 0;
+        }
+        BufId bid = parse_id_prop(val);
+        if (bid != 0) {
+            if (auto ebuf = App::instance().get_buffer(bid)) {
+                node->editor_buf_id = bid;
+                ebuf->editor.attach_entry(GTK_ENTRY(node->widget));
+                ebuf->editor.sync_views();
+                node->props[key] = static_cast<double>(bid);
+                return true;
+            }
+        }
+        node->props.erase(key);
+        return true;
+    }
+    if (GTK_IS_TEXT_VIEW(node->widget)) {
+        GtkTextView *tv = GTK_TEXT_VIEW(node->widget);
+        if (key == "editable") {
+            bool ed = parse_bool_prop(val);
+            gtk_text_view_set_editable(tv, ed ? TRUE : FALSE);
+            node->props[key] = ed;
+            return true;
+        }
+        if (key == "cursor-visible") {
+            bool cv = parse_bool_prop(val);
+            gtk_text_view_set_cursor_visible(tv, cv ? TRUE : FALSE);
+            node->props[key] = cv;
+            return true;
+        }
+        if (key == "wrap") {
+            const char *wname = "word-char";
+            GtkWrapMode wm = parse_wrap_mode_prop(val, &wname);
+            gtk_text_view_set_wrap_mode(tv, wm);
+            node->props[key] = UiKeyword{wname};
+            return true;
+        }
+        if (key == "buffer") {
+            BufId bid = parse_id_prop(val);
+            if (bid != 0) {
+                if (auto tbuf = App::instance().get_buffer(bid)) {
+                    GtkTextBuffer *tb = (tbuf->type == BufType::Repl)
+                        ? repl_output_for_buffer(bid)
+                        : tbuf->text_buffer;
+                    if (tb) {
+                        gtk_text_view_set_buffer(tv, tb);
+                        node->props[key] = static_cast<double>(bid);
+                        return true;
+                    }
+                }
+            }
+            node->props.erase(key);
+            return true;
+        }
     }
     if (key == "orientation") {
         if (GTK_IS_ORIENTABLE(node->widget)) {
@@ -1247,9 +1362,32 @@ std::optional<UiPropValue> UiNodeRegistry::get_prop(NodeId id, const std::string
             const char *t = gtk_editable_get_text(GTK_EDITABLE(node->widget));
             return UiPropValue{std::string(t ? t : "")};
         }
+        if (GTK_IS_TEXT_VIEW(node->widget)) {
+            GtkTextBuffer *tb = gtk_text_view_get_buffer(GTK_TEXT_VIEW(node->widget));
+            if (!tb) return UiPropValue{std::string()};
+            GtkTextIter start, end;
+            gtk_text_buffer_get_start_iter(tb, &start);
+            gtk_text_buffer_get_end_iter(tb, &end);
+            char *t = gtk_text_buffer_get_text(tb, &start, &end, FALSE);
+            std::string out(t ? t : "");
+            if (t) g_free(t);
+            return UiPropValue{std::move(out)};
+        }
     }
     if (key == "editable" && node->widget && GTK_IS_EDITABLE(node->widget)) {
         return UiPropValue{gtk_editable_get_editable(GTK_EDITABLE(node->widget)) != 0};
+    }
+    if (node->widget && GTK_IS_TEXT_VIEW(node->widget)) {
+        GtkTextView *tv = GTK_TEXT_VIEW(node->widget);
+        if (key == "editable") {
+            return UiPropValue{gtk_text_view_get_editable(tv) != 0};
+        }
+        if (key == "cursor-visible") {
+            return UiPropValue{gtk_text_view_get_cursor_visible(tv) != 0};
+        }
+    }
+    if (key == "editor-buffer" && node->editor_buf_id != 0) {
+        return UiPropValue{static_cast<double>(node->editor_buf_id)};
     }
     if ((key == "cursor" || key == "cursor-position") && node->widget && GTK_IS_EDITABLE(node->widget)) {
         return UiPropValue{static_cast<double>(gtk_editable_get_position(GTK_EDITABLE(node->widget)))};
@@ -1626,7 +1764,15 @@ void on_editable_changed(GtkEditable *editable, gpointer user_data) {
     auto nid = decode_node_id(user_data);
     auto &reg = UiNodeRegistry::instance();
     UiNode *n = reg.get(nid);
-    if (!n || !reg.has_ancestor_event(nid, UI_EV_CHANGE)) return;
+    if (!n) return;
+    if (n->editor_buf_id != 0 && GTK_IS_ENTRY(editable)) {
+        if (auto ebuf = App::instance().get_buffer(n->editor_buf_id)) {
+            ebuf->editor.sync_from_entry(GTK_ENTRY(editable));
+        }
+        n = reg.get(nid);
+        if (!n) return;
+    }
+    if (!reg.has_ancestor_event(nid, UI_EV_CHANGE)) return;
     const char *txt = gtk_editable_get_text(editable);
     UiEvent ev;
     ev.bit = UI_EV_CHANGE;
@@ -1634,6 +1780,25 @@ void on_editable_changed(GtkEditable *editable, gpointer user_data) {
     ev.frame_id = n->frame_id;
     ev.text = txt ? txt : "";
     reg.emit_event(ev);
+}
+
+void emit_focus_event(NodeId nid, UiEventBit bit) {
+    auto &reg = UiNodeRegistry::instance();
+    UiNode *n = reg.get(nid);
+    if (!n || !reg.has_ancestor_event(nid, bit)) return;
+    UiEvent ev;
+    ev.bit = bit;
+    ev.target = nid;
+    ev.frame_id = n->frame_id;
+    reg.emit_event(ev);
+}
+
+void on_focus_enter(GtkEventControllerFocus * /*ctrl*/, gpointer user_data) {
+    emit_focus_event(decode_node_id(user_data), UI_EV_FOCUS_IN);
+}
+
+void on_focus_leave(GtkEventControllerFocus * /*ctrl*/, gpointer user_data) {
+    emit_focus_event(decode_node_id(user_data), UI_EV_FOCUS_OUT);
 }
 
 void on_entry_activate(GtkEntry *entry, gpointer user_data) {
@@ -1775,6 +1940,14 @@ bool UiNodeRegistry::check_and_record_gdk_event(const void *gdk_ev, uint32_t bit
 
 void UiNodeRegistry::detach_all_controllers(UiNode &n) {
     if (!n.widget) return;
+    if (n.editor_buf_id != 0) {
+        if (GTK_IS_ENTRY(n.widget)) {
+            if (auto ebuf = App::instance().get_buffer(n.editor_buf_id)) {
+                ebuf->editor.detach_entry(GTK_ENTRY(n.widget));
+            }
+        }
+        n.editor_buf_id = 0;
+    }
     if (n.click_ctrl) {
         gtk_widget_remove_controller(n.widget, n.click_ctrl);
         n.click_ctrl = nullptr;
@@ -1790,6 +1963,10 @@ void UiNodeRegistry::detach_all_controllers(UiNode &n) {
     if (n.drag_ctrl) {
         gtk_widget_remove_controller(n.widget, n.drag_ctrl);
         n.drag_ctrl = nullptr;
+    }
+    if (n.focus_ctrl) {
+        gtk_widget_remove_controller(n.widget, n.focus_ctrl);
+        n.focus_ctrl = nullptr;
     }
     if (n.kind == UiNodeKind::Canvas && GTK_IS_DRAWING_AREA(n.widget)) {
         gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(n.widget), nullptr, nullptr, nullptr);
@@ -1875,6 +2052,19 @@ void UiNodeRegistry::sync_node_controllers(UiNode &n) {
     } else if (!need_drag && n.drag_ctrl) {
         gtk_widget_remove_controller(n.widget, n.drag_ctrl);
         n.drag_ctrl = nullptr;
+    }
+
+    bool need_focus = (n.event_mask & (UI_EV_FOCUS_IN | UI_EV_FOCUS_OUT)) != 0;
+    if (need_focus && !n.focus_ctrl) {
+        GtkEventController *fc = gtk_event_controller_focus_new();
+        gtk_event_controller_set_propagation_phase(fc, GTK_PHASE_BUBBLE);
+        g_signal_connect(fc, "enter", G_CALLBACK(on_focus_enter), ud);
+        g_signal_connect(fc, "leave", G_CALLBACK(on_focus_leave), ud);
+        gtk_widget_add_controller(n.widget, fc);
+        n.focus_ctrl = fc;
+    } else if (!need_focus && n.focus_ctrl) {
+        gtk_widget_remove_controller(n.widget, n.focus_ctrl);
+        n.focus_ctrl = nullptr;
     }
 
     bool need_resize = (n.event_mask & UI_EV_RESIZE) != 0;

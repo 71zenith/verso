@@ -3333,6 +3333,28 @@ extern "C" Janet cfun_native_ui_node_parent(int32_t argc, Janet *argv) {
     });
 }
 
+extern "C" Janet cfun_native_ui_node_children(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_array(janet_array(0));
+    NodeId nid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        const UiNode *n = UiNodeRegistry::instance().get(nid);
+        return n ? jhelp::make_id_array(n->children) : janet_wrap_array(janet_array(0));
+    });
+}
+
+extern "C" Janet cfun_native_ui_pane_focus_from_entry(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    PaneId pid = janet_getuinteger64(argv, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        if (!f) return janet_wrap_false();
+        f->set_focused_pane_from_entry(pid);
+        return janet_wrap_true();
+    });
+}
+
 extern "C" Janet cfun_native_ui_node_watch(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 2);
     if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_false();
@@ -3594,8 +3616,10 @@ const JanetReg native_ui_cfuns[] = {
     {"node/rect", cfun_native_ui_node_rect, "(native/ui/node/rect node)\nReturn last allocated `{:x :y :w :h}` rectangle in frame coordinates for NODE."},
     {"node/place", cfun_native_ui_node_place, "(native/ui/node/place node placement)\nUpdate float placement geometry/anchor/z/modal table on floating NODE."},
     {"node/parent", cfun_native_ui_node_parent, "(native/ui/node/parent node)\nReturn parent NodeId of NODE, or nil if root/unattached."},
-    {"node/watch", cfun_native_ui_node_watch, "(native/ui/node/watch node event-types)\nSubscribe NODE to native GTK events (:click, :hover, :change, :activate, etc.)."},
+    {"node/children", cfun_native_ui_node_children, "(native/ui/node/children node)\nReturn array of direct child NodeIds of container NODE in visual order."},
+    {"node/watch", cfun_native_ui_node_watch, "(native/ui/node/watch node event-types)\nSubscribe NODE to native GTK events (:click, :hover, :change, :activate, :focus-in, etc.)."},
     {"node/focus!", cfun_native_ui_node_focus, "(native/ui/node/focus! node)\nGrab GTK input focus on NODE."},
+    {"pane/focus-from-entry", cfun_native_ui_pane_focus_from_entry, "(native/ui/pane/focus-from-entry fid pid)\nFocus pane PID on frame FID without stealing GTK focus from its active input entry."},
     {"region/set", cfun_native_ui_region_set, "(native/ui/region/set fid region nodes)\nSet ordered child nodes mounted in frame FID region (:top, :bottom, :left, :right, :center, :float)."},
     {"region/get", cfun_native_ui_region_get, "(native/ui/region/get fid region)\nReturn array of NodeIds currently mounted in frame FID region."},
     {"float/open", cfun_native_ui_float_open, "(native/ui/float/open fid node placement)\nMount NODE as a floating overlay on FID using PLACEMENT geometry."},
