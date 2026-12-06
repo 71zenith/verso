@@ -460,6 +460,7 @@
                            (and (indexed? raw-items) (= (length raw-items) 0)))
           text-prompt? (or (= mode :password)
                            (and (or (= mode :picker) (= mode :prompt))
+                                (not (number? (get opts :source)))
                                 (not (function? raw-items))
                                 empty-items?))
           preset (keyword (or (get opts :preset)
@@ -817,6 +818,7 @@
 
 (defn- entry-edit-key? [k]
   (or (= k "BS") (= k "DEL") (= k "RET")
+      (= k "LEFT") (= k "RIGHT") (= k "HOME") (= k "END")
       (= k "Left") (= k "Right") (= k "Home") (= k "End")))
 
 (defn- editable-entry-node? [nid]

@@ -185,10 +185,11 @@
     (when (and cancel? (ui/popover/visible?))
       (ui/popover/hide)
       (return :handled (input/result true)))
-    # Cancel a pending prefix or count.
+    # Cancel a pending prefix or count, or dismiss a visible key-hints panel.
     (when (and cancel?
                (or (> (length input/pending-prefix-keys) 0)
-                   (> (length input/key-count-str) 0)))
+                   (> (length input/key-count-str) 0)
+                   (and (overlay/state/open?) (= :key-hints (get (overlay/state/get) :mode)))))
       (reset-key-state)
       (return :handled (input/result true)))
     # Count prefixes are a normal-mode concept; in insert mode digits are text.

@@ -1557,21 +1557,56 @@ std::vector<UiCanvasOp> parse_canvas_ops(Janet v) {
     return ops;
 }
 
+bool is_migrated_overlay_mode(const std::string &mode) {
+    return mode == "picker" || mode == "key-hints" || mode == "prompt" || mode == "password" ||
+           mode == "command";
+}
+
+bool call_janet_overlay(const char *fn_name, int argc, Janet *argv, Janet *out) {
+    if (!JanetVm::instance().is_ready()) return false;
+    App::ScopedCallContext call_ctx(fn_name);
+    return JanetVm::instance().call_global(fn_name, argc, argv, out);
+}
+
 } // namespace
 
-extern "C" Janet cfun_overlay_open(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    Janet opts = argv[0]; return jhelp::safe_cfun([&]() -> Janet {
-        Frame *f = App::instance().current_frame(); if (!f) return janet_wrap_false();
-        f->overlay().open(f->id(), opts);
-        Janet placement_val = jhelp::opt_field(opts, "placement");
+extern "C" Janet cfun_overlay_open(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    Janet opts = argv[0];
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) return janet_wrap_false();
+        FrameId fid = f->id();
+        JanetRoot opts_root(opts);
+        std::string mode_str = jhelp::opt_string_field(opts_root.get(), "mode").value_or("picker");
+        if (is_migrated_overlay_mode(mode_str)) {
+            if (f->overlay().is_open()) {
+                f->overlay().close(false);
+            }
+            Janet args[2] = {jhelp::make_id(fid), opts_root.get()};
+            Janet out = janet_wrap_nil();
+            if (call_janet_overlay("ui/overlay/open!", 2, args, &out)) {
+                return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
+            }
+            return janet_wrap_false();
+        }
+        Janet close_args[2] = {jhelp::make_id(fid), janet_wrap_false()};
+        call_janet_overlay("ui/overlay/close!", 2, close_args, nullptr);
+        f = App::instance().get_frame(fid);
+        if (!f || f->is_closing()) return janet_wrap_false();
+
+        f->overlay().open(fid, opts_root.get());
+        Janet placement_val = jhelp::opt_field(opts_root.get(), "placement");
         if (janet_checktype(placement_val, JANET_NIL)) {
-            Janet args[2] = {opts, janet_wrap_number(static_cast<double>(f->overlay().default_width()))};
+            Janet args[2] = {opts_root.get(), janet_wrap_number(static_cast<double>(f->overlay().default_width()))};
             Janet out = janet_wrap_nil();
             if (JanetVm::instance().call_global("ui/overlay/placement", 2, args, &out)) {
                 placement_val = out;
             }
         }
         UiPlacement placement = parse_ui_placement(placement_val);
+        f = App::instance().get_frame(fid);
+        if (!f || f->is_closing()) return janet_wrap_false();
         if (NodeId ov_node = f->named_node("overlay")) {
             f->open_float(ov_node, placement);
         }
@@ -1579,54 +1614,110 @@ extern "C" Janet cfun_overlay_open(int32_t argc, Janet *argv) { janet_fixarity(a
     });
 }
 
-extern "C" Janet cfun_overlay_close(int32_t argc, Janet *argv) { janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([&]() -> Janet { if (Frame *f = App::instance().current_frame()) { f->overlay().close(true);
+extern "C" Janet cfun_overlay_close(int32_t argc, Janet *argv) {
+    (void)argv;
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) return janet_wrap_nil();
+        FrameId fid = f->id();
+        Janet args[2] = {jhelp::make_id(fid), janet_wrap_true()};
+        Janet out = janet_wrap_nil();
+        if (call_janet_overlay("ui/overlay/close!", 2, args, &out) && janet_truthy(out)) {
+            return janet_wrap_nil();
+        }
+        f = App::instance().get_frame(fid);
+        if (f && !f->is_closing() && f->overlay().is_open()) {
+            f->overlay().close(true);
         }
         return janet_wrap_nil();
     });
 }
 
-extern "C" Janet cfun_overlay_is_open(int32_t argc, Janet *argv) { janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().current_frame();
-        return janet_wrap_boolean((f && f->overlay().is_open()) ? 1 : 0);
+extern "C" Janet cfun_overlay_is_open(int32_t argc, Janet *argv) {
+    (void)argv;
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) return janet_wrap_false();
+        if (f->overlay().is_open()) return janet_wrap_true();
+        Janet arg = jhelp::make_id(f->id());
+        Janet out = janet_wrap_nil();
+        if (call_janet_overlay("ui/overlay/open?", 1, &arg, &out)) {
+            return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
+        }
+        return janet_wrap_false();
     });
 }
 
-extern "C" Janet cfun_overlay_set_items(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2); Janet items = argv[0];
-    const char *counter = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) ? janet_getcstring(argv, 1) : "";
-    return jhelp::safe_cfun([&]() -> Janet { if (Frame *f = App::instance().current_frame()) {
-            f->overlay().set_items(items, counter ? counter : "");
+extern "C" Janet cfun_overlay_set_items(int32_t argc, Janet *argv) {
+    janet_arity(argc, 1, 2);
+    Janet items = argv[0];
+    std::string counter = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) ? janet_getcstring(argv, 1) : "";
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) return janet_wrap_nil();
+        JanetRoot items_root(items);
+        if (f->overlay().is_open()) {
+            f->overlay().set_items(items_root.get(), counter);
+            return janet_wrap_nil();
         }
+        Janet args[3] = {
+            jhelp::make_id(f->id()),
+            items_root.get(),
+            counter.empty() ? janet_wrap_nil() : jhelp::make_str(counter),
+        };
+        call_janet_overlay("ui/overlay/set-items!", 3, args, nullptr);
         return janet_wrap_nil();
     });
 }
 
-extern "C" Janet cfun_overlay_cycle_meta(int32_t argc, Janet *argv) { janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([&]() -> Janet { if (Frame *f = App::instance().current_frame()) {
+extern "C" Janet cfun_overlay_cycle_meta(int32_t argc, Janet *argv) {
+    (void)argv;
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) return janet_wrap_nil();
+        if (f->overlay().is_open()) {
             f->overlay().cycle_meta();
+            return janet_wrap_nil();
         }
+        Janet arg = jhelp::make_id(f->id());
+        call_janet_overlay("ui/overlay/cycle-meta!", 1, &arg, nullptr);
         return janet_wrap_nil();
     });
 }
 
-extern "C" Janet cfun_overlay_set_meta_style(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    const char *kw = reinterpret_cast<const char *>(janet_getkeyword(argv, 0)); return jhelp::safe_cfun([&]() -> Janet {
-        std::string s = kw ? kw : "full"; MetaMode mm = MetaMode::Full; if (s == "compact") mm = MetaMode::Compact;
+extern "C" Janet cfun_overlay_set_meta_style(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    const char *kw = reinterpret_cast<const char *>(janet_getkeyword(argv, 0));
+    return jhelp::safe_cfun([&]() -> Janet {
+        std::string s = kw ? kw : "full";
+        MetaMode mm = MetaMode::Full;
+        if (s == "compact") mm = MetaMode::Compact;
         else if (s == "hidden") mm = MetaMode::Hidden;
-        for (FrameId fid : App::instance().frame_ids()) { if (Frame *f = App::instance().get_frame(fid)) {
+        for (FrameId fid : App::instance().frame_ids()) {
+            if (Frame *f = App::instance().get_frame(fid)) {
                 f->overlay().set_meta_mode(mm);
             }
         }
+        Janet arg = janet_ckeywordv(s.c_str());
+        call_janet_overlay("ui/overlay/set-meta-style!", 1, &arg, nullptr);
         return janet_wrap_nil();
     });
 }
 
-extern "C" Janet cfun_overlay_set_width(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    int px = janet_getinteger(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        for (FrameId fid : App::instance().frame_ids()) { if (Frame *f = App::instance().get_frame(fid)) {
+extern "C" Janet cfun_overlay_set_width(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    int px = janet_getinteger(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        for (FrameId fid : App::instance().frame_ids()) {
+            if (Frame *f = App::instance().get_frame(fid)) {
                 f->overlay().set_default_width(px);
             }
         }
+        Janet arg = janet_wrap_integer(px);
+        call_janet_overlay("ui/overlay/set-default-width!", 1, &arg, nullptr);
         return janet_wrap_nil();
     });
 }
@@ -2233,19 +2324,54 @@ Janet make_overlay_state_table(const OverlayPanel &ov) { const char *mode_kw = o
     return janet_wrap_table(t);
 }
 
-extern "C" Janet cfun_overlay_state(int32_t argc, Janet *argv) { janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().current_frame();
-        if (!f) { JanetTable *t = janet_table(2); janet_table_put(t, janet_ckeywordv("open"), janet_wrap_false());
-            janet_table_put(t, janet_ckeywordv("mode"), janet_ckeywordv("none")); return janet_wrap_table(t);
+extern "C" Janet cfun_overlay_state(int32_t argc, Janet *argv) {
+    (void)argv;
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) {
+            JanetTable *t = janet_table(2);
+            janet_table_put(t, janet_ckeywordv("open"), janet_wrap_false());
+            janet_table_put(t, janet_ckeywordv("mode"), janet_ckeywordv("none"));
+            return janet_wrap_table(t);
+        }
+        if (f->overlay().is_open()) {
+            return make_overlay_state_table(f->overlay());
+        }
+        FrameId fid = f->id();
+        Janet arg = jhelp::make_id(fid);
+        Janet out = janet_wrap_nil();
+        if (call_janet_overlay("ui/overlay/state", 1, &arg, &out) &&
+            janet_checktype(out, JANET_TABLE)) {
+            return out;
+        }
+        f = App::instance().get_frame(fid);
+        if (!f) {
+            JanetTable *t = janet_table(2);
+            janet_table_put(t, janet_ckeywordv("open"), janet_wrap_false());
+            janet_table_put(t, janet_ckeywordv("mode"), janet_ckeywordv("none"));
+            return janet_wrap_table(t);
         }
         return make_overlay_state_table(f->overlay());
     });
 }
 
-extern "C" Janet cfun_overlay_activate(int32_t argc, Janet *argv) { janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().current_frame();
-        if (!f || !f->overlay().is_open()) return janet_wrap_false();
-        f->overlay().activate_selected(); return janet_wrap_true();
+extern "C" Janet cfun_overlay_activate(int32_t argc, Janet *argv) {
+    (void)argv;
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) return janet_wrap_false();
+        if (f->overlay().is_open()) {
+            f->overlay().activate_selected();
+            return janet_wrap_true();
+        }
+        Janet arg = jhelp::make_id(f->id());
+        Janet out = janet_wrap_nil();
+        if (call_janet_overlay("ui/overlay/activate!", 1, &arg, &out)) {
+            return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
+        }
+        return janet_wrap_false();
     });
 }
 
@@ -2447,64 +2573,143 @@ const JanetReg list_cfuns[] = { {"items/set", cfun_list_set_items, "(list/items/
     {nullptr, nullptr, nullptr},
 };
 
-extern "C" Janet cfun_overlay_list_scroll(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    double dy = janet_getnumber(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        Frame *f = App::instance().current_frame(); if (!f) return janet_wrap_false();
-        f->overlay().scroll_list_by(dy); return janet_wrap_true();
-    });
-}
-
-extern "C" Janet cfun_overlay_selection_move(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    int delta = (int)jhelp::bounded_number(janet_getnumber(argv, 0), -100000, 100000, 0);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().current_frame();
+extern "C" Janet cfun_overlay_list_scroll(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    double dy = janet_getnumber(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
         if (!f) return janet_wrap_false();
-        f->overlay().move_selection(delta); return janet_wrap_true();
+        if (f->overlay().is_open()) {
+            f->overlay().scroll_list_by(dy);
+            return janet_wrap_true();
+        }
+        Janet args[2] = {jhelp::make_id(f->id()), janet_wrap_number(dy)};
+        Janet out = janet_wrap_nil();
+        if (call_janet_overlay("ui/overlay/scroll-list!", 2, args, &out)) {
+            return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
+        }
+        return janet_wrap_false();
     });
 }
 
-extern "C" Janet cfun_overlay_entry_text_set(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
+extern "C" Janet cfun_overlay_selection_move(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    int delta = (int)jhelp::bounded_number(janet_getnumber(argv, 0), -100000, 100000, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) return janet_wrap_false();
+        if (f->overlay().is_open()) {
+            f->overlay().move_selection(delta);
+            return janet_wrap_true();
+        }
+        Janet args[2] = {jhelp::make_id(f->id()), janet_wrap_integer(delta)};
+        Janet out = janet_wrap_nil();
+        if (call_janet_overlay("ui/overlay/move-selection!", 2, args, &out)) {
+            return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
+        }
+        return janet_wrap_false();
+    });
+}
+
+extern "C" Janet cfun_overlay_entry_text_set(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
     JanetByteView bv = janet_getbytes(argv, 0);
     std::string text(reinterpret_cast<const char *>(bv.bytes), static_cast<size_t>(bv.len));
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().current_frame();
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
+        if (!f) return janet_wrap_false();
+        if (f->overlay().is_open()) {
+            // Narrow UI primitive: the caller (history.janet) owns the navigation
+            // policy and decides what text to show.
+            f->overlay().set_query_silent(text);
+            return janet_wrap_true();
+        }
+        Janet args[2] = {jhelp::make_id(f->id()), jhelp::make_str(text)};
+        Janet out = janet_wrap_nil();
+        if (call_janet_overlay("ui/overlay/entry-text-set!", 2, args, &out)) {
+            return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
+        }
+        return janet_wrap_false();
+    });
+}
+
+extern "C" Janet cfun_overlay_entry_text(int32_t argc, Janet *argv) {
+    janet_arity(argc, 0, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = jhelp::frame_arg(argc, argv, 0);
+        if (!f) return janet_wrap_nil();
+        if (f->overlay().is_open()) {
+            return jhelp::make_str(f->overlay().entry_text());
+        }
+        Janet arg = jhelp::make_id(f->id());
+        Janet out = janet_wrap_nil();
+        if (call_janet_overlay("ui/overlay/entry-text", 1, &arg, &out)) {
+            return out;
+        }
+        return janet_wrap_nil();
+    });
+}
+
+extern "C" Janet cfun_overlay_activate_raw(int32_t argc, Janet *argv) {
+    janet_arity(argc, 0, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = jhelp::frame_arg(argc, argv, 0);
+        if (!f) return janet_wrap_false();
+        if (f->overlay().is_open()) {
+            f->overlay().activate_raw();
+            return janet_wrap_true();
+        }
+        Janet arg = jhelp::make_id(f->id());
+        Janet out = janet_wrap_nil();
+        if (call_janet_overlay("ui/overlay/activate-raw!", 1, &arg, &out)) {
+            return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
+        }
+        return janet_wrap_false();
+    });
+}
+
+extern "C" Janet cfun_overlay_completion_accept(int32_t argc, Janet * /*argv*/) {
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
         if (!f || !f->overlay().is_open()) return janet_wrap_false();
-        // Narrow UI primitive: the caller (history.janet) owns the navigation
-        // policy and decides what text to show.
-        f->overlay().set_query_silent(text); return janet_wrap_true();
+        return janet_wrap_boolean(f->overlay().accept_eval_completion() ? 1 : 0);
     });
 }
 
-extern "C" Janet cfun_overlay_entry_text(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
-        if (!f || !f->overlay().is_open()) return janet_wrap_nil();
-        return jhelp::make_str(f->overlay().entry_text());
-    });
-}
-
-extern "C" Janet cfun_overlay_activate_raw(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
-        if (!f || !f->overlay().is_open()) return janet_wrap_false();
-        f->overlay().activate_raw(); return janet_wrap_true();
-    });
-}
-
-extern "C" Janet cfun_overlay_completion_accept(int32_t argc, Janet * /*argv*/) { janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().current_frame();
+extern "C" Janet cfun_overlay_completion_refresh(int32_t argc, Janet * /*argv*/) {
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
         if (!f) return janet_wrap_false();
-        f->overlay().accept_eval_completion(); return janet_wrap_true();
+        if (f->overlay().is_open()) {
+            f->overlay().refresh_completions();
+            return janet_wrap_true();
+        }
+        Janet arg = jhelp::make_id(f->id());
+        Janet out = janet_wrap_nil();
+        if (call_janet_overlay("ui/overlay/refresh!", 1, &arg, &out)) {
+            return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
+        }
+        return janet_wrap_false();
     });
 }
 
-extern "C" Janet cfun_overlay_completion_refresh(int32_t argc, Janet * /*argv*/) { janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().current_frame();
+extern "C" Janet cfun_overlay_input_focus(int32_t argc, Janet * /*argv*/) {
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().current_frame();
         if (!f) return janet_wrap_false();
-        f->overlay().refresh_completions(); return janet_wrap_true();
-    });
-}
-
-extern "C" Janet cfun_overlay_input_focus(int32_t argc, Janet * /*argv*/) { janet_fixarity(argc, 0);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().current_frame();
-        if (!f) return janet_wrap_false();
-        f->overlay().focus_entry(); return janet_wrap_true();
+        if (f->overlay().is_open()) {
+            f->overlay().focus_entry();
+            return janet_wrap_true();
+        }
+        Janet arg = jhelp::make_id(f->id());
+        Janet out = janet_wrap_nil();
+        if (call_janet_overlay("ui/overlay/focus-input!", 1, &arg, &out)) {
+            return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
+        }
+        return janet_wrap_false();
     });
 }
 
