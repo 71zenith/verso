@@ -1,5 +1,103 @@
 # runtime/init.janet — verso Main Janet Entrypoint
 
+# Forwarders populated when `ui/overlay` loads after `ui/components`, so early
+# and frozen modules resolve `overlay/*` cleanly from root-env without cycles.
+(def overlay/impl @{})
+(setdyn :overlay/impl-table overlay/impl)
+
+(defn overlay/session/open
+  "Open modal floating Overlay session (:command, :picker, :search, :key-hints, :prompt, :password, :eval)."
+  [opts]
+  (if-let [f (get overlay/impl :session/open)] (f opts) false))
+
+(defn overlay/session/close
+  "Close the active Overlay session on the current frame."
+  []
+  (when-let [f (get overlay/impl :session/close)] (f)))
+
+(defn overlay/state/open?
+  "Return true if an Overlay session is open on the current frame."
+  []
+  (if-let [f (get overlay/impl :state/open?)] (f) false))
+
+(defn overlay/state/get
+  "Return current Overlay mode, prompt/counter visibility, selection, item count, and entry text."
+  []
+  (if-let [f (get overlay/impl :state/get)]
+    (f)
+    @{:open false :mode :none :query "" :placeholder "" :prompt-visible false :counter-visible false :selected-idx -1 :selected-title "" :count 0}))
+
+(defn overlay/items/set
+  "Update result ITEMS and optional COUNTER-STR badge displayed in the active Overlay."
+  [items &opt counter-str]
+  (when-let [f (get overlay/impl :items/set)] (f items counter-str)))
+
+(defn overlay/meta/cycle
+  "Cycle Overlay item metadata display mode (:full -> :compact -> :hidden)."
+  []
+  (when-let [f (get overlay/impl :meta/cycle)] (f)))
+
+(defn overlay/meta/style-set
+  "Set Overlay item metadata layout style (:full, :compact, or :hidden)."
+  [style]
+  (if-let [f (get overlay/impl :meta/style-set)]
+    (f style)
+    (put overlay/impl :pending-meta-style style))
+  nil)
+
+(defn overlay/width/set
+  "Set nominal Overlay panel width PX."
+  [px]
+  (if-let [f (get overlay/impl :width/set)]
+    (f px)
+    (put overlay/impl :pending-width px))
+  nil)
+
+(defn overlay/list/scroll
+  "Scroll the active Overlay result list vertically by DY pixels."
+  [dy]
+  (if-let [f (get overlay/impl :list/scroll)] (f dy) false))
+
+(defn overlay/selection/move
+  "Move active selection in the Overlay result list by DELTA rows."
+  [delta]
+  (if-let [f (get overlay/impl :selection/move)] (f delta) false))
+
+(defn overlay/selection/activate
+  "Activate the currently selected item in the active Overlay list."
+  []
+  (if-let [f (get overlay/impl :selection/activate)] (f) false))
+
+(defn overlay/activate-raw
+  "Submit raw entry text when activating prompt/password/search/eval Overlays."
+  [&opt frame-id]
+  (if-let [f (get overlay/impl :activate-raw)] (f frame-id) false))
+
+(defn overlay/entry/text-set
+  "Set the Overlay entry text programmatically without firing `:on-change`."
+  [text]
+  (if-let [f (get overlay/impl :entry/text-set)] (f text) false))
+
+(defn overlay/entry/text
+  "Return current text inside the active Overlay entry box on FRAME-ID (or current frame), or nil."
+  [&opt frame-id]
+  (when-let [f (get overlay/impl :entry/text)] (f frame-id)))
+
+(defn overlay/completion/accept
+  "Insert selected `:eval`-mode completion symbol into the Overlay entry."
+  []
+  (if-let [f (get overlay/impl :completion/accept)] (f) false))
+
+(defn overlay/completion/refresh
+  "Re-evaluate completion candidates for the current Overlay entry token."
+  []
+  (if-let [f (get overlay/impl :completion/refresh)] (f) false))
+
+(defn overlay/input/focus
+  "Focus the active Overlay query entry."
+  []
+  (if-let [f (get overlay/impl :input/focus)] (f) false))
+
 (import core/context :prefix "")
 (import core/hooks :prefix "")
 (import core/vars :prefix "")
@@ -16,7 +114,6 @@
 (import core/modes :prefix "")
 (import core/keymaps :prefix "")
 (import core/input :prefix "")
-(import ui/overlay :prefix "")
 (import ui/decorations :prefix "")
 (import core/features :prefix "")
 (import workspace/open :prefix "")
@@ -48,6 +145,7 @@
 (import ui/sources :prefix "")
 (import ui/views :prefix "")
 (import ui/components :prefix "")
+(import ui/overlay :prefix "")
 (import ui/panes :prefix "")
 (import ui/help :prefix "")
 (import workspace/vim :prefix "")

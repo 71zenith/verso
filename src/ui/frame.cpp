@@ -329,12 +329,9 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   gtk_box_append(GTK_BOX(completion_doc_popup_), completion_doc_scroll_);
   gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), completion_doc_popup_);
 
-  overlay_ = std::make_unique<OverlayPanel>();
-  gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay_), overlay_->widget());
-
   popover_ = std::make_unique<AnchoredPopover>(GTK_OVERLAY(root_overlay_));
 
-  for (GtkWidget *fw : {completion_popup_, completion_doc_popup_, overlay_->widget()}) {
+  for (GtkWidget *fw : {completion_popup_, completion_doc_popup_}) {
     if (fw) gtk_overlay_set_measure_overlay(GTK_OVERLAY(root_overlay_), fw, FALSE);
   }
 
@@ -364,7 +361,6 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   reg_region_node("bottom-region", bottom_box_, UiRegion::None);
   reg_region_node("completion", completion_popup_, UiRegion::Float);
   reg_region_node("completion-doc", completion_doc_popup_, UiRegion::Float);
-  reg_region_node("overlay", overlay_->widget(), UiRegion::Float);
 
   reg.link_native_child(named_node("header"), named_node("topbar"));
   NodeId modeline_nid = named_node("modeline");
@@ -736,7 +732,7 @@ void Frame::set_focused_pane(PaneId pid) {
       if (GTK_IS_TEXT_VIEW(tv)) gtk_widget_grab_focus(tv);
     }
   }
-  if (!overlay_ || !overlay_->is_open()) {
+  if (active_modal_node() == 0) {
     App::instance().set_capture_mode(true);
     if (bv && bv->view_type != BufType::Repl && bv->widget) {
       gtk_widget_grab_focus(bv->widget);
@@ -1412,12 +1408,11 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
 
   // The single key entry point. C++ only names the key and describes focus;
   // every key-to-command decision lives in Janet's (input/handle ctx).
-  // Overlays keep their historical Shift-encoded names (S-TAB, C-S-n, ...)
+  // Modal floats keep their historical Shift-encoded names (S-TAB, C-S-n, ...)
   // so the existing overlay keymaps still match; everything else uses the
   // canonical normalize_key_event spelling.
-  const bool overlay_for_key = self->overlay_ && self->overlay_->is_open();
   const NodeId modal_id = self->active_modal_node();
-  const std::string key_str = (overlay_for_key || modal_id != 0)
+  const std::string key_str = (modal_id != 0)
                                   ? normalize_overlay_key_event(keyval, state)
                                   : normalize_key_event(keyval, state);
   if (key_str.empty()) return FALSE;
@@ -1440,7 +1435,6 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
     }
   }
 
-  const bool overlay_open = overlay_for_key;
   NodeId fnid = self->focused_node_id();
   std::vector<NodeId> node_path = self->focused_node_path();
   if (modal_id != 0 && std::find(node_path.begin(), node_path.end(), modal_id) == node_path.end()) {
@@ -1456,16 +1450,13 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
   janet_table_put(mods_tbl, janet_ckeywordv("super"),
                   janet_wrap_boolean((gdk_mods & (GDK_SUPER_MASK | GDK_META_MASK)) != 0));
 
-  JanetTable *ctx = janet_table(14);
+  JanetTable *ctx = janet_table(12);
   janet_table_put(ctx, janet_ckeywordv("frame"), jhelp::make_id(self->id_));
   janet_table_put(ctx, janet_ckeywordv("pane"), jhelp::make_id(pid));
   janet_table_put(ctx, janet_ckeywordv("buf"), jhelp::make_id(bid));
   janet_table_put(ctx, janet_ckeywordv("view"), janet_ckeywordv(view_kw));
   janet_table_put(ctx, janet_ckeywordv("key"), jhelp::make_str(key_str));
   janet_table_put(ctx, janet_ckeywordv("capture?"), janet_wrap_boolean(App::instance().is_capture_mode() ? 1 : 0));
-  janet_table_put(ctx, janet_ckeywordv("overlay?"), janet_wrap_boolean(overlay_open ? 1 : 0));
-  janet_table_put(ctx, janet_ckeywordv("overlay-mode"), overlay_open ? janet_ckeywordv(self->overlay_->mode_keyword())
-                               : janet_wrap_nil());
   janet_table_put(ctx, janet_ckeywordv("node"), fnid != 0 ? jhelp::make_id(fnid) : janet_wrap_nil());
   janet_table_put(ctx, janet_ckeywordv("node-path"), jhelp::make_id_array(node_path));
   janet_table_put(ctx, janet_ckeywordv("modal"), modal_id != 0 ? jhelp::make_id(modal_id) : janet_wrap_nil());
@@ -1505,16 +1496,19 @@ bool Frame::insert_into_focused_input(const std::string &text) {
           return true;
         }
       }
-      int pos = gtk_editable_get_position(GTK_EDITABLE(fn->widget));
-      gtk_editable_insert_text(GTK_EDITABLE(fn->widget), text.data(), static_cast<int>(text.size()), &pos);
-      gtk_editable_set_position(GTK_EDITABLE(fn->widget), pos);
+      GtkWidget *ew = fn->widget;
+      const gulong csig = fn->changed_sig;
+      if (csig != 0) g_signal_handler_block(ew, csig);
+      int pos = gtk_editable_get_position(GTK_EDITABLE(ew));
+      gtk_editable_insert_text(GTK_EDITABLE(ew), text.data(), static_cast<int>(text.size()), &pos);
+      gtk_editable_set_position(GTK_EDITABLE(ew), pos);
+      gtk_editable_select_region(GTK_EDITABLE(ew), pos, pos);
+      if (csig != 0) {
+        g_signal_handler_unblock(ew, csig);
+        g_signal_emit_by_name(ew, "changed");
+      }
       return true;
     }
-  }
-  if (overlay_ && overlay_->is_open()) {
-    EditorModel &ed = overlay_->editor();
-    ed.insert(text);
-    return true;
   }
   if (BufferView *bv = BufferViewRegistry::instance().find_for_pane(focused_pane_)) {
     if (bv->view_type == BufType::Repl) {
@@ -1558,14 +1552,6 @@ bool Frame::handle_cancel_action() {
   if (popover_ && popover_->is_visible()) {
     popover_->hide();
     did_cancel = true;
-  }
-  if (overlay_ && overlay_->is_open()) {
-    if (overlay_->mode() == OverlayMode::WhichKey) {
-      call_vm_global("dispatch-key", nullptr, jhelp::make_id(id_), jhelp::make_str("ESC"));
-      return true;
-    }
-    overlay_->close(true);
-    return true;
   }
   if (completion_visible_) {
     hide_completion();
@@ -2046,8 +2032,7 @@ bool Frame::open_float(NodeId id, const UiPlacement &placement) {
   const bool was_in_float =
       (node->region == UiRegion::Float && gtk_widget_get_parent(node->widget) == root_overlay_);
   const bool z_changed = (!was_in_float || !node->has_placement || node->placement.z != placement.z);
-  const bool is_builtin_overlay = (node->builtin && overlay_ && node->widget == overlay_->widget());
-  const bool track_modal = placement.modal && !is_builtin_overlay;
+  const bool track_modal = placement.modal;
 
   if (track_modal) {
     auto mit = std::find_if(modal_stack_.begin(), modal_stack_.end(),
@@ -2118,10 +2103,6 @@ bool Frame::close_float(NodeId id) {
   UiNode *node = UiNodeRegistry::instance().get(id);
   if (!node || !node->alive || !node->widget || node->frame_id != id_) {
     return false;
-  }
-  if (overlay_ && node->widget == overlay_->widget() && overlay_->is_open()) {
-    overlay_->close(true);
-    return true;
   }
   gtk_widget_set_visible(node->widget, FALSE);
   if (!node->builtin && node->region == UiRegion::Float) {

@@ -2,7 +2,6 @@
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
 #include "ui/frame.hpp"
-#include "ui/overlay.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -247,9 +246,6 @@ EditorModel *resolve_editor(int32_t argc, Janet *argv, int bidx) {
     }
     Frame *f = App::instance().current_frame();
     if (!f) return nullptr;
-    if (f->overlay().is_open()) {
-        return &f->overlay().editor();
-    }
     auto buf = f->focused_repl_buffer();
     return buf ? &buf->editor : nullptr;
 }

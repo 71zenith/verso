@@ -23,26 +23,34 @@
 
 (deftest ui-nodes/overlay-placement-picker-search-which-key
   (def fid (frame/window/current))
-  (def ov (ui/frame/node fid :overlay))
-  (testing/assert (ui/node/alive? ov) "overlay node alive")
+  (testing/assert (nil? (ui/frame/node fid :overlay)) "no permanent C++ overlay node when closed")
   (defer (overlay/session/close)
     (overlay/session/open {:mode :picker :preset :compact :items @[{:id "a" :title "Alpha"}]})
     (test/events/drain)
-    (def rp (ui/node/rect (ui/frame/node fid :overlay)))
+    (def ov-p (ui/frame/node fid :overlay))
+    (testing/assert (and ov-p (ui/node/alive? ov-p)) "picker sets :overlay frame slot")
+    (def rp (ui/node/rect ov-p))
     (testing/assert (and rp (> (rp :w) 0) (> (rp :h) 0) (>= (rp :y) 30) (<= (rp :y) 60))
                     (string "picker rect expected near top, got " (string/format "%q" rp)))
 
     (overlay/session/open {:mode :search :preset :wide :items @[]})
     (test/events/drain)
-    (def rs (ui/node/rect (ui/frame/node fid :overlay)))
+    (def ov-s (ui/frame/node fid :overlay))
+    (testing/assert (and ov-s (ui/node/alive? ov-s)) "search sets :overlay frame slot")
+    (def rs (ui/node/rect ov-s))
     (testing/assert (and rs (>= (rs :w) 760) (> (rs :h) 0) (> (rs :y) (rp :y)))
                     (string "search rect expected wide at bottom, got " (string/format "%q" rs)))
 
     (overlay/session/open {:mode :key-hints :items @[{:key "f" :title "files"}]})
     (test/events/drain)
-    (def rw (ui/node/rect (ui/frame/node fid :overlay)))
+    (def ov-w (ui/frame/node fid :overlay))
+    (testing/assert (and ov-w (ui/node/alive? ov-w)) "which-key sets :overlay frame slot")
+    (def rw (ui/node/rect ov-w))
     (testing/assert (and rw (> (rw :w) 0) (> (rw :h) 0) (> (rw :y) (rp :y)))
-                    (string "which-key rect expected at bottom, got " (string/format "%q" rw)))))
+                    (string "which-key rect expected at bottom, got " (string/format "%q" rw)))
+
+    (overlay/session/close)
+    (testing/assert (nil? (ui/frame/node fid :overlay)) ":overlay slot cleared after close")))
 
 (deftest ui-nodes/retained-node-lifecycle-and-cross-frame-rejection
   (def fid (frame/window/current))

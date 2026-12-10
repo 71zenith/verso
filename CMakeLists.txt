@@ -81,7 +81,6 @@ add_library(verso_core STATIC
   src/ui/node.cpp
   src/ui/virtual_view.cpp
   src/ui/frame.cpp
-  src/ui/overlay.cpp
   src/ui/popover.cpp
   src/ui/canvas_view.cpp
   src/ui/list_view.cpp

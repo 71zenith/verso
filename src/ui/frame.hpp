@@ -2,7 +2,6 @@
 
 #include "core/types.hpp"
 #include "ui/node.hpp"
-#include "ui/overlay.hpp"
 #include "ui/popover.hpp"
 
 #include <gtk/gtk.h>
@@ -72,7 +71,6 @@ public:
     void set_focused_pane(PaneId pid);
     void update_pane_focus_styles(PaneId pid);
 
-    OverlayPanel &overlay() { return *overlay_; }
     AnchoredPopover &popover() { return *popover_; }
 
     void set_title(const std::string &title);
@@ -263,7 +261,6 @@ private:
     int completion_hovered_ = -1;
     bool completion_visible_ = false;
 
-    std::unique_ptr<OverlayPanel> overlay_;
     std::unique_ptr<AnchoredPopover> popover_;
 
     struct ModalEntry {

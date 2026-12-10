@@ -8,7 +8,6 @@
 (import core/config :prefix "")
 (import workspace/storage :prefix "")
 (import ui/log :prefix "")
-(import ui/overlay :prefix "")
 (import core/util :prefix "")
 (import core/history :prefix "")
 (import workspace/open :prefix "")

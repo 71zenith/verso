@@ -19,7 +19,6 @@
 (import core/commands :prefix "")
 (import core/modes :prefix "")
 (import core/keymaps :prefix "")
-(import ui/overlay :prefix "")
 
 (var input/key-count-str "")
 (var input/pending-prefix-keys @[])
@@ -241,18 +240,15 @@
       # Context change must be detected for overlay-routed keys too, and before
       # any action runs, so clear stale count/prefix state at dispatcher entry.
       (sync-key-state-ctx ctx)
-      # Route modal/focused retained nodes through the same single router before
-      # falling through to overlay or normal mode keymaps. Legacy OverlayPanel
-      # keeps precedence when no modal UiNode float is active.
+      # Single modal / focused node dispatch path before falling back to
+      # normal mode keymaps. Interactive Overlays are modal Float nodes.
       (if-let [modal-node (get ctx :modal)
                node-res (when input/node-key-dispatch (input/node-key-dispatch ctx))]
         node-res
-        (if (and (get ctx :overlay?) (not= :key-hints (get ctx :overlay-mode)))
-          (input/overlay-handler ctx)
-          (if-let [node-res (when (and input/node-key-dispatch (get ctx :node))
-                              (input/node-key-dispatch ctx))]
-            node-res
-            (normal-handle ctx)))))))
+        (if-let [node-res (when (and input/node-key-dispatch (get ctx :node))
+                            (input/node-key-dispatch ctx))]
+          node-res
+          (normal-handle ctx))))))
 
 (defn input/reset "Clear pending counts/prefixes and dismiss any key-hints overlay." []
   (reset-key-state)
@@ -265,8 +261,6 @@
   [frame-id key-str]
   (def pid (when frame-id (frame/focus/pane frame-id)))
   (def bid (when pid (pane/buffer/get pid)))
-  (def ov-open? (and (overlay/state/open?) true))
-  (def ov-mode (when ov-open? (get (overlay/state/get) :mode)))
   (def modal-node (when frame-id (try (native/ui/frame/modal-node frame-id) ([_ _] nil))))
   (def foc-node (when frame-id (try (native/ui/frame/focused-node frame-id) ([_ _] nil))))
   (def node-path @[])
@@ -287,8 +281,6 @@
             :view (when bid (keyword (string (buf/state/type bid))))
             :key key-str
             :capture? (= :capture (input/mode))
-            :overlay? (and ov-open? (not= :key-hints ov-mode))
-            :overlay-mode ov-mode
             :node (or eff-node modal-node)
             :node-path node-path
             :modal modal-node

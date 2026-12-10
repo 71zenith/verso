@@ -857,21 +857,18 @@ void install_defcmd_mocks() {
         "(var test/popover-opts nil)\n"
         // Capture the real cfuns before overwriting the env bindings.
         "(def mock-env (curenv))\n(def test/real-frame-current (get (get mock-env 'frame/window/current) :value))\n(def test/real-focus-pane (get (get mock-env 'frame/focus/pane) :value))\n"
-        "(def test/real-pane-buffer (get (get mock-env 'pane/buffer/get) :value))\n(def test/real-overlay-open (get (get mock-env 'overlay/session/open) :value))\n"
+        "(def test/real-pane-buffer (get (get mock-env 'pane/buffer/get) :value))\n"
         "(def test/real-portal-open (get (get mock-env 'portal/file/open) :value))\n(def test/real-popover-show (get (get mock-env 'ui/popover/show) :value))\n"
         // While inactive, fall back to the captured real cfun instead of
         // returning nil: earlier tests must still see real frames/overlays.
         "(defn test/mock-frame-current [] (if test/mock-active test/fake-fid (test/real-frame-current))) (defn test/mock-focus-pane [fid] (if test/mock-active test/fake-pid (test/real-focus-pane fid))) "
         "(defn test/mock-pane-buffer [pid] (if test/mock-active test/bid (test/real-pane-buffer pid))) "
-        // Remember the opts so command tests can assert :mode / :items even
-        // though the headless mock cannot render an actual overlay.
-        "(defn test/mock-overlay-open [opts] (if test/mock-active (do (set test/overlay-opts opts) (when-let [f (get opts :on-select)] (f test/overlay-select)) true) (test/real-overlay-open opts))) "
         "(defn test/mock-portal-open [opts cb] (if test/mock-active (do (cb @[test/portal-path]) true) (test/real-portal-open opts cb))) "
         // Yomitan's render-yomitan-popover calls ui/popover/show; record the
         // opts so lookup wrappers can be asserted without a live GTK frame.
         "(defn test/mock-popover-show [buf-id bbox opts] (if test/mock-active (do (set test/popover-opts opts) true) (test/real-popover-show buf-id bbox opts)))\n"
         "(put mock-env 'frame/window/current @{:value test/mock-frame-current})\n(put mock-env 'frame/focus/pane @{:value test/mock-focus-pane})\n(put mock-env 'pane/buffer/get @{:value test/mock-pane-buffer})\n"
-        "(put mock-env 'overlay/session/open @{:value test/mock-overlay-open})\n(put mock-env 'portal/file/open @{:value test/mock-portal-open})\n(put mock-env 'ui/popover/show @{:value test/mock-popover-show})\n"
+        "(put mock-env 'portal/file/open @{:value test/mock-portal-open})\n(put mock-env 'ui/popover/show @{:value test/mock-popover-show})\n"
         "true",
         "<install-defcmd-mocks>", &out, &err));
     CHECK(janet_truthy(out));
@@ -1104,7 +1101,10 @@ emit({"type": "done"})
     // Activate the mocks and open a real document buffer that tts/current-chapter-idx,
     // tts/doc-file-path and tts/chapter-ranges all read through cur-buf.
     eval_ok(vm,
-        "(do (set test/mock-active true) (set test/bid (doc/lifecycle/open \"" + pdf + "\")) (set test/dh (storage/doc-hash test/bid)) (set-opt :tts/baker-cmd \"" + baker + "\") "
+        "(var test/real-overlay-open nil)\n"
+        "(do (set test/real-overlay-open (get overlay/impl :session/open))\n"
+        "  (put overlay/impl :session/open (fn [opts] (if test/mock-active (do (set test/overlay-opts opts) (when-let [f (get opts :on-select)] (f test/overlay-select)) true) (when test/real-overlay-open (test/real-overlay-open opts)))))\n"
+        "  (set test/mock-active true) (set test/bid (doc/lifecycle/open \"" + pdf + "\")) (set test/dh (storage/doc-hash test/bid)) (set-opt :tts/baker-cmd \"" + baker + "\") "
         "  (set-opt :tts/audio-dir \"" + audio_dir + "\") (set-opt :tts/db-path \"" + db_path + "\") "
         "  true)",
         "<defcmd-setup>", err);
@@ -1451,7 +1451,7 @@ emit({"type": "done"})
         "<doctor>");
 
     // Leave the VM in its original state for shutdown hooks.
-    eval_ok(vm, "(do (set test/mock-active false) true)", "<defcmd-teardown>", err);
+    eval_ok(vm, "(do (set test/mock-active false) (when test/real-overlay-open (put overlay/impl :session/open test/real-overlay-open)) true)", "<defcmd-teardown>", err);
 
     std::cout << "[PASS] defcmd behavior: tts/bake-book, tts/clear, tts/export, tts/recast, "
                  "yomitan/import-file, yomitan/download-defaults, yomitan/download-prompt, yomitan/lookup-prompt, yomitan/lookup-at-point, tts/prev-chapter, "

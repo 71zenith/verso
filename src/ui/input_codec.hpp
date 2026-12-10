@@ -1,7 +1,5 @@
 #pragma once
 
-#include "ui/overlay.hpp"
-
 #include <gtk/gtk.h>
 
 #include <cctype>
@@ -51,45 +49,12 @@ inline guint special_keyval_for_name(const std::string &name) {
   return 0;
 }
 
-// Completion tokens are ASCII; shared by the REPL entry (frame.cpp) and the
-// eval overlay (overlay.cpp).
+// Completion tokens are ASCII; shared by the REPL entry (frame.cpp) and Janet eval overlay.
 inline bool is_eval_sym_char(char c) {
   unsigned char u = static_cast<unsigned char>(c);
   return std::isalnum(u) || c == ':' || c == '-' || c == '_' || c == '/' ||
          c == '*' || c == '?' || c == '!' || c == '+' || c == '<' || c == '>' ||
          c == '=';
-}
-
-// Single source of truth for OverlayMode <-> Janet keyword names.
-struct OverlayModeEntry {
-  OverlayMode mode;
-  const char *name;
-};
-
-inline constexpr OverlayModeEntry kOverlayModes[] = {
-    {OverlayMode::None, "none"},
-    {OverlayMode::Picker, "picker"},
-    {OverlayMode::Search, "search"},
-    {OverlayMode::WhichKey, "key-hints"},
-    {OverlayMode::Password, "password"},
-    {OverlayMode::Eval, "eval"},
-    {OverlayMode::Prompt, "prompt"},
-};
-
-inline const char *overlay_mode_name(OverlayMode mode) {
-  for (const auto &e : kOverlayModes) {
-    if (e.mode == mode)
-      return e.name;
-  }
-  return "none";
-}
-
-inline OverlayMode overlay_mode_from_name(const std::string &name) {
-  for (const auto &e : kOverlayModes) {
-    if (name == e.name)
-      return e.mode;
-  }
-  return OverlayMode::Picker; // unknown mode strings select the picker
 }
 
 } // namespace lr
