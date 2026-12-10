@@ -1,5 +1,6 @@
 #include "ext/async_job.hpp"
 #include "core/database.hpp"
+#include "core/limits.hpp"
 #include "janet/helpers.hpp"
 
 #include <sqlite3.h>
@@ -18,24 +19,31 @@ namespace lr {
 
 namespace {
 
-// Zip-bomb limits: 256 MiB per entry, 1 GiB per archive operation.
+// Zip-bomb limits: 256 MiB per entry, 4 GiB total archive ceiling, 100x ratio, 100k entries.
 constexpr uint64_t kMaxEntryUncompressed = 256ULL * 1024 * 1024;
-constexpr uint64_t kMaxTotalUncompressed = 1024ULL * 1024 * 1024;
+constexpr uint64_t kMaxTotalUncompressed = limits::kZipMaxUncompressedBytes;
 
 struct ZipFileGuard {
     zip_file_t *zf = nullptr;
     ~ZipFileGuard() { if (zf) zip_fclose(zf); }
 };
 
-// Read an entry under both zip-bomb limits; `total` accumulates across entries.
+// Read an entry under size and compression-ratio zip-bomb limits; `total` accumulates across entries.
 std::string read_zip_entry_limited(zip_file_t *zf,
                                    bool has_size,
                                    uint64_t declared_size,
+                                   bool has_comp_size,
+                                   uint64_t comp_size,
                                    uint64_t *total,
                                    const char *read_error) {
     if (has_size && declared_size > kMaxEntryUncompressed) {
-        throw std::runtime_error("zip bomb: entry declares " + std::to_string(declared_size) +
-                                 " uncompressed bytes (limit 256 MB)");
+        limits::throw_limit_exceeded("zip-size",
+                                     "zip bomb: entry declares " + std::to_string(declared_size) +
+                                         " uncompressed bytes (limit 256 MB)");
+    }
+    if (has_size && has_comp_size && limits::zip_ratio_exceeded(declared_size, comp_size)) {
+        limits::throw_limit_exceeded("zip-ratio",
+                                     "zip bomb: entry declared compression ratio exceeds 100x limit");
     }
     std::string data;
     if (has_size) data.reserve(static_cast<size_t>(declared_size));
@@ -46,10 +54,13 @@ std::string read_zip_entry_limited(zip_file_t *zf,
         if (n < 0) throw std::runtime_error(read_error);
         uint64_t added = static_cast<uint64_t>(n);
         if (data.size() + added > kMaxEntryUncompressed) {
-            throw std::runtime_error("zip bomb: entry exceeds 256 MB uncompressed limit");
+            limits::throw_limit_exceeded("zip-size", "zip bomb: entry exceeds 256 MB uncompressed limit");
+        }
+        if (has_comp_size && limits::zip_ratio_exceeded(data.size() + added, comp_size)) {
+            limits::throw_limit_exceeded("zip-ratio", "zip bomb: entry compression ratio exceeds 100x limit");
         }
         if (total && *total + added > kMaxTotalUncompressed) {
-            throw std::runtime_error("zip bomb: archive exceeds 1 GB total uncompressed limit");
+            limits::throw_limit_exceeded("zip-size", "zip bomb: archive exceeds 4 GiB total uncompressed limit");
         }
         data.append(buf, static_cast<size_t>(n));
         if (total) *total += added;
@@ -69,7 +80,10 @@ std::string read_opened_zip_index(zip_t *za, zip_uint64_t index, uint64_t *total
     zip_file_t *zf = zip_fopen_index(za, index, 0);
     if (!zf) { throw std::runtime_error(std::string("zip_fopen_index failed: ") + zip_strerror(za)); }
     ZipFileGuard zfg{zf};
-    return read_zip_entry_limited(zf, (st.valid & ZIP_STAT_SIZE) != 0, st.size, total, "zip_fread failed");
+    return read_zip_entry_limited(zf,
+                                  (st.valid & ZIP_STAT_SIZE) != 0, st.size,
+                                  (st.valid & ZIP_STAT_COMP_SIZE) != 0, st.comp_size,
+                                  total, "zip_fread failed");
 }
 
 void flatten_glossary_val(yyjson_val *v, std::vector<std::string> &out, int depth = 0) {
@@ -132,7 +146,9 @@ std::string yyjson_str_or_empty(yyjson_val *v) {
     return {};
 }
 
-YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const std::string &db_path) {
+YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path,
+                                           const std::string &db_path,
+                                           const std::atomic<bool> *cancel = nullptr) {
     int zerr = 0;
     zip_t *za = zip_open(zip_path.c_str(), ZIP_RDONLY, &zerr);
     if (!za) {
@@ -146,12 +162,20 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
     } zguard{za};
     uint64_t total_decompressed = 0; // shared zip-bomb budget for all entries in this archive
     zip_int64_t n_entries = zip_get_num_entries(za, 0);
+    if (n_entries < 0 || n_entries > limits::kZipMaxEntries) {
+        limits::throw_limit_exceeded("zip-entries",
+                                     "ZIP archive entry count exceeds 100k limit: " + zip_path);
+    }
     zip_int64_t idx_entry = -1;
     std::vector<std::pair<zip_uint64_t, std::string>> banks;
     for (zip_int64_t i = 0; i < n_entries; ++i) {
         const char *cname = zip_get_name(za, static_cast<zip_uint64_t>(i), 0);
         if (!cname) continue;
         std::string full = cname;
+        if (!limits::is_safe_zip_path(full)) {
+            limits::throw_limit_exceeded("zip-path-traversal",
+                                         "ZIP archive contains unsafe entry path: " + full);
+        }
         auto slash = full.find_last_of('/');
         std::string base = (slash == std::string::npos) ? full : full.substr(slash + 1);
         if (base == "index.json") { idx_entry = i; }
@@ -287,6 +311,9 @@ YomitanImportStats import_yomitan_zip_sync(const std::string &zip_path, const st
     YomitanImportStats stats;
     stats.title = title;
     for (const auto &[zidx, base] : banks) {
+        if (cancel && cancel->load(std::memory_order_acquire)) {
+            throw std::runtime_error("yomitan/dict/import cancelled");
+        }
         std::string json_raw = read_opened_zip_index(za, zidx, &total_decompressed);
         yyjson_doc *doc = yyjson_read(json_raw.data(), json_raw.size(), 0);
         if (!doc) continue;
@@ -360,8 +387,8 @@ extern "C" Janet cfun_yomitan_import_zip_async(int32_t argc, Janet *argv) {
         std::string db_path = Database::instance().current_path().string();
         JobId jid = asyncjob::async_job<YomitanImportStats>(
             "yomitan-import: " + zip_path, cb_val,
-            [zip_path, db_path](const asyncjob::Ctx &, std::string &) {
-                return import_yomitan_zip_sync(zip_path, db_path);
+            [zip_path, db_path](const asyncjob::Ctx &ctx, std::string &) {
+                return import_yomitan_zip_sync(zip_path, db_path, ctx.cancel.get());
             },
             [](const YomitanImportStats &stats, std::string &) {
                 JanetTable *res = janet_table(3);

@@ -1,6 +1,7 @@
 #include "ext/async_job.hpp"
 #include "ext/extensions.hpp"
 #include "core/database.hpp"
+#include "core/limits.hpp"
 #include "core/worker_pool.hpp"
 #include "doc/doc_backend.hpp"
 #include "janet/helpers.hpp"
@@ -120,15 +121,18 @@ extern "C" Janet cfun_ocr_page(int32_t argc, Janet *argv) {
         opts.job_value = [](const OcrResult &res) { return jhelp::make_str(res.text); };
         JobId jid = asyncjob::async_job<OcrResult>(
             "ocr page " + std::to_string(page), cb_val,
-            [doc, page, lang](const asyncjob::Ctx &, std::string &err) {
+            [doc, page, lang](const asyncjob::Ctx &ctx, std::string &err) {
                 std::vector<uint8_t> rgba;
                 int w = 0, h = 0;
                 RectF pr{};
                 OcrResult res;
+                if (ctx.cancelled()) return res;
                 if (!doc->render_page_rgba_sync(page, 250.0f, rgba, w, h, pr)) {
                     res.err = "failed rendering page for OCR";
-                } else { res = run_tesseract_rgba(rgba.data(), w, h, pr, page, lang); }
-                if (!res.ok) err = res.err;
+                } else if (!ctx.cancelled()) {
+                    res = run_tesseract_rgba(rgba.data(), w, h, pr, page, lang);
+                }
+                if (!res.ok && !ctx.cancelled()) err = res.err;
                 return res;
             },
             [](const OcrResult &res, std::string &) { return ocr_result_to_janet(res); },
@@ -157,12 +161,21 @@ extern "C" Janet cfun_ocr_region(int32_t argc, Janet *argv) {
             static_cast<float>(jhelp::checked_bbox_coord(coords, 2, "ocr/region/run")), static_cast<float>(jhelp::checked_bbox_coord(coords, 3, "ocr/region/run")),
         };
         std::string lang = lang_c ? lang_c : "eng";
+        JobId jid = JobRegistry::instance().create_job("ocr region " + std::to_string(page));
+        auto cancel = JobRegistry::instance().cancel_token(jid);
         uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
         buf->doc->render_region_async(
             page, bbox, 4.0f, App::instance().worker_pool(),
-            [page, bbox, lang, cb_id](GBytes *bytes, int w, int h, std::string err) {
+            [jid, cancel, page, bbox, lang, cb_id](GBytes *bytes, int w, int h, std::string err) {
+                if ((cancel && cancel->load(std::memory_order_acquire)) ||
+                    JobRegistry::instance().is_cancelled(jid)) {
+                    MainCallbackStore::instance().take(cb_id);
+                    if (bytes) g_bytes_unref(bytes);
+                    return;
+                }
                 if (!bytes) {
                     JanetRoot cb = MainCallbackStore::instance().take(cb_id);
+                    JobRegistry::instance().fail(jid, err);
                     if (JanetFunction *fn = cb.as_function()) {
                         OcrResult r; r.err = err;
                         Janet arg = ocr_result_to_janet(r); JanetVm::instance().pcall(fn, 1, &arg);
@@ -173,17 +186,29 @@ extern "C" Janet cfun_ocr_region(int32_t argc, Janet *argv) {
                 const auto *raw = static_cast<const uint8_t *>(g_bytes_get_data(bytes, &sz));
                 std::vector<uint8_t> rgba(raw, raw + sz);
                 g_bytes_unref(bytes);
-                App::instance().worker_pool().post_background([rgba = std::move(rgba), w, h, bbox, page, lang, cb_id]() {
-                    OcrResult res = run_tesseract_rgba(rgba.data(), w, h, bbox, page, lang);
-                    WorkerPool::post_main([cb_id, res = std::move(res)]() {
+                App::instance().worker_pool().post_background([jid, cancel, rgba = std::move(rgba), w, h, bbox, page, lang, cb_id]() {
+                    OcrResult res;
+                    if (!cancel || !cancel->load(std::memory_order_acquire)) {
+                        res = run_tesseract_rgba(rgba.data(), w, h, bbox, page, lang);
+                    }
+                    WorkerPool::post_main([jid, cancel, cb_id, res = std::move(res)]() {
                         JanetRoot cb = MainCallbackStore::instance().take(cb_id);
+                        if ((cancel && cancel->load(std::memory_order_acquire)) ||
+                            JobRegistry::instance().is_cancelled(jid)) {
+                            return;
+                        }
+                        if (res.ok) {
+                            JobRegistry::instance().complete(jid, jhelp::make_str(res.text));
+                        } else {
+                            JobRegistry::instance().fail(jid, res.err);
+                        }
                         if (JanetFunction *fn = cb.as_function()) {
                             Janet arg = ocr_result_to_janet(res); JanetVm::instance().pcall(fn, 1, &arg);
                         }
                     });
                 });
             });
-        return janet_wrap_true();
+        return jhelp::make_id(jid);
     });
 }
 
@@ -205,16 +230,19 @@ extern "C" Janet cfun_ocr_document(int32_t argc, Janet *argv) {
             "ocr: " + doc->title(), cb_val,
             [doc, total, lang](const asyncjob::Ctx &ctx, std::string &) {
                 std::vector<OcrPageText> pages_out;
-                for (int p = 1; p <= total; ++p) {
+                for (int p = 1; p <= total && !ctx.cancelled(); ++p) {
                     std::vector<uint8_t> rgba;
                     int w = 0, h = 0;
                     RectF pr{};
                     if (doc->render_page_rgba_sync(p, 200.0f, rgba, w, h, pr)) {
+                        if (ctx.cancelled()) break;
                         OcrResult r = run_tesseract_rgba(rgba.data(), w, h, pr, p, lang);
                         if (r.ok) { pages_out.push_back(OcrPageText{p, std::move(r.text)}); }
                     }
+                    if (ctx.cancelled()) break;
                     double frac = total > 0 ? static_cast<double>(p) / total : 1.0;
-                    WorkerPool::post_main([jid = ctx.job, frac]() {
+                    WorkerPool::post_main([jid = ctx.job, cancel = ctx.cancel, frac]() {
+                        if (cancel && cancel->load(std::memory_order_acquire)) return;
                         JobRegistry::instance().update_progress(jid, frac);
                         if (Frame *f = App::instance().current_frame()) { f->set_progress(frac); }
                     });
@@ -265,22 +293,23 @@ extern "C" Janet cfun_ocr_file(int32_t argc, Janet *argv) {
         };
         JobId jid = asyncjob::async_job<OcrResult>(
             "ocr file: " + path, cb_val,
-            [path, lang](const asyncjob::Ctx &, std::string &err) {
+            [path, lang](const asyncjob::Ctx &ctx, std::string &err) {
                 OcrResult res;
                 res.page = 0; // file mode has no document page
+                if (ctx.cancelled()) return res;
                 PIX *pix = pixRead(path.c_str());
                 if (!pix) {
                     res.err = "ocr/file/run: failed to decode image: " + path;
                 } else {
                     const int w = pixGetWidth(pix);
                     const int h = pixGetHeight(pix);
-                    constexpr int kMaxDim = 16384;
                     constexpr size_t kMaxBytes = 512ULL * 1024 * 1024;
                     if (w <= 0 || h <= 0) { res.err = "ocr/file/run: invalid image dimensions"; }
-                    else if (w > kMaxDim || h > kMaxDim ||
+                    else if (limits::image_pixels_exceeded(w, h) ||
                              static_cast<size_t>(w) * static_cast<size_t>(h) > kMaxBytes / 4) {
-                        res.err = "ocr/file/run: image too large";
-                    } else {
+                        limits::log_limit_exceeded_once("image-dimensions", "ocr/file/run image exceeds 100 MP limit");
+                        res.err = "limit[image-dimensions]: ocr/file/run image too large";
+                    } else if (!ctx.cancelled()) {
                         // Normalize any depth (gray, palette, 1bpp) to 32bpp so the
                         // pixel word is 0xRRGGBB before extracting RGBA bytes.
                         PIX *pix32 = pixConvertTo32(pix);

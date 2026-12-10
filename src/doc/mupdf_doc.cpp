@@ -1,4 +1,5 @@
 #include "doc/mupdf_doc.hpp"
+#include "core/limits.hpp"
 #include "core/worker_pool.hpp"
 
 #include <algorithm>
@@ -316,8 +317,17 @@ void build_toc_recursive(fz_context *ctx, fz_document *doc, fz_outline *node, st
 }
 
 // Single acceptance predicate for open and reload alike: an empty document is
-// a valid document and must remain reloadable (M3 in the audit).
-bool acceptable_page_count(int n) { return n >= 0; }
+// a valid document and must remain reloadable (M3 in the audit). Caps page
+// count at 100k per M8-T2 / U2d-lite resource limits.
+bool acceptable_page_count(int n) {
+    if (n < 0) return false;
+    if (n > limits::kDocMaxPages) {
+        limits::log_limit_exceeded_once("page-count",
+                                        "document page count (" + std::to_string(n) + ") exceeds 100k limit");
+        return false;
+    }
+    return true;
+}
 
 // libstdc++'s std::regex is a backtracking engine: a short but pathological
 // pattern (e.g. "(a+)+$") can peg a worker forever.  We cannot impose a true
@@ -1010,8 +1020,17 @@ void MuPdfDocState::search_async(const std::string &query, const SearchOptions &
                 page_count = self->page_count_;
             }
 
-            if (!opts.regex || rx_valid) {
-                for (int p = 0; p < page_count && results.size() < 1500; ++p) {
+            const size_t max_hits = opts.max_results > 0
+                                        ? std::min(opts.max_results, limits::kSearchMaxResults)
+                                        : limits::search_max_results();
+            const bool unlimited = false;
+            (void)unlimited;
+            auto is_cancelled = [&]() {
+                return opts.cancel && opts.cancel->load(std::memory_order_acquire);
+            };
+
+            if (!is_cancelled() && (!opts.regex || rx_valid)) {
+                for (int p = 0; p < page_count && results.size() < max_hits && !is_cancelled(); ++p) {
                     std::vector<CachedChar> chars;
                     {
                         std::lock_guard lk(self->doc_mu_);
@@ -1074,7 +1093,7 @@ void MuPdfDocState::search_async(const std::string &query, const SearchOptions &
                                 add_match(static_cast<size_t>(it->position()),
                                           static_cast<size_t>(it->position() + it->length()));
                             }
-                            if (results.size() >= 1500) break;
+                            if (results.size() >= max_hits) break;
                         }
                     } else {
                         std::string hay = case_sensitive ? page_str : doc_ascii_lower(page_str);
@@ -1082,13 +1101,14 @@ void MuPdfDocState::search_async(const std::string &query, const SearchOptions &
                         while ((pos = hay.find(needle, pos)) != std::string::npos) {
                             add_match(pos, pos + needle.size());
                             pos += std::max<size_t>(1, needle.size());
-                            if (results.size() >= 1500) break;
+                            if (results.size() >= max_hits) break;
                         }
                     }
                 }
             }
         }
-        WorkerPool::post_main([cb = std::move(cb), results = std::move(results)]() mutable {
+        WorkerPool::post_main([cb = std::move(cb), cancel = opts.cancel, results = std::move(results)]() mutable {
+            if (cancel && cancel->load(std::memory_order_acquire)) return;
             if (cb) cb(std::move(results));
         });
     });
@@ -1219,13 +1239,14 @@ bool MuPdfDocState::render_page_rgba_sync(int page_1b, float dpi, std::vector<ui
 }
 
 void MuPdfDocState::extract_cover_async(const std::string &src_path, const std::string &out_png_path, int target_h,
-                                        WorkerPool &pool, std::function<void(bool ok, std::string out_path)> cb) {
+                                        WorkerPool &pool, std::function<void(bool ok, std::string out_path)> cb,
+                                        std::shared_ptr<std::atomic<bool>> cancel) {
     doc_extract_cover_async(out_png_path, pool, [src_path, out_png_path, target_h]() -> bool {
         if (fz_context *ctx = MuPdfGlobal::instance().thread_ctx()) {
             return fz_extract_cover_safe(ctx, src_path.c_str(), out_png_path.c_str(), std::clamp(target_h, 64, 600));
         }
         return false;
-    }, std::move(cb));
+    }, std::move(cb), std::move(cancel));
 }
 
 GdkTexture *MuPdfDocState::get_or_request_tile(int page_1b, int scale_bucket, int tile_x, int tile_y, WorkerPool &pool,

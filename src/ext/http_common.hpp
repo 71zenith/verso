@@ -11,6 +11,7 @@
 // still posted to WorkerPool::post_background by asyncjob; Janet is only
 // touched on the main thread.
 
+#include "core/limits.hpp"
 #include "ext/async_job.hpp"
 #include "janet/helpers.hpp"
 
@@ -37,15 +38,15 @@
 
 namespace lr::http_common {
 
-inline constexpr size_t kMaxBodyBytes = size_t{64} * 1024 * 1024;
-inline constexpr int64_t kMaxDownloadBytes = int64_t{2} * 1024 * 1024 * 1024;
+inline constexpr size_t kMaxBodyBytes = limits::kHttpMaxBodyBytes;
+inline constexpr int64_t kMaxDownloadBytes = static_cast<int64_t>(limits::kHttpMaxBytes);
 inline constexpr int kDefaultParallel = 4;
 inline constexpr int kDefaultRetries = 3;
 inline constexpr long kDefaultRetryDelayMs = 250;
-inline constexpr long kDefaultTimeoutMs = 30000;
-inline constexpr long kDownloadTimeoutMs = 300000;
+inline constexpr long kDefaultTimeoutMs = limits::kHttpConnectTimeoutMs;
+inline constexpr long kDownloadTimeoutMs = limits::kHttpTotalTimeoutMs;
 inline constexpr double kMinTimeoutMs = 100.0;
-inline constexpr double kMaxTimeoutMs = 7.0 * 24 * 60 * 60 * 1000; // one week
+inline constexpr double kMaxTimeoutMs = static_cast<double>(limits::kHttpTotalTimeoutMs);
 
 // ---------------------------------------------------------------------------
 // Plain config/result types: safe to move onto a worker (no Janet values).
@@ -80,7 +81,9 @@ struct WriteCtx {
     FILE *file = nullptr;                                   // non-null for :output-path downloads
     int64_t bytes_written = 0;
     bool write_failed = false;
+    bool size_limit_exceeded = false;
     uint64_t on_chunk_id = 0;
+    const std::atomic<bool> *cancel = nullptr;
 };
 
 struct BatchItem {
@@ -147,12 +150,17 @@ inline curl_slist *make_header_list(const std::vector<std::string> &headers) {
 }
 
 inline void apply_common(CURL *curl, const std::string &url, long timeout_ms) {
+    const long clamped_total = std::clamp<long>(timeout_ms, static_cast<long>(kMinTimeoutMs),
+                                                limits::kHttpTotalTimeoutMs);
+    const long conn_ms = std::min<long>(limits::kHttpConnectTimeoutMs, clamped_total);
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, limits::kHttpMaxRedirects);
     // Never let a script or a redirect reach file://, ftp://, etc.
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, conn_ms);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, clamped_total);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 }
 
@@ -240,24 +248,45 @@ inline HttpRequest parse_request(Janet spec, std::string_view api, bool batch) {
 // One write callback for both bindings. on_chunk_id == 0 (the batch case)
 // simply skips the per-chunk progress post; the bounds and redirect handling
 // are identical.
+inline int xfer_cancel_cb(void *userdata, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    auto *wc = static_cast<WriteCtx *>(userdata);
+    if (wc && wc->cancel && wc->cancel->load(std::memory_order_acquire)) {
+        return 1;
+    }
+    return 0;
+}
+
 inline size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     auto *wc = static_cast<WriteCtx *>(userdata);
+    if (wc->cancel && wc->cancel->load(std::memory_order_acquire)) {
+        return 0;
+    }
     size_t n = size * nmemb;
     long resp_code = 0;
     if (wc->curl) curl_easy_getinfo(wc->curl, CURLINFO_RESPONSE_CODE, &resp_code);
     const bool redirect = resp_code >= 300 && resp_code < 400;
+    const uint64_t opt_max = limits::http_max_bytes();
     if (wc->file) {
         // Never write redirect bodies into the download file.
         if (redirect) return n;
-        if (wc->bytes_written + static_cast<int64_t>(n) > kMaxDownloadBytes) { wc->write_failed = true; return 0; }
+        const int64_t cap = static_cast<int64_t>(std::min<uint64_t>(static_cast<uint64_t>(kMaxDownloadBytes), opt_max));
+        if (wc->bytes_written + static_cast<int64_t>(n) > cap) {
+            wc->write_failed = true;
+            wc->size_limit_exceeded = true;
+            limits::log_limit_exceeded_once("http-size", "HTTP download exceeds size limit");
+            return 0;
+        }
         if (std::fwrite(ptr, 1, n, wc->file) != n) { wc->write_failed = true; return 0; }
         wc->bytes_written += static_cast<int64_t>(n);
     } else if (wc->body) {
         // Bound in-memory responses; downloads go straight to a file instead.
-        // Mirror the file branch: record the failure ourselves so overflow is
-        // an error even if libcurl does not translate the short write into
-        // CURLE_WRITE_ERROR.
-        if (wc->body->size() + n > kMaxBodyBytes) { wc->write_failed = true; return 0; }
+        const size_t body_cap = static_cast<size_t>(std::min<uint64_t>(kMaxBodyBytes, opt_max));
+        if (wc->body->size() + n > body_cap) {
+            wc->write_failed = true;
+            wc->size_limit_exceeded = true;
+            limits::log_limit_exceeded_once("http-size", "HTTP response body exceeds size limit");
+            return 0;
+        }
         wc->body->append(ptr, n);
         wc->bytes_written += static_cast<int64_t>(n);
     }
@@ -284,6 +313,9 @@ inline curl_slist *setup_easy(CURL *curl, const HttpRequest &req, WriteCtx *wctx
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, wctx->headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, wctx);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xfer_cancel_cb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, wctx);
     apply_method_body(curl, req.method, req.body);
     return headers;
 }
@@ -360,6 +392,7 @@ inline HttpResult perform_single(const HttpRequest &req, const asyncjob::Ctx &ct
     wctx.curl = curl;
     wctx.headers = &out.headers;
     wctx.on_chunk_id = ctx.progress_callback;
+    wctx.cancel = ctx.cancel.get();
     std::string body;
     wctx.body = &body;
     curl_slist *headers = setup_easy(curl, req, &wctx, /*accept_encoding=*/true);
@@ -378,7 +411,8 @@ inline HttpResult perform_single(const HttpRequest &req, const asyncjob::Ctx &ct
     CURLcode rc = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    if (rc != CURLE_OK) { err = curl_easy_strerror(rc); }
+    if (wctx.size_limit_exceeded) { err = "limit[http-size]: HTTP response exceeded size limit"; }
+    else if (rc != CURLE_OK) { err = curl_easy_strerror(rc); }
     else if (wctx.write_failed) { err = "Disk write failed for " + req.output_path; }
     else if (out.is_download && (status < 200 || status >= 300)) { err = "HTTP " + std::to_string(status); }
     if (out.is_download) {
@@ -425,7 +459,7 @@ inline void free_item_handles(BatchItem &it, CURLM *multi) {
     close_file(it.out_file);
 }
 
-inline bool prepare_easy(BatchItem &it, CURLM *multi, uint64_t job_id) {
+inline bool prepare_easy(BatchItem &it, CURLM *multi, uint64_t job_id, const std::atomic<bool> *cancel) {
     it.easy = curl_easy_init();
     if (!it.easy) return false;
     // Do not ask for compressed responses: some CDNs reject browser-like
@@ -434,6 +468,7 @@ inline bool prepare_easy(BatchItem &it, CURLM *multi, uint64_t job_id) {
     it.wctx.curl = it.easy;
     it.wctx.headers = &it.result.headers;
     it.wctx.body = &it.body_buf;
+    it.wctx.cancel = cancel;
     it.header_list = setup_easy(it.easy, it.req, &it.wctx, /*accept_encoding=*/false);
     it.body_buf.clear();
     it.result.headers.clear();
@@ -457,8 +492,9 @@ inline void finalize_attempt(BatchItem &it, CURLcode code) {
     it.result.status = status;
     it.result.is_download = !it.req.output_path.empty();
     close_file(it.out_file);
-    if (code != CURLE_OK) { it.result.error = curl_easy_strerror(code); }
-    else if (it.wctx.write_failed) { it.result.error = "download write failed or exceeded 2 GiB limit"; }
+    if (it.wctx.size_limit_exceeded) { it.result.error = "limit[http-size]: HTTP response exceeded size limit"; }
+    else if (code != CURLE_OK) { it.result.error = curl_easy_strerror(code); }
+    else if (it.wctx.write_failed) { it.result.error = "download write failed"; }
     else if (it.result.is_download && (status < 200 || status >= 300)) {
         it.result.error = "HTTP " + std::to_string(status);
     }
@@ -497,13 +533,13 @@ inline std::vector<BatchItem> perform_batch(std::vector<BatchItem> &items, int p
     auto start_item = [&](size_t idx) {
         BatchItem &it = items[idx];
         it.result.headers.clear();
-        if (!prepare_easy(it, multi, ctx.job)) {
+        if (!prepare_easy(it, multi, ctx.job, ctx.cancel.get())) {
             it.result.error = "failed to initialize request"; it.result.ok = false; ++completed; return;
         }
         by_easy[it.easy] = idx;
         ++in_flight;
     };
-    while (completed < n && !fatal) {
+    while (completed < n && !fatal && !ctx.cancelled()) {
         const auto now = clock::now();
         while (in_flight < parallel) {
             bool started = false;

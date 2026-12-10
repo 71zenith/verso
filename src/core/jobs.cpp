@@ -4,6 +4,7 @@
 #include "ui/app.hpp"
 
 #include <algorithm>
+#include <chrono>
 
 namespace lr {
 
@@ -16,14 +17,22 @@ void JobRegistry::clear() {
     // Deliberately drops entries without firing on_done or job hooks: callers
     // invoke this only after the worker pool has been shut down and its pending
     // main callbacks cancelled, so notifying here would run Janet callbacks
-    // during teardown.  See the architecture note on spawn_janet_job below.
+    // during teardown. Signal tokens first in case any worker still holds one.
+    for (auto &[id, entry] : jobs_) {
+        (void)id;
+        if (entry.cancel_token) {
+            entry.cancel_token->store(true, std::memory_order_release);
+        }
+    }
     jobs_.clear();
     order_.clear();
 }
 
 JobId JobRegistry::create_job(const std::string &name, Janet on_progress, Janet on_done, Janet task_fn) {
+    (void)name;
     JobId id = next_handle_id();
     JobEntry entry;
+    entry.cancel_token = std::make_shared<std::atomic<bool>>(false);
     entry.on_progress.reset(on_progress);
     entry.on_done.reset(on_done);
     entry.task_fn.reset(task_fn);
@@ -44,10 +53,45 @@ JobId JobRegistry::create_job(const std::string &name, Janet on_progress, Janet 
     return id;
 }
 
+std::shared_ptr<std::atomic<bool>> JobRegistry::cancel_token(JobId id) const {
+    auto it = jobs_.find(id);
+    if (it == jobs_.end()) return nullptr;
+    return it->second.cancel_token;
+}
+
+bool JobRegistry::cancel(JobId id) {
+    auto it = jobs_.find(id);
+    if (it == jobs_.end()) return false;
+    if (it->second.status != JobStatus::Running) return false;
+    it->second.status = JobStatus::Cancelled;
+    if (it->second.cancel_token) {
+        it->second.cancel_token->store(true, std::memory_order_release);
+    }
+    it->second.on_progress.reset(janet_wrap_nil());
+    it->second.on_done.reset(janet_wrap_nil());
+    it->second.task_fn.reset(janet_wrap_nil());
+    return true;
+}
+
+bool JobRegistry::is_cancelled(JobId id) const {
+    auto it = jobs_.find(id);
+    if (it == jobs_.end()) return true;
+    return it->second.status == JobStatus::Cancelled ||
+           (it->second.cancel_token && it->second.cancel_token->load(std::memory_order_acquire));
+}
+
 void JobRegistry::update_progress(JobId id, double progress) {
     auto it = jobs_.find(id);
-    if (it == jobs_.end()) return;
-    it->second.progress = std::clamp(progress, 0.0, 1.0);
+    if (it == jobs_.end() || it->second.status != JobStatus::Running) return;
+    double clamped = std::clamp(progress, 0.0, 1.0);
+    auto now = std::chrono::steady_clock::now();
+    if (clamped < 1.0 && it->second.last_progress_at != std::chrono::steady_clock::time_point{} &&
+        (now - it->second.last_progress_at) < std::chrono::milliseconds(50)) {
+        it->second.progress = clamped;
+        return;
+    }
+    it->second.last_progress_at = now;
+    it->second.progress = clamped;
     if (JanetFunction *cb = it->second.on_progress.as_function()) {
         Janet argv[1] = {janet_wrap_number(it->second.progress)};
         JanetVm::instance().pcall(cb, 1, argv);
@@ -60,7 +104,7 @@ void JobRegistry::fire_hook(const char *hook_name, JobId id, Janet payload) {
 
 void JobRegistry::complete(JobId id, Janet result) {
     auto it = jobs_.find(id);
-    if (it == jobs_.end()) return;
+    if (it == jobs_.end() || it->second.status != JobStatus::Running) return;
     it->second.progress = 1.0;
     it->second.status = JobStatus::Done;
     JanetRoot result_root(result);
@@ -74,7 +118,7 @@ void JobRegistry::complete(JobId id, Janet result) {
 
 void JobRegistry::fail(JobId id, const std::string &error_msg) {
     auto it = jobs_.find(id);
-    if (it == jobs_.end()) return;
+    if (it == jobs_.end() || it->second.status != JobStatus::Running) return;
     it->second.status = JobStatus::Error;
     Janet err_val = jhelp::make_str(error_msg);
     JanetRoot err_root(err_val);
@@ -110,16 +154,16 @@ extern "C" Janet cfun_job_done_helper(int32_t argc, Janet *argv) {
 } // namespace
 
 JobId JobRegistry::spawn_janet_job(const std::string &name, Janet task_fn, Janet on_progress, Janet on_done) {
-    // NOTE: despite the name, task_fn is executed synchronously on the main
-    // loop via WorkerPool::post_main() (the Janet VM is not thread-safe, so it
-    // cannot simply be moved to a worker).  Kept for API compatibility: the
-    // sys/job/spawn binding exposes it, though no runtime caller uses it.
+    // Executes task_fn on the main loop via WorkerPool::post_main() (the Janet
+    // VM is single-threaded), honoring cooperative cancellation between spawn
+    // and execution and between async steps.
     JobId id = create_job(name, on_progress, on_done, task_fn);
 
     WorkerPool::post_main([id]() {
         auto &reg = JobRegistry::instance();
         auto it = reg.jobs_.find(id);
-        if (it == reg.jobs_.end()) return;
+        if (it == reg.jobs_.end() || it->second.status != JobStatus::Running) return;
+        if (reg.is_cancelled(id)) return;
         JanetFunction *fn = it->second.task_fn.as_function();
         if (!fn) {
             reg.fail(id, "sys/job/spawn: task-fn is not a function");

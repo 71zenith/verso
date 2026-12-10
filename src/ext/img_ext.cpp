@@ -1,4 +1,5 @@
 #include "ext/async_job.hpp"
+#include "core/limits.hpp"
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
 
@@ -47,15 +48,28 @@ extern "C" Janet cfun_img_load_async(int32_t argc, Janet *argv) {
             janet_table_put(meta, janet_ckeywordv("h"), janet_wrap_number(res.h));
             return janet_wrap_table(meta);
         };
+        job_opts.on_cancel_cleanup = [](const ImgLoadResult &res) {
+            if (res.bytes) g_bytes_unref(res.bytes);
+        };
         JobId jid = asyncjob::async_job<ImgLoadResult>(
             "img: " + path, cb_val,
-            [path, req_w, req_h](const asyncjob::Ctx &, std::string &err) {
+            [path, req_w, req_h](const asyncjob::Ctx &ctx, std::string &err) {
+                ImgLoadResult res;
+                if (ctx.cancelled()) { return res; }
+                int header_w = 0;
+                int header_h = 0;
+                if (gdk_pixbuf_get_file_info(path.c_str(), &header_w, &header_h) &&
+                    header_w > 0 && header_h > 0 && limits::image_pixels_exceeded(header_w, header_h)) {
+                    limits::log_limit_exceeded_once("image-dimensions",
+                                                    "image exceeds 100 MP limit: " + path);
+                    err = "limit[image-dimensions]: image exceeds 100 MP limit: " + path;
+                    return res;
+                }
                 GError *gerr = nullptr;
                 GdkPixbuf *pb = nullptr;
                 if (req_w > 0 && req_h > 0)
                     pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), req_w, req_h, TRUE, &gerr);
                 else pb = gdk_pixbuf_new_from_file(path.c_str(), &gerr);
-                ImgLoadResult res;
                 if (!pb) {
                     err = (gerr && gerr->message && *gerr->message)
                               ? gerr->message
@@ -66,10 +80,14 @@ extern "C" Janet cfun_img_load_async(int32_t argc, Janet *argv) {
                     res.h = gdk_pixbuf_get_height(pb);
                     res.stride = gdk_pixbuf_get_rowstride(pb);
                     res.has_alpha = gdk_pixbuf_get_has_alpha(pb) != FALSE;
-                    size_t total = static_cast<size_t>(res.stride) * static_cast<size_t>(res.h);
-                    if (res.w <= 0 || res.h <= 0 || res.w > kMaxImageDim || res.h > kMaxImageDim ||
+                    size_t total = (res.h > 0 && res.stride > 0)
+                                       ? static_cast<size_t>(res.stride) * static_cast<size_t>(res.h)
+                                       : 0;
+                    if (res.w <= 0 || res.h <= 0 || limits::image_pixels_exceeded(res.w, res.h) ||
                         total == 0 || total > kMaxImageBytes) {
-                        err = "image too large or invalid: " + path;
+                        limits::log_limit_exceeded_once("image-dimensions",
+                                                        "decoded image exceeds 100 MP limit: " + path);
+                        err = "limit[image-dimensions]: image exceeds 100 MP or byte limit: " + path;
                         g_object_unref(pb);
                     } else {
                         auto *copy = static_cast<unsigned char *>(g_malloc(total));

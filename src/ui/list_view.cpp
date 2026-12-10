@@ -1,4 +1,5 @@
 #include "ui/list_view.hpp"
+#include "core/limits.hpp"
 #include "core/worker_pool.hpp"
 #include "ui/app.hpp"
 #include "ui/buffer.hpp"
@@ -132,8 +133,16 @@ void start_async_thumb(LispReadListItem *item, GtkWidget *pic_widget, CardWidget
     g_weak_ref_init(pic_weak, pic_widget);
 
     App::instance().worker_pool().post_background([path, target_h, expected_gen, cw, item_weak, pic_weak]() {
+        int hw = 0;
+        int hh = 0;
+        GdkPixbuf *pb = nullptr;
         GError *err = nullptr;
-        GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), -1, target_h, TRUE, &err);
+        if (gdk_pixbuf_get_file_info(path.c_str(), &hw, &hh) &&
+            hw > 0 && hh > 0 && limits::image_pixels_exceeded(hw, hh)) {
+            limits::log_limit_exceeded_once("image-dimensions", "list thumbnail exceeds 100 MP limit: " + path);
+        } else {
+            pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), -1, target_h, TRUE, &err);
+        }
         if (err) g_error_free(err);
 
         GBytes *bytes = nullptr;

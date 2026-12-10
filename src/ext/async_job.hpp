@@ -21,21 +21,28 @@
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 
 namespace lr {
 namespace asyncjob {
 
-// Worker-visible state. Only integer handles; safe to copy onto a worker.
+// Worker-visible state. Only integer handles + atomic cancel token; safe to copy onto a worker.
 struct Ctx {
     JobId job = 0;                  // 0 when the binding has no JobRegistry job
     uint64_t callback = 0;          // primary (done) callback
     uint64_t error_callback = 0;    // optional separate on-error callback
     uint64_t progress_callback = 0; // optional repeatedly-invoked callback
+    std::shared_ptr<std::atomic<bool>> cancel;
+
+    bool cancelled() const noexcept {
+        return cancel && cancel->load(std::memory_order_acquire);
+    }
 };
 
 // How the primary callback is invoked. Error shapes mirror the pre-existing
@@ -63,6 +70,8 @@ struct Options {
     std::function<Janet(const Result &)> job_value;
     // Runs on the main thread just before the result is converted/dispatched.
     std::function<void(JobId, const Result &, const std::string &)> before_complete;
+    // Runs on the main thread instead of callbacks if the job was cancelled.
+    std::function<void(const Result &)> on_cancel_cleanup;
 };
 
 namespace detail {
@@ -132,21 +141,29 @@ JobId launch(const std::string &job_name, bool dual,
     ctx.error_callback = MainCallbackStore::instance().store(error_callback);
     ctx.progress_callback = MainCallbackStore::instance().store(progress_callback);
     const bool use_job = opts.use_job;
-    if (use_job) ctx.job = JobRegistry::instance().create_job(job_name);
+    if (use_job) {
+        ctx.job = JobRegistry::instance().create_job(job_name);
+        ctx.cancel = JobRegistry::instance().cancel_token(ctx.job);
+    }
+    if (!ctx.cancel) {
+        ctx.cancel = std::make_shared<std::atomic<bool>>(false);
+    }
 
     App::instance().worker_pool().post_background(
         [ctx, dual, work = std::move(work),
          to_janet = std::move(to_janet), opts = std::move(opts)]() mutable {
             std::string err;
             Result result{};
-            try {
-                result = work(ctx, err);
-            } catch (const std::exception &e) {
-                if (err.empty()) err = e.what();
-                result = Result{};
-            } catch (...) {
-                if (err.empty()) err = "unknown async job error";
-                result = Result{};
+            if (!ctx.cancelled()) {
+                try {
+                    result = work(ctx, err);
+                } catch (const std::exception &e) {
+                    if (err.empty()) err = e.what();
+                    result = Result{};
+                } catch (...) {
+                    if (err.empty()) err = "unknown async job error";
+                    result = Result{};
+                }
             }
 
             // Everything below runs on the main loop. Ids, result and err are
@@ -158,6 +175,11 @@ JobId launch(const std::string &job_name, bool dual,
                 // A progress callback is invoked with get() while the job runs;
                 // drop it here so exactly one owner remains until completion.
                 if (ctx.progress_callback) MainCallbackStore::instance().erase(ctx.progress_callback);
+
+                if (ctx.cancelled() || (ctx.job && JobRegistry::instance().is_cancelled(ctx.job))) {
+                    if (opts.on_cancel_cleanup) opts.on_cancel_cleanup(result);
+                    return;
+                }
 
                 if (opts.before_complete) opts.before_complete(ctx.job, result, err);
 

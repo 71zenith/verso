@@ -99,7 +99,8 @@ public:
                                     const std::string &out_png_path,
                                     int target_h,
                                     WorkerPool &pool,
-                                    std::function<void(bool ok, std::string out_path)> cb);
+                                    std::function<void(bool ok, std::string out_path)> cb,
+                                    std::shared_ptr<std::atomic<bool>> cancel = nullptr);
 
     GdkTexture *get_or_request_tile(int page_1b,
                                     int scale_bucket,

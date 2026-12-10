@@ -1,4 +1,5 @@
 #include "ext/extensions.hpp"
+#include "core/limits.hpp"
 #include "janet/helpers.hpp"
 
 #include <yyjson.h>
@@ -12,10 +13,10 @@ namespace lr {
 
 namespace {
 
-Janet yyjson_to_janet(yyjson_val *val, int depth = 0) {
+Janet yyjson_to_janet(yyjson_val *val, uint64_t max_bytes, uint64_t &bytes_seen, int depth = 0) {
     if (!val) return janet_wrap_nil();
-    if (depth > 128) {
-        throw std::runtime_error("json/value/decode: maximum nesting depth exceeded");
+    if (depth > limits::kJsonMaxDepth) {
+        limits::throw_limit_exceeded("json-depth", "json/value/decode: maximum nesting depth (64) exceeded");
     }
     switch (yyjson_get_type(val)) {
     case YYJSON_TYPE_NULL:
@@ -34,27 +35,45 @@ Janet yyjson_to_janet(yyjson_val *val, int depth = 0) {
     case YYJSON_TYPE_STR: {
         const char *s = yyjson_get_str(val);
         size_t len = yyjson_get_len(val);
+        if (len > max_bytes || bytes_seen + len > max_bytes) {
+            limits::throw_limit_exceeded("json-size", "json/value/decode: string size exceeds limit");
+        }
+        bytes_seen += len;
         return janet_stringv(reinterpret_cast<const uint8_t *>(s ? s : ""), static_cast<int32_t>(len));
     }
     case YYJSON_TYPE_ARR: {
-        JanetArray *arr = janet_array(static_cast<int32_t>(yyjson_arr_size(val)));
+        size_t arr_sz = yyjson_arr_size(val);
+        if (arr_sz > max_bytes || bytes_seen + arr_sz > max_bytes) {
+            limits::throw_limit_exceeded("json-size", "json/value/decode: array size exceeds limit");
+        }
+        bytes_seen += arr_sz;
+        JanetArray *arr = janet_array(static_cast<int32_t>(arr_sz));
         yyjson_arr_iter it = yyjson_arr_iter_with(val);
         yyjson_val *elem = nullptr;
         while ((elem = yyjson_arr_iter_next(&it)) != nullptr) {
-            janet_array_push(arr, yyjson_to_janet(elem, depth + 1));
+            janet_array_push(arr, yyjson_to_janet(elem, max_bytes, bytes_seen, depth + 1));
         }
         return janet_wrap_array(arr);
     }
     case YYJSON_TYPE_OBJ: {
-        JanetTable *tbl = janet_table(static_cast<int32_t>(yyjson_obj_size(val)));
+        size_t obj_sz = yyjson_obj_size(val);
+        if (obj_sz > max_bytes || bytes_seen + obj_sz > max_bytes) {
+            limits::throw_limit_exceeded("json-size", "json/value/decode: object size exceeds limit");
+        }
+        bytes_seen += obj_sz;
+        JanetTable *tbl = janet_table(static_cast<int32_t>(obj_sz));
         yyjson_obj_iter it = yyjson_obj_iter_with(val);
         yyjson_val *k = nullptr;
         while ((k = yyjson_obj_iter_next(&it)) != nullptr) {
             yyjson_val *v = yyjson_obj_iter_get_val(k);
             const char *ks = yyjson_get_str(k);
             size_t kl = yyjson_get_len(k);
+            if (kl > max_bytes || bytes_seen + kl > max_bytes) {
+                limits::throw_limit_exceeded("json-size", "json/value/decode: key size exceeds limit");
+            }
+            bytes_seen += kl;
             Janet jk = janet_keywordv(reinterpret_cast<const uint8_t *>(ks ? ks : ""), static_cast<int32_t>(kl));
-            janet_table_put(tbl, jk, yyjson_to_janet(v, depth + 1));
+            janet_table_put(tbl, jk, yyjson_to_janet(v, max_bytes, bytes_seen, depth + 1));
         }
         return janet_wrap_table(tbl);
     }
@@ -63,9 +82,9 @@ Janet yyjson_to_janet(yyjson_val *val, int depth = 0) {
     }
 }
 
-yyjson_mut_val *janet_to_yyjson(yyjson_mut_doc *doc, Janet v, int depth = 0) {
-    if (depth > 128) {
-        throw std::runtime_error("json/value/encode: maximum nesting depth exceeded");
+yyjson_mut_val *janet_to_yyjson(yyjson_mut_doc *doc, Janet v, uint64_t max_bytes, uint64_t &bytes_seen, int depth = 0) {
+    if (depth > limits::kJsonMaxDepth) {
+        limits::throw_limit_exceeded("json-depth", "json/value/encode: maximum nesting depth (64) exceeded");
     }
     switch (janet_type(v)) {
     case JANET_NIL:
@@ -85,11 +104,21 @@ yyjson_mut_val *janet_to_yyjson(yyjson_mut_doc *doc, Janet v, int depth = 0) {
     case JANET_KEYWORD: {
         const uint8_t *s = janet_unwrap_string(v);
         int32_t len = janet_string_length(s);
-        return yyjson_mut_strncpy(doc, reinterpret_cast<const char *>(s), static_cast<size_t>(len));
+        size_t ulen = len > 0 ? static_cast<size_t>(len) : 0;
+        if (ulen > max_bytes || bytes_seen + ulen > max_bytes) {
+            limits::throw_limit_exceeded("json-size", "json/value/encode: string size exceeds limit");
+        }
+        bytes_seen += ulen;
+        return yyjson_mut_strncpy(doc, reinterpret_cast<const char *>(s), ulen);
     }
     case JANET_BUFFER: {
         JanetBuffer *b = janet_unwrap_buffer(v);
-        return yyjson_mut_strncpy(doc, reinterpret_cast<const char *>(b->data), static_cast<size_t>(b->count));
+        size_t ulen = b->count > 0 ? static_cast<size_t>(b->count) : 0;
+        if (ulen > max_bytes || bytes_seen + ulen > max_bytes) {
+            limits::throw_limit_exceeded("json-size", "json/value/encode: buffer size exceeds limit");
+        }
+        bytes_seen += ulen;
+        return yyjson_mut_strncpy(doc, reinterpret_cast<const char *>(b->data), ulen);
     }
     case JANET_ARRAY:
     case JANET_TUPLE: {
@@ -97,8 +126,13 @@ yyjson_mut_val *janet_to_yyjson(yyjson_mut_doc *doc, Janet v, int depth = 0) {
         const Janet *items = nullptr;
         int32_t len = 0;
         janet_indexed_view(v, &items, &len);
+        size_t ulen = len > 0 ? static_cast<size_t>(len) : 0;
+        if (ulen > max_bytes || bytes_seen + ulen > max_bytes) {
+            limits::throw_limit_exceeded("json-size", "json/value/encode: array size exceeds limit");
+        }
+        bytes_seen += ulen;
         for (int32_t i = 0; i < len; ++i) {
-            yyjson_mut_arr_append(arr, janet_to_yyjson(doc, items[i], depth + 1));
+            yyjson_mut_arr_append(arr, janet_to_yyjson(doc, items[i], max_bytes, bytes_seen, depth + 1));
         }
         return arr;
     }
@@ -115,8 +149,12 @@ yyjson_mut_val *janet_to_yyjson(yyjson_mut_doc *doc, Janet v, int depth = 0) {
                 JanetString fmt = janet_formatc("%v", kvs[i].key);
                 ks.assign(reinterpret_cast<const char *>(fmt), janet_string_length(fmt));
             }
+            if (ks.size() > max_bytes || bytes_seen + ks.size() > max_bytes) {
+                limits::throw_limit_exceeded("json-size", "json/value/encode: key size exceeds limit");
+            }
+            bytes_seen += ks.size();
             yyjson_mut_val *jk = yyjson_mut_strncpy(doc, ks.data(), ks.size());
-            yyjson_mut_val *jv = janet_to_yyjson(doc, kvs[i].value, depth + 1);
+            yyjson_mut_val *jv = janet_to_yyjson(doc, kvs[i].value, max_bytes, bytes_seen, depth + 1);
             yyjson_mut_obj_add(obj, jk, jv);
         }
         return obj;
@@ -132,6 +170,10 @@ extern "C" Janet cfun_json_decode(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 1);
     JanetByteView bv = janet_getbytes(argv, 0);
     return jhelp::safe_cfun([&]() -> Janet {
+        const uint64_t max_bytes = limits::json_max_bytes();
+        if (bv.len < 0 || static_cast<uint64_t>(bv.len) > max_bytes) {
+            limits::throw_limit_exceeded("json-size", "json/value/decode: input exceeds size limit");
+        }
         yyjson_read_err err{};
         yyjson_doc *doc = yyjson_read_opts(
             const_cast<char *>(reinterpret_cast<const char *>(bv.bytes)),
@@ -141,7 +183,8 @@ extern "C" Janet cfun_json_decode(int32_t argc, Janet *argv) {
             throw std::runtime_error(std::string("json/value/decode error: ") + (err.msg ? err.msg : "invalid JSON"));
         }
         try {
-            Janet out = yyjson_to_janet(yyjson_doc_get_root(doc));
+            uint64_t bytes_seen = 0;
+            Janet out = yyjson_to_janet(yyjson_doc_get_root(doc), max_bytes, bytes_seen);
             yyjson_doc_free(doc);
             return out;
         } catch (...) {
@@ -155,10 +198,12 @@ extern "C" Janet cfun_json_encode(int32_t argc, Janet *argv) {
     janet_arity(argc, 1, 2);
     bool pretty = argc >= 2 && janet_truthy(argv[1]) != 0;
     return jhelp::safe_cfun([&]() -> Janet {
+        const uint64_t max_bytes = limits::json_max_bytes();
         yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
         if (!doc) throw std::runtime_error("json/value/encode: failed allocating yyjson doc");
         try {
-            yyjson_mut_val *root = janet_to_yyjson(doc, argv[0]);
+            uint64_t bytes_seen = 0;
+            yyjson_mut_val *root = janet_to_yyjson(doc, argv[0], max_bytes, bytes_seen);
             yyjson_mut_doc_set_root(doc, root);
         } catch (...) {
             yyjson_mut_doc_free(doc);
@@ -169,6 +214,10 @@ extern "C" Janet cfun_json_encode(int32_t argc, Janet *argv) {
         char *json = yyjson_mut_write(doc, flags, &len);
         yyjson_mut_doc_free(doc);
         if (!json) throw std::runtime_error("json/value/encode: serialization failed");
+        if (static_cast<uint64_t>(len) > max_bytes) {
+            std::free(json);
+            limits::throw_limit_exceeded("json-size", "json/value/encode: output exceeds size limit");
+        }
         Janet out = janet_stringv(reinterpret_cast<const uint8_t *>(json), static_cast<int32_t>(len));
         std::free(json);
         return out;

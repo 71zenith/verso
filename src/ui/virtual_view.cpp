@@ -1,4 +1,5 @@
 #include "ui/virtual_view.hpp"
+#include "core/limits.hpp"
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
 #include "ui/node.hpp"
@@ -257,6 +258,14 @@ GdkTexture *VirtualView::load_thumb_texture(const std::string &path, int target_
     const std::string cache_key = path + "#" + std::to_string(h_key);
     if (auto it = thumb_cache_.find(cache_key); it != thumb_cache_.end()) {
         return it->second;
+    }
+
+    int hw = 0;
+    int hh = 0;
+    if (gdk_pixbuf_get_file_info(path.c_str(), &hw, &hh) &&
+        hw > 0 && hh > 0 && limits::image_pixels_exceeded(hw, hh)) {
+        limits::log_limit_exceeded_once("image-dimensions", "virtual view thumbnail exceeds 100 MP limit: " + path);
+        return nullptr;
     }
 
     GError *err = nullptr;

@@ -2,6 +2,7 @@
 #include "core/database.hpp"
 #include "core/dir_scan.hpp"
 #include "core/jobs.hpp"
+#include "core/limits.hpp"
 #include "doc/doc_view.hpp"
 #include "doc/mupdf_doc.hpp"
 #include "ext/extensions.hpp"
@@ -835,14 +836,25 @@ extern "C" Janet cfun_doc_extract_cover(int32_t argc, Janet *argv) { janet_arity
     int target_h = argc >= 4 ? janet_getinteger(argv, 2) : 240;
     JanetFunction *fn = janet_getfunction(argv, argc >= 4 ? 3 : 2); Janet cb_val = janet_wrap_function(fn);
     return jhelp::safe_cfun([&]() -> Janet { std::string src = src_c ? src_c : "";
-        std::string out_p = out_c ? out_c : ""; uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
-        extract_document_cover_async( src, out_p, target_h, App::instance().worker_pool(),
-            [cb_id](bool ok, std::string out_path) { JanetRoot cb = MainCallbackStore::instance().take(cb_id);
+        std::string out_p = out_c ? out_c : "";
+        JobId jid = JobRegistry::instance().create_job("cover: " + out_p);
+        auto cancel = JobRegistry::instance().cancel_token(jid);
+        uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
+        extract_document_cover_async(src, out_p, target_h, App::instance().worker_pool(),
+            [jid, cancel, cb_id](bool ok, std::string out_path) {
+                JanetRoot cb = MainCallbackStore::instance().take(cb_id);
+                if ((cancel && cancel->load(std::memory_order_acquire)) ||
+                    JobRegistry::instance().is_cancelled(jid)) {
+                    return;
+                }
+                if (ok) JobRegistry::instance().complete(jid, jhelp::make_str(out_path));
+                else JobRegistry::instance().fail(jid, "cover extraction failed: " + out_path);
                 if (JanetFunction *f = cb.as_function()) {
                     Janet args[2] = {janet_wrap_boolean(ok ? 1 : 0), jhelp::make_str(out_path)};
                     JanetVm::instance().pcall(f, 2, args);
                 }
-            }); return janet_wrap_true();
+            }, cancel);
+        return jhelp::make_id(jid);
     });
 }
 
@@ -869,11 +881,24 @@ extern "C" Janet cfun_doc_search(int32_t argc, Janet *argv) { janet_arity(argc, 
         }
         if (auto rx = jhelp::opt_bool_field(opts, "regex")) { sopts.regex = *rx;
         }
+        if (auto mr = jhelp::opt_number_field(opts, "max-results")) {
+            sopts.max_results = static_cast<size_t>(
+                jhelp::bounded_number(*mr, 1.0, static_cast<double>(limits::kSearchMaxResults),
+                                      static_cast<double>(limits::search_max_results())));
+        }
 
         std::string query(reinterpret_cast<const char *>(q_bv.bytes), static_cast<size_t>(q_bv.len));
-        uint64_t cb_id = MainCallbackStore::instance().store(cb_val); buf->doc->search_async(
-            query, sopts, App::instance().worker_pool(), [cb_id](std::vector<SearchHit> hits) {
+        JobId jid = JobRegistry::instance().create_job("search: " + query);
+        auto cancel = JobRegistry::instance().cancel_token(jid);
+        sopts.cancel = cancel;
+        uint64_t cb_id = MainCallbackStore::instance().store(cb_val);
+        buf->doc->search_async(
+            query, sopts, App::instance().worker_pool(), [jid, cancel, cb_id](std::vector<SearchHit> hits) {
                 JanetRoot cb = MainCallbackStore::instance().take(cb_id);
+                if ((cancel && cancel->load(std::memory_order_acquire)) ||
+                    JobRegistry::instance().is_cancelled(jid)) {
+                    return;
+                }
                 JanetArray *arr = janet_array(static_cast<int32_t>(hits.size())); for (const auto &h : hits) {
                     Janet bbox[4] = { janet_wrap_number(h.bbox.x0),
                         janet_wrap_number(h.bbox.y0), janet_wrap_number(h.bbox.x1), janet_wrap_number(h.bbox.y1),
@@ -884,10 +909,12 @@ extern "C" Janet cfun_doc_search(int32_t argc, Janet *argv) { janet_arity(argc, 
                     janet_table_put(row, janet_ckeywordv("snippet"), jhelp::make_str(h.snippet));
                     janet_array_push(arr, janet_wrap_table(row));
                 }
-                if (JanetFunction *f = cb.as_function()) { Janet arg = janet_wrap_array(arr);
-                    JanetVm::instance().pcall(f, 1, &arg);
+                Janet jarg = janet_wrap_array(arr);
+                JobRegistry::instance().complete(jid, jarg);
+                if (JanetFunction *f = cb.as_function()) {
+                    JanetVm::instance().pcall(f, 1, &jarg);
                 }
-            }); return janet_wrap_true();
+            }); return jhelp::make_id(jid);
     });
 }
 
@@ -2053,6 +2080,64 @@ extern "C" Janet cfun_sys_job_spawn(int32_t argc, Janet *argv) { janet_arity(arg
     });
 }
 
+extern "C" Janet cfun_sys_job_cancel(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    JobId jid = janet_checktype(argv[0], JANET_NIL) ? 0 : janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        if (jid == 0) return janet_wrap_false();
+        return janet_wrap_boolean(JobRegistry::instance().cancel(jid) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_sys_job_cancelled_p(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    JobId jid = janet_checktype(argv[0], JANET_NIL) ? 0 : janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        if (jid == 0) return janet_wrap_false();
+        return janet_wrap_boolean(JobRegistry::instance().is_cancelled(jid) ? 1 : 0);
+    });
+}
+
+Janet current_limits_table() {
+    JanetTable *t = janet_table(8);
+    janet_table_put(t, janet_ckeywordv("json-max-depth"), janet_wrap_number(limits::kJsonMaxDepth));
+    janet_table_put(t, janet_ckeywordv("json-max-bytes"), janet_wrap_number(static_cast<double>(limits::json_max_bytes())));
+    janet_table_put(t, janet_ckeywordv("http-max-bytes"), janet_wrap_number(static_cast<double>(limits::http_max_bytes())));
+    janet_table_put(t, janet_ckeywordv("http-max-redirects"), janet_wrap_number(limits::kHttpMaxRedirects));
+    janet_table_put(t, janet_ckeywordv("http-connect-timeout-ms"), janet_wrap_number(limits::kHttpConnectTimeoutMs));
+    janet_table_put(t, janet_ckeywordv("http-total-timeout-ms"), janet_wrap_number(limits::kHttpTotalTimeoutMs));
+    janet_table_put(t, janet_ckeywordv("search-max-results"), janet_wrap_number(static_cast<double>(limits::search_max_results())));
+    return janet_wrap_table(t);
+}
+
+extern "C" Janet cfun_sys_limits_get(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 0);
+    return jhelp::safe_cfun([&]() -> Janet { return current_limits_table(); });
+}
+
+extern "C" Janet cfun_sys_limits_set(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    Janet opts = argv[0];
+    return jhelp::safe_cfun([&]() -> Janet {
+        if (auto jmb = jhelp::opt_number_field(opts, "json-max-bytes")) {
+            double c = jhelp::bounded_number(*jmb, 64.0, static_cast<double>(limits::kJsonMaxBytes),
+                                             static_cast<double>(limits::kJsonMaxBytes));
+            limits::set_json_max_bytes(static_cast<uint64_t>(c));
+        }
+        if (auto hmb = jhelp::opt_number_field(opts, "http-max-bytes")) {
+            double c = jhelp::bounded_number(*hmb, 64.0, static_cast<double>(limits::kHttpMaxBytes),
+                                             static_cast<double>(limits::kHttpMaxBytes));
+            limits::set_http_max_bytes(static_cast<uint64_t>(c));
+        }
+        if (auto smr = jhelp::opt_number_field(opts, "search-max-results")) {
+            double c = jhelp::bounded_number(*smr, 1.0, static_cast<double>(limits::kSearchMaxResults),
+                                             static_cast<double>(limits::kSearchMaxResults));
+            limits::set_search_max_results(static_cast<size_t>(c));
+        }
+        return current_limits_table();
+    });
+}
+
 extern "C" Janet cfun_sys_timer(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
     int ms = janet_getinteger(argv, 0); JanetFunction *fn = janet_getfunction(argv, 1);
     return jhelp::safe_cfun([&]() -> Janet {
@@ -2758,6 +2843,10 @@ const JanetReg db_cfuns[] = { {"sql/exec", cfun_sys_db_exec, "(db/sql/exec sql &
 
 const JanetReg sys_cfuns[] = {
     {"job/spawn", cfun_sys_job_spawn, "(sys/job/spawn name task-fn &opt on-progress on-done)\nTrack an async background job lifecycle and invoke completion callbacks."},
+    {"job/cancel", cfun_sys_job_cancel, "(sys/job/cancel job-id)\nCooperatively cancel background or spawned job JOB-ID and suppress its callbacks."},
+    {"job/cancelled?", cfun_sys_job_cancelled_p, "(sys/job/cancelled? job-id)\nReturn true if job JOB-ID has been cancelled or evicted."},
+    {"limits/get", cfun_sys_limits_get, "(sys/limits/get)\nReturn table of active runtime resource ceilings and limits."},
+    {"limits/set", cfun_sys_limits_set, "(sys/limits/set opts)\nUpdate runtime resource limits (:json-max-bytes, :http-max-bytes, :search-max-results) clamped to hard ceilings."},
     {"dir/scan", cfun_sys_dir_scan, "(sys/dir/scan path callback)\nScan directory PATH on a worker thread and deliver file entries to CALLBACK."},
     {"timer/set", cfun_sys_timer, "(sys/timer/set ms callback)\nSchedule one-shot main-loop timer firing after MS milliseconds; returns TimerId."},
     {"timer/cancel", cfun_sys_timer_cancel, "(sys/timer/cancel timer-id)\nCancel an active timer by TimerId."},

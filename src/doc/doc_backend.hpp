@@ -121,6 +121,8 @@ enum class SearchCaseMode {
 struct SearchOptions {
     SearchCaseMode case_mode = SearchCaseMode::SmartCase;
     bool regex = false;
+    size_t max_results = 0;
+    std::shared_ptr<std::atomic<bool>> cancel;
 };
 
 struct SearchHit {
@@ -295,7 +297,8 @@ void doc_reload_async(std::shared_ptr<IDocBackend> self,
 void doc_extract_cover_async(const std::string &out_png_path,
                              WorkerPool &pool,
                              std::function<bool()> extract,
-                             std::function<void(bool ok, std::string out_path)> cb);
+                             std::function<void(bool ok, std::string out_path)> cb,
+                             std::shared_ptr<std::atomic<bool>> cancel = nullptr);
 
 std::shared_ptr<IDocBackend> open_document_backend(const std::string &path, std::string &err_out);
 
@@ -303,5 +306,6 @@ void extract_document_cover_async(const std::string &src_path,
                                   const std::string &out_png_path,
                                   int target_h,
                                   WorkerPool &pool,
-                                  std::function<void(bool ok, std::string out_path)> cb);
+                                  std::function<void(bool ok, std::string out_path)> cb,
+                                  std::shared_ptr<std::atomic<bool>> cancel = nullptr);
 } // namespace lr

@@ -1,5 +1,6 @@
 #include "doc/cbz_doc.hpp"
 #include "doc/mupdf_doc.hpp"
+#include "core/limits.hpp"
 #include "core/worker_pool.hpp"
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
@@ -92,16 +93,36 @@ struct ProbeState {
     int width = 0;
     int height = 0;
     bool got_size = false;
+    bool too_large = false;
 };
 
-void on_probe_size_prepared(GdkPixbufLoader * /*loader*/, gint width, gint height, gpointer user_data) {
+void on_probe_size_prepared(GdkPixbufLoader *loader, gint width, gint height, gpointer user_data) {
     auto *ps = static_cast<ProbeState *>(user_data);
     ps->width = width;
     ps->height = height;
     ps->got_size = true;
+    if (limits::image_pixels_exceeded(width, height)) {
+        ps->too_large = true;
+        gdk_pixbuf_loader_set_size(loader, 1, 1);
+    }
 }
 
 bool read_zip_entry_bytes(zip_t *za, uint64_t index, std::vector<uint8_t> &out, std::string *err_out = nullptr) {
+    zip_stat_t st{};
+    const bool have_stat = zip_stat_index(za, index, 0, &st) == 0;
+    const bool has_comp = have_stat && (st.valid & ZIP_STAT_COMP_SIZE) != 0;
+    if (have_stat && (st.valid & ZIP_STAT_SIZE) != 0) {
+        if (st.size > 64ULL * 1024 * 1024) {
+            limits::log_limit_exceeded_once("zip-size", "CBZ image entry exceeds 64 MiB limit");
+            if (err_out) *err_out = "limit[zip-size]: CBZ image entry exceeds size limit";
+            return false;
+        }
+        if (has_comp && limits::zip_ratio_exceeded(st.size, st.comp_size)) {
+            limits::log_limit_exceeded_once("zip-ratio", "CBZ image entry compression ratio exceeds 100x limit");
+            if (err_out) *err_out = "limit[zip-ratio]: CBZ image entry exceeds compression ratio limit";
+            return false;
+        }
+    }
     zip_file_t *zf = zip_fopen_index(za, index, 0);
     if (!zf) { if (err_out) *err_out = "cannot open CBZ image entry"; return false; }
     out.clear();
@@ -110,9 +131,16 @@ bool read_zip_entry_bytes(zip_t *za, uint64_t index, std::vector<uint8_t> &out, 
     bool read_error = false;
     while ((n = zip_fread(zf, buf, sizeof(buf))) > 0) {
         out.insert(out.end(), buf, buf + n);
-        if (out.size() > 64 * 1024 * 1024) {
+        if (out.size() > 64ULL * 1024 * 1024) {
+            limits::log_limit_exceeded_once("zip-size", "CBZ image entry exceeds 64 MiB limit");
             read_error = true;
-            if (err_out) *err_out = "CBZ image entry exceeds size limit";
+            if (err_out) *err_out = "limit[zip-size]: CBZ image entry exceeds size limit";
+            break;
+        }
+        if (has_comp && limits::zip_ratio_exceeded(out.size(), st.comp_size)) {
+            limits::log_limit_exceeded_once("zip-ratio", "CBZ image entry compression ratio exceeds 100x limit");
+            read_error = true;
+            if (err_out) *err_out = "limit[zip-ratio]: CBZ image entry exceeds compression ratio limit";
             break;
         }
     }
@@ -154,6 +182,11 @@ bool probe_image_dimensions(zip_t *za, uint64_t index, int &out_w, int &out_h) {
     g_object_unref(loader);
     zip_fclose(zf);
 
+    if (ps.too_large) {
+        out_w = ps.width;
+        out_h = ps.height;
+        return true;
+    }
     if (ps.got_size && ps.width > 0 && ps.height > 0) {
         out_w = ps.width; out_h = ps.height; return true;
     }
@@ -163,6 +196,8 @@ bool probe_image_dimensions(zip_t *za, uint64_t index, int &out_w, int &out_h) {
 GdkPixbuf *decode_pixbuf_rgba(const std::vector<uint8_t> &raw) {
     if (raw.empty()) return nullptr;
     GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
+    ProbeState ps;
+    g_signal_connect(loader, "size-prepared", G_CALLBACK(on_probe_size_prepared), &ps);
     GError *err = nullptr;
     if (!gdk_pixbuf_loader_write(loader, raw.data(), raw.size(), &err)) {
         if (err) g_error_free(err);
@@ -171,7 +206,17 @@ GdkPixbuf *decode_pixbuf_rgba(const std::vector<uint8_t> &raw) {
         return nullptr;
     }
     close_pixbuf_loader(loader);
+    if (ps.too_large) {
+        limits::log_limit_exceeded_once("image-dimensions", "CBZ decoded image exceeds 100 MP limit");
+        g_object_unref(loader);
+        return nullptr;
+    }
     GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(loader);
+    if (pb && limits::image_pixels_exceeded(gdk_pixbuf_get_width(pb), gdk_pixbuf_get_height(pb))) {
+        limits::log_limit_exceeded_once("image-dimensions", "CBZ decoded image exceeds 100 MP limit");
+        g_object_unref(loader);
+        return nullptr;
+    }
     GdkPixbuf *rgba = pb ? gdk_pixbuf_add_alpha(pb, FALSE, 0, 0, 0) : nullptr;
     g_object_unref(loader);
     return rgba;
@@ -216,16 +261,54 @@ bool load_cbz_pages(const std::string &path, std::vector<CbzPageEntry> &pages_ou
 
     std::vector<CbzPageEntry> collected;
     zip_int64_t n = zip_get_num_entries(za, 0);
+    if (n < 0 || n > limits::kZipMaxEntries) {
+        limits::log_limit_exceeded_once("zip-entries", "CBZ exceeds 100k entry limit: " + path);
+        err_out = "limit[zip-entries]: CBZ archive exceeds 100k entry limit";
+        zip_close(za);
+        return false;
+    }
+    uint64_t declared_total = 0;
     for (zip_int64_t i = 0; i < n; ++i) {
         const char *name = zip_get_name(za, static_cast<zip_uint64_t>(i), 0);
         if (!name) continue;
         std::string nm(name);
+        if (!limits::is_safe_zip_path(nm)) {
+            limits::log_limit_exceeded_once("zip-path-traversal", "CBZ contains unsafe path: " + nm);
+            err_out = "limit[zip-path-traversal]: unsafe path in CBZ archive: " + nm;
+            zip_close(za);
+            return false;
+        }
+        zip_stat_t st{};
+        if (zip_stat_index(za, static_cast<zip_uint64_t>(i), 0, &st) == 0) {
+            if ((st.valid & ZIP_STAT_SIZE) != 0) {
+                if (declared_total + st.size > limits::kZipMaxUncompressedBytes) {
+                    limits::log_limit_exceeded_once("zip-size", "CBZ exceeds 4 GiB uncompressed limit: " + path);
+                    err_out = "limit[zip-size]: CBZ exceeds 4 GiB uncompressed limit";
+                    zip_close(za);
+                    return false;
+                }
+                declared_total += st.size;
+                if ((st.valid & ZIP_STAT_COMP_SIZE) != 0 &&
+                    limits::zip_ratio_exceeded(st.size, st.comp_size)) {
+                    limits::log_limit_exceeded_once("zip-ratio", "CBZ entry compression ratio exceeds 100x limit: " + nm);
+                    err_out = "limit[zip-ratio]: CBZ entry exceeds 100x compression ratio limit";
+                    zip_close(za);
+                    return false;
+                }
+            }
+        }
         if (!is_supported_comic_image(nm)) continue;
 
         CbzPageEntry pe;
         pe.archive_name = std::move(nm);
         pe.zip_index = static_cast<uint64_t>(i);
         collected.push_back(std::move(pe));
+        if (collected.size() > static_cast<size_t>(limits::kDocMaxPages)) {
+            limits::log_limit_exceeded_once("page-count", "CBZ page count exceeds 100k limit: " + path);
+            err_out = "limit[page-count]: CBZ exceeds 100k page limit";
+            zip_close(za);
+            return false;
+        }
     }
 
     std::sort(collected.begin(), collected.end(), [](const CbzPageEntry &a, const CbzPageEntry &b) {
@@ -234,7 +317,16 @@ bool load_cbz_pages(const std::string &path, std::vector<CbzPageEntry> &pages_ou
 
     for (auto &pe : collected) {
         int pw = 800, ph = 1200;
-        if (probe_image_dimensions(za, pe.zip_index, pw, ph)) { pe.width = pw; pe.height = ph; }
+        if (probe_image_dimensions(za, pe.zip_index, pw, ph)) {
+            if (limits::image_pixels_exceeded(pw, ph)) {
+                limits::log_limit_exceeded_once("image-dimensions", "CBZ page exceeds 100 MP limit: " + pe.archive_name);
+                err_out = "limit[image-dimensions]: CBZ image exceeds 100 MP limit";
+                zip_close(za);
+                return false;
+            }
+            pe.width = pw;
+            pe.height = ph;
+        }
     }
 
     zip_close(za);
@@ -353,7 +445,8 @@ void CbzBackend::reload_async(WorkerPool &pool, std::function<void(bool ok, std:
 }
 
 void CbzBackend::extract_cover_async(const std::string &src_path, const std::string &out_png_path, int target_h,
-                                     WorkerPool &pool, std::function<void(bool ok, std::string out_path)> cb) {
+                                     WorkerPool &pool, std::function<void(bool ok, std::string out_path)> cb,
+                                     std::shared_ptr<std::atomic<bool>> cancel) {
     doc_extract_cover_async(out_png_path, pool, [src_path, out_png_path, target_h]() -> bool {
         bool ok = false;
         int zerr = 0;
@@ -390,7 +483,7 @@ void CbzBackend::extract_cover_async(const std::string &src_path, const std::str
             zip_close(za);
         }
         return ok;
-    }, std::move(cb));
+    }, std::move(cb), std::move(cancel));
 }
 
 void CbzBackend::clear_tiles() {
@@ -498,30 +591,36 @@ void doc_reload_async(std::shared_ptr<IDocBackend> self, WorkerPool &pool,
 }
 
 void doc_extract_cover_async(const std::string &out_png_path, WorkerPool &pool, std::function<bool()> extract,
-                             std::function<void(bool ok, std::string out_path)> cb) {
-    pool.post_background([out_png_path, extract = std::move(extract), cb = std::move(cb)]() mutable {
+                             std::function<void(bool ok, std::string out_path)> cb,
+                             std::shared_ptr<std::atomic<bool>> cancel) {
+    pool.post_background([out_png_path, extract = std::move(extract), cb = std::move(cb),
+                          cancel = std::move(cancel)]() mutable {
         bool ok = false;
-        std::error_code ec;
-        // Reuse an existing non-empty cover PNG instead of extracting again.
-        if (std::filesystem::exists(out_png_path, ec) && std::filesystem::file_size(out_png_path, ec) > 0) {
-            ok = true;
-        } else {
-            auto parent = std::filesystem::path(out_png_path).parent_path();
-            if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-            ok = extract();
+        if (!cancel || !cancel->load(std::memory_order_acquire)) {
+            std::error_code ec;
+            // Reuse an existing non-empty cover PNG instead of extracting again.
+            if (std::filesystem::exists(out_png_path, ec) && std::filesystem::file_size(out_png_path, ec) > 0) {
+                ok = true;
+            } else {
+                auto parent = std::filesystem::path(out_png_path).parent_path();
+                if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+                ok = extract();
+            }
         }
-        WorkerPool::post_main([ok, out_png_path, cb = std::move(cb)]() mutable {
+        WorkerPool::post_main([ok, out_png_path, cb = std::move(cb), cancel = std::move(cancel)]() mutable {
+            if (cancel && cancel->load(std::memory_order_acquire)) return;
             if (cb) cb(ok, out_png_path);
         });
     });
 }
 
 void extract_document_cover_async(const std::string &src_path, const std::string &out_png_path, int target_h,
-                                  WorkerPool &pool, std::function<void(bool ok, std::string out_path)> cb) {
+                                  WorkerPool &pool, std::function<void(bool ok, std::string out_path)> cb,
+                                  std::shared_ptr<std::atomic<bool>> cancel) {
     if (is_cbz_path(src_path)) {
-        CbzBackend::extract_cover_async(src_path, out_png_path, target_h, pool, std::move(cb));
+        CbzBackend::extract_cover_async(src_path, out_png_path, target_h, pool, std::move(cb), std::move(cancel));
         return;
     }
-    MuPdfDocState::extract_cover_async(src_path, out_png_path, target_h, pool, std::move(cb));
+    MuPdfDocState::extract_cover_async(src_path, out_png_path, target_h, pool, std::move(cb), std::move(cancel));
 }
 } // namespace lr

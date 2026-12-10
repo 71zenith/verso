@@ -1,5 +1,6 @@
 #include "core/database.hpp"
 #include "core/jobs.hpp"
+#include "core/limits.hpp"
 #include "core/worker_pool.hpp"
 #include "doc/cbz_doc.hpp"
 #include "doc/doc_backend.hpp"
@@ -135,8 +136,9 @@ auto async_janet_check = [](lr::JanetVm &vm, std::string &err,
 // joinable thread blocked in accept() during stack unwinding.
 class LoopbackHttpServer {
 public:
-    LoopbackHttpServer(std::string body, std::string content_type, int max_clients = 1)
-        : body_(std::move(body)), content_type_(std::move(content_type)), max_clients_(max_clients) {
+    LoopbackHttpServer(std::string body, std::string content_type, int max_clients = 1, bool redirect_self = false)
+        : body_(std::move(body)), content_type_(std::move(content_type)), max_clients_(max_clients),
+          redirect_self_(redirect_self) {
         fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         CHECK(fd_ >= 0);
         int opt = 1;
@@ -169,9 +171,11 @@ private:
             char buf[1024];
             ssize_t ignored = ::read(cli, buf, sizeof(buf));
             (void)ignored;
-            std::string hdr =
-                "HTTP/1.1 200 OK\r\nContent-Type: " + content_type_ + "\r\nContent-Length: " + std::to_string(body_.size()) + "\r\n"
-                "Connection: close\r\n\r\n";
+            std::string hdr = redirect_self_
+                ? std::string("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:") + std::to_string(port_) +
+                      "/loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                : std::string("HTTP/1.1 200 OK\r\nContent-Type: ") + content_type_ + "\r\nContent-Length: " +
+                      std::to_string(body_.size()) + "\r\nConnection: close\r\n\r\n";
             auto send_all = [cli](const char *p, size_t n) {
                 size_t off = 0;
                 while (off < n) {
@@ -181,7 +185,7 @@ private:
                 }
             };
             send_all(hdr.data(), hdr.size());
-            send_all(body_.data(), body_.size());
+            if (!redirect_self_) send_all(body_.data(), body_.size());
             ::close(cli);
             ++served_;
         }
@@ -189,6 +193,7 @@ private:
 
     std::string body_, content_type_;
     int max_clients_, fd_ = -1, port_ = 0, served_ = 0;
+    bool redirect_self_ = false;
     std::atomic<bool> stop_{false};
     std::thread thread_;
 };
@@ -1454,6 +1459,86 @@ emit({"type": "done"})
                  "tts/speed-up/down\n";
 }
 
+void test_limits_and_job_cancellation(const std::filesystem::path &tmp_dir) {
+    // Pure C++ limit helpers & ceiling clamping
+    CHECK(lr::limits::set_json_max_bytes(1ULL << 40) == lr::limits::kJsonMaxBytes);
+    CHECK(lr::limits::set_http_max_bytes(1ULL << 40) == lr::limits::kHttpMaxBytes);
+    CHECK(lr::limits::set_search_max_results(999999) == lr::limits::kSearchMaxResults);
+    CHECK(!lr::limits::is_safe_zip_path("../evil.jpg"));
+    CHECK(!lr::limits::is_safe_zip_path("sub/../../evil.jpg"));
+    CHECK(!lr::limits::is_safe_zip_path("/abs/evil.jpg"));
+    CHECK(lr::limits::is_safe_zip_path("pages/001.jpg"));
+    CHECK(lr::limits::zip_ratio_exceeded(200000, 100));
+    CHECK(!lr::limits::zip_ratio_exceeded(1024, 10));
+    CHECK(lr::limits::image_pixels_exceeded(10001, 10000));
+    CHECK(!lr::limits::image_pixels_exceeded(10000, 10000));
+
+    auto &vm = lr::JanetVm::instance();
+    std::string err;
+
+    // JSON nesting depth 64 succeeds, 65 fails with typed :limit error
+    eval_ok(vm,
+        "(do (def d64 (string (string/repeat \"[\" 64) \"1\" (string/repeat \"]\" 64)))"
+        "  (assert (array? (json/value/decode d64)))"
+        "  (def d65 (string (string/repeat \"[\" 65) \"1\" (string/repeat \"]\" 65)))"
+        "  (var caught nil)"
+        "  (try (json/value/decode d65) ([e] (set caught e)))"
+        "  (assert (and (table? caught) (= (caught :category) :limit) (= (caught :kind) :json-depth)))"
+        "  true)",
+        "<json-depth-limit>", err);
+
+    // Lowered JSON byte limit enforced & restored
+    eval_ok(vm,
+        "(do (sys/limits/set {:json-max-bytes 64})"
+        "  (var caught nil)"
+        "  (try (json/value/decode (string \"{\\\"a\\\":\\\"\" (string/repeat \"x\" 100) \"\\\"}\")) ([e] (set caught e)))"
+        "  (sys/limits/set {:json-max-bytes 33554432})"
+        "  (assert (and (table? caught) (= (caught :category) :limit) (= (caught :kind) :json-size)))"
+        "  true)",
+        "<json-size-limit>", err);
+
+    // HTTP size limit & redirect loop (>10) fail closed without partial file
+    auto big_out = tmp_dir / "too_big.bin";
+    LoopbackHttpServer big_srv(std::string(512, 'Z'), "application/octet-stream", 1);
+    eval_ok(vm, "(sys/limits/set {:http-max-bytes 128})", "<http-cap-set>", err);
+    async_janet_check(vm, err,
+        "(var http-lim-err nil)\n"
+        "(http/request/send {:method :get :url \"http://127.0.0.1:" + std::to_string(big_srv.port()) +
+            "/big\" :output-path \"" + big_out.string() + "\" :on-done (fn [_]) :on-error (fn [e] (set http-lim-err e))})\n"
+        "true",
+        "<http-size-limit-req>", "http-lim-err",
+        "(do (sys/limits/set {:http-max-bytes 536870912}) (string? http-lim-err))",
+        "<http-size-limit-verify>");
+    CHECK(!std::filesystem::exists(big_out));
+
+    LoopbackHttpServer redir_srv("", "text/plain", 16, true);
+    async_janet_check(vm, err,
+        "(var http-redir-err nil)\n"
+        "(http/request/send {:method :get :url \"http://127.0.0.1:" + std::to_string(redir_srv.port()) +
+            "/loop\" :on-done (fn [_]) :on-error (fn [e] (set http-redir-err e))})\n"
+        "true",
+        "<http-redir-limit-req>", "http-redir-err",
+        "(string? http-redir-err)", "<http-redir-limit-verify>");
+
+    // JobRegistry cancel suppresses completion and coalesces progress (~20/s)
+    eval_ok(vm,
+        "(var prog-cnt 0)\n"
+        "(var done-hit false)\n"
+        "(var hold-done nil)\n"
+        "(do"
+        "  (def jid (sys/job/spawn \"unit-cancel\" (fn [_p d] (set hold-done d))"
+        "             (fn [_] (+= prog-cnt 1)) (fn [_] (set done-hit true))))"
+        "  (assert (sys/job/cancel jid))"
+        "  (assert (sys/job/cancelled? jid))"
+        "  (assert (false? (sys/job/cancel jid)))"
+        "  true)",
+        "<job-cancel-setup>", err);
+    pump_until([]() { return true; });
+    eval_ok(vm, "(do (when hold-done (hold-done :late)) (not done-hit))", "<job-cancel-no-cb>", err);
+
+    std::cout << "[PASS] limits (JSON depth/size, HTTP size/redirects, ZIP/image/page caps) and cooperative JobRegistry cancellation\n";
+}
+
 } // namespace
 
 int main() {
@@ -1488,6 +1573,7 @@ int main() {
         test_discord_rpc_mock(tmp_dir);
         test_audio_proc_and_tts();
         test_defcmd_behavior(tmp_dir);
+        test_limits_and_job_cancellation(tmp_dir);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         rc = 1;

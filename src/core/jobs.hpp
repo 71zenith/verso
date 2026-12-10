@@ -3,6 +3,9 @@
 #include "core/types.hpp"
 #include "janet/vm.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,11 +16,14 @@ enum class JobStatus {
     Running,
     Done,
     Error,
+    Cancelled,
 };
 
 struct JobEntry {
     double progress = 0.0;
     JobStatus status = JobStatus::Running;
+    std::shared_ptr<std::atomic<bool>> cancel_token;
+    std::chrono::steady_clock::time_point last_progress_at{};
     JanetRoot on_progress;
     JanetRoot on_done;
     JanetRoot task_fn;
@@ -31,6 +37,10 @@ public:
                      Janet on_progress = janet_wrap_nil(),
                      Janet on_done = janet_wrap_nil(),
                      Janet task_fn = janet_wrap_nil());
+
+    std::shared_ptr<std::atomic<bool>> cancel_token(JobId id) const;
+    bool cancel(JobId id);
+    bool is_cancelled(JobId id) const;
 
     void update_progress(JobId id, double progress);
     void complete(JobId id, Janet result);

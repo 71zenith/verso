@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/limits.hpp"
+
 #include <janet.h>
 
 #include <algorithm>
@@ -174,10 +176,17 @@ inline Janet safe_cfun(Fn &&fn) {
     char err_buf[512];
     err_buf[0] = '\0';
     bool failed = false;
+    bool is_limit_err = false;
+    std::string limit_kind;
     Janet result = janet_wrap_nil();
     {
         try {
             result = fn();
+        } catch (const lr::limits::LimitExceededError &e) {
+            failed = true;
+            is_limit_err = true;
+            limit_kind = e.kind;
+            std::snprintf(err_buf, sizeof(err_buf), "%s", e.what());
         } catch (const std::exception &e) {
             failed = true;
             std::snprintf(err_buf, sizeof(err_buf), "%s", e.what());
@@ -187,6 +196,15 @@ inline Janet safe_cfun(Fn &&fn) {
         }
     }
     if (failed) {
+        if (is_limit_err) {
+            JanetTable *t = janet_table(4);
+            janet_table_put(t, janet_ckeywordv("verso/error"), janet_wrap_true());
+            janet_table_put(t, janet_ckeywordv("category"), janet_ckeywordv("limit"));
+            janet_table_put(t, janet_ckeywordv("kind"),
+                            janet_ckeywordv(limit_kind.empty() ? "limit" : limit_kind.c_str()));
+            janet_table_put(t, janet_ckeywordv("message"), janet_cstringv(err_buf));
+            janet_panicv(janet_wrap_table(t));
+        }
         janet_panic(err_buf);
     }
     return result;
