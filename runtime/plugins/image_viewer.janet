@@ -9,6 +9,7 @@
 (import core/util :prefix "")
 (import ui/chrome :prefix "")
 (import workspace/open :prefix "")
+(import ui/links :prefix "")
 (import workspace/selection :prefix "")
 (import workspace/clipboard :prefix "")
 
@@ -135,8 +136,13 @@
           (when (selection/active? :gallery image-viewer/gallery-bid)
             (selection/move :gallery idx image-viewer/gallery-bid)))))
     (list/activation/set image-viewer/gallery-bid (fn [item]
-        (when (and (or (table? item) (struct? item)) (get item :index))
-          (put viewer-state :index (get item :index))) (commands/run "image/toggle")))
+        (let [idx (when (or (table? item) (struct? item)) (get item :index))
+              hit (when (number? idx) (links/at image-viewer/gallery-bid idx))
+              lid (or (when hit (hit :id))
+                      (when (or (table? item) (struct? item)) (get item :link-id)))]
+          (unless (and lid (links/activate image-viewer/gallery-bid lid))
+            (when (number? idx) (put viewer-state :index idx))
+            (commands/run "image/toggle")))))
     (mode/enable image-viewer/gallery-bid :gallery-mode)
     # Register the two-stage CARET handlers with the freshly created buffer so
     # 'v' (bound to selection/caret-toggle) can stage CARET on the first press.

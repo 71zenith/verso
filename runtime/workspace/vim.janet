@@ -21,6 +21,7 @@
 (import plugins/discord :prefix "")
 (import core/history :prefix "")
 (import workspace/open :prefix "")
+(import ui/links :prefix "")
 (import workspace/selection :prefix "")
 (import workspace/clipboard :prefix "")
 
@@ -924,6 +925,7 @@
 (bind-global "C-0" "doc/zoom-reset")
 (bind-global "C-c" "copy")
 (bind-global "F11" "ui/toggle-zen")
+(bind-global "RET" (fn [_ _] (links/activate-at-point)))
 # C-h is the help prefix (pane-focus-left moved exclusively to C-w h and SPC w h).
 (bind-global "C-h"
   @{"f" "describe/function"

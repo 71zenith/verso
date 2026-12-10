@@ -19,6 +19,7 @@
 (import ui/decorations :prefix "")
 (import core/features :prefix "")
 (import workspace/open :prefix "")
+(import ui/links :prefix "")
 (import core/config :prefix "")
 (import core/auto_mode :prefix "")
 (import workspace/clipboard :prefix "")
@@ -56,7 +57,7 @@
   [:verso/context :verso/hooks :verso/vars :verso/errors :verso/scope
    :verso/effect :verso/schema :verso/history :verso/prompt :verso/log
    :verso/commands :verso/advice :verso/modes :verso/keymaps :verso/input
-   :verso/overlay :verso/decorations :verso/features :verso/open :verso/config :verso/auto-mode
+   :verso/overlay :verso/decorations :verso/features :verso/open :verso/links :verso/config :verso/auto-mode
    :verso/clipboard :verso/selection :verso/repl :verso/storage :verso/session
    :verso/analytics :verso/dialogue :verso/completion :verso/footnote
    :verso/yomitan :verso/ocr :verso/magnifier :verso/calibre :verso/comix

@@ -20,10 +20,12 @@
 (import workspace/repl :prefix "")
 (import ui/components :prefix "")
 (import core/util :prefix "")
+(import ui/links :prefix "")
 
 (var help/buf-id nil)
 (var help/return-buf nil)
 (var help/lines @[])
+(var help/line-offsets @[])
 (var help/cursor-line 0)
 (def help/history @[])
 (var help/last-text "")
@@ -87,48 +89,6 @@
       (string/join out ""))
     (string "<span foreground=\"" text-col "\">" (util/pango-escape s) "</span>")))
 
-(defn help/render
-  "Write TEXT safely into the *Help* buffer without changing pane focus. Returns TEXT."
-  [text &opt title]
-  (def raw (string (or text "")))
-  (def ttl (string (or title "*Help*")))
-  (when (and (not (empty? help/last-text)) (not= raw help/last-text))
-    (array/push help/history @{:text help/last-text :title help/last-title})
-    (when (> (length help/history) 30)
-      (array/remove help/history 0)))
-  (set help/last-text raw)
-  (set help/last-title ttl)
-  (set help/lines (string/split "\n" raw))
-  (set help/cursor-line 0)
-  (def bid (ensure-help-buffer))
-  (when bid
-    (try (buf/state/title bid ttl) ([_ _] nil))
-    (unless (mode/active? bid :help-mode) (mode/enable bid :help-mode))
-    (def pal (theme/palette))
-    (text/content/set bid "")
-    (each ln help/lines
-      (text/content/markup-append bid (string (render-line-markup ln pal) "\n")))
-    (try (text/scroll/to bid :top) ([_ _] nil)))
-  raw)
-
-(defn help/open
-  "Open TEXT in the *Help* buffer and display it in the focused pane when a frame exists.
-   Safely escapes Pango markup and renders `[[target]]` cross-reference links. Returns TEXT."
-  [text &opt title]
-  (def rendered (help/render text title))
-  (when-let [bid help/buf-id
-             fid (try (frame/window/current) ([_ _] nil))
-             pid (try (frame/focus/pane fid) ([_ _] nil))]
-    (def cur (try (pane/buffer/get pid) ([_ _] nil)))
-    (when (and cur (not= cur bid))
-      (set help/return-buf cur))
-    (pane/buffer/set pid bid)
-    (hook/run :on-buf-switch bid))
-  rendered)
-
-(defn help/get-text "Return the last rendered *Help* text." [] help/last-text)
-
-# Forward declarations so link follower can invoke describe/* commands cleanly.
 (var describe-cmd-fn nil)
 (var describe-fn-fn nil)
 (var describe-var-fn nil)
@@ -140,30 +100,7 @@
 (var describe-component-fn nil)
 (var describe-errors-fn nil)
 
-(defn- extract-link-from-line [line]
-  (when (string? line)
-    (when-let [s (string/find "[[" line)
-               e (string/find "]]" line (+ s 2))]
-      (string/slice line (+ s 2) e))))
-
-(defn- find-link-at-or-after [start-line]
-  (def n (length help/lines))
-  (var found nil)
-  (var i (max 0 (min (- n 1) start-line)))
-  (while (and (< i n) (nil? found))
-    (set found (extract-link-from-line (help/lines i)))
-    (+= i 1))
-  (unless found
-    (set i 0)
-    (while (and (< i (min n start-line)) (nil? found))
-      (set found (extract-link-from-line (help/lines i)))
-      (+= i 1)))
-  found)
-
-(defn help/follow-link
-  "Follow explicit TARGET or the `[[target]]` cross-reference at/after the *Help* cursor line."
-  [&opt target]
-  (def tgt (or target (find-link-at-or-after help/cursor-line)))
+(defn- follow-help-target [tgt]
   (when (and (string? tgt) (not (empty? tgt)))
     (cond
       (string/has-prefix? "cmd:" tgt)
@@ -199,6 +136,133 @@
       (ui/component/get (normalize-kw tgt))
       (when describe-component-fn (describe-component-fn (normalize-kw tgt)))
       (when describe-fn-fn (describe-fn-fn tgt)))))
+
+(defn- register-help-links [bid]
+  (links/clear bid :help)
+  (def offsets @[])
+  (var byte-off 0)
+  (for i 0 (length help/lines)
+    (array/push offsets byte-off)
+    (def ln (string (or (help/lines i) "")))
+    (def n (length ln))
+    (var pos 0)
+    (while (< pos n)
+      (if-let [open-idx (string/find "[[" ln pos)
+               close-idx (string/find "]]" ln (+ open-idx 2))]
+        (do
+          (def tgt (string/slice ln (+ open-idx 2) close-idx))
+          (when (not (empty? tgt))
+            (links/register bid
+              @{:id (string "help:" i ":" open-idx)
+                :start (+ byte-off open-idx)
+                :end (+ byte-off close-idx 2)
+                :target @{:function (fn [_spec] (follow-help-target tgt))}
+                :help tgt
+                :owner :help
+                :priority 100}))
+          (set pos (+ close-idx 2)))
+        (set pos n)))
+    (+= byte-off (+ n 1)))
+  (set help/line-offsets offsets))
+
+(defn help/render
+  "Write TEXT safely into the *Help* buffer without changing pane focus. Returns TEXT."
+  [text &opt title]
+  (def raw (string (or text "")))
+  (def ttl (string (or title "*Help*")))
+  (when (and (not (empty? help/last-text)) (not= raw help/last-text))
+    (array/push help/history @{:text help/last-text :title help/last-title})
+    (when (> (length help/history) 30)
+      (array/remove help/history 0)))
+  (set help/last-text raw)
+  (set help/last-title ttl)
+  (set help/lines (string/split "\n" raw))
+  (set help/cursor-line 0)
+  (def bid (ensure-help-buffer))
+  (when bid
+    (try (buf/state/title bid ttl) ([_ _] nil))
+    (unless (mode/active? bid :help-mode) (mode/enable bid :help-mode))
+    (def pal (theme/palette))
+    (text/content/set bid "")
+    (each ln help/lines
+      (text/content/markup-append bid (string (render-line-markup ln pal) "\n")))
+    (register-help-links bid)
+    (try (text/scroll/to bid :top) ([_ _] nil)))
+  raw)
+
+(defn help/open
+  "Open TEXT in the *Help* buffer and display it in the focused pane when a frame exists.
+   Safely escapes Pango markup and renders `[[target]]` cross-reference links. Returns TEXT."
+  [text &opt title]
+  (def rendered (help/render text title))
+  (when-let [bid help/buf-id
+             fid (try (frame/window/current) ([_ _] nil))
+             pid (try (frame/focus/pane fid) ([_ _] nil))]
+    (def cur (try (pane/buffer/get pid) ([_ _] nil)))
+    (when (and cur (not= cur bid))
+      (set help/return-buf cur))
+    (pane/buffer/set pid bid)
+    (hook/run :on-buf-switch bid))
+  rendered)
+
+(defn help/get-text "Return the last rendered *Help* text." [] help/last-text)
+
+(defn- extract-link-from-line [line]
+  (when (string? line)
+    (when-let [s (string/find "[[" line)
+               e (string/find "]]" line (+ s 2))]
+      (string/slice line (+ s 2) e))))
+
+(defn- find-link-at-or-after [start-line]
+  (def n (length help/lines))
+  (var found nil)
+  (var i (max 0 (min (- n 1) start-line)))
+  (while (and (< i n) (nil? found))
+    (set found (extract-link-from-line (help/lines i)))
+    (+= i 1))
+  (unless found
+    (set i 0)
+    (while (and (< i (min n start-line)) (nil? found))
+      (set found (extract-link-from-line (help/lines i)))
+      (+= i 1)))
+  found)
+
+(defn- find-registered-link-at-or-after [bid line-idx]
+  (when (util/buf-alive? bid)
+    (def n (length help/lines))
+    (def clamped (if (> n 0) (max 0 (min (- n 1) line-idx)) 0))
+    (def line-start (or (get help/line-offsets clamped) 0))
+    (def line-len (if (< clamped n) (length (string (or (help/lines clamped) ""))) 0))
+    (def line-end (+ line-start line-len))
+    (or (links/at bid line-start)
+        (let [all (links/list bid)]
+          (var on-line nil)
+          (var after nil)
+          (var before nil)
+          (each s all
+            (def st (s :start))
+            (cond
+              (and (>= st line-start) (< st line-end))
+              (when (or (nil? on-line) (< st (on-line :start)))
+                (set on-line s))
+              (>= st line-start)
+              (when (or (nil? after) (< st (after :start)))
+                (set after s))
+              (< st line-start)
+              (when (or (nil? before) (< st (before :start)))
+                (set before s))))
+          (when-let [pick (or on-line after before)]
+            (links/at bid (pick :start)))))))
+
+(defn help/follow-link
+  "Follow explicit TARGET or the `[[target]]` cross-reference at/after the *Help* cursor line."
+  [&opt target]
+  (if (and (string? target) (not (empty? target)))
+    (follow-help-target target)
+    (if-let [spec (find-registered-link-at-or-after help/buf-id help/cursor-line)]
+      (links/activate help/buf-id (spec :id))
+      (when-let [tgt (find-link-at-or-after help/cursor-line)]
+        (follow-help-target tgt)))))
 
 (defn help/back
   "Return to the previous page in *Help* navigation history."

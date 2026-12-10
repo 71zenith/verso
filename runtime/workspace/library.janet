@@ -9,6 +9,7 @@
 (import ui/completion :prefix "")
 (import core/util :prefix "")
 (import workspace/open :prefix "")
+(import ui/links :prefix "")
 (import workspace/selection :prefix "")
 (import workspace/clipboard :prefix "")
 
@@ -81,6 +82,27 @@
     :thumb-path thumb
     :progress prog})
 
+(defn- library/sync-links []
+  (when (and library/buf-id (util/buf-alive? library/buf-id))
+    (links/clear library/buf-id :library)
+    (for i 0 (length library/items)
+      (def it (library/items i))
+      (when-let [p (get it :path)]
+        (let [lid (links/register library/buf-id
+                    @{:id (string "library:" i)
+                      :start i
+                      :end (+ i 1)
+                      :owner :library
+                      :priority 100
+                      :help (or (get it :title) p)
+                      :target @{:function (fn [_spec]
+                                            (completion/record-usage "library" p)
+                                            (let [fid (frame/window/current)
+                                                  pid (when fid (frame/focus/pane fid))]
+                                              (open/resolve p {:target-pid pid :kind :document})))}})]
+          (put it :row-index i)
+          (put it :link-id lid))))))
+
 (defn library/rebuild-items
   "Query SQLite library/session rows and merged Calibre catalog entries into `library/items`."
   []
@@ -136,6 +158,7 @@
                 (< (string/ascii-lower (or (a :title) ""))
                    (string/ascii-lower (or (b :title) ""))))))))
   (set library/items out)
+  (library/sync-links)
   (when library/buf-id (list/items/set library/buf-id library/items))
   out)
 
@@ -308,11 +331,20 @@
     (list/layout/set library/buf-id (library/layout-kind library/layout) {:cols 4 :thumb-h 190})
     (list/activation/set library/buf-id
       (fn [item]
-        (when (and (or (table? item) (struct? item)) (item :path))
-          (completion/record-usage "library" (item :path))
-          (let [fid (frame/window/current)
-                pid (when fid (frame/focus/pane fid))]
-            (open/resolve (item :path) {:target-pid pid :kind :document})))))
+        (let [row-idx (or (when (or (table? item) (struct? item)) (get item :row-index))
+                          (let [s (try (list/selection/current library/buf-id) ([_ _] nil))]
+                            (when (number? s) s)))
+              hit (when (number? row-idx) (links/at library/buf-id row-idx))
+              lid (or (when hit (hit :id))
+                      (when (or (table? item) (struct? item)) (get item :link-id)))]
+          (if (and lid (links/activate library/buf-id lid))
+            true
+            (when (and (or (table? item) (struct? item)) (item :path))
+              (completion/record-usage "library" (item :path))
+              (let [fid (frame/window/current)
+                    pid (when fid (frame/focus/pane fid))]
+                (open/resolve (item :path) {:target-pid pid :kind :document})))))))
+    (library/sync-links)
     (mode/enable library/buf-id :library-mode))
   # The `v` binding goes straight to the shared command, so this buffer's
   # domain policy must be registered before the first key press.

@@ -105,6 +105,37 @@
 
 (put log/list-spec :bid-fn (fn [] (log/buffer-id)))
 
+(defn- log/clear-links [bid]
+  (when-let [clear-fn (try (sys/binding/get "links/clear") ([_ _] nil))]
+    (clear-fn bid :log)))
+
+(defn- log/activate-link-at-point []
+  (when-let [bid (log/buffer-id)
+             at-fn (try (sys/binding/get "links/at") ([_ _] nil))
+             list-fn (try (sys/binding/get "links/list") ([_ _] nil))
+             act-fn (try (sys/binding/get "links/activate") ([_ _] nil))]
+    (let [n (length log/entries)]
+      (if (= n 0)
+        false
+        (let [idx (max 0 (min (- n 1) (log/current-index bid)))]
+          (var line-start 0)
+          (for i 0 idx
+            (+= line-start (length (or (get log/entries i) ""))))
+          (def line-end (+ line-start (length (or (get log/entries idx) ""))))
+          (def hit
+            (or (at-fn bid line-start)
+                (do
+                  (var cand nil)
+                  (each s (or (list-fn bid) @[])
+                    (def st (get s :start))
+                    (when (and (number? st) (>= st line-start) (< st line-end))
+                      (when (or (nil? cand) (< st (cand :start)))
+                        (set cand s))))
+                  (when cand (at-fn bid (cand :start))))))
+          (if hit
+            (act-fn bid (hit :id))
+            false))))))
+
 (defn log/append "Append a colorized, level-tagged, timestamped entry to *Logs*." [level msg]
   (def bid (log/buffer-id))
   (def pal (theme/palette))
@@ -132,6 +163,7 @@
       (def drop (- (length log/entries) log/max-entries))
       (array/remove log/entries 0 drop)
       (array/remove log/markup-entries 0 drop)
+      (log/clear-links bid)
       (text/content/set bid "")
       (each m log/markup-entries (text/content/markup-append bid m))
       (set trimmed? true))
@@ -155,6 +187,7 @@
     # L2: a VISUAL/CARET selection can outlive the entries it points at. Drop it
     # with the text so a later yank cannot index a stale line.
     (selection/clear :log bid)
+    (log/clear-links bid)
     (text/content/set bid "")
     (ensure-log-mode bid)))
 
@@ -289,6 +322,7 @@
              "C-g" (fn [_ _] (log/clear-search))
              "v" "selection/caret-toggle"
              "y" "log/point-copy"
+             "RET" (fn [_ _] (log/activate-link-at-point))
              "q" "log/close"}
    :priority 300
    :modeline "LOG"})
