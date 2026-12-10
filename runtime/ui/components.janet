@@ -849,7 +849,8 @@
       :source (get refs :source)}))
 
 (ui/component/register :panes
-  @{:preserve-node? true
+  @{:doc "Workspace pane layout root hosting the `:split` / `:native` node tree."
+    :preserve-node? true
     :build (fn [_props ctx]
              (ui/frame/node (ctx :frame) :workspace))}
   :builtin)
@@ -2284,16 +2285,30 @@
                       :css-class "lr-repl-entry"}
         _ (when (number? bid) (put entry-props :editor-buffer bid))
         _ (when inline? (put entry-props :placeholder prompt-str))
-        entry (ui/node/new :entry entry-props)]
+        entry (ui/node/new :entry entry-props)
+        st @{:root root
+             :scroll scroll
+             :text text-view
+             :entry entry
+             :prompt-bar nil
+             :prompt-lbl nil
+             :input-position input-pos
+             :prompt prompt-str
+             :wrap wrap-val
+             :buf bid
+             :pane pid
+             :frame fid}]
     (ui/node/append! scroll text-view)
     (ui/node/on text-view :press
       (fn [_ev]
-        (when (number? pid)
-          (pane/focus/id pid))))
+        (when-let [cur-pid (get st :pane)]
+          (when (> cur-pid 0)
+            (pane/focus/id cur-pid)))))
     (ui/node/on entry :focus-in
       (fn [_ev]
-        (when (and (number? fid) (number? pid))
-          (native/ui/pane/focus-from-entry fid pid))
+        (when-let [cur-pid (get st :pane)]
+          (when (and (number? fid) (> cur-pid 0))
+            (native/ui/pane/focus-from-entry fid cur-pid)))
         (input/mode :passthrough)))
     (ui/node/on entry :change
       (fn [ev]
@@ -2322,7 +2337,9 @@
                                  :text prompt-str
                                  :css-class "lr-repl-prompt-label"}))
       (ui/node/append! prompt-bar prompt-lbl)
-      (ui/node/append! prompt-bar entry))
+      (ui/node/append! prompt-bar entry)
+      (put st :prompt-bar prompt-bar)
+      (put st :prompt-lbl prompt-lbl))
     (if inline?
       (do
         (ui/node/append! root scroll)
@@ -2334,18 +2351,7 @@
         (do
           (ui/node/append! root scroll)
           (ui/node/append! root prompt-bar))))
-    (put repl-instances root @{:root root
-                               :scroll scroll
-                               :text text-view
-                               :entry entry
-                               :prompt-bar prompt-bar
-                               :prompt-lbl prompt-lbl
-                               :input-position input-pos
-                               :prompt prompt-str
-                               :wrap wrap-val
-                               :buf bid
-                               :pane pid
-                               :frame fid})
+    (put repl-instances root st)
     root))
 
 (ui/component/register :repl
@@ -2358,36 +2364,63 @@
   :builtin)
 
 (defn ui/pane/unmount-component
-  "Unmount and destroy any component mounted inside pane PID on frame FID."
-  [fid pid]
-  (when-let [m (get pane-mounted-components pid)]
-    (when (or (nil? fid) (= (get m :frame) fid))
-      (put pane-mounted-components pid nil)
-      (let [root (get m :root)]
-        (put repl-instances root nil)
-        (when (and (number? root) (ui/node/alive? root))
-          (ui/node/destroy! root)))
-      true)))
+  "Unmount and destroy any component mounted inside pane PID (or CONTAINER-NID) on frame FID."
+  [fid pid &opt container-nid]
+  (let [key-id (if (and (number? pid) (> pid 0))
+                 pid
+                 (when (number? container-nid) [:container container-nid]))]
+    (when-let [m (when key-id (get pane-mounted-components key-id))]
+      (when (or (nil? fid) (= (get m :frame) fid))
+        (put pane-mounted-components key-id nil)
+        (let [root (get m :root)]
+          (put repl-instances root nil)
+          (when (and (number? root) (ui/node/alive? root))
+            (ui/node/destroy! root)))
+        true))))
 
 (defn ui/pane/mount-component
-  "Mount registered component COMP-NAME into CONTAINER-NID for pane PID / buffer BUF-ID on frame FID."
+  "Mount registered component COMP-NAME into CONTAINER-NID for optional pane PID / buffer BUF-ID on frame FID."
   [fid pid buf-id comp-name container-nid &opt extra-props]
-  (when (and (number? fid) (number? pid) (number? container-nid) (ui/node/alive? container-nid))
-    (ui/pane/unmount-component fid pid)
+  (when (and (number? fid) (number? container-nid) (ui/node/alive? container-nid))
+    (ui/pane/unmount-component fid pid container-nid)
     (let [kw (keyword comp-name)
+          eff-pid (when (and (number? pid) (> pid 0)) pid)
+          key-id (or eff-pid [:container container-nid])
           clean-extra (merge @{} (or extra-props @{}))
-          props (merge @{:frame fid :pane pid :buf buf-id} clean-extra)
-          root (ui/component/instantiate kw props @{:frame fid :pane pid :buf buf-id :container container-nid})]
+          props (merge @{:frame fid :pane eff-pid :buf buf-id} clean-extra)
+          root (ui/component/instantiate kw props @{:frame fid :pane eff-pid :buf buf-id :container container-nid})]
       (when (and (number? root) (ui/node/alive? root))
         (ui/node/append! container-nid root)
-        (put pane-mounted-components pid @{:frame fid
-                                           :pane pid
-                                           :buf buf-id
-                                           :component kw
-                                           :container container-nid
-                                           :root root
-                                           :props clean-extra})
+        (put pane-mounted-components key-id @{:frame fid
+                                              :pane eff-pid
+                                              :buf buf-id
+                                              :component kw
+                                              :container container-nid
+                                              :root root
+                                              :props clean-extra})
         root))))
+
+(defn ui/pane/rebind-component-pane
+  "Rebind a mounted pane component in CONTAINER-NID from OLD-PID to NEW-PID without rebuilding."
+  [container-nid old-pid new-pid]
+  (let [old-key (if (and (number? old-pid) (> old-pid 0))
+                  old-pid
+                  (when (number? container-nid) [:container container-nid]))
+        new-eff (when (and (number? new-pid) (> new-pid 0)) new-pid)
+        new-key (or new-eff (when (number? container-nid) [:container container-nid]))]
+    (when-let [m (or (when old-key (get pane-mounted-components old-key))
+                     (when (number? container-nid)
+                       (find |(= (get $ :container) container-nid)
+                             (values pane-mounted-components))))]
+      (when (and old-key (not= old-key new-key))
+        (put pane-mounted-components old-key nil))
+      (put m :pane new-eff)
+      (when new-key
+        (put pane-mounted-components new-key m))
+      (when-let [root (get m :root)
+                 st (get repl-instances root)]
+        (put st :pane new-eff))
+      true)))
 
 (defn ui/pane/set-props!
   "Update extra props on the component mounted in pane PID and re-mount it cleanly."

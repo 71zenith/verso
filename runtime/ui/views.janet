@@ -72,13 +72,17 @@
 (defn ui/view/destroy!
   "Destroy retained view VIEW, detaching source subscriptions and underlying GTK widgets."
   [view]
-  (when-let [meta (get view-meta view)]
-    (unbind-view-callbacks! meta)
-    (unbind-view-source! meta)
-    (put view-meta view nil)
-    (when-let [owner (get meta :owner)]
-      (scope/unregister owner view)))
-  (ui/node/destroy! view))
+  (let [meta (get view-meta view)
+        is-bv? (= (when meta (get meta :kind)) :buffer-view)]
+    (when meta
+      (unbind-view-callbacks! meta)
+      (unbind-view-source! meta)
+      (put view-meta view nil)
+      (when-let [owner (get meta :owner)]
+        (scope/unregister owner view)))
+    (if (or is-bv? (native/ui/buffer-view/alive? view))
+      (native/ui/buffer-view/destroy! view)
+      (ui/node/destroy! view))))
 
 (defn- attach-view-source! [vid meta src]
   (unbind-view-source! meta)
@@ -90,11 +94,40 @@
                     (native/ui/view/refresh vid))))]
       (put meta :source-sub sub))))
 
+(def- buffer-view-presents [:document :canvas :text :repl :empty])
+
 (defn ui/view/new
-  "Create a virtualized view node (`:present :list | :grid`) from SPEC."
+  "Create a view (`:list`/`:grid` over `:source`, or `:document`/`:canvas`/`:text`/`:repl`/`:empty` over optional `:buf` and optional `:pane`) from SPEC."
   [spec]
   (unless (or (table? spec) (struct? spec))
     (error "ui/view/new: spec must be a table or struct"))
+  (let [has-buf? (has-key? spec :buf)
+        raw-present (when (get spec :present) (keyword (get spec :present)))
+        is-buf-view? (or has-buf?
+                         (and (nil? (get spec :source))
+                              raw-present
+                              (not (nil? (find |(= $ raw-present) buffer-view-presents)))))]
+    (when is-buf-view?
+      (let [fid (or (get spec :frame) (frame/window/current))
+            _ (when (nil? fid) (error "ui/view/new: no active frame"))
+            bid (or (get spec :buf) 0)
+            pid (or (get spec :pane) 0)
+            present (or raw-present
+                        (if (and (number? bid) (> bid 0))
+                          (keyword (or (buf/state/type bid) :text))
+                          :empty))
+            owner (or (get spec :owner) (if (scope/alive? fid) fid :global))
+            vid (native/ui/buffer-view/create fid bid pid)
+            meta @{:id vid
+                   :kind :buffer-view
+                   :present present
+                   :frame fid
+                   :owner owner
+                   :buf bid
+                   :pane pid}]
+        (put view-meta vid meta)
+        (scope/register owner :ui-view vid ui/view/destroy!)
+        (break vid))))
   (let [present (keyword (or (get spec :present) :list))
         _ (unless (or (= present :list) (= present :grid))
             (error (string "ui/view/new: unsupported :present kind :" present)))
@@ -244,7 +277,48 @@
 (defn ui/view/focus!
   "Focus VIEW."
   [view]
-  (ui/node/focus! view))
+  (if (native/ui/buffer-view/alive? view)
+    (when-let [nid (native/ui/buffer-view/node view)]
+      (ui/node/focus! nid))
+    (ui/node/focus! view)))
+
+(defn ui/view/alive?
+  "Return true when view VIEW (buffer-view or virtual-view) is alive."
+  [view]
+  (if (nil? view)
+    false
+    (or (native/ui/buffer-view/alive? view)
+        (ui/node/alive? view))))
+
+(defn ui/view/buffer
+  "Return the BufId bound to buffer-view VIEW, or nil."
+  [view]
+  (when (number? view)
+    (native/ui/buffer-view/buffer view)))
+
+(defn ui/view/pane
+  "Return the optional PaneId context of VIEW, or nil."
+  [view]
+  (when (number? view)
+    (or (native/ui/buffer-view/pane view)
+        (ui/node/get view :pane))))
+
+(defn ui/view/set-pane!
+  "Update the optional PaneId context of VIEW (nil or 0 detaches pane context)."
+  [view pid]
+  (when (number? view)
+    (if (native/ui/buffer-view/alive? view)
+      (native/ui/buffer-view/set-pane! view pid)
+      (when (ui/node/alive? view)
+        (ui/node/set! view @{:pane pid})))))
+
+(defn ui/view/node
+  "Return the host :native NodeId for VIEW, or VIEW itself if it is a VirtualView node."
+  [view]
+  (when (number? view)
+    (if (native/ui/buffer-view/alive? view)
+      (native/ui/buffer-view/node view)
+      (when (ui/node/alive? view) view))))
 
 (defn ui/view/stats
   "Return virtualized window statistics for VIEW."

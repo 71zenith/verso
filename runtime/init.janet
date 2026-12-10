@@ -46,6 +46,7 @@
 (import ui/sources :prefix "")
 (import ui/views :prefix "")
 (import ui/components :prefix "")
+(import ui/panes :prefix "")
 (import ui/help :prefix "")
 (import workspace/vim :prefix "")
 
@@ -60,7 +61,7 @@
    :verso/analytics :verso/dialogue :verso/completion :verso/footnote
    :verso/yomitan :verso/ocr :verso/magnifier :verso/calibre :verso/comix
    :verso/discord :verso/tts :verso/image-viewer :verso/welcome :verso/library
-   :verso/buffer :verso/ui :verso/ui-nodes :verso/ui-sources :verso/ui-views :verso/ui-components :verso/help :verso/vim]
+   :verso/buffer :verso/ui :verso/ui-nodes :verso/ui-sources :verso/ui-views :verso/ui-components :verso/ui-panes :verso/help :verso/vim]
   (feature/provide bkw :builtin))
 
 # Initialize the unified *Log* buffer and install policy error handlers.

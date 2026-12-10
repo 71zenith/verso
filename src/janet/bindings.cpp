@@ -44,16 +44,8 @@ namespace lr {
 
 namespace {
 
-PaneNode *active_pane_for_buffer(BufId bid) { auto &app = App::instance();
-    if (Frame *f = app.current_frame()) { if (PaneNode *p = f->panes().find_pane(f->focused_pane())) {
-            if (p->buf_id == bid) return p;
-        }
-    }
-    if (auto buf = app.get_buffer(bid)) { for (PaneId pid : buf->attached_panes) {
-            if (PaneNode *p = app.find_pane(pid)) return p;
-        }
-    }
-    return nullptr;
+BufferView *active_view_for_buffer(BufId bid) {
+    return BufferViewRegistry::instance().active_view_for_buffer(bid);
 }
 
 Janet toc_to_janet(const std::vector<TocNode> &nodes) {
@@ -131,7 +123,7 @@ extern "C" Janet cfun_frame_set_title(int32_t argc, Janet *argv) { janet_fixarit
 extern "C" Janet cfun_frame_panes(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     FrameId fid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
         Frame *f = App::instance().get_frame(fid); if (!f) return janet_wrap_array(janet_array(0));
-        std::vector<PaneId> pids; f->panes().collect_panes(pids);
+        std::vector<PaneId> pids; UiNodeRegistry::instance().collect_frame_panes(fid, pids);
         return jhelp::make_id_array(pids);
     });
 }
@@ -172,53 +164,12 @@ extern "C" Janet cfun_frame_chrome_state(int32_t argc, Janet *argv) { janet_fixa
 
 const char *buf_type_kw(BufType t);
 
-Janet serialize_pane_node(const PaneNode *n) { if (!n) return janet_wrap_nil();
-    if (n->is_leaf) { JanetTable *t = janet_table(8); janet_table_put(t, janet_ckeywordv("leaf"), janet_wrap_true());
-        janet_table_put(t, janet_ckeywordv("pane-id"), jhelp::make_id(n->pane_id));
-        if (auto buf = App::instance().get_buffer(n->buf_id)) {
-            janet_table_put(t, janet_ckeywordv("buf-type"), janet_ckeywordv(buf_type_kw(buf->type)));
-            janet_table_put(t, janet_ckeywordv("title"), jhelp::make_str(buf->title));
-            if (buf->type == BufType::Document && buf->doc && !buf->doc->needs_password()) {
-                janet_table_put(t, janet_ckeywordv("path"), jhelp::make_str(buf->canonical_path));
-                int cur_page = buf->default_page; double cur_zoom = buf->default_zoom;
-                double cur_y = 0.0; if (n->view_widget && LR_IS_DOC_VIEW(n->view_widget)) {
-                    cur_page = lr_doc_view_current_page(LR_DOC_VIEW(n->view_widget));
-                    cur_zoom = lr_doc_view_zoom(LR_DOC_VIEW(n->view_widget));
-                    cur_y = lr_doc_view_scroll_y(LR_DOC_VIEW(n->view_widget));
-                }
-                janet_table_put(t, janet_ckeywordv("page"), janet_wrap_number(cur_page));
-                janet_table_put(t, janet_ckeywordv("zoom"), janet_wrap_number(cur_zoom));
-                janet_table_put(t, janet_ckeywordv("y-offset"), janet_wrap_number(cur_y)); const char *rc = "none";
-                if (buf->doc_recolor == DocRecolorMode::Dark) rc = "dark";
-                else if (buf->doc_recolor == DocRecolorMode::Sepia) rc = "sepia";
-                janet_table_put(t, janet_ckeywordv("recolor"), jhelp::make_str(rc));
-            }
-        }
-        return janet_wrap_table(t);
-    }
-
-    JanetTable *t = janet_table(4); janet_table_put(t, janet_ckeywordv("leaf"), janet_wrap_false());
-    janet_table_put(t, janet_ckeywordv("orient"),
-                    jhelp::make_str(n->orientation == GTK_ORIENTATION_VERTICAL ? "horizontal" : "vertical"));
-    int pos = n->paned && GTK_IS_PANED(n->paned) ? gtk_paned_get_position(GTK_PANED(n->paned)) : 0;
-    janet_table_put(t, janet_ckeywordv("pos"), janet_wrap_number(pos));
-    janet_table_put(t, janet_ckeywordv("first"), serialize_pane_node(n->first.get()));
-    janet_table_put(t, janet_ckeywordv("second"), serialize_pane_node(n->second.get())); return janet_wrap_table(t);
-}
-
 extern "C" Janet cfun_frame_serialize(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     FrameId fid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
         Frame *f = App::instance().get_frame(fid); if (!f) return janet_wrap_nil();
-        int w = 1360, h = 860; if (GtkWindow *win = f->gtk_window()) {
-            w = gtk_widget_get_width(GTK_WIDGET(win)); h = gtk_widget_get_height(GTK_WIDGET(win)); if (w <= 0) w = 1360;
-            if (h <= 0) h = 860;
-        }
-        JanetTable *out = janet_table(5); janet_table_put(out, janet_ckeywordv("frame-id"), jhelp::make_id(fid));
-        janet_table_put(out, janet_ckeywordv("width"), janet_wrap_number(w));
-        janet_table_put(out, janet_ckeywordv("height"), janet_wrap_number(h));
-        janet_table_put(out, janet_ckeywordv("focused-pane"), jhelp::make_id(f->focused_pane()));
-        janet_table_put(out, janet_ckeywordv("tree"), serialize_pane_node(f->panes().root()));
-        return janet_wrap_table(out);
+        Janet out = janet_wrap_nil();
+        if (!call_vm_global("ui/panes/serialize", &out, jhelp::make_id(fid))) return janet_wrap_nil();
+        return out;
     });
 }
 
@@ -229,56 +180,80 @@ extern "C" Janet cfun_pane_split(int32_t argc, Janet *argv) { janet_arity(argc, 
     const char *dir = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
     BufId buf_id = (argc >= 3 && !janet_checktype(argv[2], JANET_NIL)) ? janet_getuinteger64(argv, 2) : 0;
     double ratio = (argc >= 4 && !janet_checktype(argv[3], JANET_NIL)) ? janet_getnumber(argv, 3) : 0.5;
-    return jhelp::safe_cfun([&]() -> Janet { bool horiz = std::string(dir ? dir : "") == "horizontal";
-        PaneId np = App::instance().split_pane(pid, horiz, buf_id, ratio);
-        return np ? jhelp::make_id(np) : janet_wrap_nil();
+    return jhelp::safe_cfun([&]() -> Janet {
+        Janet out = janet_wrap_nil();
+        if (!call_vm_global("ui/panes/split!", &out,
+                            jhelp::make_id(pid),
+                            janet_ckeywordv(dir ? dir : "horizontal"),
+                            buf_id != 0 ? jhelp::make_id(buf_id) : janet_wrap_nil(),
+                            janet_wrap_number(ratio))) {
+            return janet_wrap_nil();
+        }
+        return out;
     });
 }
 
 extern "C" Janet cfun_pane_close(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     PaneId pid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        return janet_wrap_boolean(App::instance().close_pane(pid) ? 1 : 0);
+        Janet out = janet_wrap_false();
+        if (!call_vm_global("ui/panes/close!", &out, jhelp::make_id(pid))) return janet_wrap_false();
+        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_pane_close_others(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     PaneId pid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        return janet_wrap_boolean(App::instance().close_other_panes(pid) ? 1 : 0);
+        Janet out = janet_wrap_false();
+        if (!call_vm_global("ui/panes/close-others!", &out, jhelp::make_id(pid))) return janet_wrap_false();
+        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_pane_balance(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
     FrameId fid = (argc >= 1 && !janet_checktype(argv[0], JANET_NIL)) ? janet_getuinteger64(argv, 0) : 0;
     return jhelp::safe_cfun([&]() -> Janet { FrameId target = fid != 0 ? fid : App::instance().current_frame_id();
-        App::instance().balance_panes(target); return janet_wrap_nil();
+        call_vm_global("ui/panes/balance!", nullptr, jhelp::make_id(target));
+        return janet_wrap_nil();
     });
 }
 
 extern "C" Janet cfun_pane_focus_dir(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     const char *dir = reinterpret_cast<const char *>(janet_getkeyword(argv, 0));
     return jhelp::safe_cfun([&]() -> Janet { FrameId fid = App::instance().current_frame_id();
-        return janet_wrap_boolean(App::instance().focus_pane_dir(fid, dir ? dir : "right") ? 1 : 0);
+        Janet out = janet_wrap_false();
+        if (!call_vm_global("ui/panes/focus-dir!", &out, jhelp::make_id(fid), janet_ckeywordv(dir ? dir : "right"))) {
+            return janet_wrap_false();
+        }
+        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_pane_swap_dir(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     const char *dir = reinterpret_cast<const char *>(janet_getkeyword(argv, 0));
     return jhelp::safe_cfun([&]() -> Janet { FrameId fid = App::instance().current_frame_id();
-        return janet_wrap_boolean(App::instance().swap_pane_dir(fid, dir ? dir : "right") ? 1 : 0);
+        Janet out = janet_wrap_false();
+        if (!call_vm_global("ui/panes/swap-dir!", &out, jhelp::make_id(fid), janet_ckeywordv(dir ? dir : "right"))) {
+            return janet_wrap_false();
+        }
+        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_pane_undo(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
     FrameId fid = (argc >= 1 && !janet_checktype(argv[0], JANET_NIL)) ? janet_getuinteger64(argv, 0) : 0;
     return jhelp::safe_cfun([&]() -> Janet { FrameId target = fid != 0 ? fid : App::instance().current_frame_id();
-        return janet_wrap_boolean(App::instance().undo_pane_layout(target) ? 1 : 0);
+        Janet out = janet_wrap_false();
+        if (!call_vm_global("ui/panes/undo!", &out, jhelp::make_id(target))) return janet_wrap_false();
+        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_pane_redo(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
     FrameId fid = (argc >= 1 && !janet_checktype(argv[0], JANET_NIL)) ? janet_getuinteger64(argv, 0) : 0;
     return jhelp::safe_cfun([&]() -> Janet { FrameId target = fid != 0 ? fid : App::instance().current_frame_id();
-        return janet_wrap_boolean(App::instance().redo_pane_layout(target) ? 1 : 0);
+        Janet out = janet_wrap_false();
+        if (!call_vm_global("ui/panes/redo!", &out, jhelp::make_id(target))) return janet_wrap_false();
+        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
     });
 }
 
@@ -288,19 +263,36 @@ extern "C" Janet cfun_pane_resize(int32_t argc, Janet *argv) { janet_arity(argc,
         : janet_getuinteger64(argv, 0); const char *dir = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
     int delta = (argc >= 3 && !janet_checktype(argv[2], JANET_NIL)) ? janet_getinteger(argv, 2) : 40;
     return jhelp::safe_cfun([&]() -> Janet {
-        return janet_wrap_boolean(App::instance().resize_pane_dir(pid, dir ? dir : "right", delta) ? 1 : 0);
+        Janet out = janet_wrap_false();
+        if (!call_vm_global("ui/panes/resize!", &out,
+                            pid != 0 ? jhelp::make_id(pid) : janet_wrap_nil(),
+                            janet_ckeywordv(dir ? dir : "right"),
+                            janet_wrap_integer(delta))) {
+            return janet_wrap_false();
+        }
+        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_pane_set_buf(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
     PaneId pid = janet_getuinteger64(argv, 0); BufId bid = janet_getuinteger64(argv, 1);
-    return jhelp::safe_cfun([&]() -> Janet { return janet_wrap_boolean(App::instance().set_pane_buf(pid, bid) ? 1 : 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        if (!UiNodeRegistry::instance().find_by_pane(pid) || !App::instance().get_buffer(bid)) {
+            return janet_wrap_false();
+        }
+        Janet out = janet_wrap_false();
+        if (!call_vm_global("ui/panes/set-buffer!", &out,
+                            jhelp::make_id(pid), jhelp::make_id(bid), janet_wrap_true())) {
+            return janet_wrap_false();
+        }
+        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
     });
 }
 
 extern "C" Janet cfun_pane_get_buf(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     PaneId pid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        PaneNode *pn = App::instance().find_pane(pid); return pn ? jhelp::make_id(pn->buf_id) : janet_wrap_nil();
+        const BufferView *bv = BufferViewRegistry::instance().find_for_pane(pid);
+        return (bv && bv->buf_id != 0) ? jhelp::make_id(bv->buf_id) : janet_wrap_nil();
     });
 }
 
@@ -379,8 +371,8 @@ extern "C" Janet cfun_buf_type(int32_t argc, Janet *argv) { janet_fixarity(argc,
 
 extern "C" Janet cfun_buf_current(int32_t argc, Janet *argv) { janet_fixarity(argc, 0);
     return jhelp::safe_cfun([]() -> Janet { Frame *f = App::instance().current_frame(); if (!f) return janet_wrap_nil();
-        PaneNode *pn = App::instance().find_pane(f->focused_pane());
-        return pn ? jhelp::make_id(pn->buf_id) : janet_wrap_nil();
+        const BufferView *bv = BufferViewRegistry::instance().find_for_pane(f->focused_pane());
+        return (bv && bv->buf_id != 0) ? jhelp::make_id(bv->buf_id) : janet_wrap_nil();
     });
 }
 
@@ -420,20 +412,17 @@ extern "C" Janet cfun_text_set_content(int32_t argc, Janet *argv) { janet_fixari
 namespace {
 
 bool find_text_pane(BufId bid, GtkScrolledWindow **out_sw, GtkTextView **out_tv) {
-    auto inspect_pane = [&](PaneNode *pn) -> bool {
-        if (!pn || !pn->view_widget || !GTK_IS_SCROLLED_WINDOW(pn->view_widget)) return false;
-        GtkWidget *child = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(pn->view_widget));
+    auto inspect_view = [&](const BufferView *bv) -> bool {
+        if (!bv || !bv->widget || !GTK_IS_SCROLLED_WINDOW(bv->widget)) return false;
+        GtkWidget *child = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(bv->widget));
         if (!child || !GTK_IS_TEXT_VIEW(child)) return false;
-        if (out_sw) *out_sw = GTK_SCROLLED_WINDOW(pn->view_widget);
+        if (out_sw) *out_sw = GTK_SCROLLED_WINDOW(bv->widget);
         if (out_tv) *out_tv = GTK_TEXT_VIEW(child);
         return true;
     };
-    if (PaneNode *pn = active_pane_for_buffer(bid); inspect_pane(pn)) { return true;
-    }
-    if (auto buf = App::instance().get_buffer(bid)) { for (PaneId pid : buf->attached_panes) {
-            if (inspect_pane(App::instance().find_pane(pid))) { return true;
-            }
-        }
+    if (inspect_view(active_view_for_buffer(bid))) return true;
+    for (BufferView *bv : BufferViewRegistry::instance().views_for_buffer(bid)) {
+        if (inspect_view(bv)) return true;
     }
     return false;
 }
@@ -455,10 +444,10 @@ void clear_text_search_tags(GtkTextBuffer *tb) { GtkTextTagTable *tt = gtk_text_
 }
 
 void text_append_impl(const std::shared_ptr<BufferModel> &buf, const char *data, size_t len, bool is_markup) {
-    std::vector<GtkTextView *> pinned_views; for (PaneId pid : buf->attached_panes) {
-        PaneNode *pn = App::instance().find_pane(pid);
-        if (!pn || !pn->view_widget || !GTK_IS_SCROLLED_WINDOW(pn->view_widget)) continue;
-        GtkScrolledWindow *sw = GTK_SCROLLED_WINDOW(pn->view_widget);
+    std::vector<GtkTextView *> pinned_views;
+    for (BufferView *bv : BufferViewRegistry::instance().views_for_buffer(buf->id)) {
+        if (!bv || !bv->widget || !GTK_IS_SCROLLED_WINDOW(bv->widget)) continue;
+        GtkScrolledWindow *sw = GTK_SCROLLED_WINDOW(bv->widget);
         GtkWidget *child = gtk_scrolled_window_get_child(sw); if (!child || !GTK_IS_TEXT_VIEW(child)) continue;
         GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(sw); bool at_bottom = true;
         if (vadj) { double upper = gtk_adjustment_get_upper(vadj);
@@ -635,11 +624,11 @@ extern "C" Janet cfun_doc_info(int32_t argc, Janet *argv) { janet_fixarity(argc,
 
         int cur_page = buf->default_page; double cur_zoom = buf->default_zoom;
         double cur_y = 0.0; int vw = 1000, vh = 760;
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-            cur_page = lr_doc_view_current_page(LR_DOC_VIEW(pn->view_widget));
-            cur_zoom = lr_doc_view_zoom(LR_DOC_VIEW(pn->view_widget));
-            cur_y = lr_doc_view_scroll_y(LR_DOC_VIEW(pn->view_widget));
-            lr_doc_view_viewport_size(LR_DOC_VIEW(pn->view_widget), &vw, &vh);
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+            cur_page = lr_doc_view_current_page(LR_DOC_VIEW(bv->widget));
+            cur_zoom = lr_doc_view_zoom(LR_DOC_VIEW(bv->widget));
+            cur_y = lr_doc_view_scroll_y(LR_DOC_VIEW(bv->widget));
+            lr_doc_view_viewport_size(LR_DOC_VIEW(bv->widget), &vw, &vh);
         }
 
         const char *recolor_kw = "none"; if (buf->doc_recolor == DocRecolorMode::Dark) recolor_kw = "dark";
@@ -670,8 +659,8 @@ extern "C" Janet cfun_doc_page_size(int32_t argc, Janet *argv) { janet_arity(arg
     BufId bid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid); if (!buf || !buf->doc) return janet_wrap_nil();
         int page = buf->default_page;
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-            page = lr_doc_view_current_page(LR_DOC_VIEW(pn->view_widget));
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+            page = lr_doc_view_current_page(LR_DOC_VIEW(bv->widget));
         }
         if (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) { page = janet_getinteger(argv, 1);
         }
@@ -686,8 +675,8 @@ extern "C" Janet cfun_doc_goto(int32_t argc, Janet *argv) { janet_arity(argc, 2,
     double y_off = argc >= 3 ? janet_getnumber(argv, 2) : 0.0; return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid); if (!buf || !buf->doc) return janet_wrap_nil();
         buf->default_page = std::clamp(page, 1, std::max(1, buf->doc->page_count()));
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-            lr_doc_view_goto(LR_DOC_VIEW(pn->view_widget), page, y_off);
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+            lr_doc_view_goto(LR_DOC_VIEW(bv->widget), page, y_off);
         }
         return janet_wrap_nil();
     });
@@ -698,8 +687,8 @@ extern "C" Janet cfun_doc_scroll(int32_t argc, Janet *argv) { janet_arity(argc, 
     double dy = janet_getnumber(argv, 2); Janet opts = argc >= 4 ? argv[3] : janet_wrap_nil();
     return jhelp::safe_cfun([&]() -> Janet {
         bool smooth = jhelp::opt_bool_field(opts, "smooth").value_or(App::instance().smooth_scroll());
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-            lr_doc_view_scroll(LR_DOC_VIEW(pn->view_widget), dx, dy, smooth);
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+            lr_doc_view_scroll(LR_DOC_VIEW(bv->widget), dx, dy, smooth);
         }
         return janet_wrap_nil();
     });
@@ -713,8 +702,8 @@ extern "C" Janet cfun_doc_set_zoom(int32_t argc, Janet *argv) { janet_fixarity(a
         }
         double prev_zoom = buf->default_zoom;
         buf->default_zoom = std::clamp(factor, App::instance().zoom_min(), App::instance().zoom_max());
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-            lr_doc_view_set_zoom(LR_DOC_VIEW(pn->view_widget), buf->default_zoom);
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+            lr_doc_view_set_zoom(LR_DOC_VIEW(bv->widget), buf->default_zoom);
         } else if (std::abs(buf->default_zoom - prev_zoom) > 1e-6) {
             App::instance().fire_hook("on-zoom", jhelp::make_id(bid), buf->default_zoom);
         }
@@ -731,8 +720,8 @@ extern "C" Janet cfun_doc_fit(int32_t argc, Janet *argv) { janet_fixarity(argc, 
         else if (m == "fit-height") fm = FitMode::FitHeight;
         else if (m == "best-fit") fm = FitMode::BestFit;
         else if (m == "fit-content") fm = FitMode::FitContent;
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-            lr_doc_view_fit(LR_DOC_VIEW(pn->view_widget), fm);
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+            lr_doc_view_fit(LR_DOC_VIEW(bv->widget), fm);
         }
         return janet_wrap_nil();
     });
@@ -995,10 +984,9 @@ extern "C" Janet cfun_doc_reload(int32_t argc, Janet *argv) { janet_arity(argc, 
                 if (auto b = App::instance().get_buffer(bid)) {
                     resolved_path = b->canonical_path;
                     if (ok) {
-                        for (PaneId pid : b->attached_panes) {
-                            if (PaneNode *pn = App::instance().find_pane(pid);
-                                pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-                                lr_doc_view_on_reloaded(LR_DOC_VIEW(pn->view_widget));
+                        for (BufferView *bv : BufferViewRegistry::instance().views_for_buffer(bid)) {
+                            if (bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+                                lr_doc_view_on_reloaded(LR_DOC_VIEW(bv->widget));
                             }
                         }
                     }
@@ -1023,9 +1011,9 @@ extern "C" Janet cfun_doc_reload(int32_t argc, Janet *argv) { janet_arity(argc, 
             App::instance().fire_hook("on-doc-load-error", jhelp::make_id(bid), buf->canonical_path, err);
             throw std::runtime_error("doc/lifecycle/reload: " + err);
         }
-        for (PaneId pid : buf->attached_panes) {
-            if (PaneNode *pn = App::instance().find_pane(pid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-                lr_doc_view_on_reloaded(LR_DOC_VIEW(pn->view_widget));
+        for (BufferView *bv : BufferViewRegistry::instance().views_for_buffer(bid)) {
+            if (bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+                lr_doc_view_on_reloaded(LR_DOC_VIEW(bv->widget));
             }
         }
         App::instance().redraw_buffer_panes(bid);
@@ -1038,9 +1026,9 @@ extern "C" Janet cfun_doc_set_magnifier(int32_t argc, Janet *argv) { janet_fixar
     BufId bid = janet_getuinteger64(argv, 0); bool active = janet_truthy(argv[1]);
     return jhelp::safe_cfun([&]() -> Janet { auto buf = App::instance().get_buffer(bid);
         if (!buf) return janet_wrap_false();
-        for (PaneId pid : buf->attached_panes) {
-            if (PaneNode *pn = App::instance().find_pane(pid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-                lr_doc_view_set_magnifier(LR_DOC_VIEW(pn->view_widget), active);
+        for (BufferView *bv : BufferViewRegistry::instance().views_for_buffer(bid)) {
+            if (bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+                lr_doc_view_set_magnifier(LR_DOC_VIEW(bv->widget), active);
             }
         }
         App::instance().redraw_buffer_panes(bid); return janet_wrap_boolean(active ? 1 : 0);
@@ -1049,8 +1037,8 @@ extern "C" Janet cfun_doc_set_magnifier(int32_t argc, Janet *argv) { janet_fixar
 
 extern "C" Janet cfun_doc_magnifier_active(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     BufId bid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-            return janet_wrap_boolean(lr_doc_view_magnifier_active(LR_DOC_VIEW(pn->view_widget)) ? 1 : 0);
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+            return janet_wrap_boolean(lr_doc_view_magnifier_active(LR_DOC_VIEW(bv->widget)) ? 1 : 0);
         }
         return janet_wrap_false();
     });
@@ -1117,8 +1105,8 @@ extern "C" Janet cfun_doc_ocr_opts_set(int32_t argc, Janet *argv) { janet_fixari
 
 extern "C" Janet cfun_doc_select_region(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
     BufId bid = janet_getuinteger64(argv, 0); Janet cb = argv[1]; return jhelp::safe_cfun([&]() -> Janet {
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-            lr_doc_view_start_region_select(LR_DOC_VIEW(pn->view_widget), cb); return janet_wrap_true();
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+            lr_doc_view_start_region_select(LR_DOC_VIEW(bv->widget), cb); return janet_wrap_true();
         }
         return janet_wrap_false();
     });
@@ -1127,10 +1115,11 @@ extern "C" Janet cfun_doc_select_region(int32_t argc, Janet *argv) { janet_fixar
 extern "C" Janet cfun_doc_cancel_region_select(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     BufId bid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid); if (!buf) return janet_wrap_false();
-        bool any = false; for (PaneId pid : buf->attached_panes) {
-            if (PaneNode *pn = App::instance().find_pane(pid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-                if (lr_doc_view_region_select_active(LR_DOC_VIEW(pn->view_widget))) any = true;
-                lr_doc_view_cancel_region_select(LR_DOC_VIEW(pn->view_widget));
+        bool any = false;
+        for (BufferView *bv : BufferViewRegistry::instance().views_for_buffer(bid)) {
+            if (bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+                if (lr_doc_view_region_select_active(LR_DOC_VIEW(bv->widget))) any = true;
+                lr_doc_view_cancel_region_select(LR_DOC_VIEW(bv->widget));
             }
         }
         return janet_wrap_boolean(any ? 1 : 0);
@@ -1163,9 +1152,9 @@ extern "C" Janet cfun_canvas_pointer(int32_t argc, Janet *argv) { janet_arity(ar
     FrameId fid = (argc >= 1 && !janet_checktype(argv[0], JANET_NIL))
         ? static_cast<FrameId>(janet_getuinteger64(argv, 0)) : 0; return jhelp::safe_cfun([&]() -> Janet {
         Frame *f = fid ? App::instance().get_frame(fid) : App::instance().current_frame();
-        LispReadCanvasView *view = nullptr; if (f) { if (PaneNode *pn = App::instance().find_pane(f->focused_pane())) {
-                if (pn->view_widget && LR_IS_CANVAS_VIEW(pn->view_widget)) { view = LR_CANVAS_VIEW(pn->view_widget);
-                }
+        LispReadCanvasView *view = nullptr; if (f) {
+            if (BufferView *bv = BufferViewRegistry::instance().find_for_pane(f->focused_pane())) {
+                if (bv->widget && LR_IS_CANVAS_VIEW(bv->widget)) { view = LR_CANVAS_VIEW(bv->widget); }
             }
         }
         CanvasPointerState state = view ? lr_canvas_view_pointer(view) : CanvasPointerState{};
@@ -1248,8 +1237,8 @@ extern "C" Janet cfun_list_on_select(int32_t argc, Janet *argv) { janet_fixarity
 extern "C" Janet cfun_list_move_selection_2d(int32_t argc, Janet *argv) { janet_fixarity(argc, 3);
     BufId bid = janet_getuinteger64(argv, 0); int dx = janet_getinteger(argv, 1);
     int dy = janet_getinteger(argv, 2); return jhelp::safe_cfun([&]() -> Janet {
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_LIST_VIEW(pn->view_widget)) {
-            lr_list_view_move_selection_2d(LR_LIST_VIEW(pn->view_widget), dx, dy);
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_LIST_VIEW(bv->widget)) {
+            lr_list_view_move_selection_2d(LR_LIST_VIEW(bv->widget), dx, dy);
         }
         return janet_wrap_nil();
     });
@@ -1257,8 +1246,8 @@ extern "C" Janet cfun_list_move_selection_2d(int32_t argc, Janet *argv) { janet_
 
 extern "C" Janet cfun_list_activate_selected(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     BufId bid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_LIST_VIEW(pn->view_widget)) {
-            lr_list_view_activate_selected(LR_LIST_VIEW(pn->view_widget));
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_LIST_VIEW(bv->widget)) {
+            lr_list_view_activate_selected(LR_LIST_VIEW(bv->widget));
         }
         return janet_wrap_nil();
     });
@@ -1267,8 +1256,8 @@ extern "C" Janet cfun_list_activate_selected(int32_t argc, Janet *argv) { janet_
 extern "C" Janet cfun_list_select_index(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
     BufId bid = janet_getuinteger64(argv, 0); int idx = janet_getinteger(argv, 1);
     return jhelp::safe_cfun([&]() -> Janet {
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_LIST_VIEW(pn->view_widget)) {
-            lr_list_view_select_index(LR_LIST_VIEW(pn->view_widget), idx);
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_LIST_VIEW(bv->widget)) {
+            lr_list_view_select_index(LR_LIST_VIEW(bv->widget), idx);
         }
         return janet_wrap_nil();
     });
@@ -1278,13 +1267,14 @@ extern "C" Janet cfun_list_select_index(int32_t argc, Janet *argv) { janet_fixar
 // Synchronous read of the focused GtkListView/GridView/FlowBox selection.
 extern "C" Janet cfun_list_selection_current(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
     BufId bid = (argc >= 1 && !janet_checktype(argv[0], JANET_NIL)) ? static_cast<BufId>(janet_getuinteger64(argv, 0))
-        : 0; return jhelp::safe_cfun([&]() -> Janet { PaneNode *pn = nullptr; if (bid) {
-            pn = active_pane_for_buffer(bid);
-        } else if (Frame *f = App::instance().current_frame()) { pn = App::instance().find_pane(f->focused_pane());
+        : 0; return jhelp::safe_cfun([&]() -> Janet { BufferView *bv = nullptr; if (bid) {
+            bv = active_view_for_buffer(bid);
+        } else if (Frame *f = App::instance().current_frame()) {
+            bv = BufferViewRegistry::instance().find_for_pane(f->focused_pane());
         }
-        if (!pn || !pn->view_widget || !LR_IS_LIST_VIEW(pn->view_widget)) { return janet_wrap_nil();
+        if (!bv || !bv->widget || !LR_IS_LIST_VIEW(bv->widget)) { return janet_wrap_nil();
         }
-        int idx = lr_list_view_current_selection(LR_LIST_VIEW(pn->view_widget));
+        int idx = lr_list_view_current_selection(LR_LIST_VIEW(bv->widget));
         return idx < 0 ? janet_wrap_nil() : janet_wrap_number(idx);
     });
 }
@@ -1292,8 +1282,8 @@ extern "C" Janet cfun_list_selection_current(int32_t argc, Janet *argv) { janet_
 extern "C" Janet cfun_list_scroll_page(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
     BufId bid = janet_getuinteger64(argv, 0); double pages = janet_getnumber(argv, 1);
     return jhelp::safe_cfun([&]() -> Janet {
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_LIST_VIEW(pn->view_widget)) {
-            lr_list_view_scroll_page(LR_LIST_VIEW(pn->view_widget), pages);
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_LIST_VIEW(bv->widget)) {
+            lr_list_view_scroll_page(LR_LIST_VIEW(bv->widget), pages);
         }
         return janet_wrap_nil();
     });
@@ -1302,8 +1292,8 @@ extern "C" Janet cfun_list_scroll_page(int32_t argc, Janet *argv) { janet_fixari
 extern "C" Janet cfun_list_jump_section(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
     BufId bid = janet_getuinteger64(argv, 0); int delta = janet_getinteger(argv, 1);
     return jhelp::safe_cfun([&]() -> Janet {
-        if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_LIST_VIEW(pn->view_widget)) {
-            lr_list_view_jump_section(LR_LIST_VIEW(pn->view_widget), delta);
+        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_LIST_VIEW(bv->widget)) {
+            lr_list_view_jump_section(LR_LIST_VIEW(bv->widget), delta);
         }
         return janet_wrap_nil();
     });
@@ -1949,11 +1939,11 @@ extern "C" Janet cfun_ui_popover_show(int32_t argc, Janet *argv) { janet_fixarit
             int page = (int)jhelp::bounded_number(jhelp::opt_number_field(opts, "page").value_or(0.0), 0, 1000000, 0);
             if (auto buf = App::instance().get_buffer(bid); page <= 0 && buf) { page = buf->default_page;
             }
-            if (PaneNode *pn = active_pane_for_buffer(bid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
+            if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
                 graphene_rect_t wr{};
-                if (lr_doc_view_page_rect_to_widget(LR_DOC_VIEW(pn->view_widget), std::max(1, page), doc_r, &wr)) {
+                if (lr_doc_view_page_rect_to_widget(LR_DOC_VIEW(bv->widget), std::max(1, page), doc_r, &wr)) {
                     graphene_rect_t mapped{};
-                    if (gtk_widget_compute_bounds(pn->view_widget, GTK_WIDGET(f->root_overlay()), &mapped)) {
+                    if (gtk_widget_compute_bounds(bv->widget, GTK_WIDGET(f->root_overlay()), &mapped)) {
                         ax = mapped.origin.x + wr.origin.x; ay = mapped.origin.y + wr.origin.y;
                         aw = wr.size.width; ah = wr.size.height;
                     }
@@ -2255,7 +2245,7 @@ extern "C" Janet cfun_test_events_drain(int32_t argc, Janet *argv) {
 extern "C" Janet cfun_doc_screen_point(int32_t argc, Janet *argv) { janet_fixarity(argc, 3);
     BufId bid = janet_getuinteger64(argv, 0); int page = janet_getinteger(argv, 1);
     Janet bbox_val = argv[2]; return jhelp::safe_cfun([&]() -> Janet {
-        PaneNode *pn = active_pane_for_buffer(bid); if (!pn || !pn->view_widget || !LR_IS_DOC_VIEW(pn->view_widget)) {
+        BufferView *bv = active_view_for_buffer(bid); if (!bv || !bv->widget || !LR_IS_DOC_VIEW(bv->widget)) {
             return janet_wrap_nil();
         }
         RectF box{}; const Janet *coords = nullptr;
@@ -2271,7 +2261,7 @@ extern "C" Janet cfun_doc_screen_point(int32_t argc, Janet *argv) { janet_fixari
             box.y1 = static_cast<float>(jhelp::opt_number_field(bbox_val, "y1").value_or(0.0));
         } else { return janet_wrap_nil();
         }
-        graphene_rect_t out{}; if (!lr_doc_view_page_rect_to_widget(LR_DOC_VIEW(pn->view_widget), page, box, &out)) {
+        graphene_rect_t out{}; if (!lr_doc_view_page_rect_to_widget(LR_DOC_VIEW(bv->widget), page, box, &out)) {
             return janet_wrap_nil();
         }
         JanetTable *t = janet_table(4);
@@ -2285,10 +2275,10 @@ extern "C" Janet cfun_doc_screen_point(int32_t argc, Janet *argv) { janet_fixari
 
 extern "C" Janet cfun_doc_visible_pages(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     BufId bid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        PaneNode *pn = active_pane_for_buffer(bid); if (!pn || !pn->view_widget || !LR_IS_DOC_VIEW(pn->view_widget)) {
+        BufferView *bv = active_view_for_buffer(bid); if (!bv || !bv->widget || !LR_IS_DOC_VIEW(bv->widget)) {
             return janet_wrap_array(janet_array(0));
         }
-        auto pages = lr_doc_view_visible_pages(LR_DOC_VIEW(pn->view_widget));
+        auto pages = lr_doc_view_visible_pages(LR_DOC_VIEW(bv->widget));
         JanetArray *arr = janet_array(static_cast<int32_t>(pages.size())); for (int p : pages) {
             janet_array_push(arr, janet_wrap_number(static_cast<double>(p)));
         }
@@ -2298,11 +2288,11 @@ extern "C" Janet cfun_doc_visible_pages(int32_t argc, Janet *argv) { janet_fixar
 
 extern "C" Janet cfun_doc_caret_anchor(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     BufId bid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        PaneNode *pn = active_pane_for_buffer(bid); if (!pn || !pn->view_widget || !LR_IS_DOC_VIEW(pn->view_widget)) {
+        BufferView *bv = active_view_for_buffer(bid); if (!bv || !bv->widget || !LR_IS_DOC_VIEW(bv->widget)) {
             return janet_wrap_nil();
         }
         int page = 1; int char_idx = 0;
-        if (!lr_doc_view_caret_anchor(LR_DOC_VIEW(pn->view_widget), &page, &char_idx)) { return janet_wrap_nil();
+        if (!lr_doc_view_caret_anchor(LR_DOC_VIEW(bv->widget), &page, &char_idx)) { return janet_wrap_nil();
         }
         JanetTable *t = janet_table(2);
         janet_table_put(t, janet_ckeywordv("page"), janet_wrap_number(static_cast<double>(page)));
@@ -2424,9 +2414,10 @@ extern "C" Janet cfun_sim_pointer(int32_t argc, Janet *argv) { janet_fixarity(ar
     BufId bid = janet_getuinteger64(argv, 0); double x = janet_getnumber(argv, 1);
     double y = janet_getnumber(argv, 2); return jhelp::safe_cfun([&]() -> Janet {
         auto buf = App::instance().get_buffer(bid); if (!buf) return janet_wrap_false();
-        bool hit = false; for (PaneId pid : buf->attached_panes) {
-            if (PaneNode *pn = App::instance().find_pane(pid); pn && pn->view_widget && LR_IS_DOC_VIEW(pn->view_widget)) {
-                lr_doc_view_set_pointer(LR_DOC_VIEW(pn->view_widget), x, y); hit = true;
+        bool hit = false;
+        for (BufferView *bv : BufferViewRegistry::instance().views_for_buffer(bid)) {
+            if (bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+                lr_doc_view_set_pointer(LR_DOC_VIEW(bv->widget), x, y); hit = true;
             }
         }
         return janet_wrap_boolean(hit ? 1 : 0);
@@ -2838,12 +2829,20 @@ extern "C" Janet cfun_repl_set_height(int32_t argc, Janet *argv) { janet_arity(a
         px = std::max(80, px);
         std::vector<FrameId> fids = only ? std::vector<FrameId>{only->id()} : App::instance().frame_ids();
         bool any = false; for (FrameId fid : fids) { Frame *f = App::instance().get_frame(fid); if (!f) continue;
-            std::vector<PaneId> pids; f->panes().collect_panes(pids);
-            for (PaneId pid : pids) { PaneNode *pn = App::instance().find_pane(pid); if (!pn || !pn->is_leaf) continue;
-                auto buf = App::instance().get_buffer(pn->buf_id); if (!buf || buf->type != BufType::Repl) continue;
-                GtkWidget *w = pn->root_widget(); if (!w) continue;
+            std::vector<PaneId> pids; UiNodeRegistry::instance().collect_frame_panes(fid, pids);
+            for (PaneId pid : pids) {
+                UiNode *pn = UiNodeRegistry::instance().find_by_pane(pid);
+                BufferView *bv = pn ? BufferViewRegistry::instance().get(pn->view_id) : nullptr;
+                if (!pn || !bv) continue;
+                auto buf = App::instance().get_buffer(bv->buf_id); if (!buf || buf->type != BufType::Repl) continue;
+                GtkWidget *w = pn->widget; if (!w) continue;
                 int delta = px - gtk_widget_get_height(w); if (std::abs(delta) < 8) continue;
-                if (App::instance().resize_pane_dir(pid, delta > 0 ? "taller" : "shorter", std::abs(delta))) {
+                Janet out = janet_wrap_false();
+                if (call_vm_global("ui/panes/resize!", &out,
+                                   jhelp::make_id(pid),
+                                   janet_ckeywordv(delta > 0 ? "taller" : "shorter"),
+                                   janet_wrap_integer(std::abs(delta))) &&
+                    janet_truthy(out)) {
                     any = true;
                 }
             }

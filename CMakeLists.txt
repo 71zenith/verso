@@ -78,7 +78,6 @@ add_library(verso_core STATIC
   src/ui/buffer.cpp
   src/ui/buffer_view.cpp
   src/ui/editor.cpp
-  src/ui/pane.cpp
   src/ui/node.cpp
   src/ui/virtual_view.cpp
   src/ui/frame.cpp
@@ -259,7 +258,7 @@ set_tests_properties(verso_policy_substrate_gate PROPERTIES
   SKIP_RETURN_CODE 77)
 
 foreach(jsuite IN ITEMS
-    substrate ui_nodes ui_events ui_keys ui_views ui_grid ui_components ui_floats ui_sidebar ui_overlays ui_repl)
+    substrate ui_nodes ui_events ui_keys ui_views ui_grid ui_components ui_floats ui_sidebar ui_overlays ui_repl ui_panes)
   add_test(NAME verso_policy_${jsuite}
     COMMAND bash ${CMAKE_SOURCE_DIR}/tests/policy/run_suite.sh ${CMAKE_SOURCE_DIR}/tests/policy/test_${jsuite}.janet
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

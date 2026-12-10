@@ -5,6 +5,7 @@
 #include "ext/extensions.hpp"
 #include "janet/bindings.hpp"
 #include "janet/helpers.hpp"
+#include "ui/buffer_view.hpp"
 #include "ui/canvas_view.hpp"
 #include "ui/list_view.hpp"
 #include "ui/theme_css.hpp"
@@ -209,9 +210,9 @@ int App::run_gtk_lifecycle(const std::filesystem::path &sock_path,
     while (!timers_.empty()) cancel_timer(timers_.begin()->first);
     while (!watches_.empty()) remove_watch(watches_.begin()->first);
     frames_.clear();
+    BufferViewRegistry::instance().destroy_all();
     buffers_.clear();
     buffer_order_.clear();
-    pane_to_frame_.clear();
     for (auto &[id, tex] : textures_) if (tex) g_object_unref(tex);
     textures_.clear();
 
@@ -279,7 +280,6 @@ int App::run_dump_api(const std::filesystem::path &runtime_dir,
         vm.shutdown();
         buffers_.clear();
         buffer_order_.clear();
-        pane_to_frame_.clear();
         Database::instance().close();
     };
 
@@ -350,7 +350,6 @@ FrameId App::create_frame(const std::string &title, int width, int height, BufId
 
     FrameId fid = next_handle_id();
     PaneId pid = next_handle_id();
-    pane_to_frame_[pid] = fid;
 
     auto frame = std::make_unique<Frame>(fid, gtk_app_, title, width, height, buf_id, pid);
     if (!activation_token_.empty()) {
@@ -359,7 +358,10 @@ FrameId App::create_frame(const std::string &title, int width, int height, BufId
     }
     FrameId prev_fid = current_frame_id_;
     frames_.emplace(fid, std::move(frame));
-    if (Frame *f = get_frame(fid)) f->panes().mount_pending_components();
+    if (JanetVm::instance().is_ready() && JanetVm::instance().is_main_thread()) {
+        call_vm_global("ui/panes/init-frame!", nullptr,
+                       jhelp::make_id(fid), jhelp::make_id(pid), jhelp::make_id(buf_id));
+    }
     current_frame_id_ = fid;
 
     call_hook_safe("on-frame-new", {jhelp::make_id(fid)});
@@ -402,11 +404,12 @@ void App::on_frame_destroyed(FrameId fid) {
     if (it == frames_.end()) return;
 
     std::vector<PaneId> pids;
-    it->second->panes().collect_panes(pids);
+    UiNodeRegistry::instance().collect_frame_panes(fid, pids);
     for (PaneId pid : pids) {
         if (pid == last_focused_pane_id_) last_focused_pane_id_ = 0;
-        if (auto *pn = it->second->panes().find_pane(pid)) detach_pane_from_buffer(pid, pn->buf_id);
-        pane_to_frame_.erase(pid);
+        if (BufferView *bv = BufferViewRegistry::instance().find_for_pane(pid); bv && bv->buf_id != 0) {
+            detach_pane_from_buffer(pid, bv->buf_id);
+        }
     }
 
     auto owned = std::move(it->second);
@@ -448,9 +451,7 @@ Frame *App::frame_for_pane(PaneId pid) {
     if (const UiNode *pn = UiNodeRegistry::instance().find_by_pane(pid)) {
         return get_frame(pn->frame_id);
     }
-    auto it = pane_to_frame_.find(pid);
-    if (it == pane_to_frame_.end()) return nullptr;
-    return get_frame(it->second);
+    return nullptr;
 }
 
 Frame *App::frame_for_widget(GtkWidget *w) {
@@ -486,181 +487,22 @@ void App::notify_pane_focused(PaneId pid) {
     fire_hook("on-pane-focus", jhelp::make_id(pid));
 }
 
-PaneNode *App::find_pane(PaneId pane_id, Frame **out_frame) {
-    auto it = pane_to_frame_.find(pane_id);
-    if (it == pane_to_frame_.end()) return nullptr;
-    Frame *f = get_frame(it->second);
-    if (!f) return nullptr;
-    if (out_frame) *out_frame = f;
-    return f->panes().find_pane(pane_id);
-}
-
-void App::sync_frame_panes(FrameId fid) {
-    Frame *f = get_frame(fid);
-    if (!f) return;
-    for (auto it = pane_to_frame_.begin(); it != pane_to_frame_.end();) {
-        if (it->second == fid) it = pane_to_frame_.erase(it);
-        else ++it;
-    }
-    std::vector<PaneId> pids;
-    f->panes().collect_panes(pids);
-    for (PaneId pid : pids) pane_to_frame_[pid] = fid;
-}
-
-PaneId App::split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id, double first_ratio) {
-    Frame *f = nullptr;
-    PaneNode *pn = find_pane(pane_id, &f);
-    if (!pn || !f) return 0;
-
-    if (new_buf_id == 0 || !get_buffer(new_buf_id)) new_buf_id = pn->buf_id;
-    PaneId new_pid = next_handle_id();
-    pane_to_frame_[new_pid] = f->id();
-    if (!f->panes().split_pane(pane_id, horizontal, new_pid, new_buf_id, first_ratio)) {
-        pane_to_frame_.erase(new_pid);
-        return 0;
-    }
-    f->set_focused_pane(new_pid);
-    FrameId fid = f->id();
-    call_hook_safe("on-pane-new", {jhelp::make_id(new_pid), jhelp::make_id(fid)});
-    fire_hook("on-pane-layout", jhelp::make_id(fid));
-    WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
-    return new_pid;
-}
-
-bool App::close_pane(PaneId pane_id) {
-    Frame *f = nullptr;
-    if (!find_pane(pane_id, &f) || !f) return false;
-    PaneId structural = 0;
-    if (!f->panes().close_pane(pane_id, structural)) return false;
-    pane_to_frame_.erase(pane_id);
-    if (last_focused_pane_id_ == pane_id) last_focused_pane_id_ = 0;
-    if (f->focused_pane() == pane_id) {
-        std::vector<PaneId> remaining;
-        f->panes().collect_panes(remaining);
-        std::vector<uint64_t> valid(remaining.begin(), remaining.end());
-        Janet arg = janet_wrap_array(janet_array(static_cast<int32_t>(remaining.size())));
-        for (PaneId p : remaining) janet_array_push(janet_unwrap_array(arg), jhelp::make_id(p));
-        PaneId chosen = static_cast<PaneId>(ask_janet_id("pane/fallback", arg, valid));
-        if (chosen == 0) chosen = structural;
-        f->set_focused_pane(chosen);
-    }
-    call_hook_safe("on-pane-close", {jhelp::make_id(pane_id)});
-    FrameId fid = f->id();
-    fire_hook("on-pane-layout", jhelp::make_id(fid));
-    WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
-    return true;
-}
-
-bool App::close_other_panes(PaneId pane_id) {
-    Frame *f = nullptr;
-    if (!find_pane(pane_id, &f) || !f) return false;
-    std::vector<PaneId> before_panes;
-    f->panes().collect_panes(before_panes);
-    if (!f->panes().close_others(pane_id)) return false;
-    sync_frame_panes(f->id());
-    for (PaneId old_pid : before_panes) {
-        if (old_pid != pane_id) {
-            if (last_focused_pane_id_ == old_pid) last_focused_pane_id_ = 0;
-            call_hook_safe("on-pane-close", {jhelp::make_id(old_pid)});
-        }
-    }
-    f->set_focused_pane(pane_id);
-    FrameId fid = f->id();
-    fire_hook("on-pane-layout", jhelp::make_id(fid));
-    WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
-    return true;
-}
-
-void App::balance_panes(FrameId fid) {
-    if (Frame *f = get_frame(fid)) {
-        f->panes().balance();
-        fire_hook("on-pane-layout", jhelp::make_id(fid));
-        redraw_frame_panes(fid);
-    }
-}
-
-bool App::resize_pane_dir(PaneId pane_id, const std::string &dir, int delta_px) {
-    Frame *f = nullptr;
-    if (!find_pane(pane_id, &f) || !f) return false;
-    if (!f->panes().resize_pane(pane_id, dir, delta_px)) return false;
-    FrameId fid = f->id();
-    fire_hook("on-pane-layout", jhelp::make_id(fid));
-    WorkerPool::post_main([this, fid]() {
-        redraw_frame_panes(fid);
-        call_hook_safe("on-header-refresh", {});
-    });
-    return true;
-}
-
 void App::redraw_frame_panes(FrameId fid) {
     Frame *f = get_frame(fid);
     if (!f) return;
-    f->panes().redraw_all();
+    BufferViewRegistry::instance().redraw_frame_views(fid);
     if (f->root_overlay()) gtk_widget_queue_allocate(GTK_WIDGET(f->root_overlay()));
 }
 
-bool App::focus_pane_dir(FrameId fid, const std::string &dir) {
-    Frame *f = get_frame(fid);
-    if (!f) return false;
-    PaneId target = f->panes().find_neighbor(f->focused_pane(), dir);
-    if (target == 0) return false;
-    return focus_pane_by_id(target);
-}
-
-bool App::swap_pane_dir(FrameId fid, const std::string &dir) {
-    Frame *f = get_frame(fid);
-    if (!f) return false;
-    PaneId cur = f->focused_pane();
-    PaneId target = f->panes().find_neighbor(cur, dir);
-    if (target == 0) return false;
-    if (!f->panes().swap_panes(cur, target)) return false;
-    f->set_focused_pane(target);
-    fire_hook("on-pane-layout", jhelp::make_id(fid));
-    return true;
-}
-
-bool App::undo_pane_layout(FrameId fid) {
-    Frame *f = get_frame(fid);
-    if (!f) return false;
-    PaneId focus = 0;
-    if (!f->panes().undo(focus)) return false;
-    sync_frame_panes(fid);
-    if (focus != 0) f->set_focused_pane(focus);
-    fire_hook("on-pane-layout", jhelp::make_id(fid));
-    WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
-    return true;
-}
-
-bool App::redo_pane_layout(FrameId fid) {
-    Frame *f = get_frame(fid);
-    if (!f) return false;
-    PaneId focus = 0;
-    if (!f->panes().redo(focus)) return false;
-    sync_frame_panes(fid);
-    if (focus != 0) f->set_focused_pane(focus);
-    fire_hook("on-pane-layout", jhelp::make_id(fid));
-    WorkerPool::post_main([this, fid]() { redraw_frame_panes(fid); });
-    return true;
-}
-
-bool App::set_pane_buf(PaneId pane_id, BufId buf_id) {
-    Frame *f = nullptr;
-    auto buf = get_buffer(buf_id);
-    if (!find_pane(pane_id, &f) || !f || !buf) return false;
-    f->panes().set_pane_buffer(pane_id, buf_id);
-    // Re-apply focus after widget replacement; :repl focuses history, not entry.
-    if (f->focused_pane() == pane_id) f->set_focused_pane(pane_id);
-    call_hook_safe("on-buf-switch", {jhelp::make_id(buf_id)});
-    return true;
-}
-
 bool App::focus_pane_by_id(PaneId pane_id) {
-    Frame *f = nullptr;
-    PaneNode *pn = find_pane(pane_id, &f);
-    if (!pn || !f) return false;
+    UiNode *pn = UiNodeRegistry::instance().find_by_pane(pane_id);
+    Frame *f = pn ? get_frame(pn->frame_id) : nullptr;
+    if (!pn || !f || f->is_closing()) return false;
+    BufferView *bv = BufferViewRegistry::instance().get(pn->view_id);
+    BufId bid = bv ? bv->buf_id : 0;
     set_current_frame(f->id());
     f->set_focused_pane(pane_id);
-    call_hook_safe("on-buf-switch", {jhelp::make_id(pn->buf_id)});
+    call_hook_safe("on-buf-switch", {jhelp::make_id(bid)});
     return true;
 }
 
@@ -772,10 +614,9 @@ bool App::destroy_buffer(BufId bid, const char *reason) {
 
     if (!affected_panes.empty()) {
         for (PaneId pid : affected_panes) {
-            Frame *f = nullptr;
-            if (!find_pane(pid, &f) || !f) continue;
-            f->panes().set_pane_buffer(pid, replacement);
-            if (replacement != 0 && f->focused_pane() == pid) f->set_focused_pane(pid);
+            if (!UiNodeRegistry::instance().find_by_pane(pid)) continue;
+            call_vm_global("ui/panes/set-buffer!", nullptr,
+                           jhelp::make_id(pid), jhelp::make_id(replacement), janet_wrap_false());
         }
         if (replacement != 0) {
             // One switch notification for the whole replacement, not one per pane.
@@ -846,16 +687,6 @@ void App::redraw_buffer_panes(BufId bid) {
         }
         redraw_all_windows();
     });
-}
-
-uint64_t App::ask_janet_id(const char *fn_name, Janet arg, const std::vector<uint64_t> &valid) {
-    Janet out = janet_wrap_nil();
-    if (!call_vm_global(fn_name, &out, arg) || !janet_checktype(out, JANET_NUMBER)) return 0;
-    double n = janet_unwrap_number(out);
-    if (!std::isfinite(n) || n < 0 || n > (double)std::numeric_limits<uint64_t>::max()) return 0;
-    uint64_t id = static_cast<uint64_t>(n);
-    for (uint64_t v : valid) if (v == id) return id;
-    return 0;
 }
 
 void App::log_to_janet(const std::string &level, const std::string &msg) {

@@ -3,7 +3,6 @@
 #include "core/types.hpp"
 #include "ui/node.hpp"
 #include "ui/overlay.hpp"
-#include "ui/pane.hpp"
 #include "ui/popover.hpp"
 
 #include <gtk/gtk.h>
@@ -14,6 +13,8 @@
 #include <vector>
 
 namespace lr {
+
+struct BufferModel;
 
 // Mechanical keyval -> key-string translation only; no command policy.
 std::string normalize_key_event(guint keyval, GdkModifierType state);
@@ -52,7 +53,7 @@ struct AudioBarState {
 };
 
 /// Top-level GTK application window owning the header bar, modeline, sidebars,
-/// floating overlay container, recursive PaneTree, and active buffer views.
+/// floating overlay container, workspace node tree, and active buffer views.
 class Frame {
 public:
     Frame(FrameId id, GtkApplication *app, const std::string &title, int width, int height, BufId initial_buf,
@@ -67,11 +68,9 @@ public:
     GtkOverlay *root_overlay() const { return GTK_OVERLAY(root_overlay_); }
     std::pair<int, int> window_size() const;
 
-    PaneTree &panes() { return panes_; }
-    const PaneTree &panes() const { return panes_; }
-
     PaneId focused_pane() const { return focused_pane_; }
     void set_focused_pane(PaneId pid);
+    void update_pane_focus_styles(PaneId pid);
 
     OverlayPanel &overlay() { return *overlay_; }
     AnchoredPopover &popover() { return *popover_; }
@@ -244,7 +243,6 @@ private:
     GtkWidget *bottom_box_ = nullptr;
 
     GtkWidget *workspace_box_ = nullptr;
-    PaneTree panes_;
 
     GtkWidget *modeline_box_ = nullptr;
     GtkWidget *modeline_left_ = nullptr;

@@ -123,21 +123,9 @@ public:
     void set_current_frame(FrameId fid);
     void on_frame_destroyed(FrameId fid);
 
-    PaneId split_pane(PaneId pane_id, bool horizontal, BufId new_buf_id, double first_ratio = 0.5);
-    bool close_pane(PaneId pane_id);
-    bool close_other_panes(PaneId pane_id);
-    void balance_panes(FrameId fid);
-    bool resize_pane_dir(PaneId pane_id, const std::string &dir, int delta_px);
     void redraw_frame_panes(FrameId fid);
-    bool focus_pane_dir(FrameId fid, const std::string &dir);
-    bool swap_pane_dir(FrameId fid, const std::string &dir);
-    bool undo_pane_layout(FrameId fid);
-    bool redo_pane_layout(FrameId fid);
-    void sync_frame_panes(FrameId fid);
-    bool set_pane_buf(PaneId pane_id, BufId buf_id);
     bool focus_pane_by_id(PaneId pane_id);
     void notify_pane_focused(PaneId pid);
-    PaneNode *find_pane(PaneId pane_id, Frame **out_frame = nullptr);
 
     BufId create_buffer(BufType type, const std::string &title = "", bool is_internal = false);
     BufId open_document_buffer(const std::string &path, std::string &err_out);
@@ -216,8 +204,6 @@ private:
                           const AppLaunchOpts &opts);
     static void on_app_activate(GtkApplication *gtk_app, gpointer user_data);
     void init_css();
-    // Ask a Janet policy function for an id; returns 0 when absent/failed/invalid.
-    uint64_t ask_janet_id(const char *fn_name, Janet arg, const std::vector<uint64_t> &valid);
 
     WorkerPool pool_;
     IpcServer ipc_;
@@ -266,7 +252,6 @@ private:
     // Coalesces tile/texture redraw requests; guarded because workers also post.
     std::mutex redraw_mu_;
     std::unordered_set<BufId> pending_redraws_;
-    std::unordered_map<PaneId, FrameId> pane_to_frame_;
 
     std::unordered_map<TexId, GdkTexture *> textures_;
     std::unordered_map<TimerId, std::unique_ptr<TimerEntry>> timers_;

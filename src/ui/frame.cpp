@@ -4,6 +4,7 @@
 #include "janet/helpers.hpp"
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
+#include "ui/buffer_view.hpp"
 #include "ui/editor.hpp"
 #include "ui/input_codec.hpp"
 #include "ui/widget_helpers.hpp"
@@ -185,6 +186,7 @@ Frame::~Frame() {
     window_ = nullptr;
   }
   UiNodeRegistry::instance().destroy_frame_nodes(id_);
+  BufferViewRegistry::instance().destroy_frame_views(id_);
   modal_stack_.clear();
   focused_node_ = 0;
   region_nodes_.clear();
@@ -193,6 +195,7 @@ Frame::~Frame() {
 
 void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
                      int height, BufId initial_buf, PaneId initial_pane) {
+  (void)initial_pane;
   window_ = gtk_application_window_new(app);
   gtk_window_set_title(GTK_WINDOW(window_), title.empty() ? "verso" : title.c_str());
   gtk_window_set_default_size(GTK_WINDOW(window_), width > 0 ? width : 1360, height > 0 ? height : 860);
@@ -256,9 +259,6 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
 
   right_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_box_append(GTK_BOX(center_hbox_), right_box_);
-
-  panes_.init_root(workspace_box_, id_, initial_pane, initial_buf);
-  panes_.update_focus_styles(focused_pane_);
 
   bottom_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_box_append(GTK_BOX(main_vbox_), bottom_box_);
@@ -706,30 +706,51 @@ gboolean Frame::get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widge
   return FALSE;
 }
 
-void Frame::set_focused_pane(PaneId pid) {
-  if (PaneNode *pn = panes_.find_pane(pid)) {
-    focused_pane_ = pid;
-    focused_node_ = 0;
-    panes_.update_focus_styles(pid);
-    if (pn->view_type == BufType::Repl && pn->view_widget) {
-      // Focus the history view, not the entry, so global vim/SPC keymaps keep
-      // receiving keys. The entry is focused explicitly (via repl/input/focus).
-      if (GtkWidget *tv = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_TEXT_VIEW)) {
-        if (GTK_IS_TEXT_VIEW(tv)) gtk_widget_grab_focus(tv);
-      }
+void Frame::update_pane_focus_styles(PaneId pid) {
+  std::vector<PaneId> pids;
+  UiNodeRegistry::instance().collect_frame_panes(id_, pids);
+  for (PaneId p : pids) {
+    UiNode *pn = UiNodeRegistry::instance().find_by_pane(p);
+    if (!pn || !pn->widget) continue;
+    if (p == pid) {
+      gtk_widget_remove_css_class(pn->widget, "lr-pane-unfocused");
+      gtk_widget_add_css_class(pn->widget, "lr-pane-focused");
+    } else {
+      gtk_widget_remove_css_class(pn->widget, "lr-pane-focused");
+      gtk_widget_add_css_class(pn->widget, "lr-pane-unfocused");
     }
-    if (!overlay_ || !overlay_->is_open()) {
-      App::instance().set_capture_mode(true);
-      if (pn->view_type != BufType::Repl && pn->view_widget) { gtk_widget_grab_focus(pn->view_widget); }
-    }
-    App::instance().notify_pane_focused(pid);
   }
 }
 
-void Frame::set_focused_pane_from_entry(PaneId pid) {
-  if (pid == 0 || pid == focused_pane_ || !panes_.find_pane(pid)) return;
+void Frame::set_focused_pane(PaneId pid) {
+  UiNode *pn = UiNodeRegistry::instance().find_by_pane(pid);
+  if (!pn || pn->frame_id != id_) return;
+  BufferView *bv = BufferViewRegistry::instance().find_for_pane(pid);
   focused_pane_ = pid;
-  panes_.update_focus_styles(pid);
+  focused_node_ = 0;
+  update_pane_focus_styles(pid);
+  if (bv && bv->view_type == BufType::Repl && bv->widget) {
+    // Focus the history view, not the entry, so global vim/SPC keymaps keep
+    // receiving keys. The entry is focused explicitly (via repl/input/focus).
+    if (GtkWidget *tv = find_first_descendant_of_type(bv->widget, GTK_TYPE_TEXT_VIEW)) {
+      if (GTK_IS_TEXT_VIEW(tv)) gtk_widget_grab_focus(tv);
+    }
+  }
+  if (!overlay_ || !overlay_->is_open()) {
+    App::instance().set_capture_mode(true);
+    if (bv && bv->view_type != BufType::Repl && bv->widget) {
+      gtk_widget_grab_focus(bv->widget);
+    }
+  }
+  App::instance().notify_pane_focused(pid);
+}
+
+void Frame::set_focused_pane_from_entry(PaneId pid) {
+  if (pid == 0 || pid == focused_pane_) return;
+  UiNode *pn = UiNodeRegistry::instance().find_by_pane(pid);
+  if (!pn || pn->frame_id != id_) return;
+  focused_pane_ = pid;
+  update_pane_focus_styles(pid);
   App::instance().notify_pane_focused(pid);
 }
 
@@ -845,37 +866,37 @@ bool Frame::is_sidebar_open() const {
 }
 
 std::shared_ptr<BufferModel> Frame::focused_repl_buffer() {
-  if (PaneNode *pn = panes_.find_pane(focused_pane_)) {
-    if (pn->view_type == BufType::Repl) {
-      auto buf = App::instance().get_buffer(pn->buf_id);
+  if (BufferView *bv = BufferViewRegistry::instance().find_for_pane(focused_pane_)) {
+    if (bv->view_type == BufType::Repl) {
+      auto buf = App::instance().get_buffer(bv->buf_id);
       if (buf && buf->type == BufType::Repl) return buf;
     }
   }
   // A REPL pane may exist without being focused (e.g. output written from a
   // non-REPL pane); fall back to the first REPL pane in this frame.
   std::vector<PaneId> pids;
-  panes_.collect_panes(pids);
+  UiNodeRegistry::instance().collect_frame_panes(id_, pids);
   for (PaneId pid : pids) {
-    PaneNode *pn = panes_.find_pane(pid);
-    if (!pn || pn->view_type != BufType::Repl) continue;
-    auto buf = App::instance().get_buffer(pn->buf_id);
+    BufferView *bv = BufferViewRegistry::instance().find_for_pane(pid);
+    if (!bv || bv->view_type != BufType::Repl) continue;
+    auto buf = App::instance().get_buffer(bv->buf_id);
     if (buf && buf->type == BufType::Repl) return buf;
   }
   return nullptr;
 }
 
 GtkWidget *Frame::active_repl_entry_widget() const {
-  const PaneNode *pn = panes_.find_pane(focused_pane_);
-  if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) return nullptr;
-  GtkWidget *entry = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_ENTRY);
+  const BufferView *bv = BufferViewRegistry::instance().find_for_pane(focused_pane_);
+  if (!bv || bv->view_type != BufType::Repl || !bv->widget) return nullptr;
+  GtkWidget *entry = find_first_descendant_of_type(bv->widget, GTK_TYPE_ENTRY);
   if (entry && GTK_IS_ENTRY(entry) && gtk_widget_get_visible(entry)) return entry;
   return nullptr;
 }
 
 GtkWidget *Frame::active_repl_scroll_widget() const {
-  const PaneNode *pn = panes_.find_pane(focused_pane_);
-  if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) return nullptr;
-  GtkWidget *sw = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_SCROLLED_WINDOW);
+  const BufferView *bv = BufferViewRegistry::instance().find_for_pane(focused_pane_);
+  if (!bv || bv->view_type != BufType::Repl || !bv->widget) return nullptr;
+  GtkWidget *sw = find_first_descendant_of_type(bv->widget, GTK_TYPE_SCROLLED_WINDOW);
   if (sw && GTK_IS_SCROLLED_WINDOW(sw) && gtk_widget_get_visible(sw)) return sw;
   return nullptr;
 }
@@ -913,10 +934,12 @@ void Frame::scroll_repl_to_bottom() {
     gtk_text_buffer_move_mark(tb, mark, &end);
   }
   for (PaneId pid : buf->attached_panes) {
-    PaneNode *pn = panes_.find_pane(pid);
-    if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) continue;
-    GtkWidget *sw = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_SCROLLED_WINDOW);
-    GtkWidget *tv = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_TEXT_VIEW);
+    UiNode *pn = UiNodeRegistry::instance().find_by_pane(pid);
+    if (!pn || pn->frame_id != id_) continue;
+    BufferView *bv = BufferViewRegistry::instance().get(pn->view_id);
+    if (!bv || bv->view_type != BufType::Repl || !bv->widget) continue;
+    GtkWidget *sw = find_first_descendant_of_type(bv->widget, GTK_TYPE_SCROLLED_WINDOW);
+    GtkWidget *tv = find_first_descendant_of_type(bv->widget, GTK_TYPE_TEXT_VIEW);
     if (tv && GTK_IS_TEXT_VIEW(tv)) { gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(tv), mark, 0.0, TRUE, 0.0, 1.0); }
     if (sw && GTK_IS_SCROLLED_WINDOW(sw)) {
       if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw))) {
@@ -949,9 +972,11 @@ void Frame::insert_repl_buffer_impl(const char *data, size_t len, bool is_markup
   bool pinned = true;
   bool any_view = false;
   for (PaneId pid : buf->attached_panes) {
-    PaneNode *pn = panes_.find_pane(pid);
-    if (!pn || pn->view_type != BufType::Repl || !pn->view_widget) continue;
-    GtkWidget *sw = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_SCROLLED_WINDOW);
+    UiNode *pn = UiNodeRegistry::instance().find_by_pane(pid);
+    if (!pn || pn->frame_id != id_) continue;
+    BufferView *bv = BufferViewRegistry::instance().get(pn->view_id);
+    if (!bv || bv->view_type != BufType::Repl || !bv->widget) continue;
+    GtkWidget *sw = find_first_descendant_of_type(bv->widget, GTK_TYPE_SCROLLED_WINDOW);
     if (!sw || !GTK_IS_SCROLLED_WINDOW(sw)) continue;
     any_view = true;
     if (!is_pinned(sw)) pinned = false;
@@ -1364,7 +1389,7 @@ void Frame::on_window_size_notify(GObject * /*obj*/, GParamSpec * /*pspec*/, gpo
         if (frame->closing_) return G_SOURCE_REMOVE;
         if (frame->root_overlay_) gtk_widget_queue_allocate(frame->root_overlay_);
         if (frame->main_vbox_) gtk_widget_queue_allocate(frame->main_vbox_);
-        frame->panes_.redraw_all();
+        BufferViewRegistry::instance().redraw_frame_views(frame->id_);
         int w = 0, h = 0;
         if (frame->window_) {
           gtk_window_get_default_size(GTK_WINDOW(frame->window_), &w, &h);
@@ -1403,9 +1428,9 @@ gboolean Frame::on_key_pressed(GtkEventControllerKey * /*ctrl*/, guint keyval, g
   PaneId pid = self->focused_pane_;
   BufId bid = 0;
   const char *view_kw = "text";
-  if (PaneNode *pn = self->panes_.find_pane(pid)) {
-    bid = pn->buf_id;
-    switch (pn->view_type) {
+  if (BufferView *bv = BufferViewRegistry::instance().find_for_pane(pid)) {
+    bid = bv->buf_id;
+    switch (bv->view_type) {
     case BufType::Document: view_kw = "document"; break;
     case BufType::Canvas:   view_kw = "canvas";   break;
     case BufType::List:     view_kw = "list";     break;
@@ -1491,16 +1516,16 @@ bool Frame::insert_into_focused_input(const std::string &text) {
     ed.insert(text);
     return true;
   }
-  if (PaneNode *pn = panes_.find_pane(focused_pane_)) {
-    if (pn->view_type == BufType::Repl) {
-      auto buf = App::instance().get_buffer(pn->buf_id);
+  if (BufferView *bv = BufferViewRegistry::instance().find_for_pane(focused_pane_)) {
+    if (bv->view_type == BufType::Repl) {
+      auto buf = App::instance().get_buffer(bv->buf_id);
       if (buf) {
         buf->editor.insert(text);
         return true;
       }
     }
-    if (pn->view_type == BufType::Text) {
-      auto buf = App::instance().get_buffer(pn->buf_id);
+    if (bv->view_type == BufType::Text) {
+      auto buf = App::instance().get_buffer(bv->buf_id);
       if (buf && buf->text_buffer) {
         GtkTextIter at;
         GtkTextMark *mark = gtk_text_buffer_get_mark(buf->text_buffer, "insert");
@@ -1546,14 +1571,14 @@ bool Frame::handle_cancel_action() {
     hide_completion();
     return true;
   }
-  if (PaneNode *pane = panes_.find_pane(focused_pane_)) {
-    if (pane->view_widget && LR_IS_DOC_VIEW(pane->view_widget)) {
-      if (lr_doc_view_region_select_active(LR_DOC_VIEW(pane->view_widget))) {
-        lr_doc_view_cancel_region_select(LR_DOC_VIEW(pane->view_widget));
+  if (BufferView *bv = BufferViewRegistry::instance().find_for_pane(focused_pane_)) {
+    if (bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+      if (lr_doc_view_region_select_active(LR_DOC_VIEW(bv->widget))) {
+        lr_doc_view_cancel_region_select(LR_DOC_VIEW(bv->widget));
         did_cancel = true;
       }
-      if (lr_doc_view_magnifier_active(LR_DOC_VIEW(pane->view_widget))) {
-        lr_doc_view_set_magnifier(LR_DOC_VIEW(pane->view_widget), false);
+      if (lr_doc_view_magnifier_active(LR_DOC_VIEW(bv->widget))) {
+        lr_doc_view_set_magnifier(LR_DOC_VIEW(bv->widget), false);
         did_cancel = true;
       }
     }
@@ -1644,8 +1669,8 @@ void Frame::exit_repl_input() {
   // Escape/C-g dismiss only the suggestion; the REPL pane stays open.
   hide_completion();
   App::instance().set_capture_mode(true);
-  if (PaneNode *pn = panes_.find_pane(focused_pane_)) {
-    if (GtkWidget *tv = find_first_descendant_of_type(pn->view_widget, GTK_TYPE_TEXT_VIEW)) {
+  if (BufferView *bv = BufferViewRegistry::instance().find_for_pane(focused_pane_)) {
+    if (GtkWidget *tv = find_first_descendant_of_type(bv->widget, GTK_TYPE_TEXT_VIEW)) {
       if (GTK_IS_TEXT_VIEW(tv)) gtk_widget_grab_focus(tv);
     }
   }
