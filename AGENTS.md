@@ -75,3 +75,17 @@ Do **not** modify these unless explicitly instructed:
 
 - Commits: concise imperative subject prefixed with `refactor:`, `docs:`, `feat:`, or `fix:`, kept cleanly scoped per logical change.
 - Verify with `--dump-api --json`, full build (`-DVERSO_WERROR=ON` clean with 0 warnings), `ctest`, and `ctest -L policy` before finishing.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs are tracked as local markdown files under `.scratch/<feature-slug>/`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five canonical triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root, created lazily). See `docs/agents/domain.md`.
