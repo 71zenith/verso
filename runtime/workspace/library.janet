@@ -1,6 +1,8 @@
 # runtime/workspace/library.janet — *Library* Grid/List Dashboard, Cover Cache & Calibre Merge
 
 (import core/hooks :prefix "")
+(import core/scope :prefix "")
+(import core/async :prefix "")
 (import core/commands :prefix "")
 (import core/modes :prefix "")
 (import core/config :prefix "")
@@ -60,14 +62,29 @@
                  (= :file ((or (os/stat path) {}) :mode))
                  (not (get library/pending-covers path)))
         (util/mkdir-p cov-dir)
-        (put library/pending-covers path true)
-        (doc/cover/extract path cov-cache 220
-          (fn [ok _out]
-            (put library/pending-covers path nil)
-            (when (and ok library/buf-id)
-              (each it library/items (when (= (it :path) path) (put it :thumb-path cov-cache)))
-              (when (= library/buf-id (when-let [fid (frame/window/current) pid (frame/focus/pane fid)] (pane/buffer/get pid)))
-                (list/items/set library/buf-id library/items))))))))
+        (var ch nil)
+        (set ch
+          (async/run
+            @{:name (string "cover:" path)
+              :scope (if (util/buf-alive? library/buf-id)
+                       (scope/ensure :buffer library/buf-id :global)
+                       :global)
+              :fn (fn [ctrl]
+                    ((ctrl :on-cancel) (fn []
+                                         (when (= (get library/pending-covers path) ch)
+                                           (put library/pending-covers path nil))))
+                    (let [jid (doc/cover/extract path cov-cache 220
+                                (fn [ok out] ((ctrl :done) @{:ok ok :out out})))]
+                      (when (number? jid) ((ctrl :attach-job) jid))))}
+            (fn [ares]
+              (when (= (get library/pending-covers path) ch)
+                (put library/pending-covers path nil))
+              (when (and (ares :ok) (get-in ares [:value :ok]) library/buf-id (util/buf-alive? library/buf-id))
+                (each it library/items (when (= (it :path) path) (put it :thumb-path cov-cache)))
+                (when (= library/buf-id (when-let [fid (frame/window/current) pid (frame/focus/pane fid)] (pane/buffer/get pid)))
+                  (list/items/set library/buf-id library/items))))))
+        (unless (async/cancelled? ch)
+          (put library/pending-covers path ch)))))
   (def series (string/trim (or (get row :series) "")))
   (def sidx (or (get row :series-index) (get row :series_index)))
   @{:id path

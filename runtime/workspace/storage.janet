@@ -220,13 +220,18 @@
     @[(or limit 100)]))
 
 (defn storage/ring/record
-  "Append non-empty copied TEXT (with BUF-ID and PAGE context) to the persistent clipboard ring table."
+  "Append non-empty copied TEXT (with BUF-ID and PAGE context) to the persistent clipboard ring table,
+   enforcing `:limits/clipboard-ring-max` (hard ceiling 1000)."
   [buf-id page text]
   (when (and text (not (empty? text)))
     (def h (if buf-id (or (storage/doc-hash buf-id) "") ""))
+    (def max-keep (min 1000 (max 1 (math/round (or (get-opt :limits/clipboard-ring-max 1000) 1000)))))
     (db/sql/exec
       "INSERT INTO clipboard_ring(doc_hash, page, text, created_at) VALUES(?1, ?2, ?3, ?4);"
-      @[h (or page 0) text (os/time)])))
+      @[h (or page 0) text (os/time)])
+    (db/sql/exec
+      "DELETE FROM clipboard_ring WHERE id NOT IN (SELECT id FROM clipboard_ring ORDER BY id DESC LIMIT ?1);"
+      @[max-keep])))
 
 (defn storage/ring/list
   "Return the 100 most recent entries from `clipboard_ring`."

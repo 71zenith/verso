@@ -1054,7 +1054,10 @@
     :regex {:default false :type :bool :doc "Use ECMAScript regex syntax in search queries"}
     :wrap {:default true :type :bool :doc "Wrap next/prev search navigation around document ends"}
     :debounce-ms {:default 200 :type :int :min 0 :max 10000 :doc "Debounced live search delay (ms)"}
-    :highlight-all {:default true :type :bool :doc "Render all search matches on page"}}})
+    :highlight-all {:default true :type :bool :doc "Render all search matches on page"}
+    :max-results {:default 5000 :type :int :min 1 :max 5000
+                  :doc "Maximum document search results returned (hard ceiling 5000)"
+                  :on-change (fn [v] (sys/limits/set {:search-max-results v}))}}})
 
 (config/defgroup :comix
   {:doc "comix.to reader plugin."
@@ -1082,6 +1085,18 @@
     :pan-step {:default 80 :type :int :min 1 :max 1024 :doc "Pixels pans move per image/pan-* command"}
     :cache-limit {:default 24 :type :int :min 1 :max 512
                   :doc "Maximum number of cached image textures before LRU eviction"}}})
+
+(config/defgroup :limits
+  {:doc "Hard-capped resource limits exposed to user policy (cannot exceed C++ ceilings)."
+   :options
+   {:json-max-bytes {:default 33554432 :type :int :min 64 :max 33554432
+                     :doc "Maximum JSON payload/string/array byte budget (ceiling 32 MiB)"
+                     :on-change (fn [v] (sys/limits/set {:json-max-bytes v}))}
+    :http-max-bytes {:default 536870912 :type :int :min 64 :max 536870912
+                     :doc "Maximum HTTP response/download byte budget (ceiling 512 MiB)"
+                     :on-change (fn [v] (sys/limits/set {:http-max-bytes v}))}
+    :clipboard-ring-max {:default 1000 :type :int :min 1 :max 1000
+                         :doc "Maximum persisted entries kept in clipboard_ring (ceiling 1000)"}}})
 
 # ---------- First-launch ~/.config/verso/init.janet template ----------
 
@@ -1962,3 +1977,7 @@
     (context/with-buffer bid
       (overlay/width/set (numeric-opt :ui/chrome/overlay-width 620 480 4096))))
   {:priority 60})
+
+(sys/limits/set @{:json-max-bytes (get-opt :limits/json-max-bytes 33554432)
+                  :http-max-bytes (get-opt :limits/http-max-bytes 536870912)
+                  :search-max-results (get-opt :search/max-results 5000)})

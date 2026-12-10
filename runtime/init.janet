@@ -5,6 +5,7 @@
 (import core/vars :prefix "")
 (import core/errors :prefix "")
 (import core/scope :prefix "")
+(import core/async :prefix "")
 (import core/effect :prefix "")
 (import core/schema :prefix "")
 (import core/history :prefix "")
@@ -54,7 +55,7 @@
 # Register built-in runtime modules as provided features so `(feature/require :verso/tts)`
 # and `with-eval-after-load` work consistently without mutating frozen plugins.
 (each bkw
-  [:verso/context :verso/hooks :verso/vars :verso/errors :verso/scope
+  [:verso/context :verso/hooks :verso/vars :verso/errors :verso/scope :verso/async
    :verso/effect :verso/schema :verso/history :verso/prompt :verso/log
    :verso/commands :verso/advice :verso/modes :verso/keymaps :verso/input
    :verso/overlay :verso/decorations :verso/features :verso/open :verso/links :verso/config :verso/auto-mode

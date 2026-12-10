@@ -2,6 +2,7 @@
 
 (import core/hooks :prefix "")
 (import core/scope :prefix "")
+(import core/async :prefix "")
 (import core/commands :prefix "")
 (import core/modes :prefix "")
 (import core/config :prefix "")
@@ -16,6 +17,7 @@
 (def completion/search-state @{})
 (var completion/search-timer nil)
 (var completion/search-timer-scope nil)
+(var completion/search-handle nil)
 (defn- cur-buf []
   (when-let [fid (frame/window/current)
              pid (frame/focus/pane fid)]
@@ -307,10 +309,16 @@
 
 (setdyn :verso/search-status-fn completion/search-status-for-buf)
 (set commands/search-status-fn completion/search-status-for-buf)
+(defn- cancel-search-job []
+  (when completion/search-handle
+    (try (async/cancel completion/search-handle) ([_ _] nil))
+    (set completion/search-handle nil)))
+
 (defn completion/clear-search-quiet
   "Clear active search state and highlights on `target-bid` without toast notification."
   [&opt target-bid]
   (when-let [bid (or target-bid (cur-buf))]
+    (cancel-search-job)
     (def had? (not (nil? (get completion/search-state bid))))
     (put completion/search-state bid nil)
     (when (= (buf/state/type bid) :document) (overlay/layer/draw bid :search @[]))
@@ -337,6 +345,7 @@
   (when-let [bid (cur-buf)] (completion/clear-search-quiet bid)))
 
 (defn- cancel-search-timer []
+  (cancel-search-job)
   (when completion/search-timer
     (when completion/search-timer-scope
       (scope/unregister completion/search-timer-scope completion/search-timer))
@@ -372,7 +381,8 @@
                         (hook/run :on-header-refresh))
                       (let [delay-ms (max 0 (or (get-opt :search/debounce-ms) 200))
                             opts @{:case-mode (keyword (get-opt :search/case-mode :smart))
-                                   :regex (true? (get-opt :search/regex))}
+                                   :regex (true? (get-opt :search/regex))
+                                   :max-results (min 5000 (max 1 (math/round (or (get-opt :search/max-results 5000) 5000))))}
                             sid (scope/ensure :buffer bid :global)]
                         (set completion/search-timer-scope sid)
                         (set completion/search-timer
@@ -380,22 +390,39 @@
                                (fn []
                                  (set completion/search-timer nil)
                                  (set completion/search-timer-scope nil)
-                                 (doc/search/run bid query opts
-                                   (fn [hits]
-                                     (when (= my-seq seq-id)
-                                       (if (> (length hits) 0)
-                                         (put completion/search-state bid @{:query query :hits hits :idx 0})
-                                         (put completion/search-state bid nil))
-                                       (when (overlay/state/open?)
-                                         (def grouped (completion/group-search-hits toc hits))
-                                         (overlay/items/set grouped
+                                 (cancel-search-job)
+                                 (var sh nil)
+                                 (set sh
+                                   (async/run
+                                     @{:name (string "doc-search:" bid)
+                                       :scope (scope/ensure :buffer bid :global)
+                                       :fn (fn [ctrl]
+                                             ((ctrl :on-cancel) (fn []
+                                                                  (when (= completion/search-handle sh)
+                                                                    (set completion/search-handle nil))))
+                                             (let [jid (doc/search/run bid query opts
+                                                         (fn [hits] ((ctrl :done) hits)))]
+                                               (when (number? jid) ((ctrl :attach-job) jid))))}
+                                     (fn [ares]
+                                       (when (= completion/search-handle sh)
+                                         (set completion/search-handle nil))
+                                       (when (and (ares :ok) (= my-seq seq-id))
+                                         (let [hits (or (ares :value) @[])]
                                            (if (> (length hits) 0)
-                                             (string "[1/" (length hits) "]")
-                                             "[0/0]")))
-                                       (if (> (length hits) 0)
-                                         (apply-search-highlights bid hits 0)
-                                         (overlay/layer/draw bid :search @[]))
-                                       (hook/run :on-header-refresh))))))))))
+                                             (put completion/search-state bid @{:query query :hits hits :idx 0})
+                                             (put completion/search-state bid nil))
+                                           (when (overlay/state/open?)
+                                             (def grouped (completion/group-search-hits toc hits))
+                                             (overlay/items/set grouped
+                                               (if (> (length hits) 0)
+                                                 (string "[1/" (length hits) "]")
+                                                 "[0/0]")))
+                                           (if (> (length hits) 0)
+                                             (apply-search-highlights bid hits 0)
+                                             (overlay/layer/draw bid :search @[]))
+                                           (hook/run :on-header-refresh))))))
+                                 (unless (async/cancelled? sh)
+                                   (set completion/search-handle sh))))))))
        :on-highlight (fn [item]
                        (when (and item (item :hit))
                          (def h (item :hit))

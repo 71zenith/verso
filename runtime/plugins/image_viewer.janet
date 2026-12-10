@@ -3,6 +3,7 @@
 # is :canvas. All policy (order, counts, strings, cache, keys) lives in Janet.
 (import core/hooks :prefix "")
 (import core/scope :prefix "")
+(import core/async :prefix "")
 (import core/commands :prefix "")
 (import core/config :prefix "")
 (import core/modes :prefix "")
@@ -87,17 +88,23 @@
 (defn- image-viewer/unload-active [] (when-let [tex (viewer-state :tex)] (for i 0 (length image-viewer/cache)
       (when (= tex (get (image-viewer/cache i) :tex)) (array/remove image-viewer/cache i) (break)))
     (image-viewer/free-tex tex) (image-viewer/put-all viewer-state :tex nil :w 0 :h 0)))
+(defn- image-viewer/cancel-pending []
+  (eachp [_ h] image-viewer/pending
+    (when (or (table? h) (struct? h))
+      (try (async/cancel h) ([_ _] nil))))
+  (table/clear image-viewer/pending))
+
 (defn- image-viewer/deactivate-image []
   # Leaving image view must also invalidate in-flight loads: without the
   # generation bump a late texture callback would re-apply and draw into a
   # buffer the user is no longer looking at.
-  (++ image-viewer/generation) (table/clear image-viewer/pending) (image-viewer/unload-active)
+  (++ image-viewer/generation) (image-viewer/cancel-pending) (image-viewer/unload-active)
   (image-viewer/put-all viewer-state :path nil :lens-x 0 :lens-y 0))
 (defn- image-viewer/free-all-textures [] (def txs @[]) (each e image-viewer/cache
     (unless (find |(= $ (e :tex)) txs) (array/push txs (e :tex)))) (when-let [tex (viewer-state :tex)]
     (unless (find |(= $ tex) txs) (array/push txs tex))) (each tx txs (image-viewer/free-tex tx))
   (array/clear image-viewer/cache) (image-viewer/put-all viewer-state :tex nil :w 0 :h 0))
-(defn- image-viewer/reset-cache [] (++ image-viewer/generation) (table/clear image-viewer/pending)
+(defn- image-viewer/reset-cache [] (++ image-viewer/generation) (image-viewer/cancel-pending)
   (image-viewer/free-all-textures))
 # ---- buffers ----------------------------------------------------------------
 # The policy tables are filled in once the VISUAL/CARET handlers below exist.
@@ -242,15 +249,43 @@
                           :ext (image-viewer/ext path) :size (or (get (os/stat path) :size 0) 0))
     (buf/state/title bid (string "*Image* " path)) (if-let [entry (image-viewer/cache-entry path)]
       (do (image-viewer/cache-touch path) (image-viewer/apply-entry entry))
-      (unless (get image-viewer/pending path) (put image-viewer/pending path true)
-        (def gen image-viewer/generation) (img/texture/load path {} (fn [tex meta]
-          (put image-viewer/pending path nil) (cond
-            (not= gen image-viewer/generation) (image-viewer/free-tex tex) # cancelled
-            (not tex) (when (= path (get viewer-state :path)) (ui/notification/send :error
-                          (string "Image load failed: " (or meta path)) {:timeout-ms 2500})) :else (do
-              (image-viewer/cache-put path tex (get meta :w 1) (get meta :h 1))
-              (when (= path (get viewer-state :path)) (if-let [e (image-viewer/cache-entry path)]
-                  (image-viewer/apply-entry e) (image-viewer/free-tex tex))))))))) (image-viewer/draw bid)))
+      (unless (get image-viewer/pending path)
+        (def gen image-viewer/generation)
+        (var load-h nil)
+        (set load-h
+          (async/run
+            @{:name (string "img-load:" path)
+              :scope (scope/ensure :buffer bid :global)
+              :fn (fn [ctrl]
+                    ((ctrl :on-cancel) (fn []
+                                         (when (= (get image-viewer/pending path) load-h)
+                                           (put image-viewer/pending path nil))))
+                    (let [jid (img/texture/load path {}
+                                (fn [tex meta]
+                                  (if (async/cancelled? load-h)
+                                    (image-viewer/free-tex tex)
+                                    ((ctrl :done) @{:tex tex :meta meta}))))]
+                      (when (number? jid) ((ctrl :attach-job) jid))))}
+            (fn [ares]
+              (when (= (get image-viewer/pending path) load-h)
+                (put image-viewer/pending path nil))
+              (when (ares :ok)
+                (let [payload (ares :value)
+                      tex (get payload :tex)
+                      meta (get payload :meta)]
+                  (cond
+                    (not= gen image-viewer/generation) (image-viewer/free-tex tex)
+                    (not tex) (when (= path (get viewer-state :path))
+                                (ui/notification/send :error
+                                  (string "Image load failed: " (or meta path)) {:timeout-ms 2500}))
+                    :else (do
+                            (image-viewer/cache-put path tex (get meta :w 1) (get meta :h 1))
+                            (when (= path (get viewer-state :path))
+                              (if-let [e (image-viewer/cache-entry path)]
+                                (image-viewer/apply-entry e)
+                                (image-viewer/free-tex tex))))))))))
+        (unless (async/cancelled? load-h)
+          (put image-viewer/pending path load-h)))) (image-viewer/draw bid)))
 # ---- model ------------------------------------------------------------------
 (defn- image-viewer/build-gallery [paths] (image-viewer/reset-cache)
   (def sorted (sort paths (fn [a b] (< (string/ascii-lower a) (string/ascii-lower b))))) (def counts @{})
