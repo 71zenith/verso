@@ -738,6 +738,21 @@ void Frame::set_title(const std::string &title) {
   if (topbar_title_) { gtk_label_set_text(GTK_LABEL(topbar_title_), title.c_str()); }
 }
 
+std::pair<int, int> Frame::window_size() const {
+  int w = 0, h = 0;
+  if (window_) {
+    w = gtk_widget_get_width(window_);
+    h = gtk_widget_get_height(window_);
+    if (w <= 0 || h <= 0) {
+      int dw = 0, dh = 0;
+      gtk_window_get_default_size(GTK_WINDOW(window_), &dw, &dh);
+      if (w <= 0) w = dw;
+      if (h <= 0) h = dh;
+    }
+  }
+  return {w > 0 ? w : 1360, h > 0 ? h : 860};
+}
+
 void Frame::set_headerline(const std::string &book_title, const std::string &chapter_name) {
   set_title(book_title);
   if (topbar_chapter_) { gtk_label_set_text(GTK_LABEL(topbar_chapter_), chapter_name.c_str()); }
@@ -1892,7 +1907,7 @@ NodeId Frame::node_from_focus_widget(GtkWidget *fw) const {
   for (GtkWidget *cur = fw; cur != nullptr; cur = gtk_widget_get_parent(cur)) {
     if (UiNode *n = reg.find_by_widget(cur)) {
       if (n->alive && n->frame_id == id_) {
-        if (!n->builtin || cur == fw) return n->id;
+        if ((!n->builtin && n->pane_id == 0) || cur == fw) return n->id;
         return 0;
       }
     }

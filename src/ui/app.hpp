@@ -116,6 +116,9 @@ public:
     Frame *get_frame(FrameId fid);
     Frame *current_frame();
     FrameId current_frame_id() const { return current_frame_id_; }
+    Frame *frame_for_pane(PaneId pid);
+    Frame *frame_for_widget(GtkWidget *w);
+    void clear_last_focused_pane(PaneId pid);
     std::vector<FrameId> frame_ids() const;
     void set_current_frame(FrameId fid);
     void on_frame_destroyed(FrameId fid);

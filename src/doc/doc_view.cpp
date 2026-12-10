@@ -726,11 +726,11 @@ void fire_link_hook(const char *hook_name, BufId bid, const DocLink &l, int src_
 void handle_click_internal(DocViewImpl *impl, int button, int n_press, double x, double y) {
     if (!impl) return;
     if (impl->coasting) stop_scroll_motion(impl);
-    App::instance().focus_pane_by_id(impl->pane_id);
+    if (impl->pane_id != 0) App::instance().focus_pane_by_id(impl->pane_id);
     gtk_widget_grab_focus(GTK_WIDGET(impl->widget));
 
-    Frame *owner_frame = nullptr;
-    App::instance().find_pane(impl->pane_id, &owner_frame);
+    Frame *owner_frame = impl->pane_id != 0 ? App::instance().frame_for_pane(impl->pane_id) : nullptr;
+    if (!owner_frame) owner_frame = App::instance().frame_for_widget(GTK_WIDGET(impl->widget));
     auto buf = get_buf(impl);
 
     if (button == 3) {
@@ -1247,6 +1247,15 @@ GtkWidget *lr_doc_view_new(BufId buf_id, PaneId pane_id) {
         view->impl->last_reported_page = view->impl->current_page;
     }
     return GTK_WIDGET(view);
+}
+
+void lr_doc_view_set_pane(LispReadDocView *view, PaneId pane_id) {
+    if (!view || !view->impl) return;
+    view->impl->pane_id = pane_id;
+}
+
+PaneId lr_doc_view_pane(const LispReadDocView *view) {
+    return (view && view->impl) ? view->impl->pane_id : 0;
 }
 
 void lr_doc_view_invalidate(LispReadDocView *view) {

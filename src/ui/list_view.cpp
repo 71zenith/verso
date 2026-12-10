@@ -293,7 +293,7 @@ void on_factory_unbind(GtkSignalListItemFactory * /*factory*/, GtkListItem *list
 
 void on_item_activate(GtkWidget * /*view*/, guint pos, gpointer user_data) {
     auto *impl = static_cast<ListViewImpl *>(user_data);
-    App::instance().focus_pane_by_id(impl->pane_id);
+    if (impl->pane_id != 0) App::instance().focus_pane_by_id(impl->pane_id);
     auto buf = App::instance().get_buffer(impl->buf_id);
     if (!buf || !buf->list_store) return;
 
@@ -387,7 +387,7 @@ void on_section_child_activated(GtkFlowBox *flow, GtkFlowBoxChild *child, gpoint
 
 void on_list_click(GtkGestureClick * /*gesture*/, int /*n_press*/, double /*x*/, double /*y*/, gpointer user_data) {
     auto *impl = static_cast<ListViewImpl *>(user_data);
-    App::instance().focus_pane_by_id(impl->pane_id);
+    if (impl->pane_id != 0) App::instance().focus_pane_by_id(impl->pane_id);
 }
 
 void build_sectioned_view(ListViewImpl *impl, const BufferModel *buf, bool is_grid) {
@@ -659,6 +659,11 @@ GtkWidget *lr_list_view_new(BufId buf_id, PaneId pane_id) {
     view->impl->pane_id = pane_id;
     rebuild_inner_view(view->impl);
     return GTK_WIDGET(view);
+}
+
+void lr_list_view_set_pane(LispReadListView *view, PaneId pane_id) {
+    if (!view || !view->impl) return;
+    view->impl->pane_id = pane_id;
 }
 
 void lr_list_view_move_selection(LispReadListView *view, int delta) {

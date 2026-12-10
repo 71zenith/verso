@@ -2,6 +2,7 @@
 #include "janet/helpers.hpp"
 #include "janet/vm.hpp"
 #include "ui/app.hpp"
+#include "ui/buffer_view.hpp"
 #include "ui/editor.hpp"
 #include "ui/frame.hpp"
 #include "ui/virtual_view.hpp"
@@ -166,6 +167,14 @@ void for_each_css_token(std::string_view sv, Fn &&fn) {
         while (j < sv.size() && sv[j] != ' ' && sv[j] != '\t' && sv[j] != '\n' && sv[j] != '\r') ++j;
         fn(std::string(sv.substr(i, j - i)));
         i = j;
+    }
+}
+
+void on_native_pane_click(GtkGestureClick * /*g*/, int /*n*/, double /*x*/, double /*y*/, gpointer user_data) {
+    NodeId nid = decode_node_id(user_data);
+    UiNode *n = UiNodeRegistry::instance().get(nid);
+    if (n && n->alive && n->pane_id != 0) {
+        App::instance().focus_pane_by_id(n->pane_id);
     }
 }
 
@@ -388,12 +397,14 @@ NodeId UiNodeRegistry::create(FrameId fid, UiNodeKind kind,
     if (fid == 0 || !App::instance().get_frame(fid)) {
         throw std::runtime_error("ui/node/new: invalid or closed frame");
     }
-    if (kind == UiNodeKind::Native) {
-        throw std::runtime_error("ui/node/new: :native requires an existing widget");
-    }
 
     GtkWidget *widget = nullptr;
     switch (kind) {
+    case UiNodeKind::Native:
+        widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_widget_set_hexpand(widget, TRUE);
+        gtk_widget_set_vexpand(widget, TRUE);
+        break;
     case UiNodeKind::Box: {
         GtkOrientation orient = GTK_ORIENTATION_VERTICAL;
         if (auto it = initial_props.find("orientation"); it != initial_props.end()) {
@@ -440,6 +451,9 @@ NodeId UiNodeRegistry::create(FrameId fid, UiNodeKind kind,
             orient = parse_orientation_prop(it->second);
         }
         widget = gtk_paned_new(orient);
+        gtk_paned_set_wide_handle(GTK_PANED(widget), FALSE);
+        gtk_paned_set_resize_start_child(GTK_PANED(widget), TRUE);
+        gtk_paned_set_resize_end_child(GTK_PANED(widget), TRUE);
         break;
     }
     case UiNodeKind::Flow: {
@@ -462,8 +476,6 @@ NodeId UiNodeRegistry::create(FrameId fid, UiNodeKind kind,
         gtk_text_view_set_editable(GTK_TEXT_VIEW(widget), FALSE);
         gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(widget), FALSE);
         gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(widget), GTK_WRAP_WORD_CHAR);
-        break;
-    case UiNodeKind::Native:
         break;
     }
 
@@ -489,11 +501,25 @@ NodeId UiNodeRegistry::create(FrameId fid, UiNodeKind kind,
     widget_to_id_.emplace(widget, id);
     if (kind == UiNodeKind::Canvas) {
         gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(widget), draw_canvas_node, encode_node_id(id), nullptr);
+    } else if (kind == UiNodeKind::Native) {
+        GtkGesture *click = gtk_gesture_click_new();
+        g_signal_connect(click, "pressed", G_CALLBACK(on_native_pane_click), encode_node_id(id));
+        gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(click));
     }
 
+    // Apply pane/pane-id before view so BufferView attachment sees the pane context immediately.
+    if (auto pit = initial_props.find("pane"); pit != initial_props.end()) {
+        set_prop(id, pit->first, pit->second);
+    }
+    if (auto pid_it = initial_props.find("pane-id"); pid_it != initial_props.end()) {
+        set_prop(id, pid_it->first, pid_it->second);
+    }
     for (const auto &[k, v] : initial_props) {
-        if (k == "frame" || k == "owner") continue;
+        if (k == "frame" || k == "owner" || k == "pane" || k == "pane-id" || k == "view") continue;
         set_prop(id, k, v);
+    }
+    if (auto vit = initial_props.find("view"); vit != initial_props.end()) {
+        set_prop(id, vit->first, vit->second);
     }
     if (UiNode *created = get(id)) {
         connect_default_widget_signals(*created);
@@ -530,27 +556,41 @@ bool UiNodeRegistry::destroy(NodeId id, bool allow_builtin) {
     }
     detach_all_controllers(node);
     UiViewRegistry::instance().destroy_for_node(id);
+    if (node.view_id != 0) {
+        BufferViewRegistry::instance().detach_from_node(id);
+        it = nodes_.find(id);
+        if (it == nodes_.end() || !it->second.alive) return false;
+    }
 
-    if (node.parent != 0) {
-        if (auto pit = nodes_.find(node.parent); pit != nodes_.end()) {
+    UiNode &node_ref = it->second;
+    if (node_ref.pane_id != 0) {
+        if (auto pit = pane_to_node_.find(node_ref.pane_id);
+            pit != pane_to_node_.end() && pit->second == id) {
+            pane_to_node_.erase(pit);
+        }
+        node_ref.pane_id = 0;
+    }
+
+    if (node_ref.parent != 0) {
+        if (auto pit = nodes_.find(node_ref.parent); pit != nodes_.end()) {
             auto &pc = pit->second.children;
             pc.erase(std::remove(pc.begin(), pc.end(), id), pc.end());
         }
-        node.parent = 0;
+        node_ref.parent = 0;
     }
-    if (node.region != UiRegion::None) {
-        if (Frame *f = App::instance().get_frame(node.frame_id)) {
+    if (node_ref.region != UiRegion::None) {
+        if (Frame *f = App::instance().get_frame(node_ref.frame_id)) {
             f->detach_from_region(id);
         }
-        node.region = UiRegion::None;
+        node_ref.region = UiRegion::None;
     }
-    if (node.widget) {
-        detach_widget_from_gtk_parent(node.widget);
-        widget_to_id_.erase(node.widget);
-        g_object_unref(node.widget);
-        node.widget = nullptr;
+    if (node_ref.widget) {
+        detach_widget_from_gtk_parent(node_ref.widget);
+        widget_to_id_.erase(node_ref.widget);
+        g_object_unref(node_ref.widget);
+        node_ref.widget = nullptr;
     }
-    node.alive = false;
+    node_ref.alive = false;
     nodes_.erase(it);
     return true;
 }
@@ -608,6 +648,43 @@ UiNode *UiNodeRegistry::find_by_widget(GtkWidget *w) {
     auto it = widget_to_id_.find(w);
     if (it == widget_to_id_.end()) return nullptr;
     return get(it->second);
+}
+
+UiNode *UiNodeRegistry::find_by_pane(PaneId pid) {
+    if (pid == 0) return nullptr;
+    auto it = pane_to_node_.find(pid);
+    if (it == pane_to_node_.end()) return nullptr;
+    return get(it->second);
+}
+
+const UiNode *UiNodeRegistry::find_by_pane(PaneId pid) const {
+    if (pid == 0) return nullptr;
+    auto it = pane_to_node_.find(pid);
+    if (it == pane_to_node_.end()) return nullptr;
+    return get(it->second);
+}
+
+NodeId UiNodeRegistry::node_id_for_pane(PaneId pid) const {
+    const UiNode *n = find_by_pane(pid);
+    return n ? n->id : 0;
+}
+
+void UiNodeRegistry::collect_frame_panes(FrameId fid, std::vector<PaneId> &out) const {
+    Frame *f = App::instance().get_frame(fid);
+    if (!f) return;
+    NodeId ws_id = f->named_node("workspace");
+    if (ws_id == 0) return;
+    auto dfs = [&](auto &self, NodeId nid) -> void {
+        const UiNode *n = get(nid);
+        if (!n) return;
+        if (n->pane_id != 0) {
+            out.push_back(n->pane_id);
+        }
+        for (NodeId cid : n->children) {
+            self(self, cid);
+        }
+    };
+    dfs(dfs, ws_id);
 }
 
 bool UiNodeRegistry::append(NodeId parent_id, NodeId child_id) {
@@ -762,6 +839,46 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
     UiNode *node = get(id);
     if (!node || !node->widget) return false;
 
+    if (key == "pane" || key == "pane-id") {
+        PaneId new_pid = static_cast<PaneId>(parse_id_prop(val));
+        if (node->pane_id != 0 && node->pane_id != new_pid) {
+            if (auto pit = pane_to_node_.find(node->pane_id);
+                pit != pane_to_node_.end() && pit->second == id) {
+                pane_to_node_.erase(pit);
+            }
+        }
+        node->pane_id = new_pid;
+        if (new_pid != 0) {
+            pane_to_node_[new_pid] = id;
+            node->props["pane"] = static_cast<double>(new_pid);
+            node->props["pane-id"] = static_cast<double>(new_pid);
+            if (!gtk_widget_has_css_class(node->widget, "lr-pane-focused") &&
+                !gtk_widget_has_css_class(node->widget, "lr-pane-unfocused")) {
+                gtk_widget_add_css_class(node->widget, "lr-pane-unfocused");
+            }
+        } else {
+            node->props.erase("pane");
+            node->props.erase("pane-id");
+        }
+        if (node->view_id != 0) {
+            BufferViewRegistry::instance().set_pane_context(node->view_id, new_pid);
+        }
+        return true;
+    }
+    if (key == "view") {
+        ViewId vid = static_cast<ViewId>(parse_id_prop(val));
+        if (vid == 0) {
+            BufferViewRegistry::instance().detach_from_node(id);
+            return true;
+        }
+        if (!BufferViewRegistry::instance().attach_to_node(vid, id)) {
+            return false;
+        }
+        if (UiNode *refreshed = get(id)) {
+            refreshed->props["view"] = static_cast<double>(vid);
+        }
+        return true;
+    }
     if (key == "visible") {
         bool vis = parse_bool_prop(val);
         gtk_widget_set_visible(node->widget, vis ? TRUE : FALSE);
@@ -1210,6 +1327,12 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
             node->props[key] = b;
             return true;
         }
+        if (key == "wide-handle") {
+            bool b = parse_bool_prop(val);
+            gtk_paned_set_wide_handle(pn, b ? TRUE : FALSE);
+            node->props[key] = b;
+            return true;
+        }
         if (key == "ratio") {
             double ratio = 0.5;
             if (const auto *num = std::get_if<double>(&val)) {
@@ -1411,6 +1534,16 @@ std::optional<UiPropValue> UiNodeRegistry::get_prop(NodeId id, const std::string
     if (key == "scroll-x" && node->widget && GTK_IS_SCROLLED_WINDOW(node->widget)) {
         GtkAdjustment *hadj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(node->widget));
         return UiPropValue{hadj ? gtk_adjustment_get_value(hadj) : 0.0};
+    }
+    if ((key == "pane" || key == "pane-id") && node->pane_id != 0) {
+        return UiPropValue{static_cast<double>(node->pane_id)};
+    }
+    if (key == "view" && node->view_id != 0) {
+        return UiPropValue{static_cast<double>(node->view_id)};
+    }
+    if (key == "orientation" && node->widget && GTK_IS_ORIENTABLE(node->widget)) {
+        GtkOrientation ori = gtk_orientable_get_orientation(GTK_ORIENTABLE(node->widget));
+        return UiPropValue{UiKeyword{ori == GTK_ORIENTATION_HORIZONTAL ? "horizontal" : "vertical"}};
     }
     if (key == "kind") {
         return UiPropValue{UiKeyword{ui_node_kind_name(node->kind)}};

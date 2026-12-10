@@ -443,6 +443,35 @@ Frame *App::current_frame() {
     return nullptr;
 }
 
+Frame *App::frame_for_pane(PaneId pid) {
+    if (pid == 0) return nullptr;
+    if (const UiNode *pn = UiNodeRegistry::instance().find_by_pane(pid)) {
+        return get_frame(pn->frame_id);
+    }
+    auto it = pane_to_frame_.find(pid);
+    if (it == pane_to_frame_.end()) return nullptr;
+    return get_frame(it->second);
+}
+
+Frame *App::frame_for_widget(GtkWidget *w) {
+    if (!w) return nullptr;
+    GtkRoot *root = gtk_widget_get_root(w);
+    if (!root) return nullptr;
+    for (const auto &[fid, frame] : frames_) {
+        (void)fid;
+        if (frame && !frame->is_closing() && GTK_ROOT(frame->gtk_window()) == root) {
+            return frame.get();
+        }
+    }
+    return nullptr;
+}
+
+void App::clear_last_focused_pane(PaneId pid) {
+    if (pid != 0 && last_focused_pane_id_ == pid) {
+        last_focused_pane_id_ = 0;
+    }
+}
+
 void App::set_current_frame(FrameId fid) {
     Frame *f = get_frame(fid);
     if (!f || f->is_closing() || current_frame_id_ == fid) return;

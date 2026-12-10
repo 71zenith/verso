@@ -275,6 +275,8 @@ struct UiNode {
     gulong clicked_sig = 0;
     gulong child_activated_sig = 0;
     BufId editor_buf_id = 0;
+    ViewId view_id = 0;
+    PaneId pane_id = 0;
     std::vector<UiCanvasOp> canvas_ops;
 };
 
@@ -298,6 +300,10 @@ public:
     UiNode *get(NodeId id);
     const UiNode *get(NodeId id) const;
     UiNode *find_by_widget(GtkWidget *w);
+    UiNode *find_by_pane(PaneId pid);
+    const UiNode *find_by_pane(PaneId pid) const;
+    NodeId node_id_for_pane(PaneId pid) const;
+    void collect_frame_panes(FrameId fid, std::vector<PaneId> &out) const;
     NodeId parent_of(NodeId id) const;
     void link_native_child(NodeId parent_id, NodeId child_id);
     bool has_ancestor_event(NodeId id, uint32_t bit_mask) const;
@@ -336,6 +342,7 @@ private:
 
     std::unordered_map<NodeId, UiNode> nodes_;
     std::unordered_map<GtkWidget *, NodeId> widget_to_id_;
+    std::unordered_map<PaneId, NodeId> pane_to_node_;
     uint64_t float_order_seq_ = 0;
 
     std::vector<std::pair<CoalesceKey, UiEvent>> pending_coalesced_;

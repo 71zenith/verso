@@ -76,6 +76,7 @@ add_library(verso_core STATIC
   src/doc/cbz_doc.cpp
   src/doc/doc_view.cpp
   src/ui/buffer.cpp
+  src/ui/buffer_view.cpp
   src/ui/editor.cpp
   src/ui/pane.cpp
   src/ui/node.cpp

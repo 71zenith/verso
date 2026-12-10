@@ -38,7 +38,7 @@ namespace {
 
 void on_canvas_click(GtkGestureClick * /*gesture*/, int /*n_press*/, double /*x*/, double /*y*/, gpointer user_data) {
     auto *impl = static_cast<CanvasViewImpl *>(user_data);
-    App::instance().focus_pane_by_id(impl->pane_id);
+    if (impl->pane_id != 0) App::instance().focus_pane_by_id(impl->pane_id);
     gtk_widget_grab_focus(GTK_WIDGET(impl->widget));
 }
 
@@ -281,6 +281,11 @@ GtkWidget *lr_canvas_view_new(BufId buf_id, PaneId pane_id) {
     view->impl->pane_id = pane_id;
     g_live_canvas_views.insert(view);
     return GTK_WIDGET(view);
+}
+
+void lr_canvas_view_set_pane(LispReadCanvasView *view, PaneId pane_id) {
+    if (!view || !view->impl) return;
+    view->impl->pane_id = pane_id;
 }
 
 void lr_canvas_view_invalidate(LispReadCanvasView *view) {

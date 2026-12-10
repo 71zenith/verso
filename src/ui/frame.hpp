@@ -65,6 +65,7 @@ public:
     FrameId id() const { return id_; }
     GtkWindow *gtk_window() const { return GTK_WINDOW(window_); }
     GtkOverlay *root_overlay() const { return GTK_OVERLAY(root_overlay_); }
+    std::pair<int, int> window_size() const;
 
     PaneTree &panes() { return panes_; }
     const PaneTree &panes() const { return panes_; }

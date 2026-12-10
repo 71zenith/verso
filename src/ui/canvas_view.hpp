@@ -21,7 +21,8 @@ struct CanvasPointerState {
     bool inside = false;
 };
 
-GtkWidget *lr_canvas_view_new(BufId buf_id, PaneId pane_id);
+GtkWidget *lr_canvas_view_new(BufId buf_id, PaneId pane_id = 0);
+void lr_canvas_view_set_pane(LispReadCanvasView *view, PaneId pane_id);
 void lr_canvas_view_invalidate(LispReadCanvasView *view);
 void lr_canvas_view_invalidate_all();
 

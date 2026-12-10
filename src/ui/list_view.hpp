@@ -29,7 +29,8 @@ LispReadListItem *lr_list_item_new(const std::string &id,
                                    const std::string &section = "");
 Janet lr_list_item_raw(LispReadListItem *item);
 
-GtkWidget *lr_list_view_new(BufId buf_id, PaneId pane_id);
+GtkWidget *lr_list_view_new(BufId buf_id, PaneId pane_id = 0);
+void lr_list_view_set_pane(LispReadListView *view, PaneId pane_id);
 void lr_list_view_move_selection(LispReadListView *view, int delta);
 void lr_list_view_move_selection_2d(LispReadListView *view, int dx, int dy);
 void lr_list_view_select_index(LispReadListView *view, int index);

@@ -8,6 +8,7 @@
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
 #include "ui/buffer.hpp"
+#include "ui/buffer_view.hpp"
 #include "ui/canvas_view.hpp"
 #include "ui/editor.hpp"
 #include "ui/frame.hpp"
@@ -3355,6 +3356,177 @@ extern "C" Janet cfun_native_ui_pane_focus_from_entry(int32_t argc, Janet *argv)
     });
 }
 
+extern "C" Janet cfun_native_ui_id_next(int32_t argc, Janet *argv) {
+    (void)argv;
+    janet_fixarity(argc, 0);
+    return jhelp::make_id(next_handle_id());
+}
+
+extern "C" Janet cfun_native_ui_pane_node(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_nil();
+    PaneId pid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        NodeId nid = UiNodeRegistry::instance().node_id_for_pane(pid);
+        return nid != 0 ? jhelp::make_id(nid) : janet_wrap_nil();
+    });
+}
+
+extern "C" Janet cfun_native_ui_pane_clear_last_focused(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_false();
+    PaneId pid = janet_getuinteger64(argv, 0);
+    App::instance().clear_last_focused_pane(pid);
+    return janet_wrap_true();
+}
+
+extern "C" Janet cfun_native_ui_frame_size(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        if (!f) return janet_wrap_nil();
+        auto [w, h] = f->window_size();
+        JanetTable *t = janet_table(2);
+        janet_table_put(t, janet_ckeywordv("w"), janet_wrap_integer(w));
+        janet_table_put(t, janet_ckeywordv("h"), janet_wrap_integer(h));
+        return janet_wrap_table(t);
+    });
+}
+
+extern "C" Janet cfun_native_ui_frame_set_focused_pane(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    PaneId pid = janet_getuinteger64(argv, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        Frame *f = App::instance().get_frame(fid);
+        if (!f || f->is_closing()) return janet_wrap_false();
+        f->set_focused_pane(pid);
+        return janet_wrap_boolean(f->focused_pane() == pid ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_frame_redraw_panes(int32_t argc, Janet *argv) {
+    janet_arity(argc, 1, 3);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    bool async = argc >= 2 && janet_truthy(argv[1]) != 0;
+    bool hdr = argc >= 3 && janet_truthy(argv[2]) != 0;
+    return jhelp::safe_cfun([&]() -> Janet {
+        if (!App::instance().get_frame(fid)) return janet_wrap_false();
+        if (async) {
+            WorkerPool::post_main([fid, hdr]() {
+                App::instance().redraw_frame_panes(fid);
+                if (hdr) App::instance().call_hook_safe("on-header-refresh", {});
+            });
+        } else {
+            App::instance().redraw_frame_panes(fid);
+            if (hdr) App::instance().call_hook_safe("on-header-refresh", {});
+        }
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_buffer_view_create(int32_t argc, Janet *argv) {
+    janet_arity(argc, 2, 3);
+    FrameId fid = janet_getuinteger64(argv, 0);
+    BufId bid = janet_checktype(argv[1], JANET_NIL) ? 0 : janet_getuinteger64(argv, 1);
+    PaneId pid = (argc >= 3 && !janet_checktype(argv[2], JANET_NIL)) ? janet_getuinteger64(argv, 2) : 0;
+    return jhelp::safe_cfun([&]() -> Janet {
+        ViewId vid = BufferViewRegistry::instance().create(fid, bid, pid);
+        return jhelp::make_id(vid);
+    });
+}
+
+extern "C" Janet cfun_native_ui_buffer_view_destroy(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_false();
+    ViewId vid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        return janet_wrap_boolean(BufferViewRegistry::instance().destroy(vid) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_buffer_view_alive(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_false();
+    ViewId vid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        return janet_wrap_boolean(BufferViewRegistry::instance().alive(vid) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_buffer_view_buffer(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_nil();
+    ViewId vid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        const BufferView *bv = BufferViewRegistry::instance().get(vid);
+        return (bv && bv->buf_id != 0) ? jhelp::make_id(bv->buf_id) : janet_wrap_nil();
+    });
+}
+
+extern "C" Janet cfun_native_ui_buffer_view_pane(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_nil();
+    ViewId vid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        const BufferView *bv = BufferViewRegistry::instance().get(vid);
+        return (bv && bv->pane_id != 0) ? jhelp::make_id(bv->pane_id) : janet_wrap_nil();
+    });
+}
+
+extern "C" Janet cfun_native_ui_buffer_view_set_pane(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    ViewId vid = janet_getuinteger64(argv, 0);
+    PaneId pid = janet_checktype(argv[1], JANET_NIL) ? 0 : janet_getuinteger64(argv, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        return janet_wrap_boolean(BufferViewRegistry::instance().set_pane_context(vid, pid) ? 1 : 0);
+    });
+}
+
+extern "C" Janet cfun_native_ui_buffer_view_node(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_nil();
+    ViewId vid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        const BufferView *bv = BufferViewRegistry::instance().get(vid);
+        return (bv && bv->host_node != 0) ? jhelp::make_id(bv->host_node) : janet_wrap_nil();
+    });
+}
+
+extern "C" Janet cfun_native_ui_buffer_view_doc_state(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_nil();
+    ViewId vid = janet_getuinteger64(argv, 0);
+    return jhelp::safe_cfun([&]() -> Janet {
+        const BufferView *bv = BufferViewRegistry::instance().get(vid);
+        if (!bv) return janet_wrap_nil();
+        auto buf = bv->buf_id != 0 ? App::instance().get_buffer(bv->buf_id) : nullptr;
+        if (!buf || buf->type != BufType::Document || !buf->doc || buf->doc->needs_password()) {
+            return janet_wrap_nil();
+        }
+        int cur_page = buf->default_page;
+        double cur_zoom = buf->default_zoom;
+        double cur_y = 0.0;
+        if (bv->widget && LR_IS_DOC_VIEW(bv->widget)) {
+            cur_page = lr_doc_view_current_page(LR_DOC_VIEW(bv->widget));
+            cur_zoom = lr_doc_view_zoom(LR_DOC_VIEW(bv->widget));
+            cur_y = lr_doc_view_scroll_y(LR_DOC_VIEW(bv->widget));
+        }
+        const char *rc = "none";
+        if (buf->doc_recolor == DocRecolorMode::Dark) rc = "dark";
+        else if (buf->doc_recolor == DocRecolorMode::Sepia) rc = "sepia";
+
+        JanetTable *t = janet_table(5);
+        janet_table_put(t, janet_ckeywordv("path"), jhelp::make_str(buf->canonical_path));
+        janet_table_put(t, janet_ckeywordv("page"), janet_wrap_number(cur_page));
+        janet_table_put(t, janet_ckeywordv("zoom"), janet_wrap_number(cur_zoom));
+        janet_table_put(t, janet_ckeywordv("y-offset"), janet_wrap_number(cur_y));
+        janet_table_put(t, janet_ckeywordv("recolor"), jhelp::make_str(rc));
+        return janet_wrap_table(t);
+    });
+}
+
 extern "C" Janet cfun_native_ui_node_watch(int32_t argc, Janet *argv) {
     janet_fixarity(argc, 2);
     if (janet_checktype(argv[0], JANET_NIL)) return janet_wrap_false();
@@ -3620,6 +3792,20 @@ const JanetReg native_ui_cfuns[] = {
     {"node/watch", cfun_native_ui_node_watch, "(native/ui/node/watch node event-types)\nSubscribe NODE to native GTK events (:click, :hover, :change, :activate, :focus-in, etc.)."},
     {"node/focus!", cfun_native_ui_node_focus, "(native/ui/node/focus! node)\nGrab GTK input focus on NODE."},
     {"pane/focus-from-entry", cfun_native_ui_pane_focus_from_entry, "(native/ui/pane/focus-from-entry fid pid)\nFocus pane PID on frame FID without stealing GTK focus from its active input entry."},
+    {"id/next", cfun_native_ui_id_next, "(native/ui/id/next)\nAllocate a unique monotonic handle id."},
+    {"pane/node", cfun_native_ui_pane_node, "(native/ui/pane/node pid)\nReturn the :native NodeId hosting pane PID, or nil."},
+    {"pane/clear-last-focused", cfun_native_ui_pane_clear_last_focused, "(native/ui/pane/clear-last-focused pid)\nClear C++ last-focused pane cache when it matches PID."},
+    {"frame/size", cfun_native_ui_frame_size, "(native/ui/frame/size fid)\nReturn `{:w :h}` window dimensions for frame FID."},
+    {"frame/set-focused-pane", cfun_native_ui_frame_set_focused_pane, "(native/ui/frame/set-focused-pane fid pid)\nSet focused pane PID on frame FID, updating focus ring and capture mode."},
+    {"frame/redraw-panes", cfun_native_ui_frame_redraw_panes, "(native/ui/frame/redraw-panes fid &opt async? header-refresh?)\nRedraw all pane views on frame FID (optionally queued on main loop and refreshing header)."},
+    {"buffer-view/create", cfun_native_ui_buffer_view_create, "(native/ui/buffer-view/create fid buf-id &opt pane-id)\nCreate a decoupled native BufferView for BUF-ID with optional PANE-ID context."},
+    {"buffer-view/destroy!", cfun_native_ui_buffer_view_destroy, "(native/ui/buffer-view/destroy! vid)\nDestroy native BufferView VID and release its widget reference."},
+    {"buffer-view/alive?", cfun_native_ui_buffer_view_alive, "(native/ui/buffer-view/alive? vid)\nReturn true if BufferView VID is alive."},
+    {"buffer-view/buffer", cfun_native_ui_buffer_view_buffer, "(native/ui/buffer-view/buffer vid)\nReturn the BufId bound to BufferView VID, or nil if empty."},
+    {"buffer-view/pane", cfun_native_ui_buffer_view_pane, "(native/ui/buffer-view/pane vid)\nReturn the optional PaneId context of BufferView VID, or nil."},
+    {"buffer-view/set-pane!", cfun_native_ui_buffer_view_set_pane, "(native/ui/buffer-view/set-pane! vid pid)\nUpdate the optional PaneId context of BufferView VID."},
+    {"buffer-view/node", cfun_native_ui_buffer_view_node, "(native/ui/buffer-view/node vid)\nReturn the host :native NodeId currently displaying BufferView VID, or nil."},
+    {"buffer-view/doc-state", cfun_native_ui_buffer_view_doc_state, "(native/ui/buffer-view/doc-state vid)\nReturn live document viewport state `{:path :page :zoom :y-offset :recolor}` for BufferView VID, or nil."},
     {"region/set", cfun_native_ui_region_set, "(native/ui/region/set fid region nodes)\nSet ordered child nodes mounted in frame FID region (:top, :bottom, :left, :right, :center, :float)."},
     {"region/get", cfun_native_ui_region_get, "(native/ui/region/get fid region)\nReturn array of NodeIds currently mounted in frame FID region."},
     {"float/open", cfun_native_ui_float_open, "(native/ui/float/open fid node placement)\nMount NODE as a floating overlay on FID using PLACEMENT geometry."},
