@@ -136,3 +136,54 @@
                     "builtin :repl restored after unregister")
     (testing/assert-eq (editor/text bid) "(override-ok)"
                     "in-flight EditorModel text preserved across override/unregister")))
+
+(deftest ui-repl/inline-completion-hover-scroll-accept-and-focus
+  (def fid (frame/window/current))
+  (def orig-panes (length (frame/layout/panes fid)))
+  (repl/popup)
+  (defer (do
+           (completion/hide fid)
+           (input/normal-mode)
+           (while (> (length (frame/layout/panes fid)) orig-panes)
+             (pane/close-current))
+           (repl/clear fid))
+    (def pid (frame/focus/pane fid))
+    (def h (ui/pane/nodes pid))
+
+    (testing/assert (repl/input/focus fid) "repl/input/focus succeeds")
+    (testing/assert-eq (input/mode) :passthrough)
+
+    (test/repl/text fid "doc/")
+    (test/events/drain)
+    (testing/assert (completion/visible? fid) "completion popup visible for doc/")
+    (def st0 (test/completion/state fid))
+    (testing/assert (> (st0 :count) 1) "doc/ matches multiple symbols")
+    (testing/assert (<= (st0 :count) 16) "completion popup caps at 16 items")
+    (testing/assert-eq (st0 :selected-idx) 0)
+
+    (testing/assert (completion/move 1 fid) "completion/move advances selection")
+    (testing/assert-eq (get (test/completion/state fid) :selected-idx) 1)
+    (testing/assert (completion/move (- (st0 :count)) fid) "completion/move wraps cleanly")
+    (testing/assert-eq (get (test/completion/state fid) :selected-idx) 1)
+
+    (testing/assert (test/completion/hover fid 0) "hover shows doc popup")
+    (testing/assert (completion/doc-visible? fid) "completion/doc-visible? true")
+    (testing/assert (completion/doc-scroll 40 fid) "completion/doc-scroll succeeds")
+
+    (def comp-nid (ui/frame/node fid :completion))
+    (testing/assert (and (number? comp-nid) (ui/node/alive? comp-nid)) ":completion float registered")
+    (def scroll-box (first (ui/node/children comp-nid)))
+    (def list-box (first (ui/node/children scroll-box)))
+    (def row-nodes (ui/node/children list-box))
+    (testing/assert-eq (length row-nodes) (st0 :count) "row count matches candidates")
+
+    (test/ui/emit (row-nodes 0) :click {})
+    (test/events/drain)
+    (testing/assert (not (completion/visible? fid)) "clicking completion row accepts and hides popup")
+    (testing/assert (string/has-prefix? "doc/" (editor/text (h :buf))) "accepted symbol inserted into entry")
+
+    (test/repl/eval fid "(for i 0 30 (repl/output/append (frame/window/current) (string \"line-\" i \"\\n\")))")
+    (test/events/drain)
+    (testing/assert (repl/history/scroll -120 fid) "repl/history/scroll adjusts transcript scroll-y")
+    (testing/assert (repl/input/exit fid) "repl/input/exit returns to capture mode")
+    (testing/assert-eq (input/mode) :capture)))

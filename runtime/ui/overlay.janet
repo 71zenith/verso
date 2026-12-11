@@ -3,6 +3,7 @@
 # Page Layer rendering remains a pure C++ drawing primitive (`overlay/layer/draw`).
 
 (import core/hooks :prefix "")
+(import core/util :prefix "")
 (import core/history :prefix "")
 (import core/errors :prefix "")
 (import core/scope :prefix "")
@@ -48,67 +49,14 @@
 
 # ---------- UTF-8 & :eval completion token helpers ----------
 
-(defn- eval-sym-byte?
-  "Return true when ASCII byte B is valid inside a Janet completion symbol token."
-  [b]
-  (or (and (>= b 0x30) (<= b 0x39))   # 0-9
-      (and (>= b 0x41) (<= b 0x5a))   # A-Z
-      (and (>= b 0x61) (<= b 0x7a))   # a-z
-      (= b 0x3a) (= b 0x2d) (= b 0x5f) (= b 0x2f) # : - _ /
-      (= b 0x2a) (= b 0x3f) (= b 0x21) (= b 0x2b) # * ? ! +
-      (= b 0x3c) (= b 0x3e) (= b 0x3d)))           # < > =
-
-(defn- utf8-char-len
-  "Count Unicode scalar characters in UTF-8 string S."
-  [s]
-  (var cnt 0)
-  (for i 0 (length s)
-    (when (not= (band (s i) 0xc0) 0x80)
-      (++ cnt)))
-  cnt)
-
-(defn- utf8-char->byte
-  "Convert 0-based UTF-8 character index CHAR-IDX in S to a byte offset."
-  [s char-idx]
-  (def len (length s))
-  (if (or (nil? char-idx) (< char-idx 0))
-    len
-    (do
-      (var chars 0)
-      (var i 0)
-      (while (and (< i len) (< chars char-idx))
-        (+= i 1)
-        (while (and (< i len) (= (band (s i) 0xc0) 0x80))
-          (+= i 1))
-        (++ chars))
-      i)))
-
-(defn- utf8-byte->char
-  "Convert byte offset BYTE-IDX in S to a 0-based UTF-8 character index."
-  [s byte-idx]
-  (def lim (min byte-idx (length s)))
-  (var chars 0)
-  (for i 0 lim
-    (when (not= (band (s i) 0xc0) 0x80)
-      (++ chars)))
-  chars)
-
 (defn- current-eval-token
   "Extract the completion symbol token immediately preceding the entry cursor."
   [st]
   (let [entry (get st :entry)
         alive? (and (number? entry) (ui/node/alive? entry))
         s (or (when alive? (ui/node/get entry :text)) (get st :query) "")
-        char-pos (when alive? (ui/node/get entry :cursor))
-        cursor-b (utf8-char->byte s char-pos)]
-    (var start-b cursor-b)
-    (while (and (> start-b 0) (eval-sym-byte? (s (- start-b 1))))
-      (-= start-b 1))
-    @{:text s
-      :token (string/slice s start-b cursor-b)
-      :start-byte start-b
-      :cursor-byte cursor-b
-      :start-char (utf8-byte->char s start-b)}))
+        char-pos (when alive? (ui/node/get entry :cursor))]
+    (util/sym-token-at s char-pos)))
 
 # ---------- :picker & :which-key implementation ----------
 
@@ -311,7 +259,7 @@
                   start-b (get tok-info :start-byte)
                   cursor-b (get tok-info :cursor-byte)
                   next-s (string (string/slice s 0 start-b) sym (string/slice s cursor-b))
-                  new-cpos (+ (get tok-info :start-char) (utf8-char-len sym))]
+                  new-cpos (+ (get tok-info :start-char) (util/utf8-char-len sym))]
               (put st :editing-entry? true)
               (defer (put st :editing-entry? false)
                 (picker-set-text-silent! st next-s new-cpos)

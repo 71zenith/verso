@@ -199,6 +199,56 @@
   [delta &opt fid]
   (if-let [f (get runtime/seam-impl :repl/history/move)] (f delta fid) false))
 
+(defn repl/input/focus
+  "Focus the interactive REPL entry node on FRAME-ID."
+  [&opt fid]
+  (if-let [f (get runtime/seam-impl :repl/input/focus)] (f fid) false))
+
+(defn repl/input/exit
+  "Leave the REPL entry node and return focus to the active transcript view."
+  [&opt fid]
+  (if-let [f (get runtime/seam-impl :repl/input/exit)] (f fid) false))
+
+(defn repl/history/scroll
+  "Scroll the REPL transcript view vertically by DY pixels."
+  [dy &opt fid]
+  (if-let [f (get runtime/seam-impl :repl/history/scroll)] (f dy fid) false))
+
+(defn completion/visible?
+  "Return true if the inline REPL/eval completion popup is visible."
+  [&opt fid]
+  (if-let [f (get runtime/seam-impl :completion/visible?)] (f fid) false))
+
+(defn completion/doc-visible?
+  "Return true if the secondary completion docstring popup is visible."
+  [&opt fid]
+  (if-let [f (get runtime/seam-impl :completion/doc-visible?)] (f fid) false))
+
+(defn completion/move
+  "Move the active selection inside the completion popup by DELTA rows."
+  [delta &opt fid]
+  (if-let [f (get runtime/seam-impl :completion/move)] (f delta fid) false))
+
+(defn completion/accept
+  "Insert the selected symbol from the completion popup into the REPL entry."
+  [&opt fid]
+  (if-let [f (get runtime/seam-impl :completion/accept)] (f fid) false))
+
+(defn completion/hide
+  "Hide the inline completion and doc popups."
+  [&opt fid]
+  (if-let [f (get runtime/seam-impl :completion/hide)] (f fid) false))
+
+(defn completion/show
+  "Refresh and display the inline completion popup for the current token."
+  [&opt fid]
+  (if-let [f (get runtime/seam-impl :completion/show)] (f fid) false))
+
+(defn completion/doc-scroll
+  "Scroll the completion documentation popup by DY pixels."
+  [dy &opt fid]
+  (if-let [f (get runtime/seam-impl :completion/doc-scroll)] (f dy fid) false))
+
 (import core/context :prefix "")
 (import core/hooks :prefix "")
 (import core/vars :prefix "")

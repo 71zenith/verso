@@ -1981,42 +1981,6 @@ extern "C" Janet cfun_sim_key(int32_t argc, Janet *argv) { janet_arity(argc, 1, 
     });
 }
 
-extern "C" Janet cfun_sim_repl_text(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg_leading(argc, argv, 0);
-        const char *txt = janet_getcstring(argv, argc - 1);
-        if (!f || !txt) return janet_wrap_false();
-        return janet_wrap_boolean(f->simulate_repl_text(txt) ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_sim_repl_eval(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg_leading(argc, argv, 0);
-        const char *code = janet_getcstring(argv, argc - 1);
-        if (!f || !code) return janet_wrap_false();
-        return janet_wrap_boolean(f->simulate_repl_eval(code) ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_sim_completion_hover(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg_leading(argc, argv, 0);
-        int idx = janet_getinteger(argv, argc - 1);
-        if (!f) return janet_wrap_false();
-        return janet_wrap_boolean(f->simulate_completion_hover(idx) ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_sim_completion_state(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
-        if (!f) return janet_wrap_nil();
-        JanetTable *tbl = janet_table(4);
-        janet_table_put(tbl, janet_ckeywordv("visible"), janet_wrap_boolean(f->is_completion_visible() ? 1 : 0));
-        janet_table_put(tbl, janet_ckeywordv("doc-visible"), janet_wrap_boolean(f->is_completion_doc_visible() ? 1 : 0));
-        janet_table_put(tbl, janet_ckeywordv("count"), janet_wrap_integer(f->completion_count()));
-        janet_table_put(tbl, janet_ckeywordv("selected-idx"), janet_wrap_integer(f->completion_selected()));
-        return janet_wrap_table(tbl);
-    });
-}
-
 extern "C" Janet cfun_sim_pointer(int32_t argc, Janet *argv) { janet_fixarity(argc, 3);
     BufId bid = janet_getuinteger64(argv, 0); double x = janet_getnumber(argv, 1);
     double y = janet_getnumber(argv, 2); return jhelp::safe_cfun([&]() -> Janet {
@@ -2290,12 +2254,6 @@ extern "C" Janet cfun_repl_set_height(int32_t argc, Janet *argv) { janet_arity(a
     });
 }
 
-extern "C" Janet cfun_repl_focus_input(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
-        return janet_wrap_boolean(f && f->focus_repl_input() ? 1 : 0);
-    });
-}
-
 extern "C" Janet cfun_repl_cursor_move(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
     int delta = static_cast<int>(jhelp::bounded_number(janet_getnumber(argv, 0), -10000, 10000, 0));
     Frame *f = jhelp::frame_arg(argc, argv, 1);
@@ -2312,24 +2270,9 @@ extern "C" Janet cfun_repl_cursor_state(int32_t argc, Janet *argv) { janet_arity
     janet_table_put(t, janet_ckeywordv("text"), jhelp::make_str(f->repl_entry_text())); return janet_wrap_table(t);
 }
 
-extern "C" Janet cfun_repl_scroll(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    double dy = janet_getnumber(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        Frame *f = jhelp::frame_arg(argc, argv, 1);
-        if (!f) return janet_wrap_false();
-        f->scroll_repl_by(dy); return janet_wrap_true();
-    });
-}
-
 extern "C" Janet cfun_repl_history_text(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
     return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         return f ? jhelp::make_str(f->repl_transcript_text()) : jhelp::make_str("");
-    });
-}
-
-extern "C" Janet cfun_repl_input_exit(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
-        if (!f) return janet_wrap_false();
-        f->repl_exit_input(); return janet_wrap_true();
     });
 }
 
@@ -2340,70 +2283,10 @@ extern "C" Janet cfun_repl_display_clear(int32_t argc, Janet *argv) { janet_arit
     });
 }
 
-extern "C" Janet cfun_completion_visible(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
-        return janet_wrap_boolean(f && f->is_completion_visible() ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_completion_doc_visible(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
-        return janet_wrap_boolean(f && f->is_completion_doc_visible() ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_completion_move(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    int delta = (int)jhelp::bounded_number(janet_getnumber(argv, 0), -100000, 100000, 0);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 1);
-        if (!f) return janet_wrap_false();
-        f->completion_move(delta); return janet_wrap_true();
-    });
-}
-
-extern "C" Janet cfun_completion_accept(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
-        if (!f) return janet_wrap_false();
-        f->completion_accept(); return janet_wrap_true();
-    });
-}
-
-extern "C" Janet cfun_completion_hide(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
-        if (!f) return janet_wrap_false();
-        f->completion_hide(); return janet_wrap_true();
-    });
-}
-
-extern "C" Janet cfun_completion_show(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
-        if (!f) return janet_wrap_false();
-        f->completion_show(); return janet_wrap_true();
-    });
-}
-
-extern "C" Janet cfun_completion_doc_scroll(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    double dy = janet_getnumber(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        Frame *f = jhelp::frame_arg(argc, argv, 1);
-        if (!f) return janet_wrap_false();
-        f->completion_doc_scroll(dy); return janet_wrap_true();
-    });
-}
-
-const JanetReg completion_cfuns[] = { {"visible?", cfun_completion_visible, "(completion/visible? &opt frame-id)\nReturn true if the inline REPL/eval completion popup is visible."},
-    {"doc-visible?", cfun_completion_doc_visible, "(completion/doc-visible? &opt frame-id)\nReturn true if the secondary completion docstring popup is visible."},
-    {"move", cfun_completion_move, "(completion/move delta &opt frame-id)\nMove the active selection inside the completion popup by DELTA rows."},
-    {"accept", cfun_completion_accept, "(completion/accept &opt frame-id)\nInsert the selected symbol from the completion popup into the REPL entry."},
-    {"hide", cfun_completion_hide, "(completion/hide &opt frame-id)\nHide the inline completion and doc popups."},
-    {"show", cfun_completion_show, "(completion/show &opt frame-id)\nRefresh and display the inline completion popup for the current token."},
-    {"doc-scroll", cfun_completion_doc_scroll, "(completion/doc-scroll dy &opt frame-id)\nScroll the completion documentation popup by DY pixels."}, {nullptr, nullptr, nullptr},
-};
-
-const JanetReg repl_cfuns[] = { {"input/exit", cfun_repl_input_exit, "(repl/input/exit &opt frame-id)\nLeave the REPL input widget and return focus to the active pane."},
+const JanetReg repl_cfuns[] = {
     {"display/clear", cfun_repl_display_clear, "(repl/display/clear &opt frame-id)\nClear visible REPL transcript output on FRAME-ID."},
     {"entry/text-set", cfun_repl_entry_text_set, "(repl/entry/text-set text &opt frame-or-buffer-id)\nReplace text inside the REPL input entry."},
-    {"history/scroll", cfun_repl_scroll, "(repl/history/scroll dy &opt frame-id)\nScroll the REPL transcript view vertically by DY pixels."},
     {"history/text", cfun_repl_history_text, "(repl/history/text &opt frame-id)\nReturn visible plain-text contents of the REPL transcript."},
-    {"input/focus", cfun_repl_focus_input, "(repl/input/focus &opt frame-id)\nFocus the interactive REPL entry widget on FRAME-ID."},
     {"cursor/move", cfun_repl_cursor_move, "(repl/cursor/move delta &opt frame-id)\nMove the REPL entry cursor left/right by DELTA characters."},
     {"cursor/state", cfun_repl_cursor_state, "(repl/cursor/state &opt frame-id)\nReturn {:pos :len :text} for the REPL entry on FRAME-ID."},
     {"history/clear", cfun_repl_clear_history, "(repl/history/clear &opt frame-id)\nClear REPL transcript view contents on FRAME-ID."},
@@ -2472,11 +2355,7 @@ extern "C" Janet cfun_test_ui_emit(int32_t argc, Janet *argv) {
 
 const JanetReg sim_cfuns[] = {
     {"input/key", cfun_sim_key, "(test/input/key frame-id key-str) or (test/input/key key-str)\nSimulate a normalized keypress into the frame key router (test mode only)."},
-    {"repl/text", cfun_sim_repl_text, "(test/repl/text frame-id text) or (test/repl/text text)\nSet the REPL entry text in tests (test mode only)."},
-    {"repl/eval", cfun_sim_repl_eval, "(test/repl/eval frame-id code) or (test/repl/eval code)\nSimulate typing and submitting CODE in the REPL widget (test mode only)."},
     {"input/pointer", cfun_sim_pointer, "(test/input/pointer buf-id x y)\nSimulate pointer movement at (X, Y) in buffer BUF-ID (test mode only)."},
-    {"completion/hover", cfun_sim_completion_hover, "(test/completion/hover frame-id idx) or (test/completion/hover idx)\nHover item IDX in the completion popup (test mode only)."},
-    {"completion/state", cfun_sim_completion_state, "(test/completion/state &opt frame-id)\nInspect open completion popup state and items (test mode only)."},
     {"ui/emit", cfun_test_ui_emit, "(test/ui/emit node event-type &opt payload)\nSynthesize a native UI node event for event-routing tests (test mode only)."},
     {nullptr, nullptr, nullptr},
 };
@@ -3265,7 +3144,7 @@ void register_janet_bindings(JanetTable *env) {
     janet_cfuns_prefix(env, "canvas", canvas_cfuns); janet_cfuns_prefix(env, "list", list_cfuns);
     janet_cfuns_prefix(env, "overlay", overlay_cfuns); janet_cfuns_prefix(env, "ui", ui_cfuns);
     janet_cfuns_prefix(env, "native/ui", native_ui_cfuns);
-    janet_cfuns_prefix(env, "completion", completion_cfuns); janet_cfuns_prefix(env, "editor", editor_cfuns);
+    janet_cfuns_prefix(env, "editor", editor_cfuns);
     janet_cfuns_prefix(env, "input", input_cfuns); janet_cfuns_prefix(env, "sys", sys_cfuns);
     janet_cfuns_prefix(env, "db", db_cfuns); janet_cfuns_prefix(env, "ipc", daemon_cfuns);
     janet_cfuns_prefix(env, "hook", hook_cfuns);

@@ -113,3 +113,56 @@
     (def resolved (or (try (os/realpath path) ([_ _] nil)) (string path))) (crypto/hash/xxhash
       (string resolved "\0" (string/format "%d" (or (st :size) 0)) "\0"
               (string/format "%d" (math/round (or (st :modified) 0)))))))
+
+(defn- eval-sym-byte? [b]
+  (or (and (>= b 0x30) (<= b 0x39))
+      (and (>= b 0x41) (<= b 0x5a))
+      (and (>= b 0x61) (<= b 0x7a))
+      (= b 0x3a) (= b 0x2d) (= b 0x5f) (= b 0x2f)
+      (= b 0x2a) (= b 0x3f) (= b 0x21) (= b 0x2b)
+      (= b 0x3c) (= b 0x3e) (= b 0x3d)))
+
+(defn util/utf8-char-len
+  "Count Unicode scalar characters in UTF-8 string S."
+  [s]
+  (var cnt 0)
+  (for i 0 (length s)
+    (when (not= (band (s i) 0xc0) 0x80)
+      (++ cnt)))
+  cnt)
+
+(defn- utf8-char->byte [s char-idx]
+  (def len (length s))
+  (if (or (nil? char-idx) (< char-idx 0))
+    len
+    (do
+      (var chars 0)
+      (var i 0)
+      (while (and (< i len) (< chars char-idx))
+        (+= i 1)
+        (while (and (< i len) (= (band (s i) 0xc0) 0x80))
+          (+= i 1))
+        (++ chars))
+      i)))
+
+(defn- utf8-byte->char [s byte-idx]
+  (def lim (min byte-idx (length s)))
+  (var chars 0)
+  (for i 0 lim
+    (when (not= (band (s i) 0xc0) 0x80)
+      (++ chars)))
+  chars)
+
+(defn util/sym-token-at
+  "Extract the Janet symbol token immediately preceding UTF-8 character index CHAR-POS in S."
+  [s &opt char-pos]
+  (let [str (string (or s ""))
+        cursor-b (utf8-char->byte str char-pos)]
+    (var start-b cursor-b)
+    (while (and (> start-b 0) (eval-sym-byte? (str (- start-b 1))))
+      (-= start-b 1))
+    @{:text str
+      :token (string/slice str start-b cursor-b)
+      :start-byte start-b
+      :cursor-byte cursor-b
+      :start-char (utf8-byte->char str start-b)}))

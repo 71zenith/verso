@@ -76,7 +76,7 @@ void App::report_policy_error(const std::string &err, const char *ctx) {
             log_to_janet("error", err);
         }
         if (Frame *f = current_frame()) {
-            f->append_repl_line("[ERR] " + err);
+            f->append_repl_raw("[ERR] " + err + "\n");
             show_toast("error", err, 5000);
         }
     } catch (...) {

@@ -502,43 +502,6 @@
           (put p :width panel-w)
           p)))))
 
-(defn ui/init-frame-floats
-  "Attach default generic placement rules to frame FID's built-in float nodes."
-  [fid]
-  (when-let [comp-nid (ui/frame/node fid :completion)]
-    (ui/node/place comp-nid
-      @{:anchor :point
-        :edge :top
-        :align :start
-        :offset [0 -6]
-        :fallback-x 36
-        :fallback-y-from-bottom 4
-        :min-width 260
-        :max-width 620
-        :extra-width 16
-        :min-height 32
-        :max-height 220
-        :margin [12 16]
-        :z 200
-        :pointer-events :auto
-        :modal false})
-    (when-let [doc-nid (ui/frame/node fid :completion-doc)]
-      (ui/node/place doc-nid
-        @{:anchor @{:node comp-nid :edge :right :align :start}
-          :flip true
-          :offset [6 0]
-          :min-width 260
-          :max-width 720
-          :extra-width 16
-          :min-height 40
-          :max-height 280
-          :margin [12 16]
-          :z 210
-          :pointer-events :auto
-          :modal false})))
-  (when-let [ov-nid (ui/frame/node fid :overlay)]
-    (ui/node/place ov-nid (ui/overlay/preset-compact))))
-
 # Interactive proof surfaces: context menu, topbar action button & scrollable flow panel.
 (def- frame-popups @{})
 (def- frame-chrome-nodes @{})
@@ -1132,7 +1095,6 @@
 (hook/add :on-frame-new :ui-nodes-init-floats
   (fn [fid]
     (when (number? fid)
-      (ui/init-frame-floats fid)
       (ui/init-frame-interactive fid)))
   {:priority 10})
 
@@ -1173,5 +1135,4 @@
   {:priority 85})
 
 (each fid (frame/window/list)
-  (ui/init-frame-floats fid)
   (ui/init-frame-interactive fid))

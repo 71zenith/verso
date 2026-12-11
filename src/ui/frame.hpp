@@ -34,12 +34,6 @@ template <typename... Args> bool call_vm_global(const char *name, Janet *out, Ar
   }
 }
 
-struct CompletionItem {
-    std::string sym;
-    std::string kind;
-    std::string doc;
-};
-
 /// Top-level GTK application window owning the header bar, node regions,
 /// floating overlay container, workspace node tree, and active buffer views.
 class Frame {
@@ -75,16 +69,13 @@ public:
 
     bool is_sidebar_open() const;
 
-    void append_repl_line(const std::string &line);
     void append_repl_markup(const std::string &markup);
     void append_repl_raw(const std::string &text);
     void clear_repl_display();
-    void scroll_repl_by(double dy);
     void repl_cursor_move(int delta);
     int repl_cursor_pos() const;
     int repl_cursor_len() const;
     std::string repl_entry_text() const;
-    void repl_exit_input();
 
     // Buffer-scoped REPL state. A frame may host two REPL panes; the focused
     // one decides which buffer's transcript/editor the legacy cfuns address.
@@ -107,28 +98,11 @@ public:
 
     bool handle_cancel_action();
     bool simulate_key_str(const std::string &key_str);
-    bool simulate_repl_text(const std::string &text);
-    bool simulate_repl_eval(const std::string &code);
-    bool simulate_completion_hover(int idx);
-    bool is_completion_visible() const { return completion_visible_; }
-    bool is_completion_doc_visible() const;
-    void completion_move(int delta) { move_completion_selection(delta); }
-    void completion_accept() { accept_completion_selection(); }
-    void completion_hide() { hide_completion(); }
-    void completion_show() { update_completion_completions(); }
-    void completion_doc_scroll(double dy) { scroll_completion_doc(dy); }
-    int completion_count() const { return static_cast<int>(completion_items_.size()); }
-    int completion_selected() const { return completion_selected_; }
-    void scroll_completion_doc(double dy);
-    double completion_doc_scroll_value() const;
     // Clears only the live transcript/entry; the canonical history service
     // (history.janet) owns the stored commands.
     void clear_repl_transcript();
     std::string repl_transcript_text() const;
-    double repl_scroll_value() const;
-    double completion_scroll_value() const;
     bool save_screenshot(const std::string &out_png_path);
-    bool focus_repl_input();
 
     bool is_closing() const { return closing_ || destroying_; }
 
@@ -152,19 +126,7 @@ private:
     void build_ui(GtkApplication *app, const std::string &title, int width, int height,
                   BufId initial_buf, PaneId initial_pane);
     void schedule_destroy_notification();
-    void update_completion_completions();
-    bool update_completion_doc_popup(int idx);
-    void hide_completion();
-    void accept_completion_selection();
-    void move_completion_selection(int delta);
-    std::string current_repl_token(int *out_start_pos = nullptr) const;
-    GtkWidget *active_repl_entry_widget() const;
-    GtkWidget *active_repl_scroll_widget() const;
     void insert_repl_buffer_impl(const char *data, size_t len, bool is_markup);
-    void exit_repl_input();
-    // Simulations may precede the pane; open via Janet so the normal pane path runs.
-    GtkWidget *ensure_repl_entry_for_sim();
-    void scroll_repl_to_bottom();
 
     static void draw_progress_bar(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user_data);
     static gboolean get_overlay_child_position(GtkOverlay *overlay, GtkWidget *widget,
@@ -184,9 +146,6 @@ private:
                                    guint keycode, GdkModifierType state,
                                    gpointer user_data);
     static void on_right_click_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
-    static void on_completion_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
-    static void on_completion_motion(GtkEventControllerMotion *ctrl, double x, double y, gpointer user_data);
-    static void on_completion_leave(GtkEventControllerMotion *ctrl, gpointer user_data);
 
     FrameId id_ = 0;
     PaneId focused_pane_ = 0;
@@ -225,18 +184,6 @@ private:
     GtkWidget *bottom_box_ = nullptr;
 
     GtkWidget *workspace_box_ = nullptr;
-
-    GtkWidget *completion_popup_ = nullptr;
-    GtkWidget *completion_scroll_ = nullptr;
-    GtkWidget *completion_list_ = nullptr;
-    GtkWidget *completion_doc_popup_ = nullptr;
-    GtkWidget *completion_doc_scroll_ = nullptr;
-    GtkWidget *completion_doc_title_ = nullptr;
-    GtkWidget *completion_doc_body_ = nullptr;
-    std::vector<CompletionItem> completion_items_;
-    int completion_selected_ = -1;
-    int completion_hovered_ = -1;
-    bool completion_visible_ = false;
 
     std::unique_ptr<AnchoredPopover> popover_;
 

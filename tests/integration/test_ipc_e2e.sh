@@ -805,7 +805,7 @@ NEW_API=$("$BIN" --client --socket "$SOCK" -e "(do
   (assert (keyword? (get inf :type)))
   (assert (= 1 (get (first (db/sql/query \"SELECT 1 AS n;\")) :n))) (assert (= (input/mode) :capture)) (assert (= (input/mode :passthrough) :passthrough)) (assert (= (input/mode :capture) :capture))
   (assert (string? (repl/history/text)))
-  (assert (cfunction? repl/output/append))
+  (assert (or (function? repl/output/append) (cfunction? repl/output/append)))
   true)")
 test "$NEW_API" = "true"
 echo "[PASS] v0.4 primitives: buf/focus/current, buf/state/info, db/sql/query, input/mode, repl/history/text"

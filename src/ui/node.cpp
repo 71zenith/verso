@@ -1157,6 +1157,22 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
             node->props.erase(key);
             return true;
         }
+        if (key == "scroll-end") {
+            if (parse_bool_prop(val)) {
+                if (GtkTextBuffer *tb = gtk_text_view_get_buffer(tv)) {
+                    GtkTextIter end;
+                    gtk_text_buffer_get_end_iter(tb, &end);
+                    GtkTextMark *mark = gtk_text_buffer_get_mark(tb, "lr-repl-end");
+                    if (!mark) {
+                        mark = gtk_text_buffer_create_mark(tb, "lr-repl-end", &end, FALSE);
+                    } else {
+                        gtk_text_buffer_move_mark(tb, mark, &end);
+                    }
+                    gtk_text_view_scroll_to_mark(tv, mark, 0.0, TRUE, 0.0, 1.0);
+                }
+            }
+            return true;
+        }
     }
     if (key == "orientation") {
         if (GTK_IS_ORIENTABLE(node->widget)) {
@@ -1227,9 +1243,25 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
             double y = 0.0;
             if (const auto *num = std::get_if<double>(&val)) y = std::max(0.0, *num);
             if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(sw)) {
+                double max_y = std::max(0.0, gtk_adjustment_get_upper(vadj) - gtk_adjustment_get_page_size(vadj));
+                y = std::min(y, max_y);
                 gtk_adjustment_set_value(vadj, y);
             }
             node->props["scroll-y"] = y;
+            return true;
+        }
+        if (key == "scroll-end") {
+            if (parse_bool_prop(val)) {
+                if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(sw)) {
+                    double upper = gtk_adjustment_get_upper(vadj);
+                    double page = gtk_adjustment_get_page_size(vadj);
+                    if (upper > page && page > 1.0) {
+                        double max_y = std::max(0.0, upper - page);
+                        gtk_adjustment_set_value(vadj, max_y);
+                        node->props["scroll-y"] = max_y;
+                    }
+                }
+            }
             return true;
         }
         if (key == "scroll-x") {
@@ -1530,6 +1562,15 @@ std::optional<UiPropValue> UiNodeRegistry::get_prop(NodeId id, const std::string
     if ((key == "scroll-y" || key == "offset") && node->widget && GTK_IS_SCROLLED_WINDOW(node->widget)) {
         GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(node->widget));
         return UiPropValue{vadj ? gtk_adjustment_get_value(vadj) : 0.0};
+    }
+    if (key == "scroll-max" && node->widget && GTK_IS_SCROLLED_WINDOW(node->widget)) {
+        GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(node->widget));
+        if (!vadj) return UiPropValue{0.0};
+        return UiPropValue{std::max(0.0, gtk_adjustment_get_upper(vadj) - gtk_adjustment_get_page_size(vadj))};
+    }
+    if (key == "scroll-page" && node->widget && GTK_IS_SCROLLED_WINDOW(node->widget)) {
+        GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(node->widget));
+        return UiPropValue{vadj ? gtk_adjustment_get_page_size(vadj) : 0.0};
     }
     if (key == "scroll-x" && node->widget && GTK_IS_SCROLLED_WINDOW(node->widget)) {
         GtkAdjustment *hadj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(node->widget));

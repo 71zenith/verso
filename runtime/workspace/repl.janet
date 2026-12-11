@@ -23,6 +23,8 @@
 # stores history any more — history.janet owns that state.
 (def repl/history/text-cfun repl/history/text)
 (def repl/history/clear-cfun repl/history/clear)
+(def repl/output/append-cfun repl/output/append)
+(def repl/output/markup-append-cfun repl/output/markup-append)
 (defn repl/status
   "Return the exit status table `@{:exit n}` from the last REPL command evaluation."
   []
@@ -95,9 +97,9 @@
   [&opt fid]
   (history/clear :repl)
   (history/set-cursor :repl 0)
-  (if (nil? fid)
-    (repl/history/clear-cfun)
-    (repl/history/clear-cfun fid)))
+  (let [ok (if (nil? fid) (repl/history/clear-cfun) (repl/history/clear-cfun fid))]
+    (completion/hide fid)
+    ok))
 
 (defn repl/history/set
   "Replace persistent `:repl` history with the string items in ARGS and reset cursor to end."
@@ -128,6 +130,71 @@
 
 (defn- ensure-nl [s] (if (or (empty? s) (string/has-suffix? "\n" s)) s (string s "\n")))
 (defn- target-frame [fid] (or fid (frame/window/current)))
+
+(def- repl-instances @{})
+
+(defn- active-repl-handles [fid]
+  (when (number? fid)
+    (let [pid (try (frame/focus/pane fid) ([_ _] nil))
+          cur (when (number? pid) (try (ui/pane/nodes pid) ([_ _] nil)))]
+      (if (= (get cur :component) :repl)
+        cur
+        (prompt :found
+          (each p (or (try (frame/layout/panes fid) ([_ _] nil)) @[])
+            (let [h (try (ui/pane/nodes p) ([_ _] nil))]
+              (when (= (get h :component) :repl)
+                (return :found h))))
+          nil)))))
+
+(defn- repl-buffer-views [fid target-bid]
+  (let [out @[]]
+    (when (and (number? fid) (number? target-bid))
+      (each p (or (try (frame/layout/panes fid) ([_ _] nil)) @[])
+        (let [h (try (ui/pane/nodes p) ([_ _] nil))
+              sw (when h (get h :scroll))]
+          (when (and (= (get h :component) :repl)
+                     (= (get h :buf) target-bid)
+                     (number? sw)
+                     (ui/node/alive? sw)
+                     (not= false (ui/node/get sw :visible)))
+            (array/push out h)))))
+    out))
+
+(defn- scroll-pinned-at-bottom? [scroll-nid]
+  (let [y (or (ui/node/get scroll-nid :scroll-y) 0)
+        max-y (or (ui/node/get scroll-nid :scroll-max) 0)]
+    (or (<= max-y 4.0) (>= y (- max-y 24.0)))))
+
+(defn- append-repl-output-impl [native-fn args]
+  (let [argc (length args)
+        fid (if (>= argc 2) (args 0) (frame/window/current))
+        s (string (or (args (if (>= argc 2) 1 0)) ""))
+        active-h (active-repl-handles fid)
+        target-bid (when active-h (get active-h :buf))
+        views (repl-buffer-views fid target-bid)
+        pinned? (or (empty? views) (all |(scroll-pinned-at-bottom? (get $ :scroll)) views))
+        ok? (if (>= argc 2)
+              (native-fn fid s)
+              (native-fn s))]
+    (when (and ok? pinned?)
+      (each v views
+        (let [tv (get v :text)
+              sw (get v :scroll)]
+          (when (and (number? tv) (ui/node/alive? tv))
+            (ui/node/set! tv @{:scroll-end true}))
+          (when (and (number? sw) (ui/node/alive? sw))
+            (ui/node/set! sw @{:scroll-end true})))))
+    ok?))
+
+(defn repl/output/append
+  "Append plain text STR to the REPL output transcript on FRAME-ID (or current frame)."
+  [& args]
+  (append-repl-output-impl repl/output/append-cfun args))
+
+(defn repl/output/markup-append
+  "Append styled Pango MARKUP-STR to the REPL output transcript on FRAME-ID (or current frame)."
+  [& args]
+  (append-repl-output-impl repl/output/markup-append-cfun args))
 (defn repl/color "Print styled line in the REPL buffer using a palette keyword or hex color." [col & args]
   (when-let [fid (frame/window/current)]
     (def pal (theme/palette))
@@ -879,9 +946,7 @@
                         (ui/notification/send :info msg {:timeout-ms 2500}))
                       (ui/notification/send :error (string "Eval error: " (get r :err "error")) {:timeout-ms 3200}))))}))
 
-# ---------- :repl pane widget ----------
-
-(def- repl-instances @{})
+# ---------- :repl component & inline completion popup ----------
 
 (defn- normalize-repl-input-position [raw]
   (let [pos (keyword (or raw :bottom))]
@@ -951,15 +1016,15 @@
             (pane/focus/id cur-pid)))))
     (ui/node/on entry :focus-in
       (fn [_ev]
+        (input/mode :passthrough)
         (when-let [cur-pid (get st :pane)]
           (when (and (number? fid) (> cur-pid 0))
-            (native/ui/pane/focus-from-entry fid cur-pid)))
-        (input/mode :passthrough)))
+            (native/ui/pane/focus-from-entry fid cur-pid)))))
     (ui/node/on entry :change
       (fn [ev]
         (when (function? on-change)
           (on-change ev))
-        (when (number? fid)
+        (when (and (number? fid) (not (get st :suppress-completion?)))
           (completion/show fid))))
     (ui/node/on entry :activate
       (fn [ev]
@@ -1014,3 +1079,491 @@
     (fn [node]
       (or (get repl-instances node) @{}))}
   :builtin)
+
+(def- frame-completions @{})
+
+(defn- completion-place [entry-nid]
+  @{:anchor (if (and (number? entry-nid) (ui/node/alive? entry-nid))
+              @{:node entry-nid :edge :top :align :start}
+              :point)
+    :flip true
+    :offset [0 -6]
+    :fallback-x 36
+    :fallback-y-from-bottom 4
+    :min-width 260
+    :max-width 620
+    :extra-width 16
+    :min-height 32
+    :max-height 220
+    :margin [12 16]
+    :z 200
+    :pointer-events :auto
+    :modal false})
+
+(defn- completion-doc-place [comp-nid]
+  @{:anchor @{:node comp-nid :edge :right :align :start}
+    :flip true
+    :offset [6 0]
+    :min-width 260
+    :max-width 720
+    :extra-width 16
+    :min-height 40
+    :max-height 280
+    :margin [12 16]
+    :z 210
+    :pointer-events :auto
+    :modal false})
+
+(defn- ensure-completion-floats [fid]
+  (when (number? fid)
+    (let [existing (get frame-completions fid)
+          comp-ok? (and existing (number? (get existing :comp-node)) (ui/node/alive? (get existing :comp-node)))
+          doc-ok? (and existing (number? (get existing :doc-node)) (ui/node/alive? (get existing :doc-node)))]
+      (if (and comp-ok? doc-ok?)
+        existing
+        (let [comp-node (ui/node/new :box @{:frame fid :orientation :vertical :spacing 0
+                                            :css-class "lr-completion-popup" :visible false})
+              comp-scroll (ui/node/new :scroll @{:frame fid
+                                                 :hpolicy :never
+                                                 :vpolicy :automatic
+                                                 :min-content-width 240
+                                                 :max-content-height 220
+                                                 :propagate-natural-width true
+                                                 :propagate-natural-height true
+                                                 :hexpand true
+                                                 :vexpand true})
+              comp-list (ui/node/new :box @{:frame fid :orientation :vertical :spacing 0
+                                            :css-class "lr-completion-list"})
+              doc-node (ui/node/new :box @{:frame fid :orientation :vertical :spacing 4
+                                           :css-class "lr-completion-doc-popup" :visible false})
+              doc-title (ui/node/new :label @{:frame fid :text "" :xalign 0.0 :ellipsize :end
+                                              :max-width-chars 44 :css-class "lr-completion-doc-title"})
+              doc-scroll (ui/node/new :scroll @{:frame fid
+                                                :hpolicy :never
+                                                :vpolicy :automatic
+                                                :max-content-height 240
+                                                :propagate-natural-height true
+                                                :vexpand true})
+              doc-body (ui/node/new :label @{:frame fid :text "" :xalign 0.0 :yalign 0.0
+                                             :wrap true :wrap-mode :word-char :max-width-chars 48
+                                             :focusable false :css-class "lr-completion-doc-body"})
+              h (active-repl-handles fid)
+              entry-nid (when h (get h :entry))]
+          (ui/node/append! comp-scroll comp-list)
+          (ui/node/append! comp-node comp-scroll)
+          (ui/node/append! doc-scroll doc-body)
+          (ui/node/append! doc-node doc-title)
+          (ui/node/append! doc-node doc-scroll)
+          (ui/float/open fid comp-node (completion-place entry-nid))
+          (ui/node/set! comp-node @{:visible false})
+          (ui/float/open fid doc-node (completion-doc-place comp-node))
+          (ui/node/set! doc-node @{:visible false})
+          (native/ui/frame/set-node! fid :completion comp-node)
+          (native/ui/frame/set-node! fid :completion-doc doc-node)
+          (let [st @{:comp-node comp-node
+                     :comp-scroll comp-scroll
+                     :comp-list comp-list
+                     :doc-node doc-node
+                     :doc-title doc-title
+                     :doc-scroll doc-scroll
+                     :doc-body doc-body
+                     :items @[]
+                     :row-nodes @[]
+                     :selected -1
+                     :hovered -1
+                     :visible false
+                     :doc-visible false}]
+            (ui/node/on comp-list :leave
+              (fn [_ev]
+                (put st :hovered -1)
+                (put st :doc-visible false)
+                (when (ui/node/alive? doc-node)
+                  (ui/node/set! doc-node @{:visible false}))))
+            (put frame-completions fid st)
+            st))))))
+
+(defn- sync-completion-selection-classes! [st]
+  (let [sel (get st :selected -1)
+        rows (get st :row-nodes @[])]
+    (for i 0 (length rows)
+      (let [rn (rows i)]
+        (when (ui/node/alive? rn)
+          (ui/node/set! rn @{:css-class (if (= i sel)
+                                          "lr-completion-row lr-completion-row-selected"
+                                          "lr-completion-row")}))))))
+
+(defn- update-completion-doc-popup! [fid idx]
+  (let [st (get frame-completions fid)]
+    (if (or (nil? st) (not (get st :visible)) (not (ui/node/alive? (get st :doc-node))))
+      false
+      (let [doc-node (st :doc-node)
+            items (get st :items @[])]
+        (put st :hovered idx)
+        (if (or (< idx 0) (>= idx (length items)))
+          (do
+            (put st :doc-visible false)
+            (ui/node/set! doc-node @{:visible false})
+            false)
+          (let [it (items idx)
+                sym (get it :sym "")
+                kind (get it :kind "")
+                doc-str (get it :doc "")]
+            (if (and (empty? doc-str) (empty? kind))
+              (do
+                (put st :doc-visible false)
+                (ui/node/set! doc-node @{:visible false})
+                false)
+              (let [title (if (empty? kind) sym (string sym "  [" kind "]"))]
+                (ui/node/set! (st :doc-title) @{:text title})
+                (if (not (empty? doc-str))
+                  (do
+                    (ui/node/set! (st :doc-body) @{:text doc-str :visible true})
+                    (ui/node/set! (st :doc-scroll) @{:visible true :scroll-y 0}))
+                  (do
+                    (ui/node/set! (st :doc-body) @{:text "" :visible false})
+                    (ui/node/set! (st :doc-scroll) @{:visible false})))
+                (ui/node/place doc-node (completion-doc-place (st :comp-node)))
+                (ui/node/set! doc-node @{:visible true})
+                (put st :doc-visible true)
+                true))))))))
+
+(defn- normalize-completion-item [raw]
+  (if (string? raw)
+    @{:sym raw :kind "" :doc ""}
+    @{:sym (string (or (get raw :sym) ""))
+      :kind (string (or (get raw :kind) ""))
+      :doc (string (or (get raw :doc) ""))}))
+
+(defn completion/hide
+  "Hide the inline completion and doc popups."
+  [&opt fid]
+  (if-let [f (target-frame fid)]
+    (do
+      (when-let [st (get frame-completions f)]
+        (put st :hovered -1)
+        (put st :doc-visible false)
+        (put st :visible false)
+        (array/clear (st :items))
+        (put st :selected -1)
+        (when (ui/node/alive? (st :doc-node))
+          (ui/node/set! (st :doc-node) @{:visible false}))
+        (when (ui/node/alive? (st :comp-node))
+          (ui/node/set! (st :comp-node) @{:visible false})))
+      true)
+    false))
+
+(defn completion/visible?
+  "Return true if the inline REPL/eval completion popup is visible."
+  [&opt fid]
+  (if-let [f (target-frame fid)
+           st (get frame-completions f)]
+    (and (true? (get st :visible)) (ui/node/alive? (get st :comp-node)))
+    false))
+
+(defn completion/doc-visible?
+  "Return true if the secondary completion docstring popup is visible."
+  [&opt fid]
+  (if-let [f (target-frame fid)
+           st (get frame-completions f)]
+    (and (true? (get st :visible))
+         (true? (get st :doc-visible))
+         (ui/node/alive? (get st :doc-node))
+         (not= false (ui/node/get (st :doc-node) :visible)))
+    false))
+
+(defn- current-repl-token-info [fid]
+  (let [cst (try (repl/cursor/state fid) ([_ _] nil))
+        h (active-repl-handles fid)
+        entry (when h (get h :entry))
+        txt (or (when (table? cst) (get cst :text))
+                (when (and (number? entry) (ui/node/alive? entry)) (ui/node/get entry :text))
+                "")
+        pos (or (when (table? cst) (get cst :pos))
+                (when (and (number? entry) (ui/node/alive? entry)) (ui/node/get entry :cursor)))]
+    (util/sym-token-at txt pos)))
+
+(defn completion/accept
+  "Insert the selected symbol from the completion popup into the REPL entry."
+  [&opt fid]
+  (if-let [f (target-frame fid)
+           st (get frame-completions f)]
+    (let [items (get st :items @[])
+          sel (get st :selected -1)]
+      (if (and (get st :visible) (>= sel 0) (< sel (length items)))
+        (let [sym (get (items sel) :sym "")
+              tok (current-repl-token-info f)
+              s (get tok :text "")
+              start-b (get tok :start-byte 0)
+              cursor-b (get tok :cursor-byte 0)
+              next-s (string (string/slice s 0 start-b) sym (string/slice s cursor-b))
+              new-cpos (+ (get tok :start-char 0) (util/utf8-char-len sym))
+              h (active-repl-handles f)
+              entry (when h (get h :entry))]
+          (when h (put h :suppress-completion? true))
+          (defer (when h (put h :suppress-completion? false))
+            (repl/entry/text-set next-s f)
+            (when (and (number? entry) (ui/node/alive? entry))
+              (ui/node/set! entry @{:cursor new-cpos})))
+          (completion/hide f)
+          true)
+        false))
+    false))
+
+(defn completion/show
+  "Refresh and display the inline completion popup for the current token."
+  [&opt fid]
+  (if-let [f (target-frame fid)]
+    (let [tok (get (current-repl-token-info f) :token "")]
+      (if (< (length tok) 2)
+        (completion/hide f)
+        (let [raw (or (try (repl/complete tok) ([_ _] @[])) @[])
+              items @[]]
+          (when (indexed? raw)
+            (for i 0 (min 16 (length raw))
+              (let [it (normalize-completion-item (raw i))]
+                (when (not (empty? (it :sym)))
+                  (array/push items it)))))
+          (if (empty? items)
+            (completion/hide f)
+            (let [st (ensure-completion-floats f)
+                  comp-list (st :comp-list)
+                  comp-node (st :comp-node)
+                  comp-scroll (st :comp-scroll)
+                  h (active-repl-handles f)
+                  entry (when h (get h :entry))]
+              (each old-r (or (ui/node/children comp-list) @[])
+                (ui/node/destroy! old-r))
+              (array/clear (st :row-nodes))
+              (put st :items items)
+              (for idx 0 (length items)
+                (let [it (items idx)
+                      row (ui/node/new :box @{:frame f :orientation :horizontal :spacing 8
+                                              :css-class (if (= idx 0)
+                                                           "lr-completion-row lr-completion-row-selected"
+                                                           "lr-completion-row")})
+                      lbl (ui/node/new :label @{:frame f :text (it :sym) :xalign 0.0 :ellipsize :end
+                                                :width-chars 26 :hexpand true :css-class "lr-completion-sym"})]
+                  (ui/node/append! row lbl)
+                  (ui/node/on row :hover
+                    (fn [_ev]
+                      (when (not= (get st :hovered) idx)
+                        (update-completion-doc-popup! f idx))))
+                  (ui/node/on row :click
+                    (fn [_ev]
+                      (put st :selected idx)
+                      (sync-completion-selection-classes! st)
+                      (completion/accept f)))
+                  (ui/node/append! comp-list row)
+                  (array/push (st :row-nodes) row)))
+              (put st :hovered -1)
+              (put st :selected 0)
+              (put st :visible true)
+              (put st :doc-visible false)
+              (when (ui/node/alive? (st :doc-node))
+                (ui/node/set! (st :doc-node) @{:visible false}))
+              (ui/node/place comp-node (completion-place entry))
+              (ui/node/set! comp-scroll @{:scroll-y 0})
+              (ui/node/set! comp-node @{:visible true})
+              (update-completion-doc-popup! f 0)
+              true)))))
+    false))
+
+(defn completion/move
+  "Move the active selection inside the completion popup by DELTA rows."
+  [delta &opt fid]
+  (if-let [f (target-frame fid)
+           st (get frame-completions f)]
+    (let [items (get st :items @[])
+          n (length items)]
+      (if (or (not (get st :visible)) (= n 0))
+        false
+        (let [next-idx (mod (+ (get st :selected 0) delta n) n)
+              comp-scroll (st :comp-scroll)]
+          (put st :selected next-idx)
+          (sync-completion-selection-classes! st)
+          (update-completion-doc-popup! f next-idx)
+          (let [rows (get st :row-nodes @[])
+                sel-row (when (< next-idx (length rows)) (rows next-idx))
+                row-r (when (and sel-row (ui/node/alive? sel-row)) (ui/node/rect sel-row))
+                list-r (when (ui/node/alive? (st :comp-list)) (ui/node/rect (st :comp-list)))
+                page (or (ui/node/get comp-scroll :scroll-page) 220)
+                max-y (or (ui/node/get comp-scroll :scroll-max) 0)
+                val (or (ui/node/get comp-scroll :scroll-y) 0)]
+            (when (> max-y 0)
+              (let [row-h (or (when row-r (get row-r :h)) (max 1 (/ (+ max-y page) n)))
+                    ry (if (and row-r list-r (> (get row-r :h 0) 0))
+                         (- (get row-r :y 0) (get list-r :y 0))
+                         (* next-idx row-h))]
+                (cond
+                  (< ry val) (ui/node/set! comp-scroll @{:scroll-y ry})
+                  (> (+ ry row-h) (+ val page))
+                  (ui/node/set! comp-scroll @{:scroll-y (- (+ ry row-h) page)})))))
+          true)))
+    false))
+
+(defn completion/doc-scroll
+  "Scroll the completion documentation popup by DY pixels."
+  [dy &opt fid]
+  (if-let [f (target-frame fid)
+           st (get frame-completions f)]
+    (let [sw (get st :doc-scroll)]
+      (when (and (number? sw) (ui/node/alive? sw))
+        (let [cur (or (ui/node/get sw :scroll-y) 0)]
+          (ui/node/set! sw @{:scroll-y (+ cur dy)})))
+      true)
+    false))
+
+(defn repl/input/focus
+  "Focus the interactive REPL entry widget on FRAME-ID."
+  [&opt fid]
+  (let [f (target-frame fid)
+        h (active-repl-handles f)
+        entry (when h (get h :entry))]
+    (if (and (number? entry)
+             (ui/node/alive? entry)
+             (not= false (ui/node/get entry :visible)))
+      (do
+        (input/mode :passthrough)
+        (ui/node/focus! entry)
+        true)
+      false)))
+
+(defn repl/input/exit
+  "Leave the REPL input widget and return focus to the active transcript view."
+  [&opt fid]
+  (if-let [f (target-frame fid)]
+    (do
+      (completion/hide f)
+      (input/mode :capture)
+      (when-let [h (active-repl-handles f)
+                 tv (get h :text)]
+        (when (ui/node/alive? tv)
+          (ui/node/focus! tv)))
+      true)
+    false))
+
+(defn repl/history/scroll
+  "Scroll the REPL transcript view vertically by DY pixels."
+  [dy &opt fid]
+  (let [f (target-frame fid)
+        h (active-repl-handles f)
+        sw (when h (get h :scroll))]
+    (if (and (number? sw)
+             (ui/node/alive? sw)
+             (not= false (ui/node/get sw :visible)))
+      (let [cur (or (ui/node/get sw :scroll-y) 0)]
+        (ui/node/set! sw @{:scroll-y (+ cur dy)})
+        true)
+      false)))
+
+(hook/add :on-pane-focus :repl-pane-focus-transcript
+  (fn [pid]
+    (let [h (try (ui/pane/nodes pid) ([_ _] nil))
+          fid (when h (get h :frame))
+          tv (when h (get h :text))
+          entry (when h (get h :entry))]
+      (when (and (= (get h :component) :repl)
+                 (= (input/mode) :capture)
+                 (number? tv)
+                 (ui/node/alive? tv)
+                 (not= (ui/node/focused fid) entry))
+        (ui/node/focus! tv))))
+  {:priority 15})
+
+(hook/add :on-frame-close :repl-completion-cleanup
+  (fn [fid]
+    (when-let [st (get frame-completions fid)]
+      (put frame-completions fid nil)
+      (when (and (number? (get st :doc-node)) (ui/node/alive? (get st :doc-node)))
+        (ui/float/close (st :doc-node))
+        (ui/node/destroy! (st :doc-node)))
+      (when (and (number? (get st :comp-node)) (ui/node/alive? (get st :comp-node)))
+        (ui/float/close (st :comp-node))
+        (ui/node/destroy! (st :comp-node)))))
+  {:priority 70})
+
+(when-let [t (dyn :runtime/seam-impl-table)]
+  (put t :repl/input/focus repl/input/focus)
+  (put t :repl/input/exit repl/input/exit)
+  (put t :repl/history/scroll repl/history/scroll)
+  (put t :completion/visible? completion/visible?)
+  (put t :completion/doc-visible? completion/doc-visible?)
+  (put t :completion/move completion/move)
+  (put t :completion/accept completion/accept)
+  (put t :completion/hide completion/hide)
+  (put t :completion/show completion/show)
+  (put t :completion/doc-scroll completion/doc-scroll))
+
+(when (not (empty? (or (os/getenv "VERSO_TEST_MODE") "")))
+  (def env (curenv))
+  (put env 'test/repl/text
+    @{:doc "Set the REPL entry text in tests and refresh completion candidates (test mode only)."
+      :value
+      (fn [a &opt b]
+        (let [has-fid? (not (nil? b))
+              fid (if has-fid? a (frame/window/current))
+              txt (string (if has-fid? b a))]
+          (if (number? fid)
+            (do
+              (unless (active-repl-handles fid)
+                (repl/toggle fid))
+              (if-let [h (active-repl-handles fid)]
+                (do
+                  (put h :suppress-completion? true)
+                  (defer (put h :suppress-completion? false)
+                    (repl/entry/text-set txt fid))
+                  (completion/show fid)
+                  true)
+                false))
+            false)))})
+
+  (put env 'test/repl/eval
+    @{:doc "Simulate typing and submitting CODE in the REPL widget (test mode only)."
+      :value
+      (fn [a &opt b]
+        (let [has-fid? (not (nil? b))
+              fid (if has-fid? a (frame/window/current))
+              code (string (if has-fid? b a))]
+          (if (number? fid)
+            (do
+              (unless (active-repl-handles fid)
+                (repl/toggle fid))
+              (if-let [h (active-repl-handles fid)]
+                (let [entry (get h :entry)
+                      bid (get h :buf)]
+                  (put h :suppress-completion? true)
+                  (defer (put h :suppress-completion? false)
+                    (repl/entry/text-set code fid))
+                  (completion/hide fid)
+                  (let [emit-fn (try (sys/binding/get "test/ui/emit") ([_ _] nil))]
+                    (if (and (number? entry) (ui/node/alive? entry) (or (function? emit-fn) (cfunction? emit-fn)))
+                      (emit-fn entry :activate @{})
+                      (when (number? bid)
+                        (repl/submit fid bid))))
+                  true)
+                false))
+            false)))})
+
+  (put env 'test/completion/hover
+    @{:doc "Hover item IDX in the completion popup (test mode only)."
+      :value
+      (fn [a &opt b]
+        (let [has-fid? (not (nil? b))
+              fid (if has-fid? a (frame/window/current))
+              idx (math/floor (if has-fid? b a))]
+          (if (number? fid)
+            (update-completion-doc-popup! fid idx)
+            false)))})
+
+  (put env 'test/completion/state
+    @{:doc "Inspect open completion popup state and items (test mode only)."
+      :value
+      (fn [&opt fid]
+        (when-let [f (target-frame fid)]
+          (let [st (get frame-completions f)]
+            (if st
+              @{:visible (true? (get st :visible))
+                :doc-visible (and (true? (get st :visible)) (true? (get st :doc-visible)))
+                :count (length (get st :items @[]))
+                :selected-idx (get st :selected -1)}
+              @{:visible false :doc-visible false :count 0 :selected-idx -1}))))}))
