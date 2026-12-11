@@ -38,12 +38,20 @@ struct UiListItemData {
     std::vector<std::string> badges;
     std::string image_path;
     TexId image_tex_id = 0;
+    double progress = 0.0;
     bool group_header = false;
     bool group = false;
     bool selected = false;
     bool disabled = false;
     int indent = 0;
     JanetRoot raw;
+};
+
+struct UiSectionSpan {
+    int start = 0;
+    int end = 0;
+    std::string title;
+    std::string subtitle;
 };
 
 struct UiListViewStats {
@@ -85,6 +93,9 @@ public:
 
     void set_meta_display(UiListMetaDisplay mode);
     UiListMetaDisplay meta_display() const { return meta_display_; }
+    void set_sections(std::vector<UiSectionSpan> sections);
+    const std::vector<UiSectionSpan> &sections() const { return sections_; }
+    void set_wrap_selection(bool wrap) { wrap_selection_ = wrap; }
     void set_max_content_height(int px);
     void set_propagate_natural_height(bool prop);
     void set_single_click_activate(bool single_click);
@@ -107,6 +118,8 @@ public:
     void scroll_by(double dy);
     double scroll_value() const;
     void scroll_to_index(int idx);
+    void scroll_page(double pages);
+    void jump_section(int delta);
 
     int first_selectable_idx();
     int last_selectable_idx();
@@ -118,9 +131,18 @@ public:
     void note_cache_miss(int pos);
 
 private:
+    struct PendingThumbSlot {
+        GWeakRef *pic_weak = nullptr;
+        size_t expected_gen = 0;
+    };
+
     void rebuild_item_view();
+    void sync_header_factory();
     std::string effective_css_class() const;
-    GdkTexture *load_thumb_texture(const std::string &path, int target_h);
+    GdkTexture *cached_thumb_texture(const std::string &path, int target_h) const;
+    void store_thumb_texture(const std::string &cache_key, GdkTexture *tex);
+    void start_async_thumb(const std::string &path, int target_h, GtkWidget *pic_widget, size_t expected_gen);
+    void clear_inflight_thumbs();
     void clear_thumb_cache();
     bool fetch_window(int start, int end, bool update_total);
     void ensure_window_covers(int idx);
@@ -133,6 +155,8 @@ private:
     static void on_factory_setup(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_data);
     static void on_factory_bind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_data);
     static void on_factory_unbind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_data);
+    static void on_header_setup(GtkSignalListItemFactory *factory, GObject *header, gpointer user_data);
+    static void on_header_bind(GtkSignalListItemFactory *factory, GObject *header, gpointer user_data);
     static void on_selection_changed(GtkSingleSelection *sel, GParamSpec *pspec, gpointer user_data);
     static void on_item_activate(GtkWidget *view, guint position, gpointer user_data);
     static void on_vadj_changed(GtkAdjustment *adj, gpointer user_data);
@@ -147,20 +171,26 @@ private:
     GtkSingleSelection *selection_ = nullptr;
     GListModel *model_ = nullptr;
     GtkSignalListItemFactory *factory_ = nullptr;
+    GtkSignalListItemFactory *header_factory_ = nullptr;
 
     UiViewPresent present_ = UiViewPresent::List;
     int columns_ = 4;
     int thumb_height_ = 140;
     UiListMetaDisplay meta_display_ = UiListMetaDisplay::Full;
     std::string custom_css_class_;
+    std::vector<UiSectionSpan> sections_;
     bool single_click_activate_ = false;
     bool focusable_ = true;
+    bool wrap_selection_ = true;
     bool destroyed_ = false;
     bool syncing_selection_ = false;
     bool in_fetch_ = false;
 
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+    uint64_t thumb_cache_epoch_ = 0;
     std::unordered_map<std::string, GdkTexture *> thumb_cache_;
     std::vector<std::string> thumb_cache_order_;
+    std::unordered_map<std::string, std::vector<PendingThumbSlot>> thumb_inflight_;
 
     int total_count_ = 0;
     int selected_idx_ = -1;
@@ -183,6 +213,8 @@ private:
     gulong setup_sig_ = 0;
     gulong bind_sig_ = 0;
     gulong unbind_sig_ = 0;
+    gulong hdr_setup_sig_ = 0;
+    gulong hdr_bind_sig_ = 0;
 
     std::function<void(int, const std::shared_ptr<UiListItemData> &)> on_select_cb_;
     std::function<void(int, const std::shared_ptr<UiListItemData> &)> on_activate_cb_;

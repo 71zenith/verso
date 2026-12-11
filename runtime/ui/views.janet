@@ -1,9 +1,11 @@
 # runtime/ui/views.janet — Generic Virtualized View Layer (:list / :grid)
 
 (import ui/nodes :prefix "")
+(import ui/components :prefix "")
 (import ui/sources :prefix "")
 (import workspace/open :prefix "")
 (import plugins/image_viewer :prefix "")
+(import core/hooks :prefix "")
 (import core/scope :prefix "")
 (import core/errors :prefix "")
 (import core/commands :prefix "")
@@ -30,6 +32,8 @@
         :badges (let [b (pick :badges (get norm :badges))]
                   (if (indexed? b) (map string b) @[]))
         :image (pick :image (get norm :image))
+        :progress (let [p (pick :progress (get norm :progress 0.0))]
+                    (if (number? p) (max 0.0 (min 1.0 p)) 0.0))
         :meta (get norm :meta @{})
         :indent (let [v (pick :indent (get norm :indent))]
                   (if (number? v) (max 0 (min 256 (math/round v))) 0))}
@@ -147,6 +151,10 @@
             (put opts :css-class (get spec :css-class)))
         _ (when (has-key? spec :propagate-natural-height)
             (put opts :propagate-natural-height (true? (get spec :propagate-natural-height))))
+        _ (when (has-key? spec :wrap-selection)
+            (put opts :wrap-selection (true? (get spec :wrap-selection))))
+        _ (when (has-key? spec :sections)
+            (put opts :sections (get spec :sections)))
         vid (native/ui/view/create fid present 0 opts (string owner))
         meta @{:id vid
                :present present
@@ -233,6 +241,16 @@
   "Scroll VIEW vertically by DY pixels."
   [view dy]
   (native/ui/view/scroll-by view dy))
+
+(defn ui/view/scroll-page!
+  "Scroll VIEW vertically by PAGES viewport heights and advance selection."
+  [view pages]
+  (native/ui/view/scroll-page! view pages))
+
+(defn ui/view/jump-section!
+  "Jump forward or backward by DELTA section headers in VIEW."
+  [view delta]
+  (native/ui/view/jump-section! view delta))
 
 (defn ui/view/selection
   "Return @{:index i :item item} for VIEW's active selection, or nil."
@@ -519,3 +537,335 @@
                       (ui/source/destroy! src)
                       (ui/node/destroy! box))})
       box)))
+
+# ---- Builtin :list/:grid Pane Component & Retained `list/*` Adapter --------
+
+(def- list-buf-state @{})
+(def- list-view-instances @{})
+
+(defn- list-buffer? [bid]
+  (when (and (number? bid) (pos? bid))
+    (let [btype (try (buf/state/type bid) ([_ _] nil))]
+      (or (= btype :list) (= btype :grid)))))
+
+(defn- ensure-list-state [bid]
+  (when (list-buffer? bid)
+    (or (get list-buf-state bid)
+        (let [btype (try (buf/state/type bid) ([_ _] nil))
+              init-present (if (= btype :grid) :grid :list)
+              src (ui/source/new @{:kind :static :owner :global :items @[]})
+              st @{:buf bid
+                   :present init-present
+                   :sectioned? false
+                   :columns 4
+                   :thumb-height 200
+                   :item nil
+                   :items @[]
+                   :sections @[]
+                   :source src
+                   :on-select nil
+                   :on-activate nil
+                   :selected-idx nil
+                   :views @{}}]
+          (put list-buf-state bid st)
+          st))))
+
+(defn- build-list-sections [items]
+  (let [n (length items)
+        secs @[]]
+    (var i 0)
+    (while (< i n)
+      (let [first-it (items i)
+            raw-s (when (or (table? first-it) (struct? first-it)) (get first-it :section))
+            sec-name (if (or (nil? raw-s) (empty? (string raw-s))) "Standalone" (string raw-s))
+            start i]
+        (++ i)
+        (while (< i n)
+          (let [it (items i)
+                rs (when (or (table? it) (struct? it)) (get it :section))
+                nm (if (or (nil? rs) (empty? (string rs))) "Standalone" (string rs))]
+            (if (= nm sec-name)
+              (++ i)
+              (break))))
+        (let [cnt (- i start)]
+          (array/push secs @{:start start
+                             :end i
+                             :title sec-name
+                             :subtitle (string cnt (if (= cnt 1) " item" " items"))}))))
+    secs))
+
+(def- sectioned-grid-item-map
+  @{:badges (fn [raw]
+              (when (or (table? raw) (struct? raw))
+                (if-let [b (get raw :badges)]
+                  (when (indexed? b) (map string b))
+                  (let [s (string (or (get raw :section) ""))]
+                    (if (or (empty? s) (= s "Standalone")) @[] @[s])))))})
+
+(defn- effective-item-map [st]
+  (when (and (= (get st :present) :grid) (get st :sectioned?))
+    sectioned-grid-item-map))
+
+(defn- alive-list-views [st]
+  (let [out @[]
+        views (get st :views)]
+    (each vid (keys views)
+      (if (ui/node/alive? vid)
+        (array/push out vid)
+        (do
+          (put views vid nil)
+          (put list-view-instances vid nil))))
+    out))
+
+(defn- active-list-view [st &opt fid]
+  (let [views (alive-list-views st)
+        target-fid (or fid (frame/window/current))
+        focused-pid (when (number? target-fid)
+                      (try (frame/focus/pane target-fid) ([_ _] nil)))]
+    (or (when (number? focused-pid)
+          (find (fn [vid]
+                  (when-let [inst (get list-view-instances vid)]
+                    (= (get inst :pane) focused-pid)))
+                views))
+        (first views))))
+
+(defn- list-raw-item-at [st ev]
+  (let [items (get st :items @[])
+        idx (get ev :index)]
+    (or (get ev :item)
+        (when (and (number? idx) (>= idx 0) (< idx (length items)))
+          (items idx)))))
+
+(defn- build-list-component [props ctx]
+  (let [fid (get props :frame (get ctx :frame))
+        pid (get props :pane (get ctx :pane))
+        bid (get props :buf (get ctx :buf))
+        st (ensure-list-state bid)]
+    (when (and (number? fid) st)
+      (let [inst @{:frame fid :pane pid :buf bid :view nil}
+            view (ui/view/new
+                   @{:frame fid
+                     :owner fid
+                     :present (get st :present :list)
+                     :columns (get st :columns 4)
+                     :thumb-height (get st :thumb-height 200)
+                     :source (get st :source)
+                     :item (get st :item)
+                     :sections (if (get st :sectioned?) (get st :sections @[]) @[])
+                     :single-click-activate false
+                     :propagate-natural-height false
+                     :wrap-selection false
+                     :expand true
+                     :hexpand true
+                     :vexpand true
+                     :select (fn [ev]
+                               (when (number? (get ev :index))
+                                 (put st :selected-idx (get ev :index)))
+                               (when-let [cb (get st :on-select)]
+                                 (cb (list-raw-item-at st ev))))
+                     :activate (fn [ev]
+                                 (when-let [cur-pid (get inst :pane)]
+                                   (when (> cur-pid 0)
+                                     (pane/focus/id cur-pid)))
+                                 (when (number? (get ev :index))
+                                   (put st :selected-idx (get ev :index)))
+                                 (when-let [cb (get st :on-activate)]
+                                   (cb (list-raw-item-at st ev))))})]
+        (put inst :view view)
+        (put (get st :views) view true)
+        (put list-view-instances view inst)
+        (ui/node/on view :press
+          (fn [_ev]
+            (when-let [cur-pid (get inst :pane)]
+              (when (> cur-pid 0)
+                (pane/focus/id cur-pid)))))
+        (let [items (get st :items @[])
+              sel (get st :selected-idx)]
+          (when (and (number? sel) (>= sel 0) (< sel (length items)))
+            (ui/view/select! view sel false)))
+        view))))
+
+(ui/component/register :list
+  @{:doc "Built-in virtualized list/grid pane component backed by `VirtualView`."
+    :props @{}
+    :build build-list-component
+    :destroy
+    (fn [node _ctx]
+      (when-let [inst (get list-view-instances node)]
+        (put list-view-instances node nil)
+        (when-let [st (get list-buf-state (get inst :buf))]
+          (put (get st :views) node nil)))
+      (when (ui/view/alive? node)
+        (ui/view/destroy! node)))
+    :on-pane-rebind
+    (fn [node new-pid]
+      (when-let [inst (get list-view-instances node)]
+        (put inst :pane new-pid)))
+    :nodes
+    (fn [node]
+      (or (when-let [inst (get list-view-instances node)]
+            @{:view node :buf (get inst :buf) :pane (get inst :pane) :frame (get inst :frame)})
+          @{}))}
+  :builtin)
+
+(defn list/items/set
+  "Replace items displayed in :list or :grid buffer BUF-ID."
+  [buf-id items-array]
+  (when-let [st (ensure-list-state buf-id)]
+    (unless (indexed? items-array)
+      (error "list/items/set expects array or tuple"))
+    (let [snap (map identity items-array)
+          n (length snap)
+          secs (if (get st :sectioned?) (build-list-sections snap) @[])
+          prev-sel (get st :selected-idx)
+          next-sel (cond
+                     (= n 0) nil
+                     (number? prev-sel) (max 0 (min (- n 1) (math/floor prev-sel)))
+                     0)]
+      (put st :items snap)
+      (put st :sections secs)
+      (put st :selected-idx next-sel)
+      (ui/source/set! (get st :source) @{:items snap})
+      (each vid (alive-list-views st)
+        (ui/view/set! vid @{:sections secs})
+        (when (number? next-sel)
+          (ui/view/select! vid next-sel false)))
+      nil)))
+
+(defn list/layout/set
+  "Switch item layout mode (:list, :grid, :sectioned-grid, :sectioned-list) and card options on BUF-ID."
+  [buf-id kind &opt opts]
+  (when-let [st (ensure-list-state buf-id)]
+    (let [k (keyword kind)
+          present (if (or (= k :grid) (= k :sectioned-grid)) :grid :list)
+          sectioned? (or (= k :sectioned-grid) (= k :sectioned-list))
+          cols (let [c (when (or (table? opts) (struct? opts)) (get opts :cols))]
+                 (if (number? c) (max 1 (min 16 (math/round c))) (get st :columns 4)))
+          thumb-h (let [th (when (or (table? opts) (struct? opts)) (get opts :thumb-h))]
+                    (if (number? th) (max 24 (min 480 (math/round th))) (get st :thumb-height 200)))]
+      (native/ui/buf/set-list-type! buf-id present)
+      (put st :present present)
+      (put st :sectioned? sectioned?)
+      (put st :columns cols)
+      (put st :thumb-height thumb-h)
+      (let [secs (if sectioned? (build-list-sections (get st :items @[])) @[])
+            imap (effective-item-map st)]
+        (put st :sections secs)
+        (put st :item imap)
+        (each vid (alive-list-views st)
+          (ui/view/set! vid @{:present present
+                              :columns cols
+                              :thumb-height thumb-h
+                              :sections secs
+                              :item imap})
+          (let [sel (get st :selected-idx)
+                n (length (get st :items @[]))]
+            (when (and (number? sel) (>= sel 0) (< sel n))
+              (ui/view/select! vid sel false)))))
+      nil)))
+
+(defn list/activation/set
+  "Register activation callback (item) invoked on Return or activation in BUF-ID."
+  [buf-id callback]
+  (when-let [st (ensure-list-state buf-id)]
+    (put st :on-activate callback))
+  nil)
+
+(defn list/on-select/set
+  "Register selection-change callback (item) for list/grid buffer BUF-ID."
+  [buf-id callback]
+  (when-let [st (ensure-list-state buf-id)]
+    (put st :on-select callback))
+  nil)
+
+(defn list/selection/move
+  "Move grid/list selection cursor by (DX, DY) steps in BUF-ID."
+  [buf-id dx dy]
+  (when-let [st (ensure-list-state buf-id)]
+    (when-let [vid (active-list-view st)]
+      (ui/view/move-2d! vid dx dy)))
+  nil)
+
+(defn list/activation/trigger
+  "Invoke the activation callback for the currently selected item in BUF-ID."
+  [buf-id]
+  (when-let [st (ensure-list-state buf-id)]
+    (when-let [vid (active-list-view st)]
+      (ui/view/activate! vid)))
+  nil)
+
+(defn list/selection/index
+  "Move selection to 0-based INDEX in list/grid buffer BUF-ID."
+  [buf-id index]
+  (when-let [st (ensure-list-state buf-id)]
+    (let [n (length (get st :items @[]))]
+      (when (> n 0)
+        (let [resolved (if (< index 0) (+ n index) index)
+              clamped (max 0 (min (- n 1) (math/floor resolved)))]
+          (put st :selected-idx clamped)
+          (each vid (alive-list-views st)
+            (ui/view/select! vid clamped true)
+            (when (= clamped 0)
+              (ui/node/set! vid @{:scroll-y 0})))))))
+  nil)
+
+(defn list/selection/current
+  "Return the 0-based integer index of the currently selected row/card in BUF-ID (or focused pane), or nil."
+  [&opt buf-id]
+  (let [target-bid (if (number? buf-id)
+                     buf-id
+                     (when-let [fid (frame/window/current)
+                                pid (frame/focus/pane fid)]
+                       (try (pane/buffer/get pid) ([_ _] nil))))]
+    (when-let [st (ensure-list-state target-bid)]
+      (if-let [vid (active-list-view st)]
+        (let [sel (ui/view/selection vid)
+              n (length (get st :items @[]))
+              tracked (get st :selected-idx)]
+          (cond
+            (and sel (number? (get sel :index))) (get sel :index)
+            (and (number? tracked) (>= tracked 0) (< tracked n)) tracked
+            nil))
+        (let [n (length (get st :items @[]))
+              tracked (get st :selected-idx)]
+          (when (and (number? tracked) (>= tracked 0) (< tracked n))
+            tracked))))))
+
+(defn list/navigation/page
+  "Scroll list/grid buffer BUF-ID by PAGES viewport heights (fractional ok)."
+  [buf-id pages]
+  (when-let [st (ensure-list-state buf-id)]
+    (when-let [vid (active-list-view st)]
+      (ui/view/scroll-page! vid pages)))
+  nil)
+
+(defn list/navigation/section
+  "Jump forward or backward by DELTA section headers in sectioned list/grid buffer BUF-ID."
+  [buf-id delta]
+  (when-let [st (ensure-list-state buf-id)]
+    (when-let [vid (active-list-view st)]
+      (ui/view/jump-section! vid delta)))
+  nil)
+
+(hook/add :on-buf-close :list-adapter-cleanup
+  (fn [bid]
+    (when-let [st (get list-buf-state bid)]
+      (put list-buf-state bid nil)
+      (each vid (keys (get st :views))
+        (put list-view-instances vid nil))
+      (when-let [src (get st :source)]
+        (when (ui/source/alive? src)
+          (ui/source/destroy! src)))))
+  {:priority 60})
+
+(when-let [t (dyn :runtime/seam-impl-table)]
+  (put t :list/items/set list/items/set)
+  (put t :list/layout/set list/layout/set)
+  (put t :list/activation/set list/activation/set)
+  (put t :list/on-select/set list/on-select/set)
+  (put t :list/selection/move list/selection/move)
+  (put t :list/activation/trigger list/activation/trigger)
+  (put t :list/selection/index list/selection/index)
+  (put t :list/selection/current list/selection/current)
+  (put t :list/navigation/page list/navigation/page)
+  (put t :list/navigation/section list/navigation/section))

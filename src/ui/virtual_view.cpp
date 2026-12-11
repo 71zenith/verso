@@ -1,5 +1,6 @@
 #include "ui/virtual_view.hpp"
 #include "core/limits.hpp"
+#include "core/worker_pool.hpp"
 #include "janet/helpers.hpp"
 #include "ui/app.hpp"
 #include "ui/node.hpp"
@@ -68,9 +69,57 @@ static void lr_window_list_model_iface_init(GListModelInterface *iface) {
     iface->get_item = lr_window_list_model_get_item;
 }
 
+static void lr_window_list_model_get_section(GtkSectionModel *sec_model,
+                                             guint position,
+                                             guint *out_start,
+                                             guint *out_end) {
+    auto *self = reinterpret_cast<_LrWindowListModel *>(sec_model);
+    if (!self || position >= self->total) {
+        *out_start = self ? self->total : 0;
+        *out_end = G_MAXUINT;
+        return;
+    }
+    if (!self->owner || self->owner->sections().empty()) {
+        *out_start = 0;
+        *out_end = self->total;
+        return;
+    }
+
+    const auto &spans = self->owner->sections();
+    const int n = static_cast<int>(self->total);
+    const int p = static_cast<int>(position);
+
+    auto it = std::upper_bound(spans.begin(), spans.end(), p,
+                               [](int pos, const lr::UiSectionSpan &sp) { return pos < sp.end; });
+    if (it == spans.end()) {
+        int prev_end = std::clamp(spans.back().end, 0, n);
+        *out_start = static_cast<guint>(std::min(prev_end, p));
+        *out_end = self->total;
+        return;
+    }
+
+    int sp_start = std::clamp(it->start, 0, n);
+    int sp_end = std::clamp(it->end, 0, n);
+    if (p >= sp_start && p < sp_end) {
+        *out_start = static_cast<guint>(sp_start);
+        *out_end = static_cast<guint>(sp_end);
+        return;
+    }
+
+    int gap_start = (it == spans.begin()) ? 0 : std::clamp((it - 1)->end, 0, n);
+    int gap_end = std::max(p + 1, std::min(n, sp_start));
+    *out_start = static_cast<guint>(std::min(gap_start, p));
+    *out_end = static_cast<guint>(std::min(gap_end, n));
+}
+
+static void lr_window_list_model_section_iface_init(GtkSectionModelInterface *iface) {
+    iface->get_section = lr_window_list_model_get_section;
+}
+
 G_DECLARE_FINAL_TYPE(LrWindowListModel, lr_window_list_model, LR, WINDOW_LIST_MODEL, GObject)
 G_DEFINE_TYPE_WITH_CODE(LrWindowListModel, lr_window_list_model, G_TYPE_OBJECT,
-                        G_IMPLEMENT_INTERFACE(G_TYPE_LIST_MODEL, lr_window_list_model_iface_init))
+                        G_IMPLEMENT_INTERFACE(G_TYPE_LIST_MODEL, lr_window_list_model_iface_init)
+                        G_IMPLEMENT_INTERFACE(GTK_TYPE_SECTION_MODEL, lr_window_list_model_section_iface_init))
 
 static void lr_window_list_model_init(LrWindowListModel *self) {
     self->owner = nullptr;
@@ -90,12 +139,32 @@ struct RowWidgets {
     GtkWidget *thumb_pic = nullptr;
     GtkWidget *title_lbl = nullptr;
     GtkWidget *sub_lbl = nullptr;
+    GtkWidget *prog_area = nullptr;
     GtkWidget *badges_box = nullptr;
     GtkWidget *hint_lbl = nullptr;
+    double progress = 0.0;
+    size_t bind_gen = 0;
+};
+
+struct HeaderWidgets {
+    GtkWidget *root = nullptr;
+    GtkWidget *title_lbl = nullptr;
+    GtkWidget *count_lbl = nullptr;
 };
 
 void free_row_widgets(gpointer data) {
     delete static_cast<RowWidgets *>(data);
+}
+
+void free_header_widgets(gpointer data) {
+    delete static_cast<HeaderWidgets *>(data);
+}
+
+void draw_card_progress(GtkDrawingArea *, cairo_t *cr, int width, int height, gpointer user_data) {
+    auto *rw = static_cast<RowWidgets *>(user_data);
+    draw_progress_fraction(cr, width, height, rw->progress,
+                           RgbaColor{0.2275f, 0.2275f, 0.2275f, 1.0f}, // base02 #3a3a3a
+                           RgbaColor{0.3725f, 0.6863f, 1.0f, 1.0f});   // base0B #5fafff
 }
 
 std::shared_ptr<UiListItemData> parse_item_from_janet(Janet v, int index) {
@@ -150,7 +219,14 @@ std::shared_ptr<UiListItemData> parse_item_from_janet(Janet v, int index) {
         }
     }
 
+    if (auto p = jhelp::opt_number_field(v, "progress")) {
+        item->progress = std::clamp(*p, 0.0, 1.0);
+    }
+
     Janet img_v = jhelp::opt_field(v, "image");
+    if (janet_checktype(img_v, JANET_NIL)) img_v = jhelp::opt_field(v, "thumb-path");
+    if (janet_checktype(img_v, JANET_NIL)) img_v = jhelp::opt_field(v, "thumb");
+    if (janet_checktype(img_v, JANET_NIL)) img_v = jhelp::opt_field(v, "cover");
     if (janet_checktype(img_v, JANET_NUMBER)) {
         double tid = janet_unwrap_number(img_v);
         if (tid > 0.0) item->image_tex_id = static_cast<TexId>(tid);
@@ -194,6 +270,8 @@ VirtualView::VirtualView() {
 
 VirtualView::~VirtualView() {
     destroyed_ = true;
+    *alive_ = false;
+    ++thumb_cache_epoch_;
     clear_thumb_cache();
     if (fetch_idle_id_ != 0) {
         g_source_remove(fetch_idle_id_);
@@ -219,6 +297,11 @@ VirtualView::~VirtualView() {
         if (unbind_sig_ != 0) g_signal_handler_disconnect(factory_, unbind_sig_);
         setup_sig_ = bind_sig_ = unbind_sig_ = 0;
     }
+    if (header_factory_) {
+        if (hdr_setup_sig_ != 0) g_signal_handler_disconnect(header_factory_, hdr_setup_sig_);
+        if (hdr_bind_sig_ != 0) g_signal_handler_disconnect(header_factory_, hdr_bind_sig_);
+        hdr_setup_sig_ = hdr_bind_sig_ = 0;
+    }
     if (model_) {
         reinterpret_cast<_LrWindowListModel *>(model_)->owner = nullptr;
         g_object_unref(model_);
@@ -232,6 +315,10 @@ VirtualView::~VirtualView() {
         g_object_unref(factory_);
         factory_ = nullptr;
     }
+    if (header_factory_) {
+        g_object_unref(header_factory_);
+        header_factory_ = nullptr;
+    }
     if (scroll_) {
         g_object_unref(scroll_);
         scroll_ = nullptr;
@@ -244,7 +331,22 @@ std::string VirtualView::effective_css_class() const {
     return (present_ == UiViewPresent::Grid) ? "lr-vgrid" : "lr-vlist";
 }
 
+void VirtualView::clear_inflight_thumbs() {
+    for (auto &[key, slots] : thumb_inflight_) {
+        (void)key;
+        for (auto &slot : slots) {
+            if (slot.pic_weak) {
+                g_weak_ref_clear(slot.pic_weak);
+                delete slot.pic_weak;
+            }
+        }
+    }
+    thumb_inflight_.clear();
+}
+
 void VirtualView::clear_thumb_cache() {
+    ++thumb_cache_epoch_;
+    clear_inflight_thumbs();
     for (auto &kv : thumb_cache_) {
         if (kv.second) g_object_unref(kv.second);
     }
@@ -252,55 +354,23 @@ void VirtualView::clear_thumb_cache() {
     thumb_cache_order_.clear();
 }
 
-GdkTexture *VirtualView::load_thumb_texture(const std::string &path, int target_h) {
+GdkTexture *VirtualView::cached_thumb_texture(const std::string &path, int target_h) const {
     if (path.empty()) return nullptr;
     const int h_key = std::clamp(target_h, 24, 480);
     const std::string cache_key = path + "#" + std::to_string(h_key);
     if (auto it = thumb_cache_.find(cache_key); it != thumb_cache_.end()) {
         return it->second;
     }
+    return nullptr;
+}
 
-    int hw = 0;
-    int hh = 0;
-    if (gdk_pixbuf_get_file_info(path.c_str(), &hw, &hh) &&
-        hw > 0 && hh > 0 && limits::image_pixels_exceeded(hw, hh)) {
-        limits::log_limit_exceeded_once("image-dimensions", "virtual view thumbnail exceeds 100 MP limit: " + path);
-        return nullptr;
+void VirtualView::store_thumb_texture(const std::string &cache_key, GdkTexture *tex) {
+    if (!tex) return;
+    if (auto existing = thumb_cache_.find(cache_key); existing != thumb_cache_.end()) {
+        if (existing->second) g_object_unref(existing->second);
+        existing->second = tex;
+        return;
     }
-
-    GError *err = nullptr;
-    GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), -1, h_key, TRUE, &err);
-    if (err) g_error_free(err);
-    if (!pb) return nullptr;
-
-    if (!gdk_pixbuf_get_has_alpha(pb) && gdk_pixbuf_get_n_channels(pb) != 3) {
-        GdkPixbuf *rgba = gdk_pixbuf_add_alpha(pb, FALSE, 0, 0, 0);
-        g_object_unref(pb);
-        pb = rgba;
-        if (!pb) return nullptr;
-    }
-
-    int w = gdk_pixbuf_get_width(pb);
-    int h = gdk_pixbuf_get_height(pb);
-    int stride = gdk_pixbuf_get_rowstride(pb);
-    bool has_alpha = gdk_pixbuf_get_has_alpha(pb) != FALSE;
-    size_t total = (w > 0 && h > 0 && stride > 0) ? (static_cast<size_t>(stride) * static_cast<size_t>(h)) : 0;
-    GdkTexture *tex = nullptr;
-    if (total > 0) {
-        auto *copy = static_cast<unsigned char *>(g_malloc(total));
-        if (copy) {
-            std::memcpy(copy, gdk_pixbuf_get_pixels(pb), total);
-            GBytes *bytes = g_bytes_new_take(copy, total);
-            if (bytes) {
-                GdkMemoryFormat fmt = has_alpha ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_R8G8B8;
-                tex = gdk_memory_texture_new(w, h, fmt, bytes, static_cast<gsize>(stride));
-                g_bytes_unref(bytes);
-            }
-        }
-    }
-    g_object_unref(pb);
-    if (!tex) return nullptr;
-
     if (thumb_cache_.size() >= static_cast<size_t>(kVirtualListMaxWindow) && !thumb_cache_order_.empty()) {
         std::string evict = thumb_cache_order_.front();
         thumb_cache_order_.erase(thumb_cache_order_.begin());
@@ -311,7 +381,104 @@ GdkTexture *VirtualView::load_thumb_texture(const std::string &path, int target_
     }
     thumb_cache_.emplace(cache_key, tex);
     thumb_cache_order_.push_back(cache_key);
-    return tex;
+}
+
+void VirtualView::start_async_thumb(const std::string &path, int target_h, GtkWidget *pic_widget,
+                                    size_t expected_gen) {
+    if (destroyed_ || path.empty() || !pic_widget) return;
+    const int h_key = std::clamp(target_h, 24, 480);
+    const std::string cache_key = path + "#" + std::to_string(h_key);
+    if (GdkTexture *cached = cached_thumb_texture(path, h_key)) {
+        gtk_picture_set_paintable(GTK_PICTURE(pic_widget), GDK_PAINTABLE(cached));
+        gtk_widget_set_visible(pic_widget, TRUE);
+        return;
+    }
+
+    auto *pic_weak = new GWeakRef();
+    g_weak_ref_init(pic_weak, pic_widget);
+    auto inflight_it = thumb_inflight_.find(cache_key);
+    const bool already_inflight = (inflight_it != thumb_inflight_.end());
+    thumb_inflight_[cache_key].push_back(PendingThumbSlot{pic_weak, expected_gen});
+    if (already_inflight) return;
+
+    auto alive = alive_;
+    const uint64_t expected_epoch = thumb_cache_epoch_;
+    App::instance().worker_pool().post_background(
+        [this, alive, expected_epoch, cache_key, path, h_key]() {
+            int hw = 0;
+            int hh = 0;
+            GdkPixbuf *pb = nullptr;
+            GError *err = nullptr;
+            if (gdk_pixbuf_get_file_info(path.c_str(), &hw, &hh) &&
+                hw > 0 && hh > 0 && limits::image_pixels_exceeded(hw, hh)) {
+                limits::log_limit_exceeded_once("image-dimensions",
+                                                "virtual view thumbnail exceeds 100 MP limit: " + path);
+            } else {
+                pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), -1, h_key, TRUE, &err);
+            }
+            if (err) g_error_free(err);
+
+            if (pb && !gdk_pixbuf_get_has_alpha(pb) && gdk_pixbuf_get_n_channels(pb) != 3) {
+                GdkPixbuf *rgba = gdk_pixbuf_add_alpha(pb, FALSE, 0, 0, 0);
+                g_object_unref(pb);
+                pb = rgba;
+            }
+
+            GBytes *bytes = nullptr;
+            int w = 0, h = 0, stride = 0;
+            bool has_alpha = false;
+            if (pb) {
+                w = gdk_pixbuf_get_width(pb);
+                h = gdk_pixbuf_get_height(pb);
+                stride = gdk_pixbuf_get_rowstride(pb);
+                has_alpha = gdk_pixbuf_get_has_alpha(pb) != FALSE;
+                size_t total = (w > 0 && h > 0 && stride > 0)
+                                   ? (static_cast<size_t>(stride) * static_cast<size_t>(h))
+                                   : 0;
+                if (total > 0) {
+                    auto *copy = static_cast<unsigned char *>(g_malloc(total));
+                    if (copy) {
+                        std::memcpy(copy, gdk_pixbuf_get_pixels(pb), total);
+                        bytes = g_bytes_new_take(copy, total);
+                    }
+                }
+                g_object_unref(pb);
+            }
+
+            WorkerPool::post_main([this, alive, expected_epoch, cache_key, bytes, w, h, stride, has_alpha]() {
+                if (!*alive || destroyed_ || expected_epoch != thumb_cache_epoch_) {
+                    if (bytes) g_bytes_unref(bytes);
+                    return;
+                }
+                std::vector<PendingThumbSlot> slots;
+                if (auto it = thumb_inflight_.find(cache_key); it != thumb_inflight_.end()) {
+                    slots = std::move(it->second);
+                    thumb_inflight_.erase(it);
+                }
+
+                GdkTexture *tex = nullptr;
+                if (bytes && w > 0 && h > 0) {
+                    GdkMemoryFormat fmt = has_alpha ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_R8G8B8;
+                    tex = gdk_memory_texture_new(w, h, fmt, bytes, static_cast<gsize>(stride));
+                    if (tex) store_thumb_texture(cache_key, tex);
+                }
+                if (bytes) g_bytes_unref(bytes);
+
+                for (auto &slot : slots) {
+                    if (slot.pic_weak) {
+                        GtkWidget *pic = GTK_WIDGET(g_weak_ref_get(slot.pic_weak));
+                        if (tex && pic && GTK_IS_PICTURE(pic) &&
+                            GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(pic), "lr-bind-gen")) == slot.expected_gen) {
+                            gtk_picture_set_paintable(GTK_PICTURE(pic), GDK_PAINTABLE(tex));
+                            gtk_widget_set_visible(pic, TRUE);
+                        }
+                        if (pic) g_object_unref(pic);
+                        g_weak_ref_clear(slot.pic_weak);
+                        delete slot.pic_weak;
+                    }
+                }
+            });
+        });
 }
 
 void VirtualView::rebuild_item_view() {
@@ -329,6 +496,13 @@ void VirtualView::rebuild_item_view() {
         setup_sig_ = bind_sig_ = unbind_sig_ = 0;
         g_object_unref(factory_);
         factory_ = nullptr;
+    }
+    if (header_factory_) {
+        if (hdr_setup_sig_ != 0) g_signal_handler_disconnect(header_factory_, hdr_setup_sig_);
+        if (hdr_bind_sig_ != 0) g_signal_handler_disconnect(header_factory_, hdr_bind_sig_);
+        hdr_setup_sig_ = hdr_bind_sig_ = 0;
+        g_object_unref(header_factory_);
+        header_factory_ = nullptr;
     }
 
     factory_ = GTK_SIGNAL_LIST_ITEM_FACTORY(gtk_signal_list_item_factory_new());
@@ -367,8 +541,71 @@ void VirtualView::rebuild_item_view() {
             n->props["name"] = UiKeyword{(present_ == UiViewPresent::Grid) ? "view:grid" : "view:list"};
         }
     }
+    sync_header_factory();
     if (item_view_) gtk_widget_queue_resize(item_view_);
     if (scroll_) gtk_widget_queue_resize(scroll_);
+}
+
+void VirtualView::sync_header_factory() {
+    if (!item_view_ || !GTK_IS_LIST_VIEW(item_view_)) return;
+    if (sections_.empty()) {
+        gtk_list_view_set_header_factory(GTK_LIST_VIEW(item_view_), nullptr);
+        if (header_factory_) {
+            if (hdr_setup_sig_ != 0) g_signal_handler_disconnect(header_factory_, hdr_setup_sig_);
+            if (hdr_bind_sig_ != 0) g_signal_handler_disconnect(header_factory_, hdr_bind_sig_);
+            hdr_setup_sig_ = hdr_bind_sig_ = 0;
+            g_object_unref(header_factory_);
+            header_factory_ = nullptr;
+        }
+        return;
+    }
+    if (!header_factory_) {
+        header_factory_ = GTK_SIGNAL_LIST_ITEM_FACTORY(gtk_signal_list_item_factory_new());
+        hdr_setup_sig_ = g_signal_connect(header_factory_, "setup", G_CALLBACK(on_header_setup), this);
+        hdr_bind_sig_ = g_signal_connect(header_factory_, "bind", G_CALLBACK(on_header_bind), this);
+    }
+    gtk_list_view_set_header_factory(GTK_LIST_VIEW(item_view_), GTK_LIST_ITEM_FACTORY(header_factory_));
+}
+
+void VirtualView::set_sections(std::vector<UiSectionSpan> sections) {
+    std::vector<UiSectionSpan> clean;
+    clean.reserve(sections.size());
+    for (auto &sp : sections) {
+        if (sp.end > sp.start && sp.end > 0) {
+            sp.start = std::max(0, sp.start);
+            clean.push_back(std::move(sp));
+        }
+    }
+    std::sort(clean.begin(), clean.end(),
+              [](const UiSectionSpan &a, const UiSectionSpan &b) {
+                  return a.start != b.start ? a.start < b.start : a.end < b.end;
+              });
+    std::vector<UiSectionSpan> non_overlapping;
+    non_overlapping.reserve(clean.size());
+    int prev_end = 0;
+    for (auto &sp : clean) {
+        int s = std::max(sp.start, prev_end);
+        if (sp.end > s) {
+            sp.start = s;
+            prev_end = sp.end;
+            non_overlapping.push_back(std::move(sp));
+        }
+    }
+    sections_ = std::move(non_overlapping);
+    sync_header_factory();
+    if (model_) {
+        auto *m = reinterpret_cast<_LrWindowListModel *>(model_);
+        if (m->total > 0) {
+            in_fetch_ = true;
+            syncing_selection_ = true;
+            gtk_section_model_sections_changed(GTK_SECTION_MODEL(model_), 0, m->total);
+            if (selected_idx_ >= 0 && selected_idx_ < total_count_) {
+                gtk_single_selection_set_selected(selection_, static_cast<guint>(selected_idx_));
+            }
+            syncing_selection_ = false;
+            in_fetch_ = false;
+        }
+    }
 }
 
 void VirtualView::set_node_id(FrameId fid, NodeId nid) {
@@ -806,7 +1043,7 @@ void VirtualView::move_selection(int delta) {
 
     int step = (delta > 0) ? 1 : -1;
     int pos = (selected_idx_ < 0 || selected_idx_ >= total_count_) ? first : selected_idx_;
-    const bool wrap = (std::abs(delta) == 1);
+    const bool wrap = wrap_selection_ && (std::abs(delta) == 1);
 
     int remaining = std::abs(delta);
     while (remaining > 0) {
@@ -828,6 +1065,66 @@ void VirtualView::move_selection(int delta) {
 
 void VirtualView::move_selection_2d(int dx, int dy) {
     if (destroyed_ || total_count_ <= 0) return;
+    if (present_ == UiViewPresent::Grid && !sections_.empty() && dy != 0) {
+        int cols = std::max(1, columns_);
+        int pos = (selected_idx_ < 0 || selected_idx_ >= total_count_) ? first_selectable_idx() : selected_idx_;
+        if (pos < 0) return;
+        if (dx != 0) {
+            pos = std::clamp(pos + dx, 0, total_count_ - 1);
+        }
+        int sidx = -1;
+        for (size_t i = 0; i < sections_.size(); ++i) {
+            if (pos >= sections_[i].start && pos < std::min(total_count_, sections_[i].end)) {
+                sidx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (sidx >= 0) {
+            const int sy = dy > 0 ? 1 : -1;
+            const int steps = std::abs(dy);
+            for (int r = 0; r < steps; ++r) {
+                const auto &sec = sections_[static_cast<size_t>(sidx)];
+                int count = std::max(1, std::min(total_count_, sec.end) - sec.start);
+                int local = std::clamp(pos - sec.start, 0, count - 1);
+                int col = local % cols;
+                int row = local / cols;
+                int last_row = (count - 1) / cols;
+                if (sy > 0) {
+                    if (row < last_row) {
+                        pos = sec.start + std::min(count - 1, local + cols);
+                    } else if (sidx + 1 < static_cast<int>(sections_.size())) {
+                        ++sidx;
+                        const auto &nxt = sections_[static_cast<size_t>(sidx)];
+                        int ncnt = std::max(1, std::min(total_count_, nxt.end) - nxt.start);
+                        pos = std::min(total_count_ - 1, nxt.start + std::min(ncnt - 1, col));
+                    } else {
+                        pos = last_selectable_idx();
+                        break;
+                    }
+                } else {
+                    if (local - cols >= 0) {
+                        pos = sec.start + local - cols;
+                    } else if (sidx > 0) {
+                        --sidx;
+                        const auto &prv = sections_[static_cast<size_t>(sidx)];
+                        int pcnt = std::max(1, std::min(total_count_, prv.end) - prv.start);
+                        int last_row_start = ((pcnt - 1) / cols) * cols;
+                        pos = std::min(total_count_ - 1, prv.start + std::min(pcnt - 1, last_row_start + col));
+                    } else {
+                        pos = first_selectable_idx();
+                        break;
+                    }
+                }
+            }
+            while (pos >= 0 && pos < total_count_ && !is_item_selectable(pos)) {
+                pos += (dy >= 0 ? 1 : -1);
+            }
+            if (pos >= 0 && pos < total_count_) {
+                select_index(pos, true);
+                return;
+            }
+        }
+    }
     int delta = (present_ == UiViewPresent::Grid)
                     ? (dx + dy * std::max(1, columns_))
                     : (dy != 0 ? dy : dx);
@@ -879,6 +1176,68 @@ void VirtualView::scroll_to_index(int idx) {
     }
 }
 
+void VirtualView::scroll_page(double pages) {
+    if (destroyed_ || !scroll_ || total_count_ <= 0 || std::abs(pages) < 1e-9) return;
+    if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_))) {
+        double page = gtk_adjustment_get_page_size(vadj);
+        scroll_adjustment_by(vadj, std::max(80.0, page) * pages);
+    }
+    int cols = (present_ == UiViewPresent::Grid) ? std::max(1, columns_) : 1;
+    int approx_rows = std::max(1, static_cast<int>(std::llround(std::abs(pages) * 4.0)));
+    int delta = (pages >= 0.0 ? 1 : -1) * approx_rows * cols;
+    move_selection(delta);
+}
+
+void VirtualView::jump_section(int delta) {
+    if (destroyed_ || total_count_ <= 0 || delta == 0) return;
+    if (!sections_.empty()) {
+        int cur_sec = 0;
+        if (selected_idx_ >= 0) {
+            for (size_t i = 0; i < sections_.size(); ++i) {
+                if (selected_idx_ < sections_[i].end) {
+                    cur_sec = static_cast<int>(i);
+                    break;
+                }
+                cur_sec = static_cast<int>(i);
+            }
+        }
+        int target_sec = std::clamp(cur_sec + delta, 0, static_cast<int>(sections_.size()) - 1);
+        int target_idx = std::clamp(sections_[static_cast<size_t>(target_sec)].start, 0, total_count_ - 1);
+        while (target_idx < total_count_ && !is_item_selectable(target_idx)) ++target_idx;
+        if (target_idx < total_count_) select_index(target_idx, true);
+        if (target_sec == 0 && scroll_) {
+            scroll_adjustment_to_start(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_)));
+        }
+        return;
+    }
+
+    // Fallback when sections use inline :group-header items.
+    int cur = (selected_idx_ >= 0 && selected_idx_ < total_count_) ? selected_idx_ : first_selectable_idx();
+    if (cur < 0) return;
+    const int step = delta > 0 ? 1 : -1;
+    int remaining = std::abs(delta);
+    int probe = cur;
+    int target = cur;
+    while (remaining > 0) {
+        probe += step;
+        while (probe >= 0 && probe < total_count_) {
+            ensure_window_covers(probe);
+            auto it = cached_item(probe);
+            if (it && it->group_header) break;
+            probe += step;
+        }
+        if (probe < 0 || probe >= total_count_) {
+            target = (step > 0) ? last_selectable_idx() : first_selectable_idx();
+            break;
+        }
+        int land = probe + 1;
+        while (land < total_count_ && !is_item_selectable(land)) ++land;
+        if (land < total_count_) target = land;
+        --remaining;
+    }
+    if (target >= 0 && target < total_count_) select_index(target, true);
+}
+
 void VirtualView::emit_select_event(int idx, const std::shared_ptr<UiListItemData> &item) {
     if (node_id_ == 0) return;
     auto &reg = UiNodeRegistry::instance();
@@ -921,6 +1280,12 @@ void VirtualView::on_factory_setup(GtkSignalListItemFactory *, GtkListItem *item
     gtk_widget_set_visible(rw->group_lbl, FALSE);
     gtk_box_append(GTK_BOX(rw->root), rw->group_lbl);
 
+    rw->prog_area = gtk_drawing_area_new();
+    gtk_widget_set_size_request(rw->prog_area, -1, 3);
+    gtk_widget_set_hexpand(rw->prog_area, TRUE);
+    gtk_widget_set_visible(rw->prog_area, FALSE);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(rw->prog_area), draw_card_progress, rw, nullptr);
+
     if (self && self->present_ == UiViewPresent::Grid) {
         rw->content_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
         gtk_widget_add_css_class(rw->content_box, "lr-vgrid-card");
@@ -949,6 +1314,7 @@ void VirtualView::on_factory_setup(GtkSignalListItemFactory *, GtkListItem *item
         gtk_widget_add_css_class(rw->sub_lbl, "lr-vgrid-sub");
         gtk_widget_set_visible(rw->sub_lbl, FALSE);
         gtk_box_append(GTK_BOX(rw->content_box), rw->sub_lbl);
+        gtk_box_append(GTK_BOX(rw->content_box), rw->prog_area);
 
         GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
         gtk_widget_set_hexpand(footer, TRUE);
@@ -999,6 +1365,7 @@ void VirtualView::on_factory_setup(GtkSignalListItemFactory *, GtkListItem *item
     gtk_widget_add_css_class(rw->sub_lbl, "lr-overlay-item-sub");
     gtk_widget_set_visible(rw->sub_lbl, FALSE);
     gtk_box_append(GTK_BOX(text_col), rw->sub_lbl);
+    gtk_box_append(GTK_BOX(text_col), rw->prog_area);
 
     gtk_box_append(GTK_BOX(rw->content_box), text_col);
 
@@ -1024,16 +1391,24 @@ void VirtualView::on_factory_bind(GtkSignalListItemFactory *, GtkListItem *item,
     auto *rw = static_cast<RowWidgets *>(g_object_get_data(G_OBJECT(item), "lr-row-widgets"));
     if (!self || !rw) return;
 
+    ++rw->bind_gen;
+    if (rw->thumb_pic) {
+        g_object_set_data(G_OBJECT(rw->thumb_pic), "lr-bind-gen", GSIZE_TO_POINTER(rw->bind_gen));
+    }
+
     auto *slot = static_cast<LrWindowListSlot *>(gtk_list_item_get_item(item));
     std::shared_ptr<UiListItemData> data = slot ? self->cached_item(static_cast<int>(slot->pos)) : nullptr;
 
     if (!data) {
+        rw->progress = 0.0;
         gtk_widget_set_visible(rw->group_lbl, FALSE);
         gtk_widget_set_visible(rw->content_box, TRUE);
         gtk_widget_set_margin_start(rw->content_box, 0);
+        gtk_picture_set_paintable(GTK_PICTURE(rw->thumb_pic), nullptr);
         gtk_widget_set_visible(rw->thumb_pic, FALSE);
         gtk_label_set_text(GTK_LABEL(rw->title_lbl), "");
         gtk_widget_set_visible(rw->sub_lbl, FALSE);
+        gtk_widget_set_visible(rw->prog_area, FALSE);
         gtk_widget_set_visible(rw->badges_box, FALSE);
         clear_box_children(rw->badges_box);
         gtk_widget_set_visible(rw->hint_lbl, FALSE);
@@ -1043,9 +1418,11 @@ void VirtualView::on_factory_bind(GtkSignalListItemFactory *, GtkListItem *item,
     }
 
     if (data->group_header) {
+        rw->progress = 0.0;
         gtk_label_set_text(GTK_LABEL(rw->group_lbl), data->title.c_str());
         gtk_widget_set_visible(rw->group_lbl, TRUE);
         gtk_widget_set_visible(rw->content_box, FALSE);
+        gtk_widget_set_visible(rw->prog_area, FALSE);
         gtk_widget_set_margin_start(rw->content_box, 0);
         gtk_list_item_set_selectable(item, FALSE);
         gtk_list_item_set_activatable(item, FALSE);
@@ -1064,6 +1441,11 @@ void VirtualView::on_factory_bind(GtkSignalListItemFactory *, GtkListItem *item,
     gtk_label_set_text(GTK_LABEL(rw->sub_lbl), show_sub ? data->subtitle.c_str() : "");
     gtk_widget_set_visible(rw->sub_lbl, show_sub);
 
+    rw->progress = data->progress;
+    const bool show_prog = (data->progress > 0.0 && self->meta_display_ != UiListMetaDisplay::Hidden);
+    gtk_widget_set_visible(rw->prog_area, show_prog);
+    if (show_prog) gtk_widget_queue_draw(rw->prog_area);
+
     const bool show_hint = (self->meta_display_ != UiListMetaDisplay::Hidden && !data->hint.empty());
     gtk_label_set_text(GTK_LABEL(rw->hint_lbl), show_hint ? data->hint.c_str() : "");
     gtk_widget_set_visible(rw->hint_lbl, show_hint);
@@ -1079,26 +1461,83 @@ void VirtualView::on_factory_bind(GtkSignalListItemFactory *, GtkListItem *item,
     }
     gtk_widget_set_visible(rw->badges_box, show_badges);
 
-    bool has_img = false;
     if (data->image_tex_id != 0) {
         if (GdkTexture *tex = App::instance().get_texture(data->image_tex_id)) {
             gtk_picture_set_paintable(GTK_PICTURE(rw->thumb_pic), GDK_PAINTABLE(tex));
-            has_img = true;
+            gtk_widget_set_visible(rw->thumb_pic, TRUE);
+        } else {
+            gtk_picture_set_paintable(GTK_PICTURE(rw->thumb_pic), nullptr);
+            gtk_widget_set_visible(rw->thumb_pic, FALSE);
         }
     } else if (!data->image_path.empty()) {
         int target_h = (self->present_ == UiViewPresent::Grid) ? self->thumb_height_ : 36;
-        if (GdkTexture *tex = self->load_thumb_texture(data->image_path, target_h)) {
+        if (GdkTexture *tex = self->cached_thumb_texture(data->image_path, target_h)) {
             gtk_picture_set_paintable(GTK_PICTURE(rw->thumb_pic), GDK_PAINTABLE(tex));
-            has_img = true;
+            gtk_widget_set_visible(rw->thumb_pic, TRUE);
+        } else {
+            gtk_picture_set_paintable(GTK_PICTURE(rw->thumb_pic), nullptr);
+            gtk_widget_set_visible(rw->thumb_pic, self->present_ == UiViewPresent::Grid ? TRUE : FALSE);
+            self->start_async_thumb(data->image_path, target_h, rw->thumb_pic, rw->bind_gen);
         }
+    } else {
+        gtk_picture_set_paintable(GTK_PICTURE(rw->thumb_pic), nullptr);
+        gtk_widget_set_visible(rw->thumb_pic, FALSE);
     }
-    if (!has_img) gtk_picture_set_paintable(GTK_PICTURE(rw->thumb_pic), nullptr);
-    gtk_widget_set_visible(rw->thumb_pic, has_img);
 }
 
 void VirtualView::on_factory_unbind(GtkSignalListItemFactory *, GtkListItem *item, gpointer) {
     if (auto *rw = static_cast<RowWidgets *>(g_object_get_data(G_OBJECT(item), "lr-row-widgets"))) {
-        if (rw->thumb_pic) gtk_picture_set_paintable(GTK_PICTURE(rw->thumb_pic), nullptr);
+        ++rw->bind_gen;
+        if (rw->thumb_pic) {
+            g_object_set_data(G_OBJECT(rw->thumb_pic), "lr-bind-gen", GSIZE_TO_POINTER(rw->bind_gen));
+            gtk_picture_set_paintable(GTK_PICTURE(rw->thumb_pic), nullptr);
+        }
+    }
+}
+
+void VirtualView::on_header_setup(GtkSignalListItemFactory *, GObject *header_obj, gpointer) {
+    GtkListHeader *hdr = GTK_LIST_HEADER(header_obj);
+    auto *hw = new HeaderWidgets();
+    hw->root = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_add_css_class(hw->root, "lr-series-header");
+
+    hw->title_lbl = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(hw->title_lbl), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(hw->title_lbl), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_hexpand(hw->title_lbl, TRUE);
+    gtk_widget_add_css_class(hw->title_lbl, "lr-series-title");
+
+    hw->count_lbl = gtk_label_new("");
+    gtk_widget_add_css_class(hw->count_lbl, "lr-series-count");
+    gtk_widget_set_visible(hw->count_lbl, FALSE);
+
+    gtk_box_append(GTK_BOX(hw->root), hw->title_lbl);
+    gtk_box_append(GTK_BOX(hw->root), hw->count_lbl);
+    g_object_set_data_full(G_OBJECT(hdr), "lr-header-widgets", hw, free_header_widgets);
+    gtk_list_header_set_child(hdr, hw->root);
+}
+
+void VirtualView::on_header_bind(GtkSignalListItemFactory *, GObject *header_obj, gpointer user_data) {
+    auto *self = static_cast<VirtualView *>(user_data);
+    GtkListHeader *hdr = GTK_LIST_HEADER(header_obj);
+    auto *hw = static_cast<HeaderWidgets *>(g_object_get_data(G_OBJECT(hdr), "lr-header-widgets"));
+    if (!self || !hw) return;
+
+    const int start_pos = static_cast<int>(gtk_list_header_get_start(hdr));
+    const UiSectionSpan *matched = nullptr;
+    for (const auto &sp : self->sections_) {
+        if (start_pos >= sp.start && start_pos < sp.end) {
+            matched = &sp;
+            break;
+        }
+    }
+    if (matched) {
+        gtk_label_set_text(GTK_LABEL(hw->title_lbl), matched->title.c_str());
+        gtk_label_set_text(GTK_LABEL(hw->count_lbl), matched->subtitle.c_str());
+        gtk_widget_set_visible(hw->count_lbl, !matched->subtitle.empty());
+    } else {
+        gtk_label_set_text(GTK_LABEL(hw->title_lbl), "");
+        gtk_widget_set_visible(hw->count_lbl, FALSE);
     }
 }
 

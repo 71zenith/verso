@@ -249,6 +249,56 @@
   [dy &opt fid]
   (if-let [f (get runtime/seam-impl :completion/doc-scroll)] (f dy fid) false))
 
+(defn list/items/set
+  "Replace items displayed in :list or :grid buffer BUF-ID."
+  [buf-id items-array]
+  (when-let [f (get runtime/seam-impl :list/items/set)] (f buf-id items-array)))
+
+(defn list/layout/set
+  "Switch item layout mode (:list, :grid, :sectioned-grid, :sectioned-list) and card options on BUF-ID."
+  [buf-id kind &opt opts]
+  (when-let [f (get runtime/seam-impl :list/layout/set)] (f buf-id kind opts)))
+
+(defn list/activation/set
+  "Register activation callback (item) invoked on Return or activation in BUF-ID."
+  [buf-id callback]
+  (when-let [f (get runtime/seam-impl :list/activation/set)] (f buf-id callback)))
+
+(defn list/on-select/set
+  "Register selection-change callback (item) for list/grid buffer BUF-ID."
+  [buf-id callback]
+  (when-let [f (get runtime/seam-impl :list/on-select/set)] (f buf-id callback)))
+
+(defn list/selection/move
+  "Move grid/list selection cursor by (DX, DY) steps in BUF-ID."
+  [buf-id dx dy]
+  (when-let [f (get runtime/seam-impl :list/selection/move)] (f buf-id dx dy)))
+
+(defn list/activation/trigger
+  "Invoke the activation callback for the currently selected item in BUF-ID."
+  [buf-id]
+  (when-let [f (get runtime/seam-impl :list/activation/trigger)] (f buf-id)))
+
+(defn list/selection/index
+  "Move selection to 0-based INDEX in list/grid buffer BUF-ID."
+  [buf-id index]
+  (when-let [f (get runtime/seam-impl :list/selection/index)] (f buf-id index)))
+
+(defn list/selection/current
+  "Return the 0-based integer index of the currently selected row/card in BUF-ID (or focused pane), or nil."
+  [&opt buf-id]
+  (when-let [f (get runtime/seam-impl :list/selection/current)] (f buf-id)))
+
+(defn list/navigation/page
+  "Scroll list/grid buffer BUF-ID by PAGES viewport heights (fractional ok)."
+  [buf-id pages]
+  (when-let [f (get runtime/seam-impl :list/navigation/page)] (f buf-id pages)))
+
+(defn list/navigation/section
+  "Jump forward or backward by DELTA section headers in sectioned list/grid buffer BUF-ID."
+  [buf-id delta]
+  (when-let [f (get runtime/seam-impl :list/navigation/section)] (f buf-id delta)))
+
 (import core/context :prefix "")
 (import core/hooks :prefix "")
 (import core/vars :prefix "")

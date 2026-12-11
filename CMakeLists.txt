@@ -83,7 +83,6 @@ add_library(verso_core STATIC
   src/ui/frame.cpp
   src/ui/popover.cpp
   src/ui/canvas_view.cpp
-  src/ui/list_view.cpp
   src/ui/app.cpp
   src/ext/http_ext.cpp
   src/ext/http_batch_ext.cpp

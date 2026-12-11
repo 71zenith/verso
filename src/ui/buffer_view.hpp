@@ -20,7 +20,7 @@ struct BufferView {
     bool is_empty = false;
     GtkWidget *widget = nullptr;
     NodeId host_node = 0;
-    NodeId container_node = 0; // Built-in native container node for BufType::Repl
+    NodeId container_node = 0; // Built-in native container node for :repl / :list / :grid component buffers
     PaneId pane_id = 0;        // Optional pane context (0 when standalone)
     bool alive = false;
 };
@@ -50,7 +50,7 @@ public:
 
     void redraw_view(ViewId vid);
     void redraw_frame_views(FrameId fid);
-    void mount_pending_repl(BufferView &v);
+    void mount_pending_component(BufferView &v);
 
 private:
     BufferViewRegistry() = default;

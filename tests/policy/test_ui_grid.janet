@@ -190,3 +190,115 @@
     (def dinfo (doc/state/info opened-doc-bid))
     (testing/assert (and dinfo (string/has-suffix? "Mock Calibre SICP.pdf" (or (dinfo :path) "")))
                     "document reader opened Calibre PDF")))
+
+(deftest ui-grid/list-buffer-adapter-sections-progress-and-virtual-view
+  (def comps (ui/component/list))
+  (testing/assert (not (nil? (find |(= $ :list) comps))) ":list component registered")
+  (def cspec (ui/component/get :list))
+  (testing/assert (and cspec (= (cspec :tier) :builtin)) ":list registered at :builtin tier")
+  (testing/assert (and (string? (get cspec :doc)) (not (empty? (get cspec :doc)))) ":list has :doc")
+
+  (def fid (frame/window/current))
+  (def pid (frame/focus/pane fid))
+  (def orig-bid (pane/buffer/get pid))
+  (var img-src nil)
+  (var gbid nil)
+  (var last-sel nil)
+  (var last-act nil)
+
+  (defer (do
+           (when (test-buf-alive? orig-bid)
+             (pane/buffer/set pid orig-bid))
+           (when (test-buf-alive? gbid)
+             (buf/lifecycle/destroy gbid))
+           (when img-src (ui/source/destroy! img-src))
+           (test/events/drain))
+    (set img-src (ui/source/image-dir "build/test_fixtures" @{:frame fid}))
+    (def thumb-path (or (when (> (ui/source/count img-src) 0)
+                          (get (ui/source/get img-src 0) :image))
+                        ""))
+    (set gbid (buf/lifecycle/create :grid {:title "*ListAdapterTest*" :internal true}))
+    (testing/assert (pane/buffer/set pid gbid) "pane/buffer/set mounts :grid buffer")
+    (test/events/drain)
+
+    (def h (ui/pane/nodes pid))
+    (testing/assert (= (get h :component) :list) "pane mounted :list component")
+    (def vid (get h :view))
+    (testing/assert (and (number? vid) (ui/view/alive? vid)) ":list view handle alive")
+
+    (def items
+      @[@{:id "b0" :section "Alpha" :title "Alpha Book 1" :author "Author A" :meta "EPUB"
+          :progress 0.25 :thumb-path thumb-path :path "/tmp/a1.epub" :row-index 0 :index 0}
+        @{:id "b1" :section "Alpha" :title "Alpha Book 2" :author "Author A" :meta "PDF"
+          :progress 0.50 :thumb-path thumb-path :path "/tmp/a2.pdf" :row-index 1 :index 1}
+        @{:id "b2" :section "Alpha" :title "Alpha Book 3" :author "Author A" :meta "CBZ"
+          :progress 0.75 :thumb-path thumb-path :path "/tmp/a3.cbz" :row-index 2 :index 2}
+        @{:id "b3" :section "Beta" :title "Beta Book 1" :author "Author B" :meta "PDF"
+          :progress 1.0 :thumb-path thumb-path :path "/tmp/b1.pdf" :row-index 3 :index 3}
+        @{:id "b4" :section "Beta" :title "Beta Book 2" :author "Author B" :meta "EPUB"
+          :progress 0.1 :thumb-path thumb-path :path "/tmp/b2.epub" :row-index 4 :index 4}])
+
+    (list/on-select/set gbid (fn [it] (set last-sel it)))
+    (list/activation/set gbid (fn [it] (set last-act it)))
+    (list/layout/set gbid :sectioned-grid {:cols 2 :thumb-h 120})
+    (list/items/set gbid items)
+    (test/events/drain)
+
+    (testing/assert-eq (buf/state/type gbid) :grid ":sectioned-grid sets buffer type :grid")
+    (testing/assert-eq (ui/view/present vid) :grid "VirtualView present is :grid")
+    (testing/assert-eq (list/selection/current gbid) 0 "initial selection index is 0")
+
+    # 2D movement inside 2-column sectioned grid
+    (list/selection/move gbid 1 0)
+    (testing/assert-eq (list/selection/current gbid) 1 "dx=1 moves 0 -> 1")
+    (testing/assert-eq (get last-sel :path) "/tmp/a2.pdf" "on-select receives raw item table")
+    (testing/assert-eq (get last-sel :row-index) 1)
+
+    (list/selection/move gbid 0 1)
+    (testing/assert-eq (list/selection/current gbid) 2 "dy=1 clamps to row 2 in section Alpha")
+
+    (list/selection/move gbid 0 1)
+    (testing/assert-eq (list/selection/current gbid) 3 "dy=1 crosses into section Beta")
+
+    # Section jumping
+    (list/navigation/section gbid -1)
+    (testing/assert-eq (list/selection/current gbid) 0 "section -1 jumps back to start of Alpha")
+    (list/navigation/section gbid 1)
+    (testing/assert-eq (list/selection/current gbid) 3 "section +1 jumps to start of Beta")
+
+    # Negative indexing & page scrolling
+    (list/selection/index gbid -1)
+    (testing/assert-eq (list/selection/current gbid) 4 "negative index -1 selects last item")
+    (list/selection/index gbid 0)
+    (testing/assert-eq (list/selection/current gbid) 0 "index 0 restores first item")
+    (list/navigation/page gbid 0.5)
+    (testing/assert (> (list/selection/current gbid) 0) "navigation/page advances selection")
+
+    # Cycle remaining layouts & check buf/state/type + ui/view/present sync
+    (list/layout/set gbid :sectioned-list {:cols 4 :thumb-h 140})
+    (testing/assert-eq (buf/state/type gbid) :list ":sectioned-list sets buffer type :list")
+    (testing/assert-eq (ui/view/present vid) :list "VirtualView present switched to :list")
+
+    (list/layout/set gbid :list)
+    (testing/assert-eq (buf/state/type gbid) :list ":list sets buffer type :list")
+    (testing/assert-eq (ui/view/present vid) :list)
+
+    (list/layout/set gbid :grid {:cols 3})
+    (testing/assert-eq (buf/state/type gbid) :grid ":grid sets buffer type :grid")
+    (testing/assert-eq (ui/view/present vid) :grid)
+
+    # Activation trigger forwards exact raw table
+    (list/selection/index gbid 3)
+    (list/activation/trigger gbid)
+    (testing/assert-eq (get last-act :path) "/tmp/b1.pdf" "activation/trigger delivers raw item :path")
+    (testing/assert-eq (get last-act :index) 3 "activation/trigger delivers raw item :index")
+
+    # Error handling for non-indexed items input
+    (testing/assert (= :err (try (list/items/set gbid :not-an-array) ([_ _] :err)))
+                    "list/items/set rejects non-indexed input")
+
+    # Teardown cleanup verification
+    (pane/buffer/set pid orig-bid)
+    (buf/lifecycle/destroy gbid)
+    (set gbid nil)
+    (test/events/drain)))

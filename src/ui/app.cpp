@@ -7,7 +7,6 @@
 #include "janet/helpers.hpp"
 #include "ui/buffer_view.hpp"
 #include "ui/canvas_view.hpp"
-#include "ui/list_view.hpp"
 #include "ui/theme_css.hpp"
 
 #include <curl/curl.h>
@@ -513,8 +512,7 @@ BufId App::create_buffer(BufType type, const std::string &title, bool is_interna
     buf->type = type;
     buf->internal = is_internal;
     buf->title = title.empty() ? ("buf-" + std::to_string(id)) : title;
-    if (type == BufType::List || type == BufType::Grid) buf->list_store = g_list_store_new(LR_TYPE_LIST_ITEM);
-    else if (type == BufType::Text) buf->text_buffer = gtk_text_buffer_new(nullptr);
+    if (type == BufType::Text) buf->text_buffer = gtk_text_buffer_new(nullptr);
     buffers_.emplace(id, buf);
     buffer_order_.push_back(id);
     call_hook_safe("on-buffer-create", {jhelp::make_id(id)});

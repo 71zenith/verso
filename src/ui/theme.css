@@ -65,18 +65,9 @@ paned > separator { background-color: var(--base02); min-width: 1px; min-height:
 .lr-text-scroll, .lr-text-scroll viewport { background-color: var(--base00); color: var(--base05); }
 .lr-text-view { background-color: var(--base00); color: var(--base05); font-family: var(--font-mono); font-size: var(--fs-text); padding: var(--sp-12) var(--sp-16); }
 .lr-text-view text { background-color: var(--base00); color: var(--base05); }
-.lr-list-view, .lr-grid-view, .lr-sectioned-grid, .lr-sectioned-list { background-color: var(--base00); color: var(--base05); padding: var(--sp-12) var(--sp-16); }
-.lr-sectioned-grid, .lr-sectioned-list { padding-top: var(--sp-24); }
 .lr-series-header { border-bottom: 1px solid var(--base02); padding-bottom: var(--sp-6); margin-top: var(--sp-6); }
 .lr-series-title { font-family: var(--font-sans); font-size: var(--fs-text); font-weight: 700; color: var(--base06); }
 .lr-series-count { font-family: var(--font-mono); font-size: var(--fs-meta); color: var(--base04); }
-.lr-series-flow { background-color: var(--base00); }
-.lr-series-flow flowboxchild { padding: 0px; background-color: transparent; }
-.lr-list-card { background-color: var(--base01); border: 1px solid var(--base02); padding: var(--sp-8) var(--sp-10); margin: var(--sp-4); }
-.lr-list-view row:selected .lr-list-card, .lr-grid-view child:selected .lr-list-card, .lr-series-flow flowboxchild:selected .lr-list-card { background-color: var(--base02); border-color: var(--base09); }
-.lr-list-title { font-family: var(--font-sans); font-size: var(--fs-text); font-weight: 600; color: var(--base06); }
-.lr-list-sub { font-family: var(--font-sans); font-size: var(--fs-meta); color: var(--base04); }
-.lr-list-meta { font-family: var(--font-mono); font-size: var(--fs-hint); color: var(--base04); }
 .lr-audio-bar { background-color: var(--audio-bg); border: 1px solid var(--audio-border); box-shadow: 0 10px 28px var(--shadow-audio); color: var(--audio-fg); min-height: var(--audio-min-h); padding: var(--sp-6) var(--sp-14); }
 .lr-audio-btn { background-color: transparent; background-image: none; border: none; box-shadow: none; color: var(--audio-fg); font-family: var(--font-mono); font-size: var(--icon-size); min-width: var(--audio-btn-w); min-height: var(--audio-btn-h); padding: var(--sp-3) var(--sp-9); }
 .lr-audio-btn:hover { background-color: var(--audio-hover); color: var(--audio-hover-fg); }

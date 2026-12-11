@@ -5,7 +5,6 @@
 #include "ui/app.hpp"
 #include "ui/canvas_view.hpp"
 #include "ui/frame.hpp"
-#include "ui/list_view.hpp"
 #include "ui/node.hpp"
 
 #include <algorithm>
@@ -33,7 +32,6 @@ void redraw_buffer_view_widget(GtkWidget *widget) {
     if (!widget) return;
     if (LR_IS_DOC_VIEW(widget)) lr_doc_view_invalidate(LR_DOC_VIEW(widget));
     else if (LR_IS_CANVAS_VIEW(widget)) lr_canvas_view_invalidate(LR_CANVAS_VIEW(widget));
-    else if (LR_IS_LIST_VIEW(widget)) gtk_widget_queue_resize(widget);
     else gtk_widget_queue_draw(widget);
 }
 
@@ -43,13 +41,22 @@ void propagate_pane_to_widget(BufferView &v, PaneId new_pid) {
         lr_doc_view_set_pane(LR_DOC_VIEW(v.widget), new_pid);
     } else if (LR_IS_CANVAS_VIEW(v.widget)) {
         lr_canvas_view_set_pane(LR_CANVAS_VIEW(v.widget), new_pid);
-    } else if (LR_IS_LIST_VIEW(v.widget)) {
-        lr_list_view_set_pane(LR_LIST_VIEW(v.widget), new_pid);
     }
 }
 
-void call_mount_repl_component(const BufferView &v) {
-    if (v.container_node == 0) return;
+bool is_component_buffer_type(BufType type) {
+    return type == BufType::Repl || type == BufType::List || type == BufType::Grid;
+}
+
+const char *component_name_for_buffer_type(BufType type) {
+    if (type == BufType::Repl) return "repl";
+    if (type == BufType::List || type == BufType::Grid) return "list";
+    return nullptr;
+}
+
+void call_mount_buffer_component(const BufferView &v) {
+    const char *cname = component_name_for_buffer_type(v.view_type);
+    if (!cname || v.container_node == 0) return;
     Frame *f = App::instance().get_frame(v.frame_id);
     if (!f || f->is_closing()) return;
     if (!JanetVm::instance().is_ready() || !JanetVm::instance().is_main_thread()) return;
@@ -58,13 +65,13 @@ void call_mount_repl_component(const BufferView &v) {
         jhelp::make_id(v.frame_id),
         v.pane_id != 0 ? jhelp::make_id(v.pane_id) : janet_wrap_nil(),
         jhelp::make_id(v.buf_id),
-        janet_ckeywordv("repl"),
+        janet_ckeywordv(cname),
         jhelp::make_id(v.container_node),
     };
     JanetVm::instance().call_global("ui/pane/mount-component", 5, argv, nullptr);
 }
 
-void call_unmount_repl_component(const BufferView &v) {
+void call_unmount_buffer_component(const BufferView &v) {
     if (v.container_node == 0) return;
     if (!JanetVm::instance().is_ready() || !JanetVm::instance().is_main_thread()) return;
     Frame *f = App::instance().get_frame(v.frame_id);
@@ -78,8 +85,8 @@ void call_unmount_repl_component(const BufferView &v) {
     JanetVm::instance().call_global("ui/pane/unmount-component", 3, argv, nullptr);
 }
 
-void call_rebind_repl_pane(const BufferView &v, PaneId old_pid, PaneId new_pid) {
-    if (v.container_node == 0 || v.view_type != BufType::Repl) return;
+void call_rebind_component_pane(const BufferView &v, PaneId old_pid, PaneId new_pid) {
+    if (v.container_node == 0 || !is_component_buffer_type(v.view_type)) return;
     if (!JanetVm::instance().is_ready() || !JanetVm::instance().is_main_thread()) return;
     Frame *f = App::instance().get_frame(v.frame_id);
     if (f && f->is_closing()) return;
@@ -132,10 +139,6 @@ ViewId BufferViewRegistry::create(FrameId fid, BufId buf_id, PaneId pane_id) {
         case BufType::Canvas:
             bv.widget = lr_canvas_view_new(buf_id, pane_id);
             break;
-        case BufType::List:
-        case BufType::Grid:
-            bv.widget = lr_list_view_new(buf_id, pane_id);
-            break;
         case BufType::Text: {
             GtkWidget *scrolled = gtk_scrolled_window_new();
             gtk_widget_add_css_class(scrolled, "lr-text-scroll");
@@ -154,6 +157,8 @@ ViewId BufferViewRegistry::create(FrameId fid, BufId buf_id, PaneId pane_id) {
             bv.widget = scrolled;
             break;
         }
+        case BufType::List:
+        case BufType::Grid:
         case BufType::Repl: {
             GtkWidget *container = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
             gtk_widget_set_hexpand(container, TRUE);
@@ -176,8 +181,8 @@ ViewId BufferViewRegistry::create(FrameId fid, BufId buf_id, PaneId pane_id) {
     if (pane_id != 0 && ins_it->second.buf_id != 0) {
         App::instance().attach_pane_to_buffer(pane_id, ins_it->second.buf_id);
     }
-    if (ins_it->second.view_type == BufType::Repl && ins_it->second.container_node != 0) {
-        call_mount_repl_component(ins_it->second);
+    if (is_component_buffer_type(ins_it->second.view_type) && ins_it->second.container_node != 0) {
+        call_mount_buffer_component(ins_it->second);
     }
     return vid;
 }
@@ -204,7 +209,7 @@ bool BufferViewRegistry::destroy(ViewId id) {
 
     if (bv.container_node != 0) {
         NodeId cid = bv.container_node;
-        call_unmount_repl_component(bv);
+        call_unmount_buffer_component(bv);
         it = views_.find(id);
         if (it == views_.end()) return true;
         it->second.container_node = 0;
@@ -329,7 +334,7 @@ bool BufferViewRegistry::set_pane_context(ViewId id, PaneId new_pane_id) {
 
     bv->pane_id = new_pane_id;
     propagate_pane_to_widget(*bv, new_pane_id);
-    call_rebind_repl_pane(*bv, old_pid, new_pane_id);
+    call_rebind_component_pane(*bv, old_pid, new_pane_id);
 
     bv = get(id);
     if (!bv) return false;
@@ -377,8 +382,8 @@ bool BufferViewRegistry::attach_to_node(ViewId vid, NodeId host_nid) {
 
     set_pane_context(vid, host->pane_id);
     bv = get(vid);
-    if (bv && bv->view_type == BufType::Repl && bv->container_node != 0) {
-        mount_pending_repl(*bv);
+    if (bv && is_component_buffer_type(bv->view_type) && bv->container_node != 0) {
+        mount_pending_component(*bv);
     }
     return true;
 }
@@ -418,11 +423,11 @@ void BufferViewRegistry::redraw_frame_views(FrameId fid) {
     }
 }
 
-void BufferViewRegistry::mount_pending_repl(BufferView &v) {
-    if (!v.alive || v.view_type != BufType::Repl || v.container_node == 0) return;
+void BufferViewRegistry::mount_pending_component(BufferView &v) {
+    if (!v.alive || !is_component_buffer_type(v.view_type) || v.container_node == 0) return;
     UiNode *cn = UiNodeRegistry::instance().get(v.container_node);
     if (cn && cn->children.empty()) {
-        call_mount_repl_component(v);
+        call_mount_buffer_component(v);
     }
 }
 

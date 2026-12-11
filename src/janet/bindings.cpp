@@ -13,7 +13,6 @@
 #include "ui/canvas_view.hpp"
 #include "ui/editor.hpp"
 #include "ui/frame.hpp"
-#include "ui/list_view.hpp"
 #include "ui/node.hpp"
 #include "ui/input_codec.hpp"
 #include "ui/virtual_view.hpp"
@@ -1069,140 +1068,6 @@ extern "C" Janet cfun_canvas_pointer(int32_t argc, Janet *argv) { janet_arity(ar
     });
 }
 
-// ---------- list/* ----------
-
-extern "C" Janet cfun_list_set_items(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
-    BufId bid = janet_getuinteger64(argv, 0); Janet items_val = argv[1];
-    return jhelp::safe_cfun([&]() -> Janet { auto buf = App::instance().get_buffer(bid);
-        if (!buf || !buf->list_store) return janet_wrap_nil();
-
-        const Janet *items = nullptr; int32_t len = 0; if (!janet_indexed_view(items_val, &items, &len)) {
-            throw std::runtime_error("list/items/set expects array or tuple");
-        }
-
-        std::vector<gpointer> gitems; gitems.reserve(static_cast<size_t>(len));
-        for (int32_t i = 0; i < len; ++i) { Janet v = items[i];
-            std::string id, section, title, sub, meta, thumb; double progress = 0.0;
-            if (janet_checktype(v, JANET_TABLE) || janet_checktype(v, JANET_STRUCT)) {
-                if (auto s = jhelp::opt_string_field(v, "id")) id = *s;
-                else if (auto n = jhelp::opt_number_field(v, "id")) id = std::to_string((int64_t)jhelp::bounded_number(*n, 0, (double)std::numeric_limits<int64_t>::max(), 0));
-                if (auto s = jhelp::opt_string_field(v, "section")) section = *s;
-                if (auto s = jhelp::opt_string_field(v, "title")) title = *s;
-                if (auto s = jhelp::opt_string_field(v, "sub")) sub = *s;
-                else if (auto a = jhelp::opt_string_field(v, "author")) sub = *a;
-                if (auto s = jhelp::opt_string_field(v, "meta")) meta = *s;
-                if (auto s = jhelp::opt_string_field(v, "thumb-path")) thumb = *s;
-                if (auto p = jhelp::opt_number_field(v, "progress")) progress = *p;
-            } else { title = jhelp::to_std_string(v);
-            }
-            gitems.push_back(lr_list_item_new(id, title, sub, meta, thumb, progress, v, section));
-        }
-
-        guint old_n = g_list_model_get_n_items(G_LIST_MODEL(buf->list_store));
-        g_list_store_splice(buf->list_store, 0, old_n, gitems.data(), static_cast<guint>(gitems.size()));
-        for (gpointer p : gitems) g_object_unref(p);
-        if (buf->list_sectioned) { App::instance().redraw_buffer_panes(bid);
-        }
-        return janet_wrap_nil();
-    });
-}
-
-extern "C" Janet cfun_list_set_layout(int32_t argc, Janet *argv) { janet_arity(argc, 2, 3);
-    BufId bid = janet_getuinteger64(argv, 0);
-    const char *kind = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
-    Janet opts = argc >= 3 ? argv[2] : janet_wrap_nil(); return jhelp::safe_cfun([&]() -> Janet {
-        auto buf = App::instance().get_buffer(bid); if (!buf) return janet_wrap_nil();
-        std::string k = kind ? kind : ""; if (k == "sectioned-grid") {
-            buf->type = BufType::Grid; buf->list_sectioned = true;
-        } else if (k == "sectioned-list") { buf->type = BufType::List; buf->list_sectioned = true;
-        } else if (k == "grid") { buf->type = BufType::Grid; buf->list_sectioned = false;
-        } else { buf->type = BufType::List; buf->list_sectioned = false;
-        }
-        if (auto c = jhelp::opt_number_field(opts, "cols")) buf->grid_cols = std::max(1, (int)jhelp::bounded_number(*c, 1, 64, 4));
-        if (auto th = jhelp::opt_number_field(opts, "thumb-h")) buf->thumb_h = std::max(32, (int)jhelp::bounded_number(*th, 32, 4096, 220));
-        App::instance().redraw_buffer_panes(bid); return janet_wrap_nil();
-    });
-}
-
-extern "C" Janet cfun_list_on_activate(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
-    BufId bid = janet_getuinteger64(argv, 0); Janet cb = argv[1]; return jhelp::safe_cfun([&]() -> Janet {
-        if (auto buf = App::instance().get_buffer(bid)) buf->list_on_activate.reset(cb);
-        return janet_wrap_nil();
-    });
-}
-
-extern "C" Janet cfun_list_on_select(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
-    BufId bid = janet_getuinteger64(argv, 0); Janet cb = argv[1]; return jhelp::safe_cfun([&]() -> Janet {
-        if (auto buf = App::instance().get_buffer(bid)) buf->list_on_select.reset(cb);
-        return janet_wrap_nil();
-    });
-}
-
-extern "C" Janet cfun_list_move_selection_2d(int32_t argc, Janet *argv) { janet_fixarity(argc, 3);
-    BufId bid = janet_getuinteger64(argv, 0); int dx = janet_getinteger(argv, 1);
-    int dy = janet_getinteger(argv, 2); return jhelp::safe_cfun([&]() -> Janet {
-        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_LIST_VIEW(bv->widget)) {
-            lr_list_view_move_selection_2d(LR_LIST_VIEW(bv->widget), dx, dy);
-        }
-        return janet_wrap_nil();
-    });
-}
-
-extern "C" Janet cfun_list_activate_selected(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    BufId bid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_LIST_VIEW(bv->widget)) {
-            lr_list_view_activate_selected(LR_LIST_VIEW(bv->widget));
-        }
-        return janet_wrap_nil();
-    });
-}
-
-extern "C" Janet cfun_list_select_index(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
-    BufId bid = janet_getuinteger64(argv, 0); int idx = janet_getinteger(argv, 1);
-    return jhelp::safe_cfun([&]() -> Janet {
-        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_LIST_VIEW(bv->widget)) {
-            lr_list_view_select_index(LR_LIST_VIEW(bv->widget), idx);
-        }
-        return janet_wrap_nil();
-    });
-}
-
-// (list/selection/current &opt buf-id) -> integer | nil
-// Synchronous read of the focused GtkListView/GridView/FlowBox selection.
-extern "C" Janet cfun_list_selection_current(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    BufId bid = (argc >= 1 && !janet_checktype(argv[0], JANET_NIL)) ? static_cast<BufId>(janet_getuinteger64(argv, 0))
-        : 0; return jhelp::safe_cfun([&]() -> Janet { BufferView *bv = nullptr; if (bid) {
-            bv = active_view_for_buffer(bid);
-        } else if (Frame *f = App::instance().current_frame()) {
-            bv = BufferViewRegistry::instance().find_for_pane(f->focused_pane());
-        }
-        if (!bv || !bv->widget || !LR_IS_LIST_VIEW(bv->widget)) { return janet_wrap_nil();
-        }
-        int idx = lr_list_view_current_selection(LR_LIST_VIEW(bv->widget));
-        return idx < 0 ? janet_wrap_nil() : janet_wrap_number(idx);
-    });
-}
-
-extern "C" Janet cfun_list_scroll_page(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
-    BufId bid = janet_getuinteger64(argv, 0); double pages = janet_getnumber(argv, 1);
-    return jhelp::safe_cfun([&]() -> Janet {
-        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_LIST_VIEW(bv->widget)) {
-            lr_list_view_scroll_page(LR_LIST_VIEW(bv->widget), pages);
-        }
-        return janet_wrap_nil();
-    });
-}
-
-extern "C" Janet cfun_list_jump_section(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
-    BufId bid = janet_getuinteger64(argv, 0); int delta = janet_getinteger(argv, 1);
-    return jhelp::safe_cfun([&]() -> Janet {
-        if (BufferView *bv = active_view_for_buffer(bid); bv && bv->widget && LR_IS_LIST_VIEW(bv->widget)) {
-            lr_list_view_jump_section(LR_LIST_VIEW(bv->widget), delta);
-        }
-        return janet_wrap_nil();
-    });
-}
-
 // ---------- overlay/* ----------
 
 namespace {
@@ -2113,19 +1978,6 @@ const JanetReg canvas_cfuns[] = { {"render/draw", cfun_canvas_draw, "(canvas/ren
     {"pointer", cfun_canvas_pointer, "(canvas/pointer &opt frame-id)\nReturn current pointer {:x :y :inside} over the active pane widget."}, {nullptr, nullptr, nullptr},
 };
 
-const JanetReg list_cfuns[] = { {"items/set", cfun_list_set_items, "(list/items/set buf-id items-array)\nReplace items displayed in :list or :grid buffer BUF-ID."},
-    {"layout/set", cfun_list_set_layout, "(list/layout/set buf-id :list|:grid|:sectioned-grid|:sectioned-list &opt {:cols 4 :thumb-h 200})\nSwitch item layout mode and card sizing options on :list/:grid buffer BUF-ID."},
-    {"activation/set", cfun_list_on_activate, "(list/activation/set buf-id callback)\nRegister activation callback (item) invoked on Return/double-click in BUF-ID."},
-    {"on-select/set", cfun_list_on_select, "(list/on-select/set buf-id callback)\nRegister selection-change callback (item) for BUF-ID."},
-    {"selection/move", cfun_list_move_selection_2d, "(list/selection/move buf-id dx dy)\nMove grid/list selection cursor by `(dx, dy)` steps in BUF-ID."},
-    {"activation/trigger", cfun_list_activate_selected, "(list/activation/trigger buf-id)\nInvoke the activation callback for the currently selected item in BUF-ID."},
-    {"selection/index", cfun_list_select_index, "(list/selection/index buf-id index)\nMove selection to 0-based INDEX in BUF-ID."},
-    {"selection/current", cfun_list_selection_current, "(list/selection/current &opt buf-id)\nReturn {:index :item} for the currently selected row/card in BUF-ID."},
-    {"navigation/page", cfun_list_scroll_page, "(list/navigation/page buf-id pages)\nScroll list/grid buffer BUF-ID by PAGES viewport heights (fractional ok)."},
-    {"navigation/section", cfun_list_jump_section, "(list/navigation/section buf-id delta)\nJump forward/backward by DELTA section headers in sectioned list/grid BUF-ID."},
-    {nullptr, nullptr, nullptr},
-};
-
 const JanetReg overlay_cfuns[] = {
     {"layer/draw", cfun_overlay_draw_page_layer, "(overlay/layer/draw buf-id layer draw-ops)\nDraw per-page document decoration layer primitives (highlights, hints, search rects)."},
     {nullptr, nullptr, nullptr},
@@ -2858,6 +2710,40 @@ extern "C" Janet cfun_native_ui_node_watch(int32_t argc, Janet *argv) {
     });
 }
 
+bool has_kw_field(Janet tbl_or_struct, const char *key_kw) {
+    Janet k = janet_ckeywordv(key_kw);
+    if (janet_checktype(tbl_or_struct, JANET_TABLE)) {
+        return janet_table_find(janet_unwrap_table(tbl_or_struct), k) != nullptr;
+    }
+    if (janet_checktype(tbl_or_struct, JANET_STRUCT)) {
+        return janet_struct_find(janet_unwrap_struct(tbl_or_struct), k) != nullptr;
+    }
+    return false;
+}
+
+std::vector<UiSectionSpan> parse_sections_from_janet(Janet secs_val) {
+    std::vector<UiSectionSpan> out;
+    const Janet *items = nullptr;
+    int32_t len = 0;
+    if (!janet_indexed_view(secs_val, &items, &len)) return out;
+    out.reserve(static_cast<size_t>(len));
+    for (int32_t i = 0; i < len; ++i) {
+        Janet el = items[i];
+        if (!janet_checktype(el, JANET_TABLE) && !janet_checktype(el, JANET_STRUCT)) continue;
+        UiSectionSpan sp;
+        if (auto s = jhelp::opt_number_field(el, "start")) {
+            sp.start = static_cast<int>(std::llround(jhelp::bounded_number(*s, 0.0, 1e9, 0.0)));
+        }
+        if (auto e = jhelp::opt_number_field(el, "end")) {
+            sp.end = static_cast<int>(std::llround(jhelp::bounded_number(*e, 0.0, 1e9, 0.0)));
+        }
+        sp.title = jhelp::opt_string_field(el, "title").value_or("");
+        sp.subtitle = jhelp::opt_string_field(el, "subtitle").value_or("");
+        if (sp.end > sp.start) out.push_back(std::move(sp));
+    }
+    return out;
+}
+
 extern "C" Janet cfun_native_ui_view_create(int32_t argc, Janet *argv) {
     janet_arity(argc, 3, 5);
     FrameId fid = janet_getuinteger64(argv, 0);
@@ -2886,8 +2772,11 @@ extern "C" Janet cfun_native_ui_view_create(int32_t argc, Janet *argv) {
         }
         bool single_click = jhelp::opt_bool_field(opts, "single-click-activate").value_or(false);
         std::string css_cls = jhelp::opt_string_field(opts, "css-class").value_or("");
+        std::vector<UiSectionSpan> secs;
+        const bool has_secs = has_kw_field(opts, "sections");
+        if (has_secs) secs = parse_sections_from_janet(jhelp::opt_field(opts, "sections"));
         NodeId nid = UiViewRegistry::instance().create_view(
-            fid, pk, source_id, owner, max_h, single_click, css_cls, cols, thumb_h);
+            fid, pk, 0, owner, max_h, single_click, css_cls, cols, thumb_h);
         if (VirtualView *v = UiViewRegistry::instance().get(nid)) {
             if (auto mm = jhelp::opt_string_field(opts, "meta-mode")) {
                 if (*mm == "compact") v->set_meta_display(UiListMetaDisplay::Compact);
@@ -2895,9 +2784,12 @@ extern "C" Janet cfun_native_ui_view_create(int32_t argc, Janet *argv) {
                 else v->set_meta_display(UiListMetaDisplay::Full);
             }
             if (auto foc = jhelp::opt_bool_field(opts, "focusable")) v->set_focusable(*foc);
+            if (auto ws = jhelp::opt_bool_field(opts, "wrap-selection")) v->set_wrap_selection(*ws);
             if (auto pnh = jhelp::opt_bool_field(opts, "propagate-natural-height")) {
                 v->set_propagate_natural_height(*pnh);
             }
+            if (has_secs) v->set_sections(std::move(secs));
+            if (source_id != 0) v->set_source(source_id);
         }
         return jhelp::make_id(nid);
     });
@@ -2943,10 +2835,14 @@ extern "C" Janet cfun_native_ui_view_set_opts(int32_t argc, Janet *argv) {
         }
         if (auto sc = jhelp::opt_bool_field(opts, "single-click-activate")) v->set_single_click_activate(*sc);
         if (auto foc = jhelp::opt_bool_field(opts, "focusable")) v->set_focusable(*foc);
+        if (auto ws = jhelp::opt_bool_field(opts, "wrap-selection")) v->set_wrap_selection(*ws);
         if (auto pnh = jhelp::opt_bool_field(opts, "propagate-natural-height")) {
             v->set_propagate_natural_height(*pnh);
         }
         if (auto cls = jhelp::opt_string_field(opts, "css-class")) v->set_list_css_class(*cls);
+        if (has_kw_field(opts, "sections")) {
+            v->set_sections(parse_sections_from_janet(jhelp::opt_field(opts, "sections")));
+        }
         return janet_wrap_true();
     });
 }
@@ -3032,6 +2928,47 @@ extern "C" Janet cfun_native_ui_view_scroll_by(int32_t argc, Janet *argv) {
         VirtualView *v = UiViewRegistry::instance().get(vid);
         if (!v) return janet_wrap_false();
         v->scroll_by(dy);
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_scroll_page(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    double pages = janet_getnumber(argv, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_false();
+        v->scroll_page(pages);
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_view_jump_section(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    NodeId vid = janet_getuinteger64(argv, 0);
+    int delta = janet_getinteger(argv, 1);
+    return jhelp::safe_cfun([&]() -> Janet {
+        VirtualView *v = UiViewRegistry::instance().get(vid);
+        if (!v) return janet_wrap_false();
+        v->jump_section(delta);
+        return janet_wrap_true();
+    });
+}
+
+extern "C" Janet cfun_native_ui_buf_set_list_type(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 2);
+    BufId bid = janet_getuinteger64(argv, 0);
+    const char *k = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
+    std::string kind = k ? k : "";
+    return jhelp::safe_cfun([&]() -> Janet {
+        auto buf = App::instance().get_buffer(bid);
+        if (!buf || (buf->type != BufType::List && buf->type != BufType::Grid)) {
+            return janet_wrap_false();
+        }
+        if (kind == "grid") buf->type = BufType::Grid;
+        else if (kind == "list") buf->type = BufType::List;
+        else throw std::runtime_error("native/ui/buf/set-list-type!: unsupported type :" + kind);
         return janet_wrap_true();
     });
 }
@@ -3129,6 +3066,9 @@ const JanetReg native_ui_cfuns[] = {
     {"view/activate!", cfun_native_ui_view_activate, "(native/ui/view/activate! view &opt idx)\nActivate currently selected (or IDX) item in virtual view VIEW."},
     {"view/scroll-to", cfun_native_ui_view_scroll_to, "(native/ui/view/scroll-to view idx)\nScroll virtual view VIEW so item IDX is visible."},
     {"view/scroll-by", cfun_native_ui_view_scroll_by, "(native/ui/view/scroll-by view dy)\nScroll virtual view VIEW vertically by DY pixels."},
+    {"view/scroll-page!", cfun_native_ui_view_scroll_page, "(native/ui/view/scroll-page! view pages)\nScroll virtual view VIEW vertically by PAGES viewport heights and advance selection."},
+    {"view/jump-section!", cfun_native_ui_view_jump_section, "(native/ui/view/jump-section! view delta)\nJump forward or backward by DELTA section spans in virtual view VIEW."},
+    {"buf/set-list-type!", cfun_native_ui_buf_set_list_type, "(native/ui/buf/set-list-type! buf-id :list|:grid)\nSwitch a :list or :grid buffer's BufType synchronously between :list and :grid."},
     {"view/selection", cfun_native_ui_view_selection, "(native/ui/view/selection view)\nReturn `{:index :item :count}` for current selection in virtual view VIEW."},
     {"view/stats", cfun_native_ui_view_stats, "(native/ui/view/stats view)\nReturn virtualization metrics (rendered widgets, pool size, visible range) for VIEW."},
     {nullptr, nullptr, nullptr},
@@ -3141,7 +3081,7 @@ void register_janet_bindings(JanetTable *env) {
     janet_cfuns_prefix(env, "frame", frame_cfuns);
     janet_cfuns_prefix(env, "pane", pane_cfuns); janet_cfuns_prefix(env, "buf", buf_cfuns);
     janet_cfuns_prefix(env, "text", text_cfuns); janet_cfuns_prefix(env, "doc", doc_cfuns);
-    janet_cfuns_prefix(env, "canvas", canvas_cfuns); janet_cfuns_prefix(env, "list", list_cfuns);
+    janet_cfuns_prefix(env, "canvas", canvas_cfuns);
     janet_cfuns_prefix(env, "overlay", overlay_cfuns); janet_cfuns_prefix(env, "ui", ui_cfuns);
     janet_cfuns_prefix(env, "native/ui", native_ui_cfuns);
     janet_cfuns_prefix(env, "editor", editor_cfuns);

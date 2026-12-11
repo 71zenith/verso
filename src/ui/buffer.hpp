@@ -88,12 +88,8 @@ struct BufferModel {
     int canvas_w = 800;
     int canvas_h = 600;
 
+    // Retained solely because src/ui/buffer.cpp (token-locked) unrefs it on destruction.
     GListStore *list_store = nullptr;
-    bool list_sectioned = false;
-    int grid_cols = 4;
-    int thumb_h = 200;
-    JanetRoot list_on_activate;
-    JanetRoot list_on_select;
 
     GtkTextBuffer *text_buffer = nullptr;
 

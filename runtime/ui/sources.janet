@@ -82,6 +82,7 @@
         :hint ""
         :badges @[]
         :image nil
+        :progress 0.0
         :meta @{}
         :group-header false
         :group false
@@ -99,6 +100,7 @@
           sub (string (or (get raw :subtitle)
                           (get raw :sub)
                           (get raw :desc)
+                          (get raw :author)
                           ""))
           raw-meta (get raw :meta)
           hint (cond
@@ -116,6 +118,9 @@
                       (get raw :thumb-path)
                       (get raw :cover))
           img (if (and (string? raw-img) (empty? raw-img)) nil raw-img)
+          prog (if (number? (get raw :progress))
+                 (max 0.0 (min 1.0 (get raw :progress)))
+                 0.0)
           id-fn (get spec :identity)
           id (cond
                (function? id-fn) (let [res (errors/guard {:phase :ui-source-id} id-fn raw)]
@@ -129,6 +134,7 @@
         :hint hint
         :badges badges
         :image img
+        :progress prog
         :meta meta
         :group-header (not (or (nil? (get raw :group-header)) (false? (get raw :group-header))))
         :group (not (or (nil? (get raw :group)) (false? (get raw :group))))
@@ -145,6 +151,7 @@
       :hint ""
       :badges @[]
       :image nil
+      :progress 0.0
       :meta @{}
       :group-header false
       :group false
