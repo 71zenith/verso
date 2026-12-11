@@ -98,6 +98,106 @@
   []
   (if-let [f (get overlay/impl :input/focus)] (f) false))
 
+# Forwarders populated when `ui/components`, `ui/panes`, and `workspace/repl`
+# load after `core/*`, so early and frozen modules resolve cleanly from root-env.
+(def runtime/seam-impl @{})
+(setdyn :runtime/seam-impl-table runtime/seam-impl)
+
+(defn frame/layout/serialize
+  "Serialize FRAME-ID geometry and pane tree into a session table."
+  [fid]
+  (when-let [f (get runtime/seam-impl :frame/layout/serialize)] (f fid)))
+
+(defn pane/layout/split
+  "Split PANE-ID along :horizontal|:vertical with optional BUF-ID and FIRST-RATIO, returning the new PaneId."
+  [pid dir &opt buf-id first-ratio]
+  (when-let [f (get runtime/seam-impl :pane/layout/split)] (f pid dir buf-id first-ratio)))
+
+(defn pane/layout/close
+  "Close PANE-ID from its parent frame split tree."
+  [pid]
+  (if-let [f (get runtime/seam-impl :pane/layout/close)] (f pid) false))
+
+(defn pane/layout/close-others
+  "Close all panes in the frame except PANE-ID."
+  [pid]
+  (if-let [f (get runtime/seam-impl :pane/layout/close-others)] (f pid) false))
+
+(defn pane/layout/balance
+  "Reset split ratios in FRAME-ID so panes share space evenly."
+  [&opt fid]
+  (when-let [f (get runtime/seam-impl :pane/layout/balance)] (f fid)))
+
+(defn pane/focus/dir
+  "Move pane focus to the nearest neighbor in direction DIR (:left|:right|:up|:down)."
+  [dir]
+  (if-let [f (get runtime/seam-impl :pane/focus/dir)] (f dir) false))
+
+(defn pane/swap/dir
+  "Swap buffer contents with neighboring pane in direction DIR (:left|:right|:up|:down)."
+  [dir]
+  (if-let [f (get runtime/seam-impl :pane/swap/dir)] (f dir) false))
+
+(defn pane/layout/undo
+  "Restore the previous pane layout snapshot in FRAME-ID."
+  [&opt fid]
+  (if-let [f (get runtime/seam-impl :pane/layout/undo)] (f fid) false))
+
+(defn pane/layout/redo
+  "Redo an undone pane layout change in FRAME-ID."
+  [&opt fid]
+  (if-let [f (get runtime/seam-impl :pane/layout/redo)] (f fid) false))
+
+(defn pane/layout/resize
+  "Resize PANE-ID split boundary in direction DIR by DELTA-PX."
+  [pid dir &opt delta-px]
+  (if-let [f (get runtime/seam-impl :pane/layout/resize)] (f pid dir delta-px) false))
+
+(defn pane/buffer/set
+  "Display buffer BUF-ID inside PANE-ID."
+  [pid bid]
+  (if-let [f (get runtime/seam-impl :pane/buffer/set)] (f pid bid) false))
+
+(defn ui/modeline/set
+  "Update left/center/right modeline label text or Pango markup on FRAME-ID."
+  [fid left center right &opt markup?]
+  (when-let [f (get runtime/seam-impl :ui/modeline/set)] (f fid left center right markup?)))
+
+(defn ui/modeline/toggle
+  "Show, hide, or toggle modeline bar visibility on FRAME-ID."
+  [fid &opt show]
+  (if-let [f (get runtime/seam-impl :ui/modeline/toggle)] (f fid show) false))
+
+(defn ui/sidebar/set
+  "Populate and show/hide the left :toc|:search|:none sidebar on FRAME-ID."
+  [fid mode &opt data active-idx]
+  (when-let [f (get runtime/seam-impl :ui/sidebar/set)] (f fid mode data active-idx)))
+
+(defn ui/sidebar/width-set
+  "Set sidebar width PX on FRAME-ID."
+  [fid px]
+  (when-let [f (get runtime/seam-impl :ui/sidebar/width-set)] (f fid px)))
+
+(defn ui/audio-bar/set
+  "Update floating TTS audio control bar state and visibility on FRAME-ID."
+  [fid opts]
+  (when-let [f (get runtime/seam-impl :ui/audio-bar/set)] (f fid opts)))
+
+(defn ui/audio-bar/on-action
+  "Register audio bar button click callback on FRAME-ID."
+  [fid cb]
+  (when-let [f (get runtime/seam-impl :ui/audio-bar/on-action)] (f fid cb)))
+
+(defn ui/notification/send
+  "Log and show a floating toast notification on the current frame."
+  [level msg &opt opts]
+  (if-let [f (get runtime/seam-impl :ui/notification/send)] (f level msg opts) false))
+
+(defn repl/history/move
+  "Step REPL input history forward/backward by DELTA entries."
+  [delta &opt fid]
+  (if-let [f (get runtime/seam-impl :repl/history/move)] (f delta fid) false))
+
 (import core/context :prefix "")
 (import core/hooks :prefix "")
 (import core/vars :prefix "")

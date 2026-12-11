@@ -189,9 +189,21 @@
 
 # ---------- Minimal keyed reconciler & batching ----------
 
+(defn- finite-num? [x]
+  (and (number? x) (= x x) (not= x math/inf) (not= x math/-inf)))
+
+(defn- valid-frame? [fid]
+  (and (number? fid) (not (nil? (frame/chrome/state fid)))))
+
+(defn- initial-modeline-visible? [fid]
+  (let [pid (try (frame/focus/pane fid) ([_ _] nil))
+        bid (when (number? pid) (try (pane/buffer/get pid) ([_ _] nil)))
+        bt (when (number? bid) (try (buf/state/type bid) ([_ _] nil)))]
+    (= bt :document)))
+
 (defn- modeline-live-data [fid]
   (or (get frame-modeline-data fid)
-      (let [init @{:left "" :center "" :right "NORMAL" :markup true :visible true}]
+      (let [init @{:left "" :center "" :right "NORMAL" :markup true :visible (initial-modeline-visible? fid)}]
         (put frame-modeline-data fid init)
         init)))
 
@@ -829,6 +841,20 @@
       (update-mounted-components-by-name! fid [:sidebar])
       true)))
 
+(defn ui/sidebar/set
+  "Populate and show/hide the left :toc|:search|:none sidebar on FRAME-ID."
+  [fid mode &opt data active-idx]
+  (when (valid-frame? fid)
+    (ui/sidebar/apply! fid mode data active-idx))
+  nil)
+
+(defn ui/sidebar/width-set
+  "Set sidebar width PX on FRAME-ID."
+  [fid px]
+  (when (and (valid-frame? fid) (finite-num? px))
+    (ui/sidebar/set-width! fid px))
+  nil)
+
 (defn ui/sidebar/nodes
   "Return child node/source handles (`:root`, `:header`, `:view`, `:source`) for the mounted `:sidebar` on frame FID, or nil."
   [fid]
@@ -957,23 +983,28 @@
                     ufn (m :node) new-p old-p ctx)
                   (update-primitive-props! (m :node) new-p old-p))))))))))
 
-(defn ui/layout/on-modeline-set
-  "Shim invoked by C++ Frame::set_modeline to update mounted :modeline/:statusline components in place."
-  [fid left center right markup]
-  (let [d (modeline-live-data fid)]
-    (put d :left (or left ""))
-    (put d :center (or center ""))
-    (put d :right (or right ""))
-    (put d :markup (true? markup)))
-  (update-mounted-bars-in-place! fid)
-  true)
+(defn ui/modeline/set
+  "Update left/center/right modeline label text or Pango markup on FRAME-ID."
+  [fid left center right &opt markup?]
+  (when (valid-frame? fid)
+    (let [d (modeline-live-data fid)]
+      (put d :left (or left ""))
+      (put d :center (or center ""))
+      (put d :right (or right ""))
+      (put d :markup (true? markup?)))
+    (update-mounted-bars-in-place! fid))
+  nil)
 
-(defn ui/layout/on-modeline-visible
-  "Shim invoked by C++ Frame::set_modeline_visible to update mounted :modeline/:statusline visibility in place."
-  [fid visible]
-  (put (modeline-live-data fid) :visible (true? visible))
-  (update-mounted-bars-in-place! fid)
-  true)
+(defn ui/modeline/toggle
+  "Show, hide, or toggle modeline bar visibility on FRAME-ID."
+  [fid &opt show]
+  (if (valid-frame? fid)
+    (let [d (modeline-live-data fid)
+          next (if (nil? show) (not (true? (get d :visible true))) (true? show))]
+      (put d :visible next)
+      (update-mounted-bars-in-place! fid)
+      next)
+    false))
 
 # ---------- :toast component & notification shims ----------
 
@@ -1068,6 +1099,24 @@
       (when override-active?
         (update-mounted-components-by-name! fid [:toast]))
       true)))
+
+(var- notify-in-progress? false)
+
+(defn ui/notification/send
+  "Log and show a floating toast notification on the current frame."
+  [level msg &opt opts]
+  (let [lvl (keyword (or level :info))
+        msg-str (if (nil? msg) "" (string msg))
+        o (if (or (table? opts) (struct? opts)) opts @{})
+        raw-ms (get o :timeout-ms)
+        timeout-ms (if (finite-num? raw-ms) (max 0 (min 600000 (math/round raw-ms))) 3000)]
+    (unless notify-in-progress?
+      (set notify-in-progress? true)
+      (defer (set notify-in-progress? false)
+        (try (log/append lvl msg-str) ([_ _] nil))))
+    (if-let [fid (frame/window/current)]
+      (true? (ui/toast/push! fid lvl msg-str timeout-ms))
+      false)))
 
 (ui/component/register :toast
   @{:doc "Floating notification toast stack component rendered in `:float` with click-through and per-item timers."
@@ -1311,11 +1360,11 @@
         (put d :visible (true? (get o :visible))))
       (when (has-key? o :playing)
         (put d :playing (true? (get o :playing))))
-      (when (number? (get o :pos-ms))
+      (when (finite-num? (get o :pos-ms))
         (put d :pos-ms (max 0 (min 1e12 (math/round (get o :pos-ms))))))
-      (when (number? (get o :duration-ms))
+      (when (finite-num? (get o :duration-ms))
         (put d :duration-ms (max 0 (min 1e12 (math/round (get o :duration-ms))))))
-      (when (number? (get o :speed))
+      (when (finite-num? (get o :speed))
         (put d :speed (min 3.0 (max 0.5 (get o :speed)))))
       (when (string? (get o :speaker))
         (put d :speaker (get o :speaker)))
@@ -1326,6 +1375,13 @@
       (update-mounted-components-by-name! fid [:audio-bar])
       true)))
 
+(defn ui/audio-bar/set
+  "Update floating TTS audio control bar state and visibility on FRAME-ID."
+  [fid opts]
+  (when (valid-frame? fid)
+    (ui/audio-bar/apply! fid opts))
+  nil)
+
 (defn ui/audio-bar/set-action-cb!
   "Register or clear the audio-bar action callback CB on frame FID."
   [fid cb]
@@ -1334,6 +1390,22 @@
       (put frame-audio-bar-cbs fid cb)
       (put frame-audio-bar-cbs fid nil))
     true))
+
+(defn ui/audio-bar/on-action
+  "Register audio bar button click callback on FRAME-ID."
+  [fid cb]
+  (when (valid-frame? fid)
+    (ui/audio-bar/set-action-cb! fid cb))
+  nil)
+
+(when-let [t (dyn :runtime/seam-impl-table)]
+  (put t :ui/modeline/set ui/modeline/set)
+  (put t :ui/modeline/toggle ui/modeline/toggle)
+  (put t :ui/sidebar/set ui/sidebar/set)
+  (put t :ui/sidebar/width-set ui/sidebar/width-set)
+  (put t :ui/audio-bar/set ui/audio-bar/set)
+  (put t :ui/audio-bar/on-action ui/audio-bar/on-action)
+  (put t :ui/notification/send ui/notification/send))
 
 (defn ui/audio-bar/nodes
   "Return child node handles (`:root`, `:skip-back-btn`, `:play-btn`, `:skip-fwd-btn`, `:seek`, `:time-lbl`, `:speaker-lbl`, `:speed-btn`) for the mounted `:audio-bar` on frame FID, or nil."

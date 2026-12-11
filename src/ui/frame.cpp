@@ -263,19 +263,6 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   bottom_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_box_append(GTK_BOX(main_vbox_), bottom_box_);
 
-  modeline_box_ = gtk_center_box_new();
-  gtk_widget_add_css_class(modeline_box_, "lr-modeline");
-  modeline_left_ = gtk_label_new("");
-  modeline_center_ = gtk_label_new("");
-  modeline_right_ = gtk_label_new("NORMAL");
-  gtk_widget_add_css_class(modeline_left_, "lr-modeline-label");
-  gtk_widget_add_css_class(modeline_center_, "lr-modeline-label");
-  gtk_widget_add_css_class(modeline_right_, "lr-modeline-right");
-  gtk_center_box_set_start_widget(GTK_CENTER_BOX(modeline_box_), modeline_left_);
-  gtk_center_box_set_center_widget(GTK_CENTER_BOX(modeline_box_), modeline_center_);
-  gtk_center_box_set_end_widget(GTK_CENTER_BOX(modeline_box_), modeline_right_);
-  gtk_box_append(GTK_BOX(bottom_box_), modeline_box_);
-
   completion_popup_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(completion_popup_, "lr-completion-popup");
   gtk_widget_set_visible(completion_popup_, FALSE);
@@ -354,19 +341,11 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   reg_region_node("header", header_wrap_, UiRegion::Top);
   reg_region_node("topbar", topbar_, UiRegion::None);
   reg_region_node("workspace", workspace_box_, UiRegion::Center);
-  reg_region_node("modeline", modeline_box_, UiRegion::Bottom);
-  reg_region_node("modeline-left", modeline_left_, UiRegion::None);
-  reg_region_node("modeline-center", modeline_center_, UiRegion::None);
-  reg_region_node("modeline-right", modeline_right_, UiRegion::None);
   reg_region_node("bottom-region", bottom_box_, UiRegion::None);
   reg_region_node("completion", completion_popup_, UiRegion::Float);
   reg_region_node("completion-doc", completion_doc_popup_, UiRegion::Float);
 
   reg.link_native_child(named_node("header"), named_node("topbar"));
-  NodeId modeline_nid = named_node("modeline");
-  reg.link_native_child(modeline_nid, named_node("modeline-left"));
-  reg.link_native_child(modeline_nid, named_node("modeline-center"));
-  reg.link_native_child(modeline_nid, named_node("modeline-right"));
 
   g_signal_connect(window_, "close-request", G_CALLBACK(on_close_request), this);
   g_signal_connect(window_, "destroy", G_CALLBACK(on_window_destroy), this);
@@ -389,7 +368,6 @@ void Frame::build_ui(GtkApplication *app, const std::string &title, int width,
   auto ibuf = App::instance().get_buffer(initial_buf);
   bool is_reader = (ibuf && ibuf->type == BufType::Document);
   set_topbar_visible(is_reader);
-  set_modeline_visible(is_reader);
 
   gtk_window_present(GTK_WINDOW(window_));
 }
@@ -802,53 +780,14 @@ void Frame::set_topbar_visible(bool visible) {
   if (header_wrap_) { gtk_widget_set_visible(header_wrap_, visible ? TRUE : FALSE); }
 }
 
-void Frame::set_modeline_visible(bool visible) {
-  modeline_visible_ = visible;
-  if (modeline_box_) { gtk_widget_set_visible(modeline_box_, visible ? TRUE : FALSE); }
-  if (NodeId ml = named_node("modeline"); ml != 0) {
-    if (UiNode *n = UiNodeRegistry::instance().get(ml);
-        n && n->alive && n->widget && n->widget != modeline_box_) {
-      gtk_widget_set_visible(n->widget, visible ? TRUE : FALSE);
+bool Frame::is_modeline_visible() const {
+  if (NodeId nid = named_node("modeline"); nid != 0) {
+    if (const UiNode *n = UiNodeRegistry::instance().get(nid);
+        n && n->alive && n->widget) {
+      return gtk_widget_get_visible(n->widget) != 0;
     }
   }
-  if (!in_modeline_shim_ && !is_closing() &&
-      JanetVm::instance().is_ready() && JanetVm::instance().is_main_thread()) {
-    struct ShimGuard {
-      bool &flag;
-      explicit ShimGuard(bool &f) : flag(f) { flag = true; }
-      ~ShimGuard() { flag = false; }
-    } guard(in_modeline_shim_);
-    Janet argv[2] = {jhelp::make_id(id_), janet_wrap_boolean(visible ? 1 : 0)};
-    JanetVm::instance().call_global("ui/layout/on-modeline-visible", 2, argv, nullptr);
-  }
-}
-
-void Frame::set_modeline(const std::string &left, const std::string &center, const std::string &right, bool is_markup) {
-  auto apply_lbl = [&](GtkWidget *lbl, const std::string &txt) {
-    if (!lbl || !GTK_IS_LABEL(lbl)) return;
-    if (is_markup) gtk_label_set_markup(GTK_LABEL(lbl), txt.c_str());
-    else gtk_label_set_text(GTK_LABEL(lbl), txt.c_str());
-  };
-  apply_lbl(modeline_left_, left);
-  apply_lbl(modeline_center_, center);
-  apply_lbl(modeline_right_, right);
-
-  if (!in_modeline_shim_ && !is_closing() &&
-      JanetVm::instance().is_ready() && JanetVm::instance().is_main_thread()) {
-    struct ShimGuard {
-      bool &flag;
-      explicit ShimGuard(bool &f) : flag(f) { flag = true; }
-      ~ShimGuard() { flag = false; }
-    } guard(in_modeline_shim_);
-    Janet argv[5] = {
-        jhelp::make_id(id_),
-        jhelp::make_str(left),
-        jhelp::make_str(center),
-        jhelp::make_str(right),
-        janet_wrap_boolean(is_markup ? 1 : 0),
-    };
-    JanetVm::instance().call_global("ui/layout/on-modeline-set", 5, argv, nullptr);
-  }
+  return false;
 }
 
 bool Frame::is_sidebar_open() const {

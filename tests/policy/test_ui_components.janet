@@ -186,4 +186,15 @@
     (testing/assert (overlay/state/open?) "clicking migrated modeline-right opens command-prompt")
     (overlay/session/close)
     (test/events/drain)
-    (testing/assert (not (overlay/state/open?)) "command-prompt closes cleanly")))
+    (testing/assert (not (overlay/state/open?)) "command-prompt closes cleanly")
+
+    # 6. Nil-arg ui/modeline/toggle inverts visibility and keeps frame/chrome/state + node synced
+    (def cur-ml-vis ((frame/chrome/state fid) :modeline))
+    (def toggled-1 (ui/modeline/toggle fid))
+    (testing/assert-eq toggled-1 (not cur-ml-vis) "nil-arg toggle flips visibility")
+    (testing/assert-eq ((frame/chrome/state fid) :modeline) toggled-1 "frame/chrome/state reflects toggled modeline")
+    (testing/assert-eq (ui/node/get (ui/frame/node fid :modeline) :visible) toggled-1 "live :modeline node synced")
+    (def toggled-2 (ui/modeline/toggle fid))
+    (testing/assert-eq toggled-2 cur-ml-vis "second nil-arg toggle restores visibility")
+    (testing/assert-eq ((frame/chrome/state fid) :modeline) cur-ml-vis "frame/chrome/state restored")
+    (testing/assert-eq (ui/node/get (ui/frame/node fid :modeline) :visible) cur-ml-vis "live :modeline node restored")))

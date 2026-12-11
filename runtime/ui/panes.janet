@@ -549,6 +549,97 @@
       :focused-pane (frame/focus/pane fid)
       :tree (serialize-pane-subtree root)}))
 
+(defn frame/layout/serialize
+  "Serialize FRAME-ID geometry and pane tree into a session table."
+  [fid]
+  (when (number? fid)
+    (ui/panes/serialize fid)))
+
+(defn pane/layout/split
+  "Split PANE-ID along :horizontal|:vertical with optional BUF-ID and FIRST-RATIO, returning the new PaneId."
+  [pid dir &opt buf-id first-ratio]
+  (when (number? pid)
+    (ui/panes/split! pid (or dir :horizontal) buf-id (if (nil? first-ratio) 0.5 first-ratio))))
+
+(defn pane/layout/close
+  "Close PANE-ID from its parent frame split tree."
+  [pid]
+  (if (number? pid)
+    (true? (ui/panes/close! pid))
+    false))
+
+(defn pane/layout/close-others
+  "Close all panes in the frame except PANE-ID."
+  [pid]
+  (if (number? pid)
+    (true? (ui/panes/close-others! pid))
+    false))
+
+(defn pane/layout/balance
+  "Reset split ratios in FRAME-ID so panes share space evenly."
+  [&opt fid]
+  (when-let [target (or fid (frame/window/current))]
+    (ui/panes/balance! target))
+  nil)
+
+(defn pane/focus/dir
+  "Move pane focus to the nearest neighbor in direction DIR (:left|:right|:up|:down)."
+  [dir]
+  (if-let [fid (frame/window/current)]
+    (true? (ui/panes/focus-dir! fid (or dir :right)))
+    false))
+
+(defn pane/swap/dir
+  "Swap buffer contents with neighboring pane in direction DIR (:left|:right|:up|:down)."
+  [dir]
+  (if-let [fid (frame/window/current)]
+    (true? (ui/panes/swap-dir! fid (or dir :right)))
+    false))
+
+(defn pane/layout/undo
+  "Restore the previous pane layout snapshot in FRAME-ID."
+  [&opt fid]
+  (if-let [target (or fid (frame/window/current))]
+    (true? (ui/panes/undo! target))
+    false))
+
+(defn pane/layout/redo
+  "Redo an undone pane layout change in FRAME-ID."
+  [&opt fid]
+  (if-let [target (or fid (frame/window/current))]
+    (true? (ui/panes/redo! target))
+    false))
+
+(defn pane/layout/resize
+  "Resize PANE-ID split boundary in direction DIR by DELTA-PX."
+  [pid dir &opt delta-px]
+  (let [target-pid (if (nil? pid)
+                     (when-let [fid (frame/window/current)] (frame/focus/pane fid))
+                     pid)]
+    (if (number? target-pid)
+      (true? (ui/panes/resize! target-pid (or dir :right) (if (nil? delta-px) 40 delta-px)))
+      false)))
+
+(defn pane/buffer/set
+  "Display buffer BUF-ID inside PANE-ID."
+  [pid bid]
+  (if (and (number? pid) (number? bid) (buf-alive? bid))
+    (true? (ui/panes/set-buffer! pid bid true))
+    false))
+
+(when-let [t (dyn :runtime/seam-impl-table)]
+  (put t :frame/layout/serialize frame/layout/serialize)
+  (put t :pane/layout/split pane/layout/split)
+  (put t :pane/layout/close pane/layout/close)
+  (put t :pane/layout/close-others pane/layout/close-others)
+  (put t :pane/layout/balance pane/layout/balance)
+  (put t :pane/focus/dir pane/focus/dir)
+  (put t :pane/swap/dir pane/swap/dir)
+  (put t :pane/layout/undo pane/layout/undo)
+  (put t :pane/layout/redo pane/layout/redo)
+  (put t :pane/layout/resize pane/layout/resize)
+  (put t :pane/buffer/set pane/buffer/set))
+
 (hook/add :on-frame-close :ui-panes-cleanup
   (fn [fid]
     (put frame-undo-stacks fid nil)

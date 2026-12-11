@@ -4,8 +4,20 @@ Keyboard-driven document reader and workspace for navigating, annotating, and sc
 
 ## Language
 
+**Frame**:
+A top-level application window hosting layout regions, **Panes**, **Chrome**, and **Floats**.
+_Avoid_: Window, view host, shell
+
+**Pane**:
+A leaf viewport slot inside a **Frame** that displays one buffer and can split horizontally or vertically.
+_Avoid_: Split, tab, tile, subwindow
+
+**Chrome**:
+Persistent non-document bars and panels surrounding a **Frame**'s **Panes**, including the header, modeline, sidebar, audio bar, and toasts.
+_Avoid_: Widgets, UI bars, frame shell
+
 **Float**:
-A positioned surface anchored above a frame's panes, either modal or non-modal.
+A positioned surface anchored above a **Frame**'s **Panes**, either modal or non-modal.
 _Avoid_: Popup, overlay widget, layer
 
 **Overlay**:

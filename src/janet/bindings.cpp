@@ -165,130 +165,7 @@ extern "C" Janet cfun_frame_chrome_state(int32_t argc, Janet *argv) { janet_fixa
 
 const char *buf_type_kw(BufType t);
 
-extern "C" Janet cfun_frame_serialize(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    FrameId fid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        Frame *f = App::instance().get_frame(fid); if (!f) return janet_wrap_nil();
-        Janet out = janet_wrap_nil();
-        if (!call_vm_global("ui/panes/serialize", &out, jhelp::make_id(fid))) return janet_wrap_nil();
-        return out;
-    });
-}
-
 // ---------- pane/* ----------
-
-extern "C" Janet cfun_pane_split(int32_t argc, Janet *argv) { janet_arity(argc, 2, 4);
-    PaneId pid = janet_getuinteger64(argv, 0);
-    const char *dir = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
-    BufId buf_id = (argc >= 3 && !janet_checktype(argv[2], JANET_NIL)) ? janet_getuinteger64(argv, 2) : 0;
-    double ratio = (argc >= 4 && !janet_checktype(argv[3], JANET_NIL)) ? janet_getnumber(argv, 3) : 0.5;
-    return jhelp::safe_cfun([&]() -> Janet {
-        Janet out = janet_wrap_nil();
-        if (!call_vm_global("ui/panes/split!", &out,
-                            jhelp::make_id(pid),
-                            janet_ckeywordv(dir ? dir : "horizontal"),
-                            buf_id != 0 ? jhelp::make_id(buf_id) : janet_wrap_nil(),
-                            janet_wrap_number(ratio))) {
-            return janet_wrap_nil();
-        }
-        return out;
-    });
-}
-
-extern "C" Janet cfun_pane_close(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    PaneId pid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        Janet out = janet_wrap_false();
-        if (!call_vm_global("ui/panes/close!", &out, jhelp::make_id(pid))) return janet_wrap_false();
-        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_pane_close_others(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    PaneId pid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
-        Janet out = janet_wrap_false();
-        if (!call_vm_global("ui/panes/close-others!", &out, jhelp::make_id(pid))) return janet_wrap_false();
-        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_pane_balance(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    FrameId fid = (argc >= 1 && !janet_checktype(argv[0], JANET_NIL)) ? janet_getuinteger64(argv, 0) : 0;
-    return jhelp::safe_cfun([&]() -> Janet { FrameId target = fid != 0 ? fid : App::instance().current_frame_id();
-        call_vm_global("ui/panes/balance!", nullptr, jhelp::make_id(target));
-        return janet_wrap_nil();
-    });
-}
-
-extern "C" Janet cfun_pane_focus_dir(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    const char *dir = reinterpret_cast<const char *>(janet_getkeyword(argv, 0));
-    return jhelp::safe_cfun([&]() -> Janet { FrameId fid = App::instance().current_frame_id();
-        Janet out = janet_wrap_false();
-        if (!call_vm_global("ui/panes/focus-dir!", &out, jhelp::make_id(fid), janet_ckeywordv(dir ? dir : "right"))) {
-            return janet_wrap_false();
-        }
-        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_pane_swap_dir(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
-    const char *dir = reinterpret_cast<const char *>(janet_getkeyword(argv, 0));
-    return jhelp::safe_cfun([&]() -> Janet { FrameId fid = App::instance().current_frame_id();
-        Janet out = janet_wrap_false();
-        if (!call_vm_global("ui/panes/swap-dir!", &out, jhelp::make_id(fid), janet_ckeywordv(dir ? dir : "right"))) {
-            return janet_wrap_false();
-        }
-        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_pane_undo(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    FrameId fid = (argc >= 1 && !janet_checktype(argv[0], JANET_NIL)) ? janet_getuinteger64(argv, 0) : 0;
-    return jhelp::safe_cfun([&]() -> Janet { FrameId target = fid != 0 ? fid : App::instance().current_frame_id();
-        Janet out = janet_wrap_false();
-        if (!call_vm_global("ui/panes/undo!", &out, jhelp::make_id(target))) return janet_wrap_false();
-        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_pane_redo(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
-    FrameId fid = (argc >= 1 && !janet_checktype(argv[0], JANET_NIL)) ? janet_getuinteger64(argv, 0) : 0;
-    return jhelp::safe_cfun([&]() -> Janet { FrameId target = fid != 0 ? fid : App::instance().current_frame_id();
-        Janet out = janet_wrap_false();
-        if (!call_vm_global("ui/panes/redo!", &out, jhelp::make_id(target))) return janet_wrap_false();
-        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_pane_resize(int32_t argc, Janet *argv) { janet_arity(argc, 2, 3);
-    PaneId pid = janet_checktype(argv[0], JANET_NIL)
-        ? (App::instance().current_frame() ? App::instance().current_frame()->focused_pane() : 0)
-        : janet_getuinteger64(argv, 0); const char *dir = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
-    int delta = (argc >= 3 && !janet_checktype(argv[2], JANET_NIL)) ? janet_getinteger(argv, 2) : 40;
-    return jhelp::safe_cfun([&]() -> Janet {
-        Janet out = janet_wrap_false();
-        if (!call_vm_global("ui/panes/resize!", &out,
-                            pid != 0 ? jhelp::make_id(pid) : janet_wrap_nil(),
-                            janet_ckeywordv(dir ? dir : "right"),
-                            janet_wrap_integer(delta))) {
-            return janet_wrap_false();
-        }
-        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_pane_set_buf(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
-    PaneId pid = janet_getuinteger64(argv, 0); BufId bid = janet_getuinteger64(argv, 1);
-    return jhelp::safe_cfun([&]() -> Janet {
-        if (!UiNodeRegistry::instance().find_by_pane(pid) || !App::instance().get_buffer(bid)) {
-            return janet_wrap_false();
-        }
-        Janet out = janet_wrap_false();
-        if (!call_vm_global("ui/panes/set-buffer!", &out,
-                            jhelp::make_id(pid), jhelp::make_id(bid), janet_wrap_true())) {
-            return janet_wrap_false();
-        }
-        return janet_wrap_boolean(janet_truthy(out) ? 1 : 0);
-    });
-}
 
 extern "C" Janet cfun_pane_get_buf(int32_t argc, Janet *argv) { janet_fixarity(argc, 1);
     PaneId pid = janet_getuinteger64(argv, 0); return jhelp::safe_cfun([&]() -> Janet {
@@ -1623,16 +1500,6 @@ extern "C" Janet cfun_ui_set_progress_ticks(int32_t argc, Janet *argv) { janet_f
     });
 }
 
-extern "C" Janet cfun_ui_set_modeline(int32_t argc, Janet *argv) { janet_arity(argc, 4, 5);
-    FrameId fid = janet_getuinteger64(argv, 0); const char *l = janet_getcstring(argv, 1);
-    const char *c = janet_getcstring(argv, 2); const char *r = janet_getcstring(argv, 3);
-    bool is_markup = (argc >= 5 && janet_truthy(argv[4])); return jhelp::safe_cfun([&]() -> Janet {
-        if (Frame *f = App::instance().get_frame(fid)) { f->set_modeline(l ? l : "", c ? c : "", r ? r : "", is_markup);
-        }
-        return janet_wrap_nil();
-    });
-}
-
 extern "C" Janet cfun_ui_set_progress_colors(int32_t argc, Janet *argv) { janet_fixarity(argc, 4);
     FrameId fid = janet_getuinteger64(argv, 0); const char *trk = janet_getcstring(argv, 1);
     const char *fil = janet_getcstring(argv, 2); const char *tck = janet_getcstring(argv, 3);
@@ -1654,55 +1521,6 @@ extern "C" Janet cfun_ui_set_progress_ticks_visible(int32_t argc, Janet *argv) {
     });
 }
 
-extern "C" Janet cfun_ui_set_sidebar_width(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
-    FrameId fid = janet_getuinteger64(argv, 0); int w = janet_getinteger(argv, 1);
-    return jhelp::safe_cfun([&]() -> Janet {
-        Frame *f = App::instance().get_frame(fid);
-        if (!f || f->is_closing()) return janet_wrap_nil();
-        int clamped = std::clamp(w, 180, 640);
-        if (JanetVm::instance().is_ready()) {
-            Janet call_argv[2] = {jhelp::make_id(fid), janet_wrap_integer(clamped)};
-            App::ScopedCallContext call_ctx("ui/sidebar/set-width!");
-            JanetVm::instance().call_global("ui/sidebar/set-width!", 2, call_argv, nullptr);
-        }
-        return janet_wrap_nil();
-    });
-}
-
-extern "C" Janet cfun_ui_toggle_modeline(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    FrameId fid = janet_getuinteger64(argv, 0);
-    int explicit_val = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) ? (janet_truthy(argv[1]) ? 1 : 0) : -1;
-    return jhelp::safe_cfun([&]() -> Janet { Frame *f = App::instance().get_frame(fid);
-        if (!f) return janet_wrap_false();
-        bool next = explicit_val >= 0 ? (explicit_val == 1) : !f->is_modeline_visible(); f->set_modeline_visible(next);
-        return janet_wrap_boolean(next ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_ui_set_sidebar(int32_t argc, Janet *argv) { janet_arity(argc, 2, 4);
-    FrameId fid = janet_getuinteger64(argv, 0);
-    const char *mode = reinterpret_cast<const char *>(janet_getkeyword(argv, 1));
-    Janet data = argc >= 3 ? argv[2] : janet_wrap_nil();
-    int active_idx = (argc >= 4 && !janet_checktype(argv[3], JANET_NIL)) ? janet_getinteger(argv, 3) : -1;
-    return jhelp::safe_cfun([&]() -> Janet {
-        Frame *f = App::instance().get_frame(fid);
-        if (!f || f->is_closing()) return janet_wrap_nil();
-        JanetRoot data_root(data);
-        if (JanetVm::instance().is_ready()) {
-            const char *m = mode ? mode : "none";
-            Janet call_argv[4] = {
-                jhelp::make_id(fid),
-                janet_ckeywordv(m),
-                data_root.get(),
-                janet_wrap_integer(active_idx),
-            };
-            App::ScopedCallContext call_ctx("ui/sidebar/apply!");
-            JanetVm::instance().call_global("ui/sidebar/apply!", 4, call_argv, nullptr);
-        }
-        return janet_wrap_nil();
-    });
-}
-
 extern "C" Janet cfun_ui_toggle_topbar(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
     FrameId fid = janet_getuinteger64(argv, 0);
     int explicit_val = (argc >= 2 && !janet_checktype(argv[1], JANET_NIL)) ? (janet_truthy(argv[1]) ? 1 : 0) : -1;
@@ -1710,74 +1528,6 @@ extern "C" Janet cfun_ui_toggle_topbar(int32_t argc, Janet *argv) { janet_arity(
         if (!f) return janet_wrap_false();
         bool next = explicit_val >= 0 ? (explicit_val == 1) : !f->is_topbar_visible(); f->set_topbar_visible(next);
         return janet_wrap_boolean(next ? 1 : 0);
-    });
-}
-
-extern "C" Janet cfun_ui_set_audio_bar(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
-    FrameId fid = janet_getuinteger64(argv, 0); Janet opts = argv[1];
-    return jhelp::safe_cfun([&]() -> Janet {
-        Frame *f = App::instance().get_frame(fid);
-        if (!f || f->is_closing()) return janet_wrap_nil();
-        AudioBarState st = f->audio_bar_state();
-        if (auto v = jhelp::opt_bool_field(opts, "visible")) st.visible = *v;
-        if (auto p = jhelp::opt_bool_field(opts, "playing")) st.playing = *p;
-        if (auto pos = jhelp::opt_number_field(opts, "pos-ms")) {
-            st.pos_ms = static_cast<int64_t>(jhelp::bounded_number(*pos, 0, 1e12, 0));
-        }
-        if (auto dur = jhelp::opt_number_field(opts, "duration-ms")) {
-            st.duration_ms = static_cast<int64_t>(jhelp::bounded_number(*dur, 0, 1e12, 0));
-        }
-        if (auto sp = jhelp::opt_number_field(opts, "speed")) {
-            st.speed = jhelp::bounded_number(*sp, 0.5, 3.0, st.speed);
-        }
-        if (auto spk = jhelp::opt_string_field(opts, "speaker")) st.speaker = *spk;
-        if (auto col = jhelp::opt_string_field(opts, "speaker-color")) st.speaker_color = *col;
-        if (auto t = jhelp::opt_string_field(opts, "title")) st.title = *t;
-        f->set_audio_bar_state(st);
-
-        if (JanetVm::instance().is_ready()) {
-            JanetTable *tbl = janet_table(8);
-            JanetRoot tbl_root(janet_wrap_table(tbl));
-            janet_table_put(tbl, janet_ckeywordv("visible"), janet_wrap_boolean(st.visible ? 1 : 0));
-            janet_table_put(tbl, janet_ckeywordv("playing"), janet_wrap_boolean(st.playing ? 1 : 0));
-            janet_table_put(tbl, janet_ckeywordv("pos-ms"), janet_wrap_number(static_cast<double>(st.pos_ms)));
-            janet_table_put(tbl, janet_ckeywordv("duration-ms"), janet_wrap_number(static_cast<double>(st.duration_ms)));
-            janet_table_put(tbl, janet_ckeywordv("speed"), janet_wrap_number(st.speed));
-            janet_table_put(tbl, janet_ckeywordv("speaker"), jhelp::make_str(st.speaker));
-            janet_table_put(tbl, janet_ckeywordv("speaker-color"), jhelp::make_str(st.speaker_color));
-            janet_table_put(tbl, janet_ckeywordv("title"), jhelp::make_str(st.title));
-            Janet call_argv[2] = {jhelp::make_id(fid), tbl_root.get()};
-            App::ScopedCallContext call_ctx("ui/audio-bar/apply!");
-            JanetVm::instance().call_global("ui/audio-bar/apply!", 2, call_argv, nullptr);
-        }
-        return janet_wrap_nil();
-    });
-}
-
-extern "C" Janet cfun_ui_on_audio_bar_action(int32_t argc, Janet *argv) { janet_fixarity(argc, 2);
-    FrameId fid = janet_getuinteger64(argv, 0); Janet cb_val = argv[1];
-    return jhelp::safe_cfun([&]() -> Janet {
-        Frame *f = App::instance().get_frame(fid);
-        if (!f || f->is_closing()) return janet_wrap_nil();
-        if (JanetVm::instance().is_ready()) {
-            Janet fn_arg = janet_checktype(cb_val, JANET_FUNCTION) ? cb_val : janet_wrap_nil();
-            JanetRoot fn_root(fn_arg);
-            Janet call_argv[2] = {jhelp::make_id(fid), fn_root.get()};
-            App::ScopedCallContext call_ctx("ui/audio-bar/set-action-cb!");
-            JanetVm::instance().call_global("ui/audio-bar/set-action-cb!", 2, call_argv, nullptr);
-        }
-        return janet_wrap_nil();
-    });
-}
-
-extern "C" Janet cfun_ui_notify_logged(int32_t argc, Janet *argv) { janet_arity(argc, 2, 3);
-    const char *level = reinterpret_cast<const char *>(janet_getkeyword(argv, 0));
-    const char *msg = janet_getcstring(argv, 1); Janet opts = argc >= 3 ? argv[2] : janet_wrap_nil();
-    return jhelp::safe_cfun([&]() -> Janet {
-        int timeout_ms = (int)jhelp::bounded_number(jhelp::opt_number_field(opts, "timeout-ms").value_or(3000.0), 0, 600000, 3000);
-        App::instance().log_to_janet(level ? level : "info", msg ? msg : "");
-        bool shown = App::instance().show_toast(level ? level : "info", msg ? msg : "", timeout_ms);
-        return janet_wrap_boolean(shown ? 1 : 0);
     });
 }
 
@@ -2321,7 +2071,7 @@ const JanetReg frame_cfuns[] = {
     {"window/list", cfun_frame_list, "(frame/window/list)\nReturn array of all open FrameIds."},
     {"fullscreen/set", cfun_frame_set_fullscreen, "(frame/fullscreen/set frame-id &opt bool)\nSet or toggle fullscreen state on FRAME-ID."},
     {"chrome/state", cfun_frame_chrome_state, "(frame/chrome/state frame-id)\nInspect chrome visibility, progress bar, modeline, and sidebar state on FRAME-ID."},
-    {"layout/serialize", cfun_frame_serialize, "(frame/layout/serialize frame-id)\nSerialize FRAME-ID geometry and pane tree into a session table."}, {nullptr, nullptr, nullptr},
+    {nullptr, nullptr, nullptr},
 };
 
 const JanetReg frame_test_cfuns[] = {
@@ -2334,16 +2084,6 @@ const JanetReg frame_test_cfuns[] = {
 };
 
 const JanetReg pane_cfuns[] = {
-    {"layout/split", cfun_pane_split, "(pane/layout/split pane-id :horizontal|:vertical &opt buf-id first-ratio)\nSplit PANE-ID along axis, returning the newly created PaneId."},
-    {"layout/close", cfun_pane_close, "(pane/layout/close pane-id)\nClose PANE-ID from its parent frame split tree."},
-    {"layout/close-others", cfun_pane_close_others, "(pane/layout/close-others pane-id)\nClose all panes in the frame except PANE-ID."},
-    {"layout/balance", cfun_pane_balance, "(pane/layout/balance &opt frame-id)\nReset split ratios in FRAME-ID so panes share space evenly."},
-    {"focus/dir", cfun_pane_focus_dir, "(pane/focus/dir :left|:right|:up|:down)\nMove pane focus to the nearest neighbor in direction DIR."},
-    {"swap/dir", cfun_pane_swap_dir, "(pane/swap/dir :left|:right|:up|:down)\nSwap buffer contents with neighboring pane in direction DIR."},
-    {"layout/undo", cfun_pane_undo, "(pane/layout/undo &opt frame-id)\nRestore the previous pane layout snapshot in FRAME-ID."},
-    {"layout/redo", cfun_pane_redo, "(pane/layout/redo &opt frame-id)\nRedo an undone pane layout change in FRAME-ID."},
-    {"layout/resize", cfun_pane_resize, "(pane/layout/resize pane-id :left|:right|:up|:down|:wider|:narrower|:taller|:shorter &opt delta-px)\nResize PANE-ID split boundary in the requested direction by DELTA-PX."},
-    {"buffer/set", cfun_pane_set_buf, "(pane/buffer/set pane-id buf-id)\nDisplay buffer BUF-ID inside PANE-ID."},
     {"buffer/get", cfun_pane_get_buf, "(pane/buffer/get pane-id)\nReturn the BufId currently displayed in PANE-ID."},
     {"focus/id", cfun_pane_focus, "(pane/focus/id pane-id)\nFocus PANE-ID and its owning frame."},
     {"focus/current", cfun_pane_current, "(pane/focus/current)\nReturn the currently focused PaneId."}, {nullptr, nullptr, nullptr},
@@ -2433,19 +2173,12 @@ const JanetReg ui_cfuns[] = {
     {"progress/ticks-set", cfun_ui_set_progress_ticks, "(ui/progress/ticks-set frame-id fractions-arr)\nRender chapter tick marks at fractional positions [0..1] along the progress bar."},
     {"progress/ticks-toggle", cfun_ui_set_progress_ticks_visible, "(ui/progress/ticks-toggle frame-id visible-bool)\nShow or hide progress bar chapter tick marks on FRAME-ID."},
     {"progress/colors-set", cfun_ui_set_progress_colors, "(ui/progress/colors-set frame-id track-hex fill-hex tick-hex)\nSet progress bar track, fill, and tick hex colors on FRAME-ID."},
-    {"modeline/set", cfun_ui_set_modeline, "(ui/modeline/set frame-id left-str center-str right-str &opt markup?)\nUpdate left/center/right modeline label text or Pango markup on FRAME-ID."},
-    {"modeline/toggle", cfun_ui_toggle_modeline, "(ui/modeline/toggle frame-id &opt show)\nShow, hide, or toggle modeline bar visibility on FRAME-ID."},
-    {"sidebar/set", cfun_ui_set_sidebar, "(ui/sidebar/set frame-id :toc|:search|:none &opt data active-idx)\nPopulate and show/hide the left TOC/search sidebar on FRAME-ID."},
-    {"sidebar/width-set", cfun_ui_set_sidebar_width, "(ui/sidebar/width-set frame-id px)\nSet sidebar width in pixels on FRAME-ID."},
     {"topbar/toggle", cfun_ui_toggle_topbar, "(ui/topbar/toggle frame-id &opt show)\nShow, hide, or toggle top header chrome on FRAME-ID."},
-    {"notification/send", cfun_ui_notify_logged, "(ui/notification/send :info|:warn|:error msg &opt {:timeout-ms 3000})\nLog and show a floating toast notification."},
     {"css/load", cfun_ui_load_css, "(ui/css/load css-string)\nApply compiled GTK4 theme stylesheet string globally."},
     {"popover/show", cfun_ui_popover_show, "(ui/popover/show buf-id anchor-bbox opts)\nShow anchored rich Pango definition/footnote popover over BBOX in BUF-ID."},
     {"popover/hide", cfun_ui_popover_hide, "(ui/popover/hide)\nHide any visible anchored popover."},
     {"popover/visible?", cfun_ui_popover_visible, "(ui/popover/visible?)\nReturn true if an anchored popover is currently visible."},
     {"popover/scroll", cfun_ui_popover_scroll, "(ui/popover/scroll dy)\nScroll visible anchored popover content vertically by DY pixels."},
-    {"audio-bar/set", cfun_ui_set_audio_bar, "(ui/audio-bar/set frame-id opts)\nUpdate floating TTS audio control bar state and visibility on FRAME-ID."},
-    {"audio-bar/on-action", cfun_ui_on_audio_bar_action, "(ui/audio-bar/on-action frame-id callback)\nRegister audio bar button click callback on FRAME-ID."},
     {nullptr, nullptr, nullptr},
 };
 
@@ -2587,17 +2320,6 @@ extern "C" Janet cfun_repl_scroll(int32_t argc, Janet *argv) { janet_arity(argc,
     });
 }
 
-// Kept as a registered cfun because modes.janet compiles against this symbol
-// before repl.janet is imported. It contains no history storage: the real
-// navigation lives in history.janet behind `repl/history/move-impl`.
-extern "C" Janet cfun_repl_history_move(int32_t argc, Janet *argv) { janet_arity(argc, 1, 2);
-    return jhelp::safe_cfun([&]() -> Janet { Janet out = janet_wrap_nil();
-        App::ScopedCallContext call_ctx("repl/history/move-impl");
-        if (!JanetVm::instance().call_global("repl/history/move-impl", argc, argv, &out)) return janet_wrap_false();
-        return out;
-    });
-}
-
 extern "C" Janet cfun_repl_history_text(int32_t argc, Janet *argv) { janet_arity(argc, 0, 1);
     return jhelp::safe_cfun([&]() -> Janet { Frame *f = jhelp::frame_arg(argc, argv, 0);
         return f ? jhelp::make_str(f->repl_transcript_text()) : jhelp::make_str("");
@@ -2678,7 +2400,6 @@ const JanetReg completion_cfuns[] = { {"visible?", cfun_completion_visible, "(co
 
 const JanetReg repl_cfuns[] = { {"input/exit", cfun_repl_input_exit, "(repl/input/exit &opt frame-id)\nLeave the REPL input widget and return focus to the active pane."},
     {"display/clear", cfun_repl_display_clear, "(repl/display/clear &opt frame-id)\nClear visible REPL transcript output on FRAME-ID."},
-    {"history/move", cfun_repl_history_move, "(repl/history/move delta &opt frame-id)\nStep REPL input history forward/backward by DELTA entries."},
     {"entry/text-set", cfun_repl_entry_text_set, "(repl/entry/text-set text &opt frame-or-buffer-id)\nReplace text inside the REPL input entry."},
     {"history/scroll", cfun_repl_scroll, "(repl/history/scroll dy &opt frame-id)\nScroll the REPL transcript view vertically by DY pixels."},
     {"history/text", cfun_repl_history_text, "(repl/history/text &opt frame-id)\nReturn visible plain-text contents of the REPL transcript."},

@@ -40,17 +40,6 @@ struct CompletionItem {
     std::string doc;
 };
 
-struct AudioBarState {
-    bool visible = false;
-    bool playing = false;
-    int64_t pos_ms = 0;
-    int64_t duration_ms = 0;
-    double speed = 1.0;
-    std::string speaker;
-    std::string speaker_color = "#5fafff";
-    std::string title;
-};
-
 /// Top-level GTK application window owning the header bar, modeline, sidebars,
 /// floating overlay container, workspace node tree, and active buffer views.
 class Frame {
@@ -82,10 +71,7 @@ public:
     void set_topbar_visible(bool visible);
     bool is_topbar_visible() const { return topbar_visible_; }
 
-    void set_modeline_visible(bool visible);
-    bool is_modeline_visible() const { return modeline_visible_; }
-    void set_modeline(const std::string &left, const std::string &center,
-                      const std::string &right, bool is_markup = false);
+    bool is_modeline_visible() const;
 
     bool is_sidebar_open() const;
 
@@ -113,10 +99,8 @@ public:
     void set_fullscreen(bool fs);
     bool is_fullscreen() const { return fullscreen_; }
 
-    void set_audio_bar_state(const AudioBarState &state) { audio_bar_state_ = state; }
     bool is_audio_bar_visible() const;
     int audio_bar_height() const;
-    const AudioBarState &audio_bar_state() const { return audio_bar_state_; }
 
     void present_with_token(const std::string &activation_token);
     void close_window();
@@ -214,7 +198,6 @@ private:
     int last_reported_w_ = 0;
     int last_reported_h_ = 0;
     bool topbar_visible_ = true;
-    bool modeline_visible_ = true;
     bool fullscreen_ = false;
 
     GtkWidget *window_ = nullptr;
@@ -242,13 +225,6 @@ private:
 
     GtkWidget *workspace_box_ = nullptr;
 
-    GtkWidget *modeline_box_ = nullptr;
-    GtkWidget *modeline_left_ = nullptr;
-    GtkWidget *modeline_center_ = nullptr;
-    GtkWidget *modeline_right_ = nullptr;
-
-    AudioBarState audio_bar_state_{};
-
     GtkWidget *completion_popup_ = nullptr;
     GtkWidget *completion_scroll_ = nullptr;
     GtkWidget *completion_list_ = nullptr;
@@ -273,7 +249,6 @@ private:
     std::unordered_map<std::string, NodeId> named_nodes_;
     std::vector<ModalEntry> modal_stack_;
     NodeId focused_node_ = 0;
-    bool in_modeline_shim_ = false;
 };
 
 } // namespace lr

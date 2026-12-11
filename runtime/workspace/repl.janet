@@ -61,7 +61,7 @@
   (def st (if (nil? fid) (repl/cursor/state) (repl/cursor/state fid)))
   (string (or (get st :text) "")))
 
-(defn repl/history/move-impl
+(defn repl/history/move
   "Step REPL entry history backward/forward by DELTA entries while preserving the active draft."
   [delta &opt fid]
   (def n (min 1000 (if (< delta 0) (- delta) delta)))
@@ -76,6 +76,9 @@
       (when (and (> delta 0) (= (get (history/cursor :repl) :index total) total))
         (when-let [draft (history/draft :repl)] (repl/entry-text-set draft fid)))))
   true)
+
+(when-let [t (dyn :runtime/seam-impl-table)]
+  (put t :repl/history/move repl/history/move))
 
 (defn repl/history/text
   "Return the visible transcript text in the REPL buffer for frame FID (or current frame)."
