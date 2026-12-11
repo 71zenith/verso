@@ -224,9 +224,6 @@ std::shared_ptr<UiListItemData> parse_item_from_janet(Janet v, int index) {
     }
 
     Janet img_v = jhelp::opt_field(v, "image");
-    if (janet_checktype(img_v, JANET_NIL)) img_v = jhelp::opt_field(v, "thumb-path");
-    if (janet_checktype(img_v, JANET_NIL)) img_v = jhelp::opt_field(v, "thumb");
-    if (janet_checktype(img_v, JANET_NIL)) img_v = jhelp::opt_field(v, "cover");
     if (janet_checktype(img_v, JANET_NUMBER)) {
         double tid = janet_unwrap_number(img_v);
         if (tid > 0.0) item->image_tex_id = static_cast<TexId>(tid);
@@ -467,10 +464,15 @@ void VirtualView::start_async_thumb(const std::string &path, int target_h, GtkWi
                 for (auto &slot : slots) {
                     if (slot.pic_weak) {
                         GtkWidget *pic = GTK_WIDGET(g_weak_ref_get(slot.pic_weak));
-                        if (tex && pic && GTK_IS_PICTURE(pic) &&
+                        if (pic && GTK_IS_PICTURE(pic) &&
                             GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(pic), "lr-bind-gen")) == slot.expected_gen) {
-                            gtk_picture_set_paintable(GTK_PICTURE(pic), GDK_PAINTABLE(tex));
-                            gtk_widget_set_visible(pic, TRUE);
+                            if (tex) {
+                                gtk_picture_set_paintable(GTK_PICTURE(pic), GDK_PAINTABLE(tex));
+                                gtk_widget_set_visible(pic, TRUE);
+                            } else {
+                                gtk_picture_set_paintable(GTK_PICTURE(pic), nullptr);
+                                gtk_widget_set_visible(pic, FALSE);
+                            }
                         }
                         if (pic) g_object_unref(pic);
                         g_weak_ref_clear(slot.pic_weak);
@@ -547,6 +549,8 @@ void VirtualView::rebuild_item_view() {
 }
 
 void VirtualView::sync_header_factory() {
+    // GTK4 GtkListView supports header factories; GtkGridView (<=4.24) does not,
+    // so sectioned grids rely on GtkSectionModel spans + Janet section badges.
     if (!item_view_ || !GTK_IS_LIST_VIEW(item_view_)) return;
     if (sections_.empty()) {
         gtk_list_view_set_header_factory(GTK_LIST_VIEW(item_view_), nullptr);
@@ -1063,67 +1067,77 @@ void VirtualView::move_selection(int delta) {
     select_index(pos, true);
 }
 
+int VirtualView::move_in_sectioned_grid(int start_pos, int dx, int dy) {
+    const int cols = std::max(1, columns_);
+    int pos = std::clamp(start_pos + dx, 0, total_count_ - 1);
+
+    int sidx = -1;
+    for (size_t i = 0; i < sections_.size(); ++i) {
+        if (pos >= sections_[i].start && pos < std::min(total_count_, sections_[i].end)) {
+            sidx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (sidx < 0) {
+        pos = std::clamp(pos + dy * cols, 0, total_count_ - 1);
+    } else {
+        const int sy = dy > 0 ? 1 : -1;
+        const int steps = std::abs(dy);
+        for (int r = 0; r < steps; ++r) {
+            const auto &sec = sections_[static_cast<size_t>(sidx)];
+            int count = std::max(1, std::min(total_count_, sec.end) - sec.start);
+            int local = std::clamp(pos - sec.start, 0, count - 1);
+            int col = local % cols;
+            int row = local / cols;
+            int last_row = (count - 1) / cols;
+            if (sy > 0) {
+                if (row < last_row) {
+                    pos = sec.start + std::min(count - 1, local + cols);
+                } else if (sidx + 1 < static_cast<int>(sections_.size())) {
+                    ++sidx;
+                    const auto &nxt = sections_[static_cast<size_t>(sidx)];
+                    int ncnt = std::max(1, std::min(total_count_, nxt.end) - nxt.start);
+                    pos = std::min(total_count_ - 1, nxt.start + std::min(ncnt - 1, col));
+                } else {
+                    pos = last_selectable_idx();
+                    break;
+                }
+            } else {
+                if (row > 0) {
+                    pos = sec.start + local - cols;
+                } else if (sidx > 0) {
+                    --sidx;
+                    const auto &prv = sections_[static_cast<size_t>(sidx)];
+                    int pcnt = std::max(1, std::min(total_count_, prv.end) - prv.start);
+                    int last_row_start = ((pcnt - 1) / cols) * cols;
+                    pos = std::min(total_count_ - 1, prv.start + std::min(pcnt - 1, last_row_start + col));
+                } else {
+                    pos = first_selectable_idx();
+                    break;
+                }
+            }
+        }
+    }
+
+    const int dir = dy >= 0 ? 1 : -1;
+    while (pos >= 0 && pos < total_count_ && !is_item_selectable(pos)) {
+        pos += dir;
+    }
+    if (pos < 0) return first_selectable_idx();
+    if (pos >= total_count_) return last_selectable_idx();
+    return pos;
+}
+
 void VirtualView::move_selection_2d(int dx, int dy) {
     if (destroyed_ || total_count_ <= 0) return;
     if (present_ == UiViewPresent::Grid && !sections_.empty() && dy != 0) {
-        int cols = std::max(1, columns_);
-        int pos = (selected_idx_ < 0 || selected_idx_ >= total_count_) ? first_selectable_idx() : selected_idx_;
-        if (pos < 0) return;
-        if (dx != 0) {
-            pos = std::clamp(pos + dx, 0, total_count_ - 1);
-        }
-        int sidx = -1;
-        for (size_t i = 0; i < sections_.size(); ++i) {
-            if (pos >= sections_[i].start && pos < std::min(total_count_, sections_[i].end)) {
-                sidx = static_cast<int>(i);
-                break;
-            }
-        }
-        if (sidx >= 0) {
-            const int sy = dy > 0 ? 1 : -1;
-            const int steps = std::abs(dy);
-            for (int r = 0; r < steps; ++r) {
-                const auto &sec = sections_[static_cast<size_t>(sidx)];
-                int count = std::max(1, std::min(total_count_, sec.end) - sec.start);
-                int local = std::clamp(pos - sec.start, 0, count - 1);
-                int col = local % cols;
-                int row = local / cols;
-                int last_row = (count - 1) / cols;
-                if (sy > 0) {
-                    if (row < last_row) {
-                        pos = sec.start + std::min(count - 1, local + cols);
-                    } else if (sidx + 1 < static_cast<int>(sections_.size())) {
-                        ++sidx;
-                        const auto &nxt = sections_[static_cast<size_t>(sidx)];
-                        int ncnt = std::max(1, std::min(total_count_, nxt.end) - nxt.start);
-                        pos = std::min(total_count_ - 1, nxt.start + std::min(ncnt - 1, col));
-                    } else {
-                        pos = last_selectable_idx();
-                        break;
-                    }
-                } else {
-                    if (local - cols >= 0) {
-                        pos = sec.start + local - cols;
-                    } else if (sidx > 0) {
-                        --sidx;
-                        const auto &prv = sections_[static_cast<size_t>(sidx)];
-                        int pcnt = std::max(1, std::min(total_count_, prv.end) - prv.start);
-                        int last_row_start = ((pcnt - 1) / cols) * cols;
-                        pos = std::min(total_count_ - 1, prv.start + std::min(pcnt - 1, last_row_start + col));
-                    } else {
-                        pos = first_selectable_idx();
-                        break;
-                    }
-                }
-            }
-            while (pos >= 0 && pos < total_count_ && !is_item_selectable(pos)) {
-                pos += (dy >= 0 ? 1 : -1);
-            }
-            if (pos >= 0 && pos < total_count_) {
-                select_index(pos, true);
-                return;
-            }
-        }
+        int start = (selected_idx_ < 0 || selected_idx_ >= total_count_)
+                        ? first_selectable_idx()
+                        : selected_idx_;
+        if (start < 0) return;
+        int next = move_in_sectioned_grid(start, dx, dy);
+        if (next >= 0) select_index(next, true);
+        return;
     }
     int delta = (present_ == UiViewPresent::Grid)
                     ? (dx + dy * std::max(1, columns_))
@@ -1178,12 +1192,18 @@ void VirtualView::scroll_to_index(int idx) {
 
 void VirtualView::scroll_page(double pages) {
     if (destroyed_ || !scroll_ || total_count_ <= 0 || std::abs(pages) < 1e-9) return;
+    const int cols = (present_ == UiViewPresent::Grid) ? std::max(1, columns_) : 1;
+    double est_rows = 4.0;
     if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll_))) {
         double page = gtk_adjustment_get_page_size(vadj);
+        double upper = gtk_adjustment_get_upper(vadj);
         scroll_adjustment_by(vadj, std::max(80.0, page) * pages);
+        if (upper > page && page > 1.0) {
+            double total_rows = std::max(1.0, std::ceil(static_cast<double>(total_count_) / cols));
+            est_rows = std::max(1.0, (page / upper) * total_rows);
+        }
     }
-    int cols = (present_ == UiViewPresent::Grid) ? std::max(1, columns_) : 1;
-    int approx_rows = std::max(1, static_cast<int>(std::llround(std::abs(pages) * 4.0)));
+    int approx_rows = std::max(1, static_cast<int>(std::llround(std::abs(pages) * est_rows)));
     int delta = (pages >= 0.0 ? 1 : -1) * approx_rows * cols;
     move_selection(delta);
 }

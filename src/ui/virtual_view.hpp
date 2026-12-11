@@ -151,6 +151,7 @@ private:
     void emit_select_event(int idx, const std::shared_ptr<UiListItemData> &item);
     void emit_activate_event(int idx, const std::shared_ptr<UiListItemData> &item);
     bool is_item_selectable(int idx);
+    int move_in_sectioned_grid(int start_pos, int dx, int dy);
 
     static void on_factory_setup(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_data);
     static void on_factory_bind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_data);

@@ -247,6 +247,13 @@
     (testing/assert-eq (buf/state/type gbid) :grid ":sectioned-grid sets buffer type :grid")
     (testing/assert-eq (ui/view/present vid) :grid "VirtualView present is :grid")
     (testing/assert-eq (list/selection/current gbid) 0 "initial selection index is 0")
+    (testing/assert-eq ((first (ui/view/window-items vid (h :source) 0 1)) :badges)
+                       @["Alpha"]
+                       ":sectioned-grid maps section badge onto items")
+
+    # Non-wrapping boundary behavior at index 0
+    (list/selection/move gbid -1 0)
+    (testing/assert-eq (list/selection/current gbid) 0 ":wrap-selection false clamps at start")
 
     # 2D movement inside 2-column sectioned grid
     (list/selection/move gbid 1 0)
@@ -266,18 +273,23 @@
     (list/navigation/section gbid 1)
     (testing/assert-eq (list/selection/current gbid) 3 "section +1 jumps to start of Beta")
 
-    # Negative indexing & page scrolling
+    # Negative indexing, non-wrapping end boundary & page scrolling
     (list/selection/index gbid -1)
     (testing/assert-eq (list/selection/current gbid) 4 "negative index -1 selects last item")
+    (list/selection/move gbid 1 0)
+    (testing/assert-eq (list/selection/current gbid) 4 ":wrap-selection false clamps at end")
     (list/selection/index gbid 0)
     (testing/assert-eq (list/selection/current gbid) 0 "index 0 restores first item")
     (list/navigation/page gbid 0.5)
     (testing/assert (> (list/selection/current gbid) 0) "navigation/page advances selection")
 
-    # Cycle remaining layouts & check buf/state/type + ui/view/present sync
+    # Cycle remaining layouts & check buf/state/type + ui/view/present + cleared item mapper
     (list/layout/set gbid :sectioned-list {:cols 4 :thumb-h 140})
     (testing/assert-eq (buf/state/type gbid) :list ":sectioned-list sets buffer type :list")
     (testing/assert-eq (ui/view/present vid) :list "VirtualView present switched to :list")
+    (testing/assert-eq ((first (ui/view/window-items vid (h :source) 0 1)) :badges)
+                       @[]
+                       "leaving :sectioned-grid clears section item mapper")
 
     (list/layout/set gbid :list)
     (testing/assert-eq (buf/state/type gbid) :list ":list sets buffer type :list")
@@ -293,7 +305,9 @@
     (testing/assert-eq (get last-act :path) "/tmp/b1.pdf" "activation/trigger delivers raw item :path")
     (testing/assert-eq (get last-act :index) 3 "activation/trigger delivers raw item :index")
 
-    # Error handling for non-indexed items input
+    # Error handling for non-indexed items and invalid layout kind
+    (testing/assert (= :err (try (list/layout/set gbid :bogus-layout) ([_ _] :err)))
+                    "list/layout/set rejects unsupported layout kind")
     (testing/assert (= :err (try (list/items/set gbid :not-an-array) ([_ _] :err)))
                     "list/items/set rejects non-indexed input")
 

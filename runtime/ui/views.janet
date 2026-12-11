@@ -193,7 +193,8 @@
             (error (string "ui/view/set!: unsupported :present kind :" p)))
           (put meta :present p)))
       (when (has-key? props :item)
-        (put meta :item (get props :item))
+        (let [imap (get props :item)]
+          (put meta :item (if (or (nil? imap) (false? imap)) nil imap)))
         (set need-refresh true))
       (when (has-key? props :select)
         (when-let [old (get meta :select-sub)]
@@ -570,23 +571,22 @@
           (put list-buf-state bid st)
           st))))
 
+(defn- normalize-section-name [it]
+  (let [rs (when (or (table? it) (struct? it)) (get it :section))]
+    (if (or (nil? rs) (empty? (string rs)))
+      "Standalone"
+      (string rs))))
+
 (defn- build-list-sections [items]
   (let [n (length items)
         secs @[]]
     (var i 0)
     (while (< i n)
-      (let [first-it (items i)
-            raw-s (when (or (table? first-it) (struct? first-it)) (get first-it :section))
-            sec-name (if (or (nil? raw-s) (empty? (string raw-s))) "Standalone" (string raw-s))
+      (let [sec-name (normalize-section-name (items i))
             start i]
         (++ i)
-        (while (< i n)
-          (let [it (items i)
-                rs (when (or (table? it) (struct? it)) (get it :section))
-                nm (if (or (nil? rs) (empty? (string rs))) "Standalone" (string rs))]
-            (if (= nm sec-name)
-              (++ i)
-              (break))))
+        (while (and (< i n) (= (normalize-section-name (items i)) sec-name))
+          (++ i))
         (let [cnt (- i start)]
           (array/push secs @{:start start
                              :end i
@@ -704,7 +704,12 @@
     :nodes
     (fn [node]
       (or (when-let [inst (get list-view-instances node)]
-            @{:view node :buf (get inst :buf) :pane (get inst :pane) :frame (get inst :frame)})
+            (let [st (get list-buf-state (get inst :buf))]
+              @{:view node
+                :source (when st (get st :source))
+                :buf (get inst :buf)
+                :pane (get inst :pane)
+                :frame (get inst :frame)}))
           @{}))}
   :builtin)
 
@@ -732,41 +737,51 @@
           (ui/view/select! vid next-sel false)))
       nil)))
 
+(defn- valid-list-index [st idx]
+  (let [n (length (get st :items @[]))]
+    (when (and (number? idx) (>= idx 0) (< idx n))
+      idx)))
+
 (defn list/layout/set
   "Switch item layout mode (:list, :grid, :sectioned-grid, :sectioned-list) and card options on BUF-ID."
   [buf-id kind &opt opts]
   (when-let [st (ensure-list-state buf-id)]
     (let [k (keyword kind)
+          _ (unless (or (= k :list) (= k :grid) (= k :sectioned-list) (= k :sectioned-grid))
+              (error (string "list/layout/set: unsupported layout :" k)))
           present (if (or (= k :grid) (= k :sectioned-grid)) :grid :list)
           sectioned? (or (= k :sectioned-grid) (= k :sectioned-list))
           cols (let [c (when (or (table? opts) (struct? opts)) (get opts :cols))]
                  (if (number? c) (max 1 (min 16 (math/round c))) (get st :columns 4)))
           thumb-h (let [th (when (or (table? opts) (struct? opts)) (get opts :thumb-h))]
-                    (if (number? th) (max 24 (min 480 (math/round th))) (get st :thumb-height 200)))]
+                    (if (number? th) (max 24 (min 480 (math/round th))) (get st :thumb-height 200)))
+          prev-item (get st :item)]
       (native/ui/buf/set-list-type! buf-id present)
       (put st :present present)
       (put st :sectioned? sectioned?)
       (put st :columns cols)
       (put st :thumb-height thumb-h)
       (let [secs (if sectioned? (build-list-sections (get st :items @[])) @[])
-            imap (effective-item-map st)]
+            imap (effective-item-map st)
+            vprops @{:present present
+                     :columns cols
+                     :thumb-height thumb-h
+                     :sections secs}]
+        (when (not= prev-item imap)
+          (put vprops :item (or imap false)))
         (put st :sections secs)
         (put st :item imap)
         (each vid (alive-list-views st)
-          (ui/view/set! vid @{:present present
-                              :columns cols
-                              :thumb-height thumb-h
-                              :sections secs
-                              :item imap})
-          (let [sel (get st :selected-idx)
-                n (length (get st :items @[]))]
-            (when (and (number? sel) (>= sel 0) (< sel n))
-              (ui/view/select! vid sel false)))))
+          (ui/view/set! vid vprops)
+          (when-let [sel (valid-list-index st (get st :selected-idx))]
+            (ui/view/select! vid sel false))))
       nil)))
 
 (defn list/activation/set
   "Register activation callback (item) invoked on Return or activation in BUF-ID."
   [buf-id callback]
+  (unless (or (nil? callback) (function? callback) (cfunction? callback))
+    (error "list/activation/set: callback must be a function or nil"))
   (when-let [st (ensure-list-state buf-id)]
     (put st :on-activate callback))
   nil)
@@ -774,6 +789,8 @@
 (defn list/on-select/set
   "Register selection-change callback (item) for list/grid buffer BUF-ID."
   [buf-id callback]
+  (unless (or (nil? callback) (function? callback) (cfunction? callback))
+    (error "list/on-select/set: callback must be a function or nil"))
   (when-let [st (ensure-list-state buf-id)]
     (put st :on-select callback))
   nil)
@@ -781,6 +798,8 @@
 (defn list/selection/move
   "Move grid/list selection cursor by (DX, DY) steps in BUF-ID."
   [buf-id dx dy]
+  (unless (and (number? dx) (number? dy))
+    (error "list/selection/move: dx and dy must be numbers"))
   (when-let [st (ensure-list-state buf-id)]
     (when-let [vid (active-list-view st)]
       (ui/view/move-2d! vid dx dy)))
@@ -797,6 +816,8 @@
 (defn list/selection/index
   "Move selection to 0-based INDEX in list/grid buffer BUF-ID."
   [buf-id index]
+  (unless (number? index)
+    (error "list/selection/index: index must be a number"))
   (when-let [st (ensure-list-state buf-id)]
     (let [n (length (get st :items @[]))]
       (when (> n 0)
@@ -818,22 +839,16 @@
                                 pid (frame/focus/pane fid)]
                        (try (pane/buffer/get pid) ([_ _] nil))))]
     (when-let [st (ensure-list-state target-bid)]
-      (if-let [vid (active-list-view st)]
-        (let [sel (ui/view/selection vid)
-              n (length (get st :items @[]))
-              tracked (get st :selected-idx)]
-          (cond
-            (and sel (number? (get sel :index))) (get sel :index)
-            (and (number? tracked) (>= tracked 0) (< tracked n)) tracked
-            nil))
-        (let [n (length (get st :items @[]))
-              tracked (get st :selected-idx)]
-          (when (and (number? tracked) (>= tracked 0) (< tracked n))
-            tracked))))))
+      (let [vid (active-list-view st)
+            sel (when vid (ui/view/selection vid))]
+        (or (when sel (valid-list-index st (get sel :index)))
+            (valid-list-index st (get st :selected-idx)))))))
 
 (defn list/navigation/page
   "Scroll list/grid buffer BUF-ID by PAGES viewport heights (fractional ok)."
   [buf-id pages]
+  (unless (number? pages)
+    (error "list/navigation/page: pages must be a number"))
   (when-let [st (ensure-list-state buf-id)]
     (when-let [vid (active-list-view st)]
       (ui/view/scroll-page! vid pages)))
@@ -842,6 +857,8 @@
 (defn list/navigation/section
   "Jump forward or backward by DELTA section headers in sectioned list/grid buffer BUF-ID."
   [buf-id delta]
+  (unless (number? delta)
+    (error "list/navigation/section: delta must be a number"))
   (when-let [st (ensure-list-state buf-id)]
     (when-let [vid (active-list-view st)]
       (ui/view/jump-section! vid delta)))
