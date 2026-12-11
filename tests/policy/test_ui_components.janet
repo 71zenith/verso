@@ -211,6 +211,7 @@
 
   (defer (do
            (ui/pane/unmount-component fid 9001 container)
+           (ui/pane/unmount-component fid 9002 container)
            (when (ui/node/alive? container)
              (ui/node/destroy! container))
            (ui/component/unregister :u3c-slot-widget :user)

@@ -1,4 +1,4 @@
-# runtime/ui/floats.janet — Built-in :toast and :audio-bar Float Widgets
+# runtime/ui/floats.janet — Built-in :toast and :audio-bar Floats
 
 (import ui/nodes :prefix "")
 (import ui/components :prefix "")
@@ -102,7 +102,7 @@
                                               :pointer-events :none})]
                   (ui/node/append! builtin-root n)
                   n))
-          ms (if (and (number? timeout-ms) (> timeout-ms 0))
+          ms (if (and (util/finite-num? timeout-ms) (> timeout-ms 0))
                (max 20 (min 600000 (math/round timeout-ms)))
                3000)
           entry @{:id item-id :level lvl :msg msg-str :node lbl :timer nil}]

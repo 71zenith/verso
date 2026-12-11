@@ -185,8 +185,11 @@
           (doc/navigation/goto bid page 0.0)
           (pane/focus/id pid))))))
 
+(defn- clamp-sidebar-width [px]
+  (max 180 (min 640 (math/round px))))
+
 (defn- sync-sidebar-nodes! [root refs props]
-  (let [w (max 180 (min 640 (math/round (or (get props :width) 260))))
+  (let [w (clamp-sidebar-width (or (get props :width) 260))
         mode (keyword (or (get props :mode) :none))
         items (if (indexed? (get props :items)) (get props :items) @[])
         active-idx (if (number? (get props :active-idx)) (math/floor (get props :active-idx)) -1)
@@ -205,22 +208,16 @@
         (put refs :items @[])
         (put refs :active-idx -1)
         (ui/node/set! root @{:visible false}))
-      (let [same-items? (and (= mode (get refs :mode)) (deep= items (get refs :items)))]
-        (if same-items?
-          (when (not= active-idx (get refs :active-idx))
-            (if (and (>= active-idx 0) (< active-idx (length items)))
-              (ui/view/select! view active-idx false)
-              (ui/view/select! view -1 false))
-            (put refs :active-idx active-idx))
-          (do
-            (ui/node/set! hdr @{:text (if (= mode :search) "SEARCH RESULTS" "CONTENTS")})
-            (ui/source/set! src @{:items items})
-            (if (and (>= active-idx 0) (< active-idx (length items)))
-              (ui/view/select! view active-idx false)
-              (ui/view/select! view -1 false))
-            (put refs :mode mode)
-            (put refs :items items)
-            (put refs :active-idx active-idx)))
+      (let [same-items? (and (= mode (get refs :mode)) (deep= items (get refs :items)))
+            sel-idx (if (and (>= active-idx 0) (< active-idx (length items))) active-idx -1)]
+        (when (not same-items?)
+          (ui/node/set! hdr @{:text (if (= mode :search) "SEARCH RESULTS" "CONTENTS")})
+          (ui/source/set! src @{:items items})
+          (put refs :mode mode)
+          (put refs :items items))
+        (when (or (not same-items?) (not= active-idx (get refs :active-idx)))
+          (ui/view/select! view sel-idx false)
+          (put refs :active-idx active-idx))
         (ui/node/set! root @{:visible true})))))
 
 (ui/component/register :sidebar
@@ -228,13 +225,13 @@
     :frame-slot :sidebar
     :state-key :sidebar
     :state-init (fn [_fid]
-                  (let [w (max 180 (min 640 (math/round (or (try (get-opt :ui/chrome/sidebar-width) ([_ _] nil)) 260))))]
+                  (let [w (clamp-sidebar-width (or (try (get-opt :ui/chrome/sidebar-width) ([_ _] nil)) 260))]
                     @{:mode :none :items @[] :active-idx -1 :width w}))
     :props @{:mode :none :items @[] :active-idx -1 :width 260}
     :build
     (fn [props ctx]
       (let [fid (ctx :frame)
-            w (max 180 (min 640 (math/round (or (get props :width) 260))))
+            w (clamp-sidebar-width (or (get props :width) 260))
             root (ui/node/new :box @{:frame fid
                                      :orientation :vertical
                                      :vexpand true
@@ -298,7 +295,7 @@
   "Set sidebar width PX on FRAME-ID."
   [fid px]
   (when (and (util/frame-alive? fid) (util/finite-num? px))
-    (ui/layout/set-state! fid :sidebar @{:width (max 180 (min 640 (math/round px)))}))
+    (ui/layout/set-state! fid :sidebar @{:width (clamp-sidebar-width px)}))
   nil)
 
 (defn ui/sidebar/nodes

@@ -98,8 +98,9 @@
   []
   (if-let [f (get overlay/impl :input/focus)] (f) false))
 
-# Forwarders populated when `ui/components`, `ui/panes`, and `workspace/repl`
-# load after `core/*`, so early and frozen modules resolve cleanly from root-env.
+# Forwarders populated when `ui/components`, `ui/chrome`, `ui/floats`,
+# `ui/panes`, and `workspace/repl` load, so early and frozen modules resolve
+# cleanly from root-env.
 (def runtime/seam-impl @{})
 (setdyn :runtime/seam-impl-table runtime/seam-impl)
 

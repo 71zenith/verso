@@ -4,7 +4,6 @@
 (import core/hooks :prefix "")
 (import core/scope :prefix "")
 (import core/errors :prefix "")
-(import core/util :prefix "")
 (import ui/log :prefix "")
 
 (def- component-tiers @{:user @{} :plugin @{} :builtin @{}})
@@ -14,7 +13,6 @@
 (def ui/layout-regions [:top :bottom :left :right :center :float])
 (def- frame-layouts @{})
 (def- frame-state @{})
-(def- state-inits @{})
 (def- pane-mounted-components @{})
 (def- dirty-frames @{})
 (var- batch-depth 0)
@@ -156,10 +154,6 @@
         bucket (get component-tiers t)]
     (unless bucket
       (error (string "ui/component/register: unknown tier :" t)))
-    (when-let [skey (get spec :state-key)
-               init-fn (get spec :state-init)]
-      (when (function? init-fn)
-        (put state-inits (keyword skey) init-fn)))
     (+= component-gen 1)
     (put bucket kw @{:spec (table/clone spec) :gen component-gen :name kw})
     (mark-component-dirty! kw)
@@ -191,6 +185,18 @@
 
 # ---------- Keyed reconciler, reactive per-frame state & batching ----------
 
+(defn- resolve-state-init [state-key]
+  (let [target (keyword state-key)]
+    (prompt :found
+      (each t tier-precedence
+        (when-let [bucket (get component-tiers t)]
+          (eachp [cname entry] bucket
+            (when (= (resolve-spec-attr cname :state-key) target)
+              (when-let [ifn (get-in entry [:spec :state-init])]
+                (when (function? ifn)
+                  (return :found ifn)))))))
+      nil)))
+
 (defn ui/layout/get-state
   "Return the per-frame reactive state table for KEY on frame FID, initializing lazily via INIT-FN or registered `:state-init`."
   [fid key &opt init-fn]
@@ -200,8 +206,11 @@
                    (put frame-state fid m)
                    m))]
     (or (get fmap k)
-        (let [ifn (or (when (function? init-fn) init-fn) (get state-inits k))
-              raw (when (function? ifn) (ifn fid))
+        (let [ifn (or (when (function? init-fn) init-fn) (resolve-state-init k))
+              res (when (function? ifn)
+                    (errors/guard {:phase :ui-component-state-init :state-key k :frame fid}
+                      ifn fid))
+              raw (when (and res (res :ok)) (res :value))
               init (if (or (table? raw) (struct? raw)) (table/clone raw) @{})]
           (put fmap k init)
           init))))
@@ -300,7 +309,11 @@
           c-entry (when cname (resolve-component-entry cname))
           kfn (when c-entry (get-in c-entry [:spec :key]))]
       (if (function? kfn)
-        (kfn (or (get entry :props) @{}))
+        (let [res (errors/guard {:phase :ui-component-key :component cname :region region}
+                    kfn (or (get entry :props) @{}))]
+          (if (and (res :ok) (not (nil? (res :value))))
+            (res :value)
+            [:pos region idx]))
         (do
           (safe-log-warn
             (string "ui/layout: missing :key in region :" region " at index " idx
@@ -373,6 +386,19 @@
           :resolved-place resolved-place
           :entry e}))))
 
+(defn- record-reused! [used k prev e resolved-place new-mounted desired-nodes]
+  (put used k true)
+  (put prev :entry e)
+  (put prev :place (get e :place))
+  (put prev :resolved-place resolved-place)
+  (array/push new-mounted prev)
+  (array/push desired-nodes (prev :node)))
+
+(defn- push-newly-built! [fid region i e k new-mounted desired-nodes]
+  (let [built (build-mounted fid region i e k)]
+    (array/push new-mounted built)
+    (array/push desired-nodes (built :node))))
+
 (defn- reconcile-region! [fid state region]
   (let [entries (or (get-in state [:spec region]) @[])
         old-mounted (or (get-in state [:mounted region]) @[])
@@ -385,7 +411,8 @@
       (let [e (entries i)]
         (when (or (table? e) (struct? e))
           (let [k (entry-key e region i)
-                prev (get by-key k)]
+                prev (get by-key k)
+                resolved-place (when (= region :float) (resolve-float-placement fid (get e :place)))]
             (if-let [comp-raw (get e :component)]
               (let [cname (keyword comp-raw)
                     c-entry (resolve-component-entry cname)
@@ -397,18 +424,10 @@
                                 (number? (get prev :node))
                                 (ui/node/alive? (get prev :node)))]
                 (if reuse?
-                  (let [nid (prev :node)
-                        resolved-place (when (= region :float) (resolve-float-placement fid (get e :place)))]
-                    (put used k true)
-                    (put prev :entry e)
-                    (put prev :place (get e :place))
-                    (put prev :resolved-place resolved-place)
-                    (update-mounted-entry! fid region i prev)
-                    (array/push new-mounted prev)
-                    (array/push desired-nodes nid))
-                  (let [built (build-mounted fid region i e k)]
-                    (array/push new-mounted built)
-                    (array/push desired-nodes (built :node)))))
+                  (do
+                    (record-reused! used k prev e resolved-place new-mounted desired-nodes)
+                    (update-mounted-entry! fid region i prev))
+                  (push-newly-built! fid region i e k new-mounted desired-nodes)))
               (let [kind (keyword (or (get e :kind) :label))
                     reuse? (and prev
                                 (not (get used k))
@@ -418,22 +437,14 @@
                                 (ui/node/alive? (get prev :node)))]
                 (if reuse?
                   (let [new-p (table/clone (or (get e :props) @{}))
-                        old-p (or (get prev :props) @{})
-                        nid (prev :node)
-                        resolved-place (when (= region :float) (resolve-float-placement fid (get e :place)))]
-                    (put used k true)
-                    (update-primitive-props! nid new-p old-p)
+                        old-p (or (get prev :props) @{})]
+                    (update-primitive-props! (prev :node) new-p old-p)
                     (put prev :props new-p)
-                    (put prev :entry e)
-                    (put prev :place (get e :place))
-                    (put prev :resolved-place resolved-place)
-                    (array/push new-mounted prev)
-                    (array/push desired-nodes nid))
-                  (let [built (build-mounted fid region i e k)]
-                    (array/push new-mounted built)
-                    (array/push desired-nodes (built :node))))))))))
+                    (record-reused! used k prev e resolved-place new-mounted desired-nodes))
+                  (push-newly-built! fid region i e k new-mounted desired-nodes))))))))
     (if (= region :float)
       (do
+        (put-in state [:mounted region] new-mounted)
         (each m old-mounted
           (unless (get used (m :key))
             (destroy-mounted! m)))
@@ -455,16 +466,15 @@
                     (not= prev-place resolved)
                     (do
                       (ui/node/place nid resolved)
-                      (put m :applied-place resolved))))))))
-        (put-in state [:mounted region] new-mounted))
+                      (put m :applied-place resolved)))))))))
       (do
         (let [cur-nodes (or (ui/region/get fid region) @[])]
           (unless (= cur-nodes desired-nodes)
             (ui/region/set fid region desired-nodes)))
+        (put-in state [:mounted region] new-mounted)
         (each m old-mounted
           (unless (get used (m :key))
-            (destroy-mounted! m)))
-        (put-in state [:mounted region] new-mounted)))))
+            (destroy-mounted! m)))))))
 
 (defn- schedule-deferred-flush! []
   (unless flush-scheduled?
@@ -715,8 +725,10 @@
   (when-let [m (get pane-mounted-components pid)]
     (let [root (get m :root)
           nfn (get m :nodes-fn)
-          extra (when (and (number? root) (ui/node/alive? root) (function? nfn))
-                  (nfn root))]
+          res (when (and (number? root) (ui/node/alive? root) (function? nfn))
+                (errors/guard {:phase :ui-pane-nodes :component (get m :component) :frame (get m :frame)}
+                  nfn root))
+          extra (when (and res (res :ok)) (res :value))]
       (when (and (number? root) (ui/node/alive? root))
         (merge @{:container (get m :container)
                  :root root
