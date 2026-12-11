@@ -40,7 +40,7 @@ struct CompletionItem {
     std::string doc;
 };
 
-/// Top-level GTK application window owning the header bar, modeline, sidebars,
+/// Top-level GTK application window owning the header bar, node regions,
 /// floating overlay container, workspace node tree, and active buffer views.
 class Frame {
 public:
@@ -171,6 +171,7 @@ private:
                                                GdkRectangle *alloc, gpointer user_data);
     bool compute_float_placement(UiNode &node, int ow, int oh, GdkRectangle *alloc, int depth);
     void refresh_node_placement_rect(UiNode &node);
+    bool is_named_node_visible(const char *name) const;
     NodeId node_from_focus_widget(GtkWidget *fw) const;
     void focus_into_modal(UiNode &node);
     void pop_modal_if_present(NodeId id);

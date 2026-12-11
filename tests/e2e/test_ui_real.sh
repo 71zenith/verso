@@ -341,7 +341,7 @@ key l
 p_l=$(ev '(get (repl/cursor/state) :pos)')
 [[ "$p_l" -gt "$p_h" ]] || fail "l did not move right ($p_h -> $p_l)"
 # Seed two history entries, then navigate them with real j/k keys.
-# Empty entry: repl/history/move-impl saves a non-empty in-flight draft on the first k, which would otherwise consume the first history step.
+# Empty entry: repl/history/move saves a non-empty in-flight draft on the first k, which would otherwise consume the first history step.
 ev '(do (history/push :repl "(+ 10 20)") (history/push :repl "(+ 30 40)") (history/set-cursor :repl (length (history/list :repl))) (repl/entry/text-set "") true)' >/dev/null
 # Make sure normal-mode keymap (not insert) owns j/k.
 for _ in 1 2 3; do

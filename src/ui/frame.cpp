@@ -780,8 +780,8 @@ void Frame::set_topbar_visible(bool visible) {
   if (header_wrap_) { gtk_widget_set_visible(header_wrap_, visible ? TRUE : FALSE); }
 }
 
-bool Frame::is_modeline_visible() const {
-  if (NodeId nid = named_node("modeline"); nid != 0) {
+bool Frame::is_named_node_visible(const char *name) const {
+  if (NodeId nid = named_node(name); nid != 0) {
     if (const UiNode *n = UiNodeRegistry::instance().get(nid);
         n && n->alive && n->widget) {
       return gtk_widget_get_visible(n->widget) != 0;
@@ -790,15 +790,9 @@ bool Frame::is_modeline_visible() const {
   return false;
 }
 
-bool Frame::is_sidebar_open() const {
-  if (NodeId nid = named_node("sidebar"); nid != 0) {
-    if (const UiNode *n = UiNodeRegistry::instance().get(nid);
-        n && n->alive && n->widget) {
-      return gtk_widget_get_visible(n->widget) != 0;
-    }
-  }
-  return false;
-}
+bool Frame::is_modeline_visible() const { return is_named_node_visible("modeline"); }
+
+bool Frame::is_sidebar_open() const { return is_named_node_visible("sidebar"); }
 
 std::shared_ptr<BufferModel> Frame::focused_repl_buffer() {
   if (BufferView *bv = BufferViewRegistry::instance().find_for_pane(focused_pane_)) {
@@ -836,15 +830,7 @@ GtkWidget *Frame::active_repl_scroll_widget() const {
   return nullptr;
 }
 
-bool Frame::is_audio_bar_visible() const {
-  if (NodeId nid = named_node("audio-bar"); nid != 0) {
-    if (const UiNode *n = UiNodeRegistry::instance().get(nid);
-        n && n->alive && n->widget) {
-      return gtk_widget_get_visible(n->widget) != 0;
-    }
-  }
-  return false;
-}
+bool Frame::is_audio_bar_visible() const { return is_named_node_visible("audio-bar"); }
 
 int Frame::audio_bar_height() const {
   if (NodeId nid = named_node("audio-bar"); nid != 0) {
