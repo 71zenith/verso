@@ -10,6 +10,312 @@
 (import workspace/repl :prefix "")
 (import workspace/library :prefix "")
 (import core/util :prefix "")
+(import ui/nodes :prefix "")
+(import ui/sources :prefix "")
+(import ui/views :prefix "")
+(import ui/components :prefix "")
+
+(def- modeline-child-refs @{})
+(def- sidebar-child-refs @{})
+
+(defn- initial-modeline-visible? [fid]
+  (let [pid (try (frame/focus/pane fid) ([_ _] nil))
+        bid (when (number? pid) (try (pane/buffer/get pid) ([_ _] nil)))
+        bt (when (number? bid) (try (buf/state/type bid) ([_ _] nil)))]
+    (= bt :document)))
+
+(defn- sync-modeline-nodes! [box left-lbl center-lbl right-lbl props]
+  (let [markup? (true? (get props :markup true))
+        vis? (not (false? (get props :visible true)))
+        l (string (or (get props :left) ""))
+        c (string (or (get props :center) ""))
+        r (string (or (get props :right) ""))]
+    (ui/node/set! box @{:visible vis?})
+    (ui/node/set! left-lbl @{:text l :markup markup?})
+    (ui/node/set! center-lbl @{:text c :markup markup?})
+    (ui/node/set! right-lbl @{:text r :markup markup?})))
+
+(defn- build-bar-nodes [fid props]
+  (let [root (ui/node/new :box @{:frame fid :orientation :horizontal :hexpand true :css-class "lr-modeline"})
+        left-lbl (ui/node/new :label @{:frame fid :text "" :xalign 0.0 :ellipsize :end :css-class "lr-modeline-label"})
+        sp1 (ui/node/new :spacer @{:frame fid :hexpand true})
+        center-lbl (ui/node/new :label @{:frame fid :text "" :xalign 0.5 :ellipsize :end :css-class "lr-modeline-label"})
+        sp2 (ui/node/new :spacer @{:frame fid :hexpand true})
+        right-lbl (ui/node/new :label @{:frame fid :text "NORMAL" :xalign 1.0 :ellipsize :end :css-class "lr-modeline-right"})]
+    (ui/node/append! root left-lbl)
+    (ui/node/append! root sp1)
+    (ui/node/append! root center-lbl)
+    (ui/node/append! root sp2)
+    (ui/node/append! root right-lbl)
+    (sync-modeline-nodes! root left-lbl center-lbl right-lbl props)
+    (put modeline-child-refs root @{:left left-lbl :center center-lbl :right right-lbl})
+    (native/ui/frame/set-node! fid :modeline-left left-lbl)
+    (native/ui/frame/set-node! fid :modeline-center center-lbl)
+    (native/ui/frame/set-node! fid :modeline-right right-lbl)
+    @{:root root :left left-lbl :center center-lbl :right right-lbl}))
+
+(ui/component/register :modeline
+  @{:doc "Bottom status modeline bar with clickable right segment and context menu."
+    :frame-slot :modeline
+    :state-key :modeline
+    :state-init (fn [fid]
+                  @{:left "" :center "" :right "NORMAL" :markup true
+                    :visible (initial-modeline-visible? fid)})
+    :props @{:left "" :center "" :right "NORMAL" :markup true :visible true}
+    :build
+    (fn [props ctx]
+      (let [fid (ctx :frame)
+            built (build-bar-nodes fid props)
+            root (built :root)
+            right-lbl (built :right)]
+        (ui/node/on right-lbl :click
+          (fn [_ev]
+            (ui/context-menu/close fid)
+            (ui/quick-panel/close fid)
+            (frame/window/focus fid)
+            (commands/invoke "command-prompt" @[] {:interactive true})))
+        (ui/node/on root :context-menu
+          (fn [ev]
+            (ui/modeline/open-context-menu fid (or (get ev :root-x) 40) (or (get ev :root-y) 40))))
+        root))
+    :update
+    (fn [node props _old _ctx]
+      (when-let [refs (get modeline-child-refs node)]
+        (sync-modeline-nodes! node (refs :left) (refs :center) (refs :right) props)))
+    :destroy
+    (fn [node _ctx]
+      (put modeline-child-refs node nil))}
+  :builtin)
+
+(defn- format-statusline-props [props]
+  (if-let [explicit (get props :text)]
+    @{:left (string explicit)
+      :center (or (get props :center) "")
+      :right (or (get props :right) "")
+      :markup (true? (get props :text-markup false))
+      :visible (not (false? (get props :visible true)))}
+    @{:left (string (or (get props :left) ""))
+      :center (string (or (get props :center) ""))
+      :right (string (or (get props :right) ""))
+      :markup (true? (get props :markup true))
+      :visible (not (false? (get props :visible true)))}))
+
+(ui/component/register :statusline
+  @{:doc "Lightweight single-line status bar variant sharing the `:modeline` reactive state and slot."
+    :frame-slot :modeline
+    :state-key :modeline
+    :props @{:left "" :center "" :right "" :markup true :visible true}
+    :build
+    (fn [props ctx]
+      ((build-bar-nodes (ctx :frame) (format-statusline-props props)) :root))
+    :update
+    (fn [node props _old _ctx]
+      (when-let [refs (get modeline-child-refs node)]
+        (sync-modeline-nodes! node (refs :left) (refs :center) (refs :right) (format-statusline-props props))))
+    :destroy
+    (fn [node _ctx]
+      (put modeline-child-refs node nil))}
+  :builtin)
+
+(defn ui/modeline/set
+  "Update left/center/right modeline label text or Pango markup on FRAME-ID."
+  [fid left center right &opt markup?]
+  (when (util/frame-alive? fid)
+    (ui/layout/set-state! fid :modeline
+      @{:left (or left "")
+        :center (or center "")
+        :right (or right "")
+        :markup (true? markup?)}))
+  nil)
+
+(defn ui/modeline/toggle
+  "Show, hide, or toggle modeline bar visibility on FRAME-ID."
+  [fid &opt show]
+  (if (util/frame-alive? fid)
+    (let [cur (ui/layout/get-state fid :modeline)
+          next (if (nil? show) (not (true? (get cur :visible true))) (true? show))]
+      (ui/layout/set-state! fid :modeline @{:visible next})
+      next)
+    false))
+
+(defn ui/sidebar/flatten-toc
+  "Flatten nested TOC/search ENTRIES (recursing into `:children`, max depth 128) into normalized sidebar rows with `:title`, `:page`, `:depth`, `:indent`, `:meta`, and `:hint`."
+  [entries]
+  (let [out @[]]
+    (defn walk [arr depth]
+      (when (> depth 128)
+        (error "TOC nesting too deep"))
+      (when (indexed? arr)
+        (each row arr
+          (when (or (table? row) (struct? row))
+            (let [raw-d (get row :depth)
+                  eff-d (if (and (= depth 0) (number? raw-d))
+                          (max 0 (math/floor raw-d))
+                          depth)
+                  title (cond
+                          (not (nil? (get row :title))) (string (get row :title))
+                          (not (nil? (get row :snippet))) (string (get row :snippet))
+                          (not (nil? (get row :label))) (string (get row :label))
+                          "")
+                  page (if (number? (get row :page)) (math/floor (get row :page)) 1)
+                  meta (if (string? (get row :meta)) (get row :meta) "")
+                  hint (if (empty? meta) (string page) meta)
+                  indent (* (min 16 eff-d) 16)
+                  ch (get row :children)]
+              (array/push out @{:id (length out)
+                                :title title
+                                :page page
+                                :depth eff-d
+                                :indent indent
+                                :meta meta
+                                :hint hint})
+              (when (indexed? ch)
+                (walk ch (+ eff-d 1))))))))
+    (walk entries 0)
+    out))
+
+(defn- activate-sidebar-entry! [fid item]
+  (when (and (number? fid) (or (table? item) (struct? item)))
+    (let [pid (frame/focus/pane fid)
+          bid (when pid (pane/buffer/get pid))]
+      (when (and bid (= (buf/state/type bid) :document))
+        (let [page (if (number? (get item :page)) (math/round (get item :page)) 1)]
+          (when (not= fid (frame/window/current))
+            (frame/window/focus fid))
+          (doc/navigation/goto bid page 0.0)
+          (pane/focus/id pid))))))
+
+(defn- sync-sidebar-nodes! [root refs props]
+  (let [w (max 180 (min 640 (math/round (or (get props :width) 260))))
+        mode (keyword (or (get props :mode) :none))
+        items (if (indexed? (get props :items)) (get props :items) @[])
+        active-idx (if (number? (get props :active-idx)) (math/floor (get props :active-idx)) -1)
+        view (get refs :view)
+        src (get refs :source)
+        hdr (get refs :header)]
+    (when (not= w (get refs :width))
+      (ui/node/set! root @{:width w})
+      (put refs :width w))
+    (if (= mode :none)
+      (do
+        (when (not= (get refs :mode) :none)
+          (ui/source/set! src @{:items @[]})
+          (ui/view/select! view -1 false))
+        (put refs :mode :none)
+        (put refs :items @[])
+        (put refs :active-idx -1)
+        (ui/node/set! root @{:visible false}))
+      (let [same-items? (and (= mode (get refs :mode)) (deep= items (get refs :items)))]
+        (if same-items?
+          (when (not= active-idx (get refs :active-idx))
+            (if (and (>= active-idx 0) (< active-idx (length items)))
+              (ui/view/select! view active-idx false)
+              (ui/view/select! view -1 false))
+            (put refs :active-idx active-idx))
+          (do
+            (ui/node/set! hdr @{:text (if (= mode :search) "SEARCH RESULTS" "CONTENTS")})
+            (ui/source/set! src @{:items items})
+            (if (and (>= active-idx 0) (< active-idx (length items)))
+              (ui/view/select! view active-idx false)
+              (ui/view/select! view -1 false))
+            (put refs :mode mode)
+            (put refs :items items)
+            (put refs :active-idx active-idx)))
+        (ui/node/set! root @{:visible true})))))
+
+(ui/component/register :sidebar
+  @{:doc "Left TOC and search-results sidebar backed by a static source and virtualized :list view."
+    :frame-slot :sidebar
+    :state-key :sidebar
+    :state-init (fn [_fid]
+                  (let [w (max 180 (min 640 (math/round (or (try (get-opt :ui/chrome/sidebar-width) ([_ _] nil)) 260))))]
+                    @{:mode :none :items @[] :active-idx -1 :width w}))
+    :props @{:mode :none :items @[] :active-idx -1 :width 260}
+    :build
+    (fn [props ctx]
+      (let [fid (ctx :frame)
+            w (max 180 (min 640 (math/round (or (get props :width) 260))))
+            root (ui/node/new :box @{:frame fid
+                                     :orientation :vertical
+                                     :vexpand true
+                                     :width w
+                                     :visible false
+                                     :css-class "lr-sidebar"})
+            hdr (ui/node/new :label @{:frame fid
+                                      :text "CONTENTS"
+                                      :xalign 0.0
+                                      :ellipsize :end
+                                      :css-class "lr-section-label"})
+            src (ui/source/new @{:kind :static :frame fid :owner fid :items @[]})
+            view (ui/view/new @{:present :list
+                                :frame fid
+                                :owner fid
+                                :source src
+                                :css-class "lr-sidebar-list"
+                                :single-click-activate true
+                                :propagate-natural-height false
+                                :vexpand true
+                                :hexpand true
+                                :activate (fn [ev] (activate-sidebar-entry! fid (get ev :item)))})
+            refs @{:frame fid
+                   :header hdr
+                   :source src
+                   :view view
+                   :mode :none
+                   :items @[]
+                   :active-idx -1
+                   :width w}]
+        (ui/node/append! root hdr)
+        (ui/node/append! root view)
+        (put sidebar-child-refs root refs)
+        (sync-sidebar-nodes! root refs props)
+        root))
+    :update
+    (fn [node props _old _ctx]
+      (when-let [refs (get sidebar-child-refs node)]
+        (sync-sidebar-nodes! node refs props)))
+    :destroy
+    (fn [node _ctx]
+      (when-let [refs (get sidebar-child-refs node)]
+        (put sidebar-child-refs node nil)
+        (when-let [view (get refs :view)]
+          (ui/view/destroy! view))
+        (when-let [src (get refs :source)]
+          (ui/source/destroy! src))))}
+  :builtin)
+
+(defn ui/sidebar/set
+  "Populate and show/hide the left :toc|:search|:none sidebar on FRAME-ID."
+  [fid mode &opt data active-idx]
+  (when (util/frame-alive? fid)
+    (let [m (keyword (or mode :none))
+          flat (if (= m :none) @[] (ui/sidebar/flatten-toc data))
+          aidx (if (number? active-idx) (math/floor active-idx) -1)]
+      (ui/layout/set-state! fid :sidebar @{:mode m :items flat :active-idx aidx})))
+  nil)
+
+(defn ui/sidebar/width-set
+  "Set sidebar width PX on FRAME-ID."
+  [fid px]
+  (when (and (util/frame-alive? fid) (util/finite-num? px))
+    (ui/layout/set-state! fid :sidebar @{:width (max 180 (min 640 (math/round px)))}))
+  nil)
+
+(defn ui/sidebar/nodes
+  "Return child node/source handles (`:root`, `:header`, `:view`, `:source`) for the mounted `:sidebar` on frame FID, or nil."
+  [fid]
+  (when-let [root (ui/frame/node fid :sidebar)
+             refs (get sidebar-child-refs root)]
+    @{:root root
+      :header (get refs :header)
+      :view (get refs :view)
+      :source (get refs :source)}))
+
+(when-let [t (dyn :runtime/seam-impl-table)]
+  (put t :ui/modeline/set ui/modeline/set)
+  (put t :ui/modeline/toggle ui/modeline/toggle)
+  (put t :ui/sidebar/set ui/sidebar/set)
+  (put t :ui/sidebar/width-set ui/sidebar/width-set))
 
 (def ui/sidebar-state @{})
 (def ui/zen-state @{})

@@ -222,6 +222,8 @@
 (import core/auto_mode :prefix "")
 (import workspace/clipboard :prefix "")
 (import workspace/selection :prefix "")
+(import ui/nodes :prefix "")
+(import ui/components :prefix "")
 (import workspace/repl :prefix "")
 (import workspace/storage :prefix "")
 (import workspace/session :prefix "")
@@ -233,20 +235,20 @@
 (import plugins/ocr :prefix "")
 (import plugins/magnifier :prefix "")
 (import plugins/calibre :prefix "")
-(import plugins/comix :prefix "")
-(import plugins/discord :prefix "")
-(import plugins/tts :prefix "")
 (import plugins/image_viewer :prefix "")
+(import ui/sources :prefix "")
+(import ui/views :prefix "")
 (import ui/welcome :prefix "")
 (import workspace/library :prefix "")
 (import workspace/buffer :prefix "")
 (import ui/chrome :prefix "")
-(import ui/nodes :prefix "")
-(import ui/sources :prefix "")
-(import ui/views :prefix "")
-(import ui/components :prefix "")
+(import ui/floats :prefix "")
+(import plugins/comix :prefix "")
+(import plugins/discord :prefix "")
+(import plugins/tts :prefix "")
 (import ui/overlay :prefix "")
 (import ui/panes :prefix "")
+(ui/layout/bootstrap!)
 (import ui/help :prefix "")
 (import workspace/vim :prefix "")
 
@@ -261,7 +263,7 @@
    :verso/analytics :verso/dialogue :verso/completion :verso/footnote
    :verso/yomitan :verso/ocr :verso/magnifier :verso/calibre :verso/comix
    :verso/discord :verso/tts :verso/image-viewer :verso/welcome :verso/library
-   :verso/buffer :verso/ui :verso/ui-nodes :verso/ui-sources :verso/ui-views :verso/ui-components :verso/ui-panes :verso/help :verso/vim]
+   :verso/buffer :verso/ui :verso/ui-nodes :verso/ui-sources :verso/ui-views :verso/ui-components :verso/ui-floats :verso/ui-panes :verso/help :verso/vim]
   (feature/provide bkw :builtin))
 
 # Initialize the unified *Log* buffer and install policy error handlers.

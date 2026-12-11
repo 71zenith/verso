@@ -198,3 +198,95 @@
     (testing/assert-eq toggled-2 cur-ml-vis "second nil-arg toggle restores visibility")
     (testing/assert-eq ((frame/chrome/state fid) :modeline) cur-ml-vis "frame/chrome/state restored")
     (testing/assert-eq (ui/node/get (ui/frame/node fid :modeline) :visible) cur-ml-vis "live :modeline node restored")))
+
+(deftest ui-components/generic-state-slot-tier-inheritance-and-pane-hooks
+  (def fid (frame/window/current))
+  (testing/assert (number? fid) "expected active frame")
+
+  (var slot-builds 0)
+  (var slot-updates 0)
+  (var pane-rebound nil)
+  (var pane-destroyed false)
+  (def container (ui/node/new :box @{:frame fid :orientation :vertical}))
+
+  (defer (do
+           (ui/pane/unmount-component fid 9001 container)
+           (when (ui/node/alive? container)
+             (ui/node/destroy! container))
+           (ui/component/unregister :u3c-slot-widget :user)
+           (ui/component/unregister :u3c-slot-widget :plugin)
+           (ui/component/unregister :u3c-pane-widget :user)
+           (ui/layout/set fid @{:right @[]})
+           (test/events/drain))
+
+    # 1. Custom widget declares :frame-slot + :state-key + :state-init without touching reconciler internals
+    (ui/component/register :u3c-slot-widget
+      @{:frame-slot :u3c-custom-slot
+        :state-key :u3c-custom-state
+        :state-init (fn [_f] @{:text "init-state"})
+        :props @{:text "fallback"}
+        :build (fn [props ctx]
+                 (++ slot-builds)
+                 (ui/node/new :label @{:frame (ctx :frame) :text (props :text)}))
+        :update (fn [node props _old _ctx]
+                  (++ slot-updates)
+                  (ui/node/set! node @{:text (props :text)}))}
+      :plugin)
+
+    (ui/layout/set fid @{:right @[@{:component :u3c-slot-widget :key :u3c-1}]})
+    (def nid1 (ui/frame/node fid :u3c-custom-slot))
+    (testing/assert (and (number? nid1) (ui/node/alive? nid1)) ":frame-slot auto-bound on mount")
+    (testing/assert-eq (ui/node/get nid1 :text) "init-state" ":state-init populated initial props")
+    (testing/assert-eq slot-builds 1)
+
+    (ui/layout/set-state! fid :u3c-custom-state @{:text "patched-state"})
+    (testing/assert-eq slot-builds 1 "ui/layout/set-state! updated in place without rebuild")
+    (testing/assert-eq slot-updates 1)
+    (testing/assert-eq (ui/node/get nid1 :text) "patched-state")
+
+    # 2. User override inherits :frame-slot and :state-key from lower tier without re-declaring them
+    (ui/component/override :u3c-slot-widget
+      @{:build (fn [props ctx]
+                 (ui/node/new :label @{:frame (ctx :frame) :text (string "OV:" (props :text))}))
+        :update (fn [node props _old _ctx]
+                  (ui/node/set! node @{:text (string "OV:" (props :text))}))})
+    (def nid2 (ui/frame/node fid :u3c-custom-slot))
+    (testing/assert (and (number? nid2) (not= nid2 nid1) (ui/node/alive? nid2))
+                    "override inherited :frame-slot")
+    (testing/assert-eq (ui/node/get nid2 :text) "OV:patched-state" "override inherited :state-key")
+
+    (ui/layout/set-state! fid :u3c-custom-state @{:text "after-ov"})
+    (testing/assert-eq (ui/node/get nid2 :text) "OV:after-ov" "state update reaches override cleanly")
+
+    # Removing clears :frame-slot cleanly
+    (ui/layout/set fid @{:right @[]})
+    (testing/assert-eq (ui/frame/node fid :u3c-custom-slot) nil ":frame-slot cleared on unmount")
+
+    # 3. Generic pane component hooks (:nodes, :on-pane-rebind, :destroy)
+    (def child-ref @{})
+    (ui/component/register :u3c-pane-widget
+      @{:build (fn [_p ctx]
+                 (let [r (ui/node/new :box @{:frame (ctx :frame)})
+                       lbl (ui/node/new :label @{:frame (ctx :frame) :text "pane-child"})]
+                   (ui/node/append! r lbl)
+                   (put child-ref r lbl)
+                   r))
+        :nodes (fn [root] @{:custom-label (get child-ref root)})
+        :on-pane-rebind (fn [_root new-pid] (set pane-rebound new-pid))
+        :destroy (fn [root _ctx]
+                   (put child-ref root nil)
+                   (set pane-destroyed true))}
+      :user)
+
+    (def p-root (ui/pane/mount-component fid 9001 nil :u3c-pane-widget container))
+    (testing/assert (and (number? p-root) (ui/node/alive? p-root)) "custom pane widget mounted")
+    (def p-nodes (ui/pane/nodes 9001))
+    (testing/assert-eq (get p-nodes :root) p-root)
+    (testing/assert (number? (get p-nodes :custom-label)) ":nodes hook merged custom handle")
+
+    (testing/assert (ui/pane/rebind-component-pane container 9001 9002) "rebind succeeded")
+    (testing/assert-eq pane-rebound 9002 ":on-pane-rebind invoked with new pane id")
+
+    (testing/assert (ui/pane/unmount-component fid 9002 container) "unmount succeeded")
+    (testing/assert pane-destroyed ":destroy hook invoked on pane unmount")
+    (testing/assert (not (ui/node/alive? p-root)) "unmounted pane widget destroyed")))

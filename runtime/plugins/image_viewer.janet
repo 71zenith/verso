@@ -8,7 +8,6 @@
 (import core/config :prefix "")
 (import core/modes :prefix "")
 (import core/util :prefix "")
-(import ui/chrome :prefix "")
 (import workspace/open :prefix "")
 (import ui/links :prefix "")
 (import workspace/selection :prefix "")
@@ -57,7 +56,7 @@
 (defn- image-viewer/layout-kind [layout] (case layout :list :list :grid))
 (defn- image-viewer/current-bid [] (when-let [fid (frame/window/current) pid (frame/focus/pane fid)]
     (pane/buffer/get pid)))
-(defn- image-viewer/refresh-modeline [] (when-let [fid (frame/window/current)] (ui/refresh-chrome fid)))
+(defn- image-viewer/refresh-modeline [] (hook/run :on-header-refresh))
 (defn- image-viewer/seg [segs text color] (if (true? (get segs :markup true))
     (string "<span foreground=\"" (util/pango-escape color) "\">" (util/pango-escape text) "</span>") text))
 (defn- image-viewer/dot-sep [segs] (if (true? (get segs :markup true)) (string "<span foreground=\""

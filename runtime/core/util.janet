@@ -25,6 +25,12 @@
 (defn util/buf-alive? "Return BID when it still names a live buffer, otherwise nil." [bid]
   (and bid (find |(= $ bid) (buf/lifecycle/list))))
 
+(defn util/finite-num? "Return true when X is a finite number (neither NaN nor +/-infinity)." [x]
+  (and (number? x) (= x x) (not= x math/inf) (not= x math/-inf)))
+
+(defn util/frame-alive? "Return true when FID identifies an open window frame." [fid]
+  (and (number? fid) (not (nil? (frame/chrome/state fid)))))
+
 (def util/default-quote-pairs
   @[["\"" "\""] ["\u201c" "\u201d"] ["\u300c" "\u300d"] ["\u300e" "\u300f"] ["\u00ab" "\u00bb"] ["\u2039" "\u203a"]])
 

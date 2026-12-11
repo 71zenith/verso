@@ -8,6 +8,9 @@
 (import ui/log :prefix "")
 (import core/util :prefix "")
 (import core/history :prefix "")
+(import core/input :prefix "")
+(import ui/nodes :prefix "")
+(import ui/components :prefix "")
 (import workspace/selection :prefix "")
 (import workspace/clipboard :prefix "")
 
@@ -875,3 +878,139 @@
                                   (string "=> " (get r :formatted "nil")))]
                         (ui/notification/send :info msg {:timeout-ms 2500}))
                       (ui/notification/send :error (string "Eval error: " (get r :err "error")) {:timeout-ms 3200}))))}))
+
+# ---------- :repl pane widget ----------
+
+(def- repl-instances @{})
+
+(defn- normalize-repl-input-position [raw]
+  (let [pos (keyword (or raw :bottom))]
+    (if (find |(= $ pos) [:bottom :top :left :right :inline])
+      pos
+      :bottom)))
+
+(defn- build-repl-component [props ctx]
+  (let [fid (or (get ctx :frame) (get props :frame) (frame/window/current))
+        pid (or (get ctx :pane) (get props :pane))
+        bid (or (get ctx :buf) (get props :buf))
+        input-pos (normalize-repl-input-position (get props :input-position))
+        prompt-str (string (or (get props :prompt) ">"))
+        wrap-val (if (nil? (get props :wrap)) true (get props :wrap))
+        on-submit (get props :on-submit)
+        on-change (get props :on-change)
+        horiz? (or (= input-pos :left) (= input-pos :right))
+        inline? (= input-pos :inline)
+        input-first? (or (= input-pos :top) (= input-pos :left))
+        root (ui/node/new :box @{:frame fid
+                                 :orientation (if horiz? :horizontal :vertical)
+                                 :spacing 0
+                                 :hexpand true
+                                 :vexpand true
+                                 :css-class "lr-repl-pane"})
+        scroll (ui/node/new :scroll @{:frame fid
+                                      :hpolicy :never
+                                      :vpolicy :automatic
+                                      :propagate-natural-width false
+                                      :propagate-natural-height false
+                                      :hexpand true
+                                      :vexpand true})
+        tv-props @{:frame fid
+                   :editable false
+                   :cursor-visible false
+                   :focusable true
+                   :wrap wrap-val
+                   :hexpand true
+                   :vexpand true
+                   :css-class "lr-repl-history"}
+        _ (when (number? bid) (put tv-props :buffer bid))
+        text-view (ui/node/new :text tv-props)
+        entry-props @{:frame fid
+                      :hexpand true
+                      :route-keys :modes
+                      :css-class "lr-repl-entry"}
+        _ (when (number? bid) (put entry-props :editor-buffer bid))
+        _ (when inline? (put entry-props :placeholder prompt-str))
+        entry (ui/node/new :entry entry-props)
+        st @{:root root
+             :scroll scroll
+             :text text-view
+             :entry entry
+             :prompt-bar nil
+             :prompt-lbl nil
+             :input-position input-pos
+             :prompt prompt-str
+             :wrap wrap-val
+             :buf bid
+             :pane pid
+             :frame fid}]
+    (ui/node/append! scroll text-view)
+    (ui/node/on text-view :press
+      (fn [_ev]
+        (when-let [cur-pid (get st :pane)]
+          (when (> cur-pid 0)
+            (pane/focus/id cur-pid)))))
+    (ui/node/on entry :focus-in
+      (fn [_ev]
+        (when-let [cur-pid (get st :pane)]
+          (when (and (number? fid) (> cur-pid 0))
+            (native/ui/pane/focus-from-entry fid cur-pid)))
+        (input/mode :passthrough)))
+    (ui/node/on entry :change
+      (fn [ev]
+        (when (function? on-change)
+          (on-change ev))
+        (when (number? fid)
+          (completion/show fid))))
+    (ui/node/on entry :activate
+      (fn [ev]
+        (if (function? on-submit)
+          (on-submit ev)
+          (when (and (number? fid) (number? bid))
+            (repl/submit fid bid)))))
+    (var prompt-bar nil)
+    (var prompt-lbl nil)
+    (when (not inline?)
+      (set prompt-bar
+           (ui/node/new :box @{:frame fid
+                               :orientation :horizontal
+                               :spacing 6
+                               :hexpand (not horiz?)
+                               :valign (if horiz? :start :fill)
+                               :css-class "lr-repl-prompt-bar"}))
+      (set prompt-lbl
+           (ui/node/new :label @{:frame fid
+                                 :text prompt-str
+                                 :css-class "lr-repl-prompt-label"}))
+      (ui/node/append! prompt-bar prompt-lbl)
+      (ui/node/append! prompt-bar entry)
+      (put st :prompt-bar prompt-bar)
+      (put st :prompt-lbl prompt-lbl))
+    (if inline?
+      (do
+        (ui/node/append! root scroll)
+        (ui/node/append! root entry))
+      (if input-first?
+        (do
+          (ui/node/append! root prompt-bar)
+          (ui/node/append! root scroll))
+        (do
+          (ui/node/append! root scroll)
+          (ui/node/append! root prompt-bar))))
+    (put repl-instances root st)
+    root))
+
+(ui/component/register :repl
+  @{:doc "Built-in interactive REPL pane component (`:input-position`, `:prompt`, `:wrap`)."
+    :props @{:input-position :bottom :prompt ">" :wrap true}
+    :build build-repl-component
+    :destroy
+    (fn [node _ctx]
+      (put repl-instances node nil))
+    :on-pane-rebind
+    (fn [node new-pid]
+      (when-let [st (get repl-instances node)]
+        (put st :pane new-pid)))
+    :nodes
+    (fn [node]
+      (or (get repl-instances node) @{}))}
+  :builtin)
