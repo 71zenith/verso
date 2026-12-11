@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
-#include <cstdio>
 #include <filesystem>
 #include <stdexcept>
 #include <unordered_set>
@@ -515,18 +514,6 @@ bool Frame::compute_float_placement(UiNode &node, int ow, int oh, GdkRectangle *
           }
         }
       }
-    } else if (GtkWidget *aw_w = p.anchor_widget.lock()) {
-      if (root_overlay_) {
-        graphene_rect_t wb{};
-        if (gtk_widget_compute_bounds(aw_w, root_overlay_, &wb)) {
-          ax = static_cast<int>(std::lround(wb.origin.x));
-          ay = static_cast<int>(std::lround(wb.origin.y));
-          aw = static_cast<int>(std::lround(wb.size.width));
-          ah = static_cast<int>(std::lround(wb.size.height));
-          resolved = true;
-        }
-      }
-      g_object_unref(aw_w);
     }
 
     if (resolved) {

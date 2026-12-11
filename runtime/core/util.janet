@@ -122,14 +122,18 @@
       (= b 0x2a) (= b 0x3f) (= b 0x21) (= b 0x2b)
       (= b 0x3c) (= b 0x3e) (= b 0x3d)))
 
+(defn- utf8-byte->char [s byte-idx]
+  (def lim (min byte-idx (length s)))
+  (var chars 0)
+  (for i 0 lim
+    (when (not= (band (s i) 0xc0) 0x80)
+      (++ chars)))
+  chars)
+
 (defn util/utf8-char-len
   "Count Unicode scalar characters in UTF-8 string S."
   [s]
-  (var cnt 0)
-  (for i 0 (length s)
-    (when (not= (band (s i) 0xc0) 0x80)
-      (++ cnt)))
-  cnt)
+  (utf8-byte->char s (length s)))
 
 (defn- utf8-char->byte [s char-idx]
   (def len (length s))
@@ -144,14 +148,6 @@
           (+= i 1))
         (++ chars))
       i)))
-
-(defn- utf8-byte->char [s byte-idx]
-  (def lim (min byte-idx (length s)))
-  (var chars 0)
-  (for i 0 lim
-    (when (not= (band (s i) 0xc0) 0x80)
-      (++ chars)))
-  chars)
 
 (defn util/sym-token-at
   "Extract the Janet symbol token immediately preceding UTF-8 character index CHAR-POS in S."

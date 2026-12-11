@@ -2,7 +2,6 @@
 
 #include <gtk/gtk.h>
 
-#include <cctype>
 #include <string>
 
 namespace lr {
@@ -47,14 +46,6 @@ inline guint special_keyval_for_name(const std::string &name) {
       return e.keyval;
   }
   return 0;
-}
-
-// Completion tokens are ASCII; shared by the REPL entry (frame.cpp) and Janet eval overlay.
-inline bool is_eval_sym_char(char c) {
-  unsigned char u = static_cast<unsigned char>(c);
-  return std::isalnum(u) || c == ':' || c == '-' || c == '_' || c == '/' ||
-         c == '*' || c == '?' || c == '!' || c == '+' || c == '<' || c == '>' ||
-         c == '=';
 }
 
 } // namespace lr

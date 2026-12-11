@@ -199,7 +199,6 @@ enum class UiAlign {
 struct UiPlacement {
     UiAnchorKind anchor = UiAnchorKind::Top;
     NodeId anchor_node = 0;
-    WeakWidgetRef anchor_widget;
     bool has_edge = false;
     UiEdge edge = UiEdge::Top;
     UiAlign align = UiAlign::Center;

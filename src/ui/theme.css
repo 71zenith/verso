@@ -29,8 +29,8 @@ paned > separator { background-color: var(--base02); min-width: 1px; min-height:
 .lr-repl-entry { background-color: transparent; color: var(--base06); border: none; box-shadow: none; font-family: var(--font-mono); font-size: var(--fs-text); min-height: 24px; }
 .lr-completion-popup { background-color: var(--base01); border: 1px solid var(--base03); box-shadow: 0 8px 20px var(--shadow-popup); padding: var(--sp-4); }
 .lr-completion-popup scrolledwindow, .lr-completion-popup viewport, .lr-completion-list { background-color: var(--base01); color: var(--base05); }
-.lr-completion-list row, .lr-completion-row { background-color: var(--base01); color: var(--base06); padding: var(--sp-5) var(--sp-10); margin-bottom: var(--sp-1); }
-.lr-completion-list row:hover, .lr-completion-list row:selected, .lr-completion-row:hover, .lr-completion-row-selected { background-color: var(--base02); color: var(--base06); }
+.lr-completion-row { background-color: var(--base01); color: var(--base06); padding: var(--sp-5) var(--sp-10); margin-bottom: var(--sp-1); }
+.lr-completion-row:hover, .lr-completion-row-selected { background-color: var(--base02); color: var(--base06); }
 .lr-completion-sym { font-family: var(--font-mono); font-size: var(--fs-text); font-weight: 500; color: var(--base06); }
 .lr-completion-doc-popup { background-color: var(--base01); border: 1px solid var(--base03); box-shadow: 0 8px 20px var(--shadow-popup); padding: var(--sp-10) var(--sp-14); }
 .lr-completion-doc-popup scrolledwindow, .lr-completion-doc-popup viewport { background-color: transparent; }

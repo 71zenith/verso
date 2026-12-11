@@ -6,6 +6,7 @@
 #include "ui/editor.hpp"
 #include "ui/frame.hpp"
 #include "ui/virtual_view.hpp"
+#include "ui/widget_helpers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1243,9 +1244,8 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
             double y = 0.0;
             if (const auto *num = std::get_if<double>(&val)) y = std::max(0.0, *num);
             if (GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(sw)) {
-                double max_y = std::max(0.0, gtk_adjustment_get_upper(vadj) - gtk_adjustment_get_page_size(vadj));
-                y = std::min(y, max_y);
-                gtk_adjustment_set_value(vadj, y);
+                set_adjustment_value_clamped(vadj, y);
+                y = gtk_adjustment_get_value(vadj);
             }
             node->props["scroll-y"] = y;
             return true;
@@ -1256,8 +1256,8 @@ bool UiNodeRegistry::set_prop(NodeId id, const std::string &key, const UiPropVal
                     double upper = gtk_adjustment_get_upper(vadj);
                     double page = gtk_adjustment_get_page_size(vadj);
                     if (upper > page && page > 1.0) {
-                        double max_y = std::max(0.0, upper - page);
-                        gtk_adjustment_set_value(vadj, max_y);
+                        double max_y = adjustment_max_value(vadj);
+                        set_adjustment_value_clamped(vadj, max_y);
                         node->props["scroll-y"] = max_y;
                     }
                 }
@@ -1565,8 +1565,7 @@ std::optional<UiPropValue> UiNodeRegistry::get_prop(NodeId id, const std::string
     }
     if (key == "scroll-max" && node->widget && GTK_IS_SCROLLED_WINDOW(node->widget)) {
         GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(node->widget));
-        if (!vadj) return UiPropValue{0.0};
-        return UiPropValue{std::max(0.0, gtk_adjustment_get_upper(vadj) - gtk_adjustment_get_page_size(vadj))};
+        return UiPropValue{vadj ? adjustment_max_value(vadj) : 0.0};
     }
     if (key == "scroll-page" && node->widget && GTK_IS_SCROLLED_WINDOW(node->widget)) {
         GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(node->widget));
